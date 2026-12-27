@@ -334,6 +334,386 @@ describe('message rewind scope contract', () => {
     })
     expect(noCheckpointHtml).not.toContain('role="radiogroup"')
     expect(noCheckpointHtml).toContain('rewind-fallback-note')
+
+    const loadingHtml = renderRewindDialogCardHtml('loading')
+    expect(loadingHtml).toContain('data-rewind-state="loading-preview"')
+    expect(loadingHtml).toContain('rewind-loading-note')
+    expect(loadingHtml).toContain('klaus-dialog-spinner')
+    expect(loadingHtml).toContain('klaus-dialog-confirm')
+  })
+
+  test('interactive rewind opens dialog immediately on click, shows submitting spinner during rewindFrom, and cleans up after completion', async () => {
+    const store = await import('../stream-store')
+    const win = (globalThis as any).window
+    const prevDocument = (globalThis as any).document
+    const prevRaf = (globalThis as any).requestAnimationFrame
+    const previous = {
+      klaus: win.klaus,
+      klausDialog: win.klausDialog,
+      restoreRewoundMessage: win.restoreRewoundMessage,
+    }
+
+    // Minimal interactive DOM harness supporting openRewindDialog without leaking globals.
+    class FakeEl {
+      tagName: string
+      id = ''
+      className = ''
+      dataset: Record<string, string> = {}
+      style: Record<string, string> = {}
+      disabled = false
+      children: FakeEl[] = []
+      parent: FakeEl | null = null
+      attrs = new Map<string, string>()
+      listeners = new Map<string, Array<(e: any) => void>>()
+      _innerHTML = ''
+      textContent = ''
+      focused = false
+      constructor(tag: string) { this.tagName = tag.toUpperCase() }
+      get classList() {
+        const self = this
+        const tokens = () => self.className.split(/\s+/).filter(Boolean)
+        return {
+          add: (...names: string[]) => {
+            const set = new Set(tokens())
+            names.forEach((n) => set.add(n))
+            self.className = Array.from(set).join(' ')
+          },
+          remove: (...names: string[]) => {
+            const set = new Set(tokens())
+            names.forEach((n) => set.delete(n))
+            self.className = Array.from(set).join(' ')
+          },
+          contains: (name: string) => tokens().includes(name),
+          toggle: (name: string, force?: boolean) => {
+            const has = tokens().includes(name)
+            const next = force === undefined ? !has : force
+            if (next) self.classList.add(name)
+            else self.classList.remove(name)
+            return next
+          },
+        }
+      }
+      setAttribute(name: string, value: string) {
+        this.attrs.set(name, value)
+        if (name.startsWith('data-')) {
+          const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+          this.dataset[key] = value
+        }
+      }
+      getAttribute(name: string) { return this.attrs.get(name) ?? null }
+      removeAttribute(name: string) { this.attrs.delete(name) }
+      appendChild(child: FakeEl) { child.parent = this; this.children.push(child); return child }
+      remove() {
+        if (!this.parent) return
+        this.parent.children = this.parent.children.filter((c) => c !== this)
+        this.parent = null
+      }
+      addEventListener(type: string, fn: (e: any) => void) {
+        const list = this.listeners.get(type) ?? []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+      click() {
+        if (this.disabled) return
+        for (const fn of this.listeners.get('click') ?? []) fn({ target: this, preventDefault() {}, stopPropagation() {} })
+      }
+      focus() { this.focused = true }
+      set innerHTML(html: string) {
+        this._innerHTML = html
+        this.children = []
+        // Build lightweight sub-nodes for the rewind dialog structure.
+        if (html.includes('rewind-dialog-card')) {
+          const backdrop = new FakeEl('div')
+          backdrop.className = 'klaus-dialog-backdrop'
+          const card = new FakeEl('div')
+          card.className = 'klaus-dialog-card rewind-dialog-card'
+          const stateMatch = html.match(/data-rewind-state="([^"]+)"/)
+          if (stateMatch) card.dataset.rewindState = stateMatch[1]!
+          const body = new FakeEl('div')
+          body.className = 'rewind-dialog-body'
+          body.setAttribute('data-rewind-body', '')
+          const bodyMatch = html.match(/data-rewind-body>([\s\S]*?)<\/div>\s*<div class="klaus-dialog-footer">/)
+          body.innerHTML = bodyMatch?.[1] ?? ''
+          const cancelBtn = new FakeEl('button')
+          cancelBtn.className = 'klaus-dialog-btn klaus-dialog-cancel'
+          const confirmBtn = new FakeEl('button')
+          confirmBtn.className = 'klaus-dialog-btn klaus-dialog-confirm'
+          confirmBtn.dataset.confirmConv = 'Rewind Conversation'
+          confirmBtn.dataset.confirmBoth = 'Rewind & Restore Files'
+          card.appendChild(body)
+          card.appendChild(cancelBtn)
+          card.appendChild(confirmBtn)
+          this.appendChild(backdrop)
+          this.appendChild(card)
+        } else if (html.includes('data-rewind-scope=')) {
+          for (const scope of ['conversation', 'both']) {
+            if (!html.includes(`data-rewind-scope="${scope}"`)) continue
+            const btn = new FakeEl('button')
+            btn.className = `rewind-scope-option${scope === 'conversation' ? ' is-selected' : ''}`
+            btn.dataset.rewindScope = scope
+            btn.setAttribute('aria-checked', scope === 'conversation' ? 'true' : 'false')
+            this.appendChild(btn)
+          }
+        }
+      }
+      get innerHTML() { return this._innerHTML }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = []
+        const walk = (node: FakeEl) => {
+          for (const child of node.children) {
+            if (sel === '[data-rewind-scope]' && child.dataset.rewindScope) out.push(child)
+            else if (sel === '[data-rewind-body]' && child.attrs.has('data-rewind-body')) out.push(child)
+            else if (sel.startsWith('.') && child.classList.contains(sel.slice(1))) out.push(child)
+            walk(child)
+          }
+        }
+        walk(this)
+        return out
+      }
+      querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null }
+    }
+
+    const body = new FakeEl('body')
+    const docListeners = new Map<string, Array<(e: any) => void>>()
+    const fakeDoc = {
+      body,
+      activeElement: null as any,
+      createElement: (tag: string) => new FakeEl(tag),
+      getElementById: (id: string) => body.children.find((c) => c.id === id) ?? null,
+      addEventListener: (type: string, fn: (e: any) => void) => {
+        const list = docListeners.get(type) ?? []
+        list.push(fn)
+        docListeners.set(type, list)
+      },
+      removeEventListener: (type: string, fn: (e: any) => void) => {
+        docListeners.set(type, (docListeners.get(type) ?? []).filter((item) => item !== fn))
+      },
+    }
+
+    let resolvePreview!: (value: any) => void
+    let resolveRewind!: (value: any) => void
+    const events: string[] = []
+    const sessionId = 'interactive-rewind-ux'
+
+    try {
+      ;(globalThis as any).document = fakeDoc
+      ;(globalThis as any).requestAnimationFrame = (cb: () => void) => { cb(); return 1 }
+
+      let historyReplies = [
+        {
+          messages: [
+            { id: 'm1', uuid: 'u1', role: 'user', text: 'bot prompt' },
+            { id: 'm2', uuid: 'a1', role: 'assistant', text: 'bot reply' },
+          ],
+        },
+        { messages: [] },
+      ]
+
+      win.klausDialog = {
+        alert: async (msg: string) => { events.push(`alert:${msg}`) },
+      }
+      win.restoreRewoundMessage = async (_sid: string, res: any) => {
+        events.push(`restore:${res.text}`)
+      }
+      win.klaus = {
+        chat: {
+          rewindPreview: () => new Promise((resolve) => {
+            events.push('preview:start')
+            resolvePreview = resolve
+          }),
+          rewindFrom: (_sid: string, _uuid: string, _turnId?: string, scope?: string) => new Promise((resolve) => {
+            events.push(`rewind:start:${scope || 'conversation'}`)
+            resolveRewind = resolve
+          }),
+        },
+        session: {
+          history: async () => historyReplies.shift() ?? { messages: [] },
+        },
+      }
+      await store.loadSessionHistory(sessionId)
+
+      const group = { dataset: { uuid: 'u1' } }
+      const actionBtn = new FakeEl('button')
+      actionBtn.dataset.action = 'rewind'
+      ;(actionBtn as any).closest = (sel: string) => {
+        if (sel === '.msg-action-btn') return actionBtn
+        if (sel === '.msg-group') return group
+        return null
+      }
+
+      const handler = makeTranscriptClickHandler(sessionId)
+      handler({
+        target: { closest: (sel: string) => (sel === '.msg-action-btn' ? actionBtn : null) },
+        stopPropagation() {},
+      } as any)
+
+      // T = 0ms: button is immediately busy and dialog is already open in loading-preview state before rewindPreview resolves.
+      expect(actionBtn.disabled).toBe(true)
+      expect(actionBtn.classList.contains('is-loading')).toBe(true)
+      expect(actionBtn.getAttribute('aria-busy')).toBe('true')
+      const root = fakeDoc.getElementById('klaus-dialog-root')!
+      expect(root).toBeTruthy()
+      const overlay = root.children[0]!
+      const card = overlay.querySelector('.rewind-dialog-card')!
+      expect(card.dataset.rewindState).toBe('loading-preview')
+      expect(events).toEqual(['preview:start'])
+
+      // Preview resolves -> dialog hydrates to ready state with scope radio options.
+      resolvePreview({ canRewind: true, files: ['src/bot.ts'], droppedTurns: 1 })
+      await new Promise((r) => setTimeout(r, 0))
+      expect(card.dataset.rewindState).toBe('ready')
+      const scopeBtns = card.querySelectorAll('[data-rewind-scope]')
+      expect(scopeBtns.length).toBe(2)
+
+      // User clicks Confirm -> dialog stays open in submitting state with spinner while rewindFrom runs.
+      const confirmBtn = card.querySelector('.klaus-dialog-confirm')!
+      const cancelBtn = card.querySelector('.klaus-dialog-cancel')!
+      confirmBtn.click()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(card.dataset.rewindState).toBe('submitting')
+      expect(confirmBtn.disabled).toBe(true)
+      expect(cancelBtn.disabled).toBe(true)
+      expect(confirmBtn.getAttribute('aria-busy')).toBe('true')
+      expect(confirmBtn.innerHTML).toContain('klaus-dialog-spinner')
+      expect(events).toEqual(['preview:start', 'rewind:start:conversation'])
+
+      // Rewind completes -> transcript drops rewound turn immediately, dialog closes, draft restores, button resets.
+      resolveRewind({ ok: true, conversationChanged: true, text: 'bot prompt' })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(overlay.classList.contains('active')).toBe(false)
+      expect(actionBtn.disabled).toBe(false)
+      expect(actionBtn.classList.contains('is-loading')).toBe(false)
+      expect(actionBtn.getAttribute('aria-busy')).toBeNull()
+      expect(events).toEqual(['preview:start', 'rewind:start:conversation', 'restore:bot prompt'])
+      expect(store.chatStreamStore.getState().sessions[sessionId]?.history).toEqual([])
+    } finally {
+      ;(globalThis as any).document = prevDocument
+      ;(globalThis as any).requestAnimationFrame = prevRaf
+      win.klaus = previous.klaus
+      win.klausDialog = previous.klausDialog
+      win.restoreRewoundMessage = previous.restoreRewoundMessage
+    }
+  })
+
+  test('interactive rewind supports confirming before preview finishes and closes cleanly on stale or busy preview', async () => {
+    const { openRewindDialog } = await import('./rewind-confirm-dialog')
+    const prevDocument = (globalThis as any).document
+    const prevRaf = (globalThis as any).requestAnimationFrame
+
+    class MiniEl {
+      id = ''
+      className = ''
+      dataset: Record<string, string> = {}
+      style: Record<string, string> = {}
+      disabled = false
+      children: MiniEl[] = []
+      parent: MiniEl | null = null
+      attrs = new Map<string, string>()
+      listeners = new Map<string, Array<(e: any) => void>>()
+      _innerHTML = ''
+      textContent = ''
+      get classList() {
+        const self = this
+        const tokens = () => self.className.split(/\s+/).filter(Boolean)
+        return {
+          add: (...names: string[]) => { self.className = Array.from(new Set([...tokens(), ...names])).join(' ') },
+          remove: (...names: string[]) => { self.className = tokens().filter((n) => !names.includes(n)).join(' ') },
+          contains: (name: string) => tokens().includes(name),
+          toggle: (name: string, force?: boolean) => {
+            const next = force === undefined ? !tokens().includes(name) : force
+            if (next) self.classList.add(name)
+            else self.classList.remove(name)
+            return next
+          },
+        }
+      }
+      setAttribute(name: string, value: string) { this.attrs.set(name, value) }
+      getAttribute(name: string) { return this.attrs.get(name) ?? null }
+      removeAttribute(name: string) { this.attrs.delete(name) }
+      appendChild(child: MiniEl) { child.parent = this; this.children.push(child); return child }
+      remove() {
+        if (!this.parent) return
+        this.parent.children = this.parent.children.filter((c) => c !== this)
+        this.parent = null
+      }
+      addEventListener(type: string, fn: (e: any) => void) {
+        const list = this.listeners.get(type) ?? []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+      click() {
+        if (this.disabled) return
+        for (const fn of this.listeners.get('click') ?? []) fn({ target: this, preventDefault() {}, stopPropagation() {} })
+      }
+      focus() {}
+      set innerHTML(html: string) {
+        this._innerHTML = html
+        this.children = []
+        if (html.includes('rewind-dialog-card')) {
+          const backdrop = new MiniEl(); backdrop.className = 'klaus-dialog-backdrop'
+          const card = new MiniEl(); card.className = 'klaus-dialog-card rewind-dialog-card'
+          card.dataset.rewindState = html.includes('loading-preview') ? 'loading-preview' : 'ready'
+          const body = new MiniEl(); body.setAttribute('data-rewind-body', '')
+          const cancelBtn = new MiniEl(); cancelBtn.className = 'klaus-dialog-btn klaus-dialog-cancel'
+          const confirmBtn = new MiniEl(); confirmBtn.className = 'klaus-dialog-btn klaus-dialog-confirm'
+          card.appendChild(body); card.appendChild(cancelBtn); card.appendChild(confirmBtn)
+          this.appendChild(backdrop); this.appendChild(card)
+        }
+      }
+      get innerHTML() { return this._innerHTML }
+      querySelectorAll(sel: string): MiniEl[] {
+        const out: MiniEl[] = []
+        const walk = (node: MiniEl) => {
+          for (const child of node.children) {
+            if (sel === '[data-rewind-body]' && child.attrs.has('data-rewind-body')) out.push(child)
+            else if (sel.startsWith('.') && child.classList.contains(sel.slice(1))) out.push(child)
+            walk(child)
+          }
+        }
+        walk(this)
+        return out
+      }
+      querySelector(sel: string): MiniEl | null { return this.querySelectorAll(sel)[0] ?? null }
+    }
+
+    const body = new MiniEl()
+    const fakeDoc = {
+      body,
+      activeElement: null as any,
+      createElement: () => new MiniEl(),
+      getElementById: (id: string) => body.children.find((c) => c.id === id) ?? null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+
+    try {
+      ;(globalThis as any).document = fakeDoc
+      ;(globalThis as any).requestAnimationFrame = (cb: () => void) => { cb(); return 1 }
+
+      const dialog = openRewindDialog('loading')
+      const root = fakeDoc.getElementById('klaus-dialog-root')!
+      const card = root.querySelector('.rewind-dialog-card')!
+      const confirmBtn = root.querySelector('.klaus-dialog-confirm')!
+      const cancelBtn = root.querySelector('.klaus-dialog-cancel')!
+
+      // Confirm while still loading preview: immediately submits conversation scope.
+      confirmBtn.click()
+      expect(await dialog.decision).toBe('conversation')
+      expect(dialog.isSubmitting()).toBe(true)
+      expect(card.dataset.rewindState).toBe('submitting')
+
+      // Late preview arrival and cancel clicks while submitting are both ignored.
+      dialog.setPreview({ canRewind: true, files: ['late.ts'], droppedTurns: 1 })
+      expect(card.dataset.rewindState).toBe('submitting')
+      cancelBtn.click()
+      expect(dialog.isClosed()).toBe(false)
+
+      dialog.close()
+      expect(dialog.isClosed()).toBe(true)
+    } finally {
+      ;(globalThis as any).document = prevDocument
+      ;(globalThis as any).requestAnimationFrame = prevRaf
+    }
   })
 })
 

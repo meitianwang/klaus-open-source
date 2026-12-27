@@ -2687,6 +2687,14 @@ The "Queue paused" header is separated from the rows under it. */
 .msg-action-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .msg-action-btn:disabled:hover { background: transparent; color: inherit; }
 .msg-action-btn.copied { color: var(--text-accent); background: transparent; }
+.msg-action-btn.is-loading {
+  opacity: 0.72;
+  color: var(--fg-secondary);
+  cursor: progress;
+}
+.msg-action-btn.is-loading svg {
+  animation: klaus-dialog-spin 0.9s linear infinite;
+}
 
 .friend-card-body .md,
 .msg { font-size: var(--text-body); line-height: var(--leading-chat-message); }
@@ -7102,7 +7110,8 @@ single repository — `disabled` + `disabledReason`). The row keeps its
   background: var(--bg-surface);
 }
 [data-theme="dark"] .rewind-files-box,
-[data-theme="dark"] .rewind-fallback-note {
+[data-theme="dark"] .rewind-fallback-note,
+[data-theme="dark"] .rewind-loading-note {
   background: rgba(255, 255, 255, 0.04);
 }
 .rewind-files-heading {
@@ -7143,6 +7152,38 @@ single repository — `disabled` + `disabledReason`). The row keeps its
   font-size: var(--text-caption);
   color: var(--fg-secondary);
   line-height: 1.5;
+}
+.rewind-loading-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  line-height: 1.5;
+}
+.rewind-inline-spinner {
+  width: 13px;
+  height: 13px;
+  margin-right: 0;
+  flex-shrink: 0;
+  color: var(--fg-tertiary);
+}
+.rewind-scope-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.rewind-scope-option:disabled:hover {
+  background: var(--bg-surface);
+}
+.rewind-dialog-card[data-rewind-state="submitting"] .klaus-dialog-confirm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .suggestion-dialog-card {

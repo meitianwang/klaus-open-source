@@ -737,6 +737,44 @@ function silentWakeupErrorSignature(
   return `${kind}|${normalized}`;
 }
 
+/**
+ * Project a single target user message row (and its matching `user_display` envelope) for
+ * draft restoration without projecting or materializing media for the entire conversation.
+ */
+export function projectUserMessageForDraft(
+  reply: Json,
+  targetUuid: string,
+  sessionId: string,
+  configRoot?: string,
+): Record<string, Json> | undefined {
+  if (!targetUuid) return undefined;
+  const history = obj(reply);
+  const rawMessages = history.history ?? history.messages;
+  const messages = Array.isArray(rawMessages) ? rawMessages : Array.isArray(history) ? (history as unknown as Json[]) : [];
+  let targetMessage: JsonObject | undefined;
+  const matchingDisplays: Json[] = [];
+  const collectDisplay = (record: Json): void => {
+    const rec = obj(record);
+    if (str(rec.type) !== 'system' || str(rec.subtype) !== 'user_display') return;
+    const rawText = str(rec.text);
+    if (!rawText.includes(targetUuid) && !rawText.includes('\\u')) return;
+    matchingDisplays.push(record);
+  };
+  for (const record of messages) {
+    const rec = obj(record);
+    if (!targetMessage && str(rec.uuid) === targetUuid) {
+      targetMessage = rec;
+      continue;
+    }
+    collectDisplay(record);
+  }
+  if (!targetMessage) return undefined;
+  for (const record of arr(history.presentationRecords)) collectDisplay(record);
+  const projected = buildHistoryMessages([targetMessage], sessionId, obj(history.historyTurnIds), new Set(), configRoot, matchingDisplays);
+  const match = projected.find(row => obj(row).uuid === targetUuid);
+  return match && typeof match === 'object' && !Array.isArray(match) ? match as Record<string, Json> : undefined;
+}
+
 export function projectSessionHistory(reply: Json, sessionId: string, configRoot?: string): Json {
   const history = obj(reply);
 

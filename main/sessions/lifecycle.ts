@@ -106,6 +106,73 @@ export function planRewind(messages: Json[], uuid: string, turnIds: Record<strin
     text: typeof displayText === 'string' && displayText.trim() ? displayText.trim() : userTextWithoutSteerMarker(row.content, displayMetadata) };
 }
 
+/**
+ * Plan a rewind directly from the engine's active `session/history` snapshot when possible.
+ *
+ * After a compaction, messages strictly after the last `compact_boundary` preserve the exact
+ * same trailing user-turn count as the full rollout (matching the engine's `post_boundary_turns`),
+ * so recent rewinds can avoid flushing and re-reading multi-megabyte original rollouts.
+ * Returns `'needs-original-history'` whenever the target predates compaction or its owning turn
+ * cannot be resolved within the active post-compaction suffix.
+ */
+export function planRewindFromActiveHistory(
+  messages: Json[],
+  messageUuid: string,
+  turnIds: Record<string, string> = {},
+  turnId = '',
+): { targetUuid: string; plan: RewindPlan } | 'needs-original-history' | string {
+  let lastBoundaryIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (object(messages[i])?.type === 'compact_boundary') { lastBoundaryIdx = i; break; }
+  }
+  if (lastBoundaryIdx < 0) {
+    let targetUuid = messageUuid;
+    let plan = planRewind(messages, targetUuid, turnIds);
+    if (plan === 'uuid-not-found' && turnId) {
+      const resolved = userMessageUuidForTurn(messages, turnIds, turnId);
+      if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved, turnIds); }
+    }
+    return typeof plan === 'string'
+      ? (plan === 'uuid-not-found' ? 'needs-original-history' : plan)
+      : { targetUuid, plan };
+  }
+  const postBoundary = messages.slice(lastBoundaryIdx + 1);
+  let targetUuid = messageUuid;
+  let localIndex = postBoundary.findIndex(message => object(message)?.uuid === targetUuid);
+  if (localIndex < 0 && turnId) {
+    const resolved = userMessageUuidForTurn(postBoundary, turnIds, turnId);
+    if (resolved) {
+      targetUuid = resolved;
+      localIndex = postBoundary.findIndex(message => object(message)?.uuid === resolved);
+    }
+  }
+  if (localIndex < 0) return 'needs-original-history';
+  const row = object(postBoundary[localIndex]);
+  if (row?.type !== 'user' || row.isMeta === true) return 'not-a-user-message';
+  const boundaries = realUserTurnIndices(postBoundary, turnIds);
+  const exactPos = boundaries.indexOf(localIndex);
+  let ownerPos = -1;
+  if (exactPos < 0) {
+    for (let i = boundaries.length - 1; i >= 0; i--) {
+      if (boundaries[i]! < localIndex) { ownerPos = i; break; }
+    }
+  }
+  if (exactPos < 0 && ownerPos < 0) return 'needs-original-history';
+  const numTurns = exactPos >= 0 ? boundaries.length - exactPos : boundaries.length - ownerPos;
+  const displayMetadata = userDisplayMetadata(messages, targetUuid);
+  const displayText = object(displayMetadata)?.displayText;
+  return {
+    targetUuid,
+    plan: {
+      numTurns,
+      displayMetadata,
+      text: typeof displayText === 'string' && displayText.trim()
+        ? displayText.trim()
+        : userTextWithoutSteerMarker(row.content, displayMetadata),
+    },
+  };
+}
+
 /** The user's words from a content array, with a steer history marker block removed. */
 function userTextWithoutSteerMarker(content: Json | undefined, metadata?: Json): string {
   const blocks = presentUserInput(content, metadata).content;
