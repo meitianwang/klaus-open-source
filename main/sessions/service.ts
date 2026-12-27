@@ -3499,7 +3499,7 @@ export class SessionService {
         options.inheritModelFallbackSessionId,
       );
     }
-    if (options.thinkingOverride) {
+    if (options.thinkingOverride && validThinkingLevel(options.thinkingOverride)) {
       if (options.preserveThinkingDefault) {
         applySessionThinkingSelection(rendererId, options.thinkingOverride, this.configRoot, undefined, { updateDefaults: false });
       } else {

@@ -1,6 +1,6 @@
-import { pickAntigravityModelMetadata } from '../../shared/antigravity-model-catalog';
-import { pickTraeModelMetadata } from '../../shared/trae-model-catalog';
-import { pickKiroModelMetadata } from '../../shared/kiro-model-catalog';
+import { antigravityVariantForThinking, pickAntigravityModelMetadata } from '../../shared/antigravity-model-catalog';
+import { pickTraeModelMetadata, traeThinkingLevels, traeVariantForThinking } from '../../shared/trae-model-catalog';
+import { kiroThinkingLevels, kiroVariantForThinking, pickKiroModelMetadata } from '../../shared/kiro-model-catalog';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { ComposerService } from './composer';
@@ -10,7 +10,7 @@ import { withSettingsDb } from './settings';
 import { MODEL_TIERS, type ModelTierMapping, type ModelReference } from './model-tier-settings';
 import { type EngineRequest, type JsonObject, object, string, errorMessage } from './service-types';
 import { visibleLanguageModelOptions } from '../../shared/language-model-options';
-import { modelOptionForValue, modelOptionIsSelectable, pickCursorModelMetadata } from '../../shared/cursor-model-catalog';
+import { cursorVariantForThinking, modelOptionForValue, modelOptionIsSelectable, pickCursorModelMetadata } from '../../shared/cursor-model-catalog';
 
 export interface TierCatalogDeps {
   configRoot: string;
@@ -70,6 +70,7 @@ export async function sourceTierCatalog(source: string, deps: TierCatalogDeps): 
       if (row.inRecommendedSort === true) item.inRecommendedSort = true;
       if (typeof row.description === 'string') item.description = row.description;
       if (row.supportedThinkingLevels !== undefined) item.supportedThinkingLevels = row.supportedThinkingLevels;
+      if (typeof row.defaultThinkingLevel === 'string') item.defaultThinkingLevel = row.defaultThinkingLevel;
       Object.assign(item, pickCursorModelMetadata(row), pickAntigravityModelMetadata(row), pickTraeModelMetadata(row), pickKiroModelMetadata(row));
       if (typeof row.available === 'boolean') item.available = row.available;
       if (typeof row.reason === 'string') item.reason = row.reason;
@@ -282,5 +283,59 @@ export async function resolveExplicitModelSelection(
     'MODEL_SELECTION_UNAVAILABLE',
     `Model "${trimmed}" is not available in any signed-in model source.${formatCandidateHint(allCandidates)}`,
   );
+}
+
+/**
+ * Resolve a concrete `<source>:<modelId>` model together with an optional
+ * thinking effort, mapping variant-encoded providers (Cursor, Antigravity,
+ * TRAE, Kiro) to their matching concrete variant when an explicit effort is
+ * requested.
+ */
+export async function resolveExplicitModelSelectionWithThinking(
+  requestedModel: string,
+  thinkingLevel: string | null | undefined,
+  deps: TierCatalogDeps,
+): Promise<ResolvedExplicitModelSelection> {
+  const resolved = await resolveExplicitModelSelection(requestedModel, undefined, deps);
+  const effort = typeof thinkingLevel === 'string' ? thinkingLevel.trim() : '';
+  if (!effort) return resolved;
+  if (!['cursor', 'antigravity', 'trae', 'kiro'].includes(resolved.source)) {
+    return resolved;
+  }
+  const sourceRow = await sourceTierCatalog(resolved.source, deps);
+  const rows = Array.isArray(sourceRow.options) ? sourceRow.options.map(object) : [];
+  const matched = modelOptionForValue(rows, resolved.modelId);
+  if (!matched) return resolved;
+  const fullValue = `${resolved.source}:${resolved.modelId}`;
+  if (resolved.source === 'cursor') {
+    const meta = pickCursorModelMetadata(matched);
+    const target = cursorVariantForThinking(meta, fullValue, effort);
+    if (target?.value && target.value.startsWith('cursor:')) {
+      return { source: 'cursor', modelId: target.value.slice('cursor:'.length), selection: target.value };
+    }
+  } else if (resolved.source === 'antigravity') {
+    const meta = pickAntigravityModelMetadata(matched);
+    const target = antigravityVariantForThinking(meta, fullValue, effort);
+    if (target?.value && target.value.startsWith('antigravity:')) {
+      return { source: 'antigravity', modelId: target.value.slice('antigravity:'.length), selection: target.value };
+    }
+  } else if (resolved.source === 'trae') {
+    const meta = pickTraeModelMetadata(matched);
+    if (traeThinkingLevels(meta).length > 0) {
+      const target = traeVariantForThinking(meta, fullValue, effort);
+      if (target?.value && target.value.startsWith('trae:')) {
+        return { source: 'trae', modelId: target.value.slice('trae:'.length), selection: target.value };
+      }
+    }
+  } else if (resolved.source === 'kiro') {
+    const meta = pickKiroModelMetadata(matched);
+    if (kiroThinkingLevels(meta).length > 0) {
+      const target = kiroVariantForThinking(meta, fullValue, effort);
+      if (target?.value && target.value.startsWith('kiro:')) {
+        return { source: 'kiro', modelId: target.value.slice('kiro:'.length), selection: target.value };
+      }
+    }
+  }
+  return resolved;
 }
 

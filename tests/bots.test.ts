@@ -151,6 +151,7 @@ test('BotsService seeds one default peer Bot once and never resurrects it after 
       botTone: 'cobalt',
       botGlyph: 'code',
       workerModel: null,
+      workerThinkingLevel: null,
       homeSessionId: devBot.homeSessionId,
       role: 'coordinator',
     });
@@ -7170,6 +7171,94 @@ test('reused scheduled session in worker ledger never hijacks automation cards o
     assert.equal(reloaded.listItems(bot.id).find(item => item.id === regularCard.id)?.status, 'done');
     assert.equal(deliveries.length, 2, 'regular worker follow-up wakes coordinator');
 
+    await reloaded.close();
+  });
+});
+
+test('Bot model and thinkingLevel persist, override home session init, sync live sessions, and propagate workerThinkingLevel', async () => {
+  await withTempEnv(async root => {
+    const createdOptions: Array<Record<string, any>> = [];
+    const liveSyncCalls: Array<{ sessionId: string; model: string | null; thinkingLevel: string | null }> = [];
+    let seq = 0;
+
+    const makeService = () => new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession(options) {
+          createdOptions.push(options as Record<string, any>);
+          return { id: `home-${++seq}`, title: options.title };
+        },
+        async rename() {
+          return null;
+        },
+        async retireSession() {
+          return null;
+        },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+      validateWorkerModel: async (modelRef) => {
+        if (modelRef === 'codex:bad-model') {
+          throw new Error('Model is unavailable');
+        }
+        return modelRef;
+      },
+      onSessionModelChanged: async (sessionId, model, thinkingLevel) => {
+        liveSyncCalls.push({ sessionId, model, thinkingLevel });
+      },
+    });
+
+    const service = makeService();
+    const { bot } = await service.create({
+      name: 'Model Bot',
+      model: 'codex:gpt-5.4',
+      thinkingLevel: 'high',
+      workerModel: 'subscription:claude-sonnet-4-6',
+      workerThinkingLevel: 'medium',
+    });
+    const { sessionId } = await service.ensureHomeSession(bot.id);
+
+    assert.equal(bot.model, 'codex:gpt-5.4');
+    assert.equal(bot.thinkingLevel, 'high');
+    assert.equal(bot.workerModel, 'subscription:claude-sonnet-4-6');
+    assert.equal(bot.workerThinkingLevel, 'medium');
+    assert.equal(createdOptions[0]?.modelOverride, 'codex:gpt-5.4');
+    assert.equal(createdOptions[0]?.thinkingOverride, 'high');
+    assert.equal(createdOptions[0]?.preserveThinkingDefault, true);
+    assert.equal(service.attributionForCaller(sessionId)?.workerThinkingLevel, 'medium');
+
+    await assert.rejects(
+      () => service.update({ id: bot.id, model: 'codex:bad-model' }),
+      /Model is unavailable/,
+    );
+    await assert.rejects(
+      () => service.update({ id: bot.id, thinkingLevel: 'bogus' as any }),
+      /thinkingLevel/i,
+    );
+
+    const { bot: updated } = await service.update({
+      id: bot.id,
+      model: null,
+      thinkingLevel: 'xhigh',
+      workerThinkingLevel: 'low',
+    });
+    assert.equal(updated.model, null);
+    assert.equal(updated.thinkingLevel, 'xhigh');
+    assert.equal(updated.workerModel, 'subscription:claude-sonnet-4-6');
+    assert.equal(updated.workerThinkingLevel, 'low');
+    assert.deepEqual(liveSyncCalls, [
+      { sessionId, model: null, thinkingLevel: 'xhigh' },
+    ]);
+
+    const reloaded = makeService();
+    const persisted = reloaded.get(bot.id);
+    assert.equal(persisted?.model, null);
+    assert.equal(persisted?.thinkingLevel, 'xhigh');
+    assert.equal(persisted?.workerModel, 'subscription:claude-sonnet-4-6');
+    assert.equal(persisted?.workerThinkingLevel, 'low');
+
+    await service.close();
     await reloaded.close();
   });
 });

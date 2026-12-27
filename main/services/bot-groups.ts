@@ -210,6 +210,10 @@ export interface BotGroupsDeps {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride?: RuntimePolicy;
+    modelOverride?: string;
+    inheritModelFromSessionId?: string;
+    thinkingOverride?: string;
+    preserveThinkingDefault?: boolean;
     orchestrationModeOverride?: boolean;
     ultraModeOverride?: boolean;
     hostMetadata: JsonObject;
@@ -632,6 +636,12 @@ export class BotGroupsService {
     const created = object(await this.deps.newSession({
       title: `${groupName} · ${bot.name}`,
       localWorkdir: bot.botDir,
+      ...(bot.model
+        ? { modelOverride: bot.model }
+        : bot.homeSessionId
+          ? { inheritModelFromSessionId: bot.homeSessionId }
+          : {}),
+      ...(bot.thinkingLevel ? { thinkingOverride: bot.thinkingLevel, preserveThinkingDefault: true } : {}),
       orchestrationModeOverride: false,
       ultraModeOverride: false,
       ...(bot.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),

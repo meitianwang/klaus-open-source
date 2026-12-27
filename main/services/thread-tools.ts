@@ -167,6 +167,7 @@ export interface ThreadToolsDeps {
     botTone: string;
     botGlyph: string;
     workerModel?: string | null;
+    workerThinkingLevel?: string | null;
     homeSessionId?: string | null;
     role?: 'coordinator' | 'automation';
   } | null;
@@ -1820,7 +1821,11 @@ export class ThreadToolsService {
         throw new Error('Unknown projectId. Call list_projects to find available projects.');
       }
     }
-    const thinkingOverride = persistedThinkingLevel(args.thinking);
+    const configuredBotWorkerThinking = typeof attribution?.workerThinkingLevel === 'string' && attribution.workerThinkingLevel.trim()
+      ? attribution.workerThinkingLevel.trim()
+      : undefined;
+    const thinkingOverride = persistedThinkingLevel(args.thinking)
+      ?? (isLocalCaller && configuredBotWorkerThinking ? persistedThinkingLevel(configuredBotWorkerThinking) : undefined);
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
     const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),

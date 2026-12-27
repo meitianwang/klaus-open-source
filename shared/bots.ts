@@ -276,7 +276,10 @@ export interface BotRecord {
   autonomy: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
   standingRules?: BotStandingRulesConfig;
+  model?: string | null;
+  thinkingLevel?: string | null;
   workerModel?: string | null;
+  workerThinkingLevel?: string | null;
   paused: boolean;
   boundChannels: string[];
   disabledConnectors: string[];
@@ -311,7 +314,10 @@ export interface BotCreateInput {
   autonomy?: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
   standingRules?: BotStandingRulesConfig | null;
+  model?: string | null;
+  thinkingLevel?: string | null;
   workerModel?: string | null;
+  workerThinkingLevel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
   disabledConnectors?: string[];
@@ -332,7 +338,10 @@ export interface BotUpdateInput {
   autonomy?: BotAutonomy;
   notificationPolicy?: BotNotificationPolicy;
   standingRules?: BotStandingRulesConfig | null;
+  model?: string | null;
+  thinkingLevel?: string | null;
   workerModel?: string | null;
+  workerThinkingLevel?: string | null;
   paused?: boolean;
   boundChannels?: string[];
   disabledConnectors?: string[];
@@ -1692,18 +1701,52 @@ export function normalizeStoredBotWorkerModel(value: unknown): string | null {
 
 export function parseBotWorkerModelInput(
   value: unknown,
+  fieldName = 'workerModel',
 ): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
   if (value === undefined) return { ok: true, value: undefined };
   if (value === null) return { ok: true, value: null };
   if (typeof value !== 'string') {
-    return { ok: false, message: 'workerModel must be a "<source>:<modelId>" string or null' };
+    return { ok: false, message: `${fieldName} must be a "<source>:<modelId>" string or null` };
   }
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, value: null };
   const parsed = splitBotWorkerModelReference(trimmed);
   if (!parsed) {
-    return { ok: false, message: 'workerModel must be a valid "<source>:<modelId>" reference or null' };
+    return { ok: false, message: `${fieldName} must be a valid "<source>:<modelId>" reference or null` };
   }
   return { ok: true, value: `${parsed.source}:${parsed.modelId}` };
+}
+
+export const BOT_STANDARD_THINKING_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const BOT_THINKING_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'none', 'light', 'extra_high'] as const;
+export type BotThinkingLevel = (typeof BOT_THINKING_LEVELS)[number];
+
+const BOT_THINKING_LEVEL_SET: ReadonlySet<string> = new Set(BOT_THINKING_LEVELS);
+
+export function isBotThinkingLevel(value: unknown): value is BotThinkingLevel {
+  return typeof value === 'string' && BOT_THINKING_LEVEL_SET.has(value.trim());
+}
+
+export function normalizeStoredBotThinkingLevel(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return BOT_THINKING_LEVEL_SET.has(trimmed) ? trimmed : null;
+}
+
+export function parseBotThinkingLevelInput(
+  value: unknown,
+  fieldName = 'thinkingLevel',
+): { ok: true; value: string | null | undefined } | { ok: false; message: string } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') {
+    return { ok: false, message: `${fieldName} must be a valid thinking level string or null` };
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!BOT_THINKING_LEVEL_SET.has(trimmed)) {
+    return { ok: false, message: `${fieldName} must be a supported thinking level or null` };
+  }
+  return { ok: true, value: trimmed };
 }
 

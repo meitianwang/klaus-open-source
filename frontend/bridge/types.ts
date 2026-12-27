@@ -54,6 +54,8 @@ export interface ModelTierOption extends CursorModelMetadata, AntigravityModelMe
   label: string
   inRecommendedSort?: boolean
   description?: string
+  supportedThinkingLevels?: string[]
+  defaultThinkingLevel?: string
   available?: boolean
   reason?: string
   reasonCode?: string

@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { modelOptionHasValue } from '../../../../shared/cursor-model-catalog'
-import { splitBotWorkerModelReference } from '../../../../shared/bots'
-import type { GlobalModelTierOptions } from '../../../bridge/types'
+import { antigravityThinkingLevels } from '../../../../shared/antigravity-model-catalog'
+import { cursorThinkingLevels, modelOptionHasValue } from '../../../../shared/cursor-model-catalog'
+import { kiroThinkingLevels } from '../../../../shared/kiro-model-catalog'
+import { traeThinkingLevels } from '../../../../shared/trae-model-catalog'
+import {
+  BOT_STANDARD_THINKING_LEVELS,
+  isBotThinkingLevel,
+  splitBotWorkerModelReference,
+} from '../../../../shared/bots'
+import type { GlobalModelTierOptions, ModelTierOption } from '../../../bridge/types'
 import { DropdownSelect, type DropdownSelectItem } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import '../../i18n/model-retry-messages'
@@ -49,17 +56,67 @@ export function resetBotWorkerModelCatalogCacheForTests(): void {
   cachedTierOptions = null
 }
 
+export function supportedBotModelThinkingLevels(
+  source: string,
+  modelId: string,
+  option: ModelTierOption | undefined,
+): string[] {
+  if (!source || !modelId) return [...BOT_STANDARD_THINKING_LEVELS]
+  if (!option) return [...BOT_STANDARD_THINKING_LEVELS]
+  const fullValue = `${source}:${modelId}`
+  if (source === 'cursor' && option.cursorVariants?.length) {
+    return cursorThinkingLevels(option, fullValue)
+  }
+  if (source === 'antigravity' && option.antigravityVariants?.length) {
+    return antigravityThinkingLevels(option, fullValue)
+  }
+  if (source === 'trae' && option.traeVariants?.length) {
+    return traeThinkingLevels(option)
+  }
+  if (source === 'kiro' && option.kiroVariants?.length) {
+    return kiroThinkingLevels(option)
+  }
+  if (Array.isArray(option.supportedThinkingLevels)) {
+    return option.supportedThinkingLevels.filter(isBotThinkingLevel)
+  }
+  return [...BOT_STANDARD_THINKING_LEVELS]
+}
+
+export function formatBotThinkingLevelLabel(
+  level: string,
+  t: (key: string) => string,
+): string {
+  switch (level) {
+    case 'off': return t('bots_thinking_level_off')
+    case 'none': return t('bots_thinking_level_none')
+    case 'light': return t('bots_thinking_level_light')
+    case 'low': return t('bots_thinking_level_low')
+    case 'medium': return t('bots_thinking_level_medium')
+    case 'high': return t('bots_thinking_level_high')
+    case 'extra_high': return t('bots_thinking_level_extra_high')
+    case 'xhigh': return t('bots_thinking_level_xhigh')
+    case 'max': return t('bots_thinking_level_max')
+    default: return level
+  }
+}
+
 export function BotWorkerModelPicker({
   idPrefix,
+  mode = 'worker',
   draft,
   onChange,
+  thinkingLevel,
+  onThinkingLevelChange,
   compact = false,
   compactHintInPopover = false,
   disabled = false,
 }: {
   idPrefix: string
+  mode?: 'bot' | 'worker'
   draft: BotWorkerModelDraft
   onChange: (next: BotWorkerModelDraft) => void
+  thinkingLevel?: string | null
+  onThinkingLevelChange?: (next: string | null) => void
   compact?: boolean
   compactHintInPopover?: boolean
   disabled?: boolean
@@ -111,6 +168,42 @@ export function BotWorkerModelPicker({
 
   const sourceRows = catalog?.sources ?? []
   const sourceRow = sourceRows.find(row => row.source === draft.source)
+  const selectedModelOption = useMemo<ModelTierOption | undefined>(() => {
+    if (!draft.source || !draft.modelId || !sourceRow) return undefined
+    const full = `${draft.source}:${draft.modelId}`
+    return sourceRow.options.find(
+      option => option.modelId === draft.modelId
+        || modelOptionHasValue(option, draft.modelId)
+        || modelOptionHasValue(option, full),
+    )
+  }, [draft.source, draft.modelId, sourceRow])
+
+  const normalizedThinking = (thinkingLevel ?? '').trim()
+  const supportedThinkingLevels = useMemo(() => (
+    supportedBotModelThinkingLevels(draft.source, draft.modelId, selectedModelOption)
+  ), [draft.source, draft.modelId, selectedModelOption])
+
+  const showThinkingPicker = Boolean(
+    onThinkingLevelChange
+    && (!draft.source || !draft.modelId || supportedThinkingLevels.length > 1 || normalizedThinking.length > 0),
+  )
+
+  const thinkingItems = useMemo<DropdownSelectItem[]>(() => {
+    const defaultLabel = mode === 'worker' && !draft.source
+      ? t('bots_thinking_level_follow_bot')
+      : t('bots_thinking_level_default')
+    const levels = [...supportedThinkingLevels]
+    if (normalizedThinking && !levels.includes(normalizedThinking)) {
+      levels.push(normalizedThinking)
+    }
+    return [
+      { value: '', label: defaultLabel },
+      ...levels.map(level => ({
+        value: level,
+        label: formatBotThinkingLevelLabel(level, t),
+      })),
+    ]
+  }, [mode, draft.source, supportedThinkingLevels, normalizedThinking, t])
 
   const renderSourceIcon = (source: string) => {
     if (!source) return undefined
@@ -125,9 +218,12 @@ export function BotWorkerModelPicker({
     )
   }
 
+  const followLabel = mode === 'bot' ? t('bots_model_follow_default') : t('bots_worker_model_follow_bot')
+  const fieldLabel = mode === 'bot' ? t('bots_model_label') : t('bots_worker_model_label')
+
   const sourceItems = useMemo<DropdownSelectItem[]>(() => {
     const items: DropdownSelectItem[] = [
-      { value: '', label: t('bots_worker_model_follow_bot') },
+      { value: '', label: followLabel },
       ...sourceRows.map(row => ({
         value: row.source,
         label: sourceLabel(row.source, t),
@@ -142,7 +238,7 @@ export function BotWorkerModelPicker({
       })
     }
     return items
-  }, [sourceRows, draft.source, t])
+  }, [sourceRows, draft.source, followLabel, t])
 
   const modelItems = useMemo<DropdownSelectItem[]>(() => {
     if (!draft.source) return []
@@ -154,9 +250,26 @@ export function BotWorkerModelPicker({
     )
   }, [draft.source, draft.modelId, sourceRow, t])
 
+  const reconcileThinkingForSelection = (nextSource: string, nextModelId: string) => {
+    if (!onThinkingLevelChange || !normalizedThinking) return
+    const nextRow = sourceRows.find(candidate => candidate.source === nextSource)
+    const nextOption = nextSource && nextModelId && nextRow
+      ? nextRow.options.find(
+          option => option.modelId === nextModelId
+            || modelOptionHasValue(option, nextModelId)
+            || modelOptionHasValue(option, `${nextSource}:${nextModelId}`),
+        )
+      : undefined
+    const nextLevels = supportedBotModelThinkingLevels(nextSource, nextModelId, nextOption)
+    if (nextLevels.length <= 1 || !nextLevels.includes(normalizedThinking)) {
+      onThinkingLevelChange(null)
+    }
+  }
+
   const handleSourceChange = (nextSource: string) => {
     if (!nextSource) {
       onChange({ source: '', modelId: '' })
+      reconcileThinkingForSelection('', '')
       return
     }
     const nextRow = sourceRows.find(candidate => candidate.source === nextSource)
@@ -164,10 +277,12 @@ export function BotWorkerModelPicker({
       draft.modelId
       && (nextRow?.options ?? []).some(option => modelOptionHasValue(option, draft.modelId)),
     )
+    const nextModelId = keepCurrent ? draft.modelId : ''
     onChange({
       source: nextSource,
-      modelId: keepCurrent ? draft.modelId : '',
+      modelId: nextModelId,
     })
+    reconcileThinkingForSelection(nextSource, nextModelId)
   }
 
   const handleModelChange = (nextModelId: string) => {
@@ -175,6 +290,11 @@ export function BotWorkerModelPicker({
       source: draft.source,
       modelId: nextModelId,
     })
+    reconcileThinkingForSelection(draft.source, nextModelId)
+  }
+
+  const handleThinkingChange = (nextLevel: string) => {
+    onThinkingLevelChange?.(nextLevel.trim() || null)
   }
 
   const sourceFetchError = Boolean(
@@ -190,22 +310,29 @@ export function BotWorkerModelPicker({
   )
   const sourceLabelId = `${idPrefix}-source-label`
   const modelLabelId = `${idPrefix}-model-label`
+  const thinkingLabelId = `${idPrefix}-thinking-label`
 
-  const hintText = draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow')
+  const hintText = mode === 'bot'
+    ? (draft.source ? t('bots_model_hint_pinned') : t('bots_model_hint_follow'))
+    : (draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow'))
 
   return (
-    <div className={styles.field} data-bot-worker-model-picker={idPrefix}>
+    <div
+      className={styles.field}
+      data-bot-worker-model-picker={mode === 'worker' ? idPrefix : undefined}
+      data-bot-model-picker={mode === 'bot' ? idPrefix : undefined}
+    >
       {compactHintInPopover ? (
         <div className={styles.labelWithInfo}>
-          <span className={styles.label}>{t('bots_worker_model_label')}</span>
+          <span className={styles.label}>{fieldLabel}</span>
           <FieldInfoButton
-            label={t('bots_worker_model_label')}
+            label={fieldLabel}
             infoKey={`${idPrefix}-info`}
             items={[hintText]}
           />
         </div>
       ) : (
-        <span className={styles.label}>{t('bots_worker_model_label')}</span>
+        <span className={styles.label}>{fieldLabel}</span>
       )}
       <div className={compact || !draft.source ? styles.workerModelStack : styles.workerModelGrid}>
         <div className={styles.workerModelSubfield}>
@@ -217,7 +344,7 @@ export function BotWorkerModelPicker({
           <DropdownSelect
             id={`${idPrefix}-source`}
             triggerId={`${idPrefix}-source-trigger`}
-            ariaLabel={draft.source ? undefined : t('bots_worker_model_label')}
+            ariaLabel={draft.source ? undefined : fieldLabel}
             ariaLabelledBy={draft.source ? sourceLabelId : undefined}
             block
             disabled={disabled}
@@ -242,6 +369,24 @@ export function BotWorkerModelPicker({
               value={draft.modelId}
               items={modelItems}
               onChange={handleModelChange}
+            />
+          </div>
+        ) : null}
+
+        {showThinkingPicker ? (
+          <div className={styles.workerModelSubfield}>
+            <span id={thinkingLabelId} className={styles.workerModelSublabel}>
+              {t('bots_thinking_level_label')}
+            </span>
+            <DropdownSelect
+              id={`${idPrefix}-thinking`}
+              triggerId={`${idPrefix}-thinking-trigger`}
+              ariaLabelledBy={thinkingLabelId}
+              block
+              disabled={disabled || (Boolean(draft.source) && !draft.modelId)}
+              value={normalizedThinking}
+              items={thinkingItems}
+              onChange={handleThinkingChange}
             />
           </div>
         ) : null}

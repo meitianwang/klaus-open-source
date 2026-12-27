@@ -115,13 +115,14 @@ import {
   applySessionUltraSelection,
   bindSessionWorkdir,
   pinSessionModel,
+  modelSource,
   readSessionModel,
   setSessionModel,
   storedSessionSource,
 } from '../services/session-store';
 import { resolveModelVisionCapability, type CustomModelCapabilityRow } from '../services/computer-use/fast-track';
 import { EngineSettings } from '../services/engine-settings';
-import { resolveExplicitModelSelection } from '../services/model-tier-catalog';
+import { resolveExplicitModelSelection, resolveExplicitModelSelectionWithThinking } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
 import { FeatureGatesService } from '../services/feature-gates';
 import { registerFeatureGateHandlers } from '../ipc/handlers/feature-gates';
@@ -3144,8 +3145,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onHomeSessionCreated: row => {
       chat.enqueue([{ type: 'session_title_updated', sessionId: String(row.id ?? ''), title: String(row.title ?? '') }]);
     },
-    validateWorkerModel: async workerModel => {
-      const resolved = await resolveExplicitModelSelection(workerModel, undefined, {
+    validateWorkerModel: async (workerModel, thinkingLevel) => {
+      const resolved = await resolveExplicitModelSelectionWithThinking(workerModel, thinkingLevel, {
         configRoot,
         request,
         engine: engineSettings,
@@ -3175,6 +3176,24 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onSessionContextChanged: sessionId => configuration.markChanged(sessionId),
     onSessionPermissionChanged: (sessionId, mode) => composerService.setPermission({ sessionId, mode }),
+    onSessionModelChanged: async (sessionId, model, thinkingLevel) => {
+      if (model) {
+        const source = modelSource(model);
+        await composerService.setModel({
+          sessionId,
+          mode: model,
+          ...(source ? { source } : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
+          updateDefaults: false,
+        });
+      } else if (thinkingLevel) {
+        await composerService.setThinking({
+          sessionId,
+          level: thinkingLevel,
+          updateDefaults: false,
+        });
+      }
+    },
     isWindowFocused: () => [...mainWindows.values()].some(owner => !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized() && owner.isFocused()),
     onBotConnectorsChanged: async sessionId => {
       mcpRevision++;
