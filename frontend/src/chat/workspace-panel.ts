@@ -318,7 +318,9 @@ function updateWorkspaceDocumentNotice(tab: WorkspaceTab): void {
   workspaceDocumentNotice ??= document.createElement('div')
   workspaceDocumentNotice.className = styles['workspace-document-notice']
   workspaceDocumentNotice.setAttribute('role', 'status')
-  workspaceFileBody?.before(workspaceDocumentNotice)
+  if (workspaceFileBody && workspaceDocumentNotice.nextElementSibling !== workspaceFileBody) {
+    workspaceFileBody.before(workspaceDocumentNotice)
+  }
   workspaceDocumentNotice.replaceChildren()
   const state = workspaceDocuments.get(tab)?.snapshot
   const refreshError = tab.refreshError || ''
@@ -1034,6 +1036,7 @@ export async function closeWorkspaceTab(path: string, options: { skipDirtyPrompt
   if (tab.dirty || workspaceDocuments.get(tab)?.snapshot.saving) await (workspaceDocuments.get(tab)?.flush() ?? saveWorkspaceTab(tab))
   if (!options.skipDirtyPrompt && !(await confirmDiscardWorkspaceTab(tab))) return false
   const wasActive = selectedWorkspaceFile(sessionId) === path
+  if (workspacePendingLinePath === path) clearPendingWorkspaceLine()
   if (workspaceMountedEditor?.tab === tab) releaseWorkspaceEditor(false)
   await workspaceDocuments.get(tab)?.dispose(true)
   workspaceDocuments.delete(tab)
@@ -1064,6 +1067,7 @@ function renderWorkspaceAfterTabClose() {
 async function activateWorkspaceTab(path: string) {
   const scopeId = activeWorkspaceScopeId()
   if (!scopeId || !path) return
+  if (workspacePendingLinePath !== path) clearPendingWorkspaceLine()
   const tab = ensureWorkspaceTab(path)
   if (!tab) return
   workspaceSelectedFiles.set(scopeId, path)
@@ -1712,6 +1716,7 @@ function handleWorkspaceFileLoadFailure(
   failure: unknown,
   options: { directMedia?: boolean } = {},
 ): void {
+  if (workspacePendingLinePath === tab.path) clearPendingWorkspaceLine()
   const info = formatWorkspaceLoadError(failure, options)
   if (shouldPreserveLoadedWorkspaceTabOnRefreshError(tab, failure)) {
     if (tab.dirty && info.terminal) {
@@ -1880,6 +1885,25 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
       return
     }
     const existingDocument = workspaceDocuments.get(tab)
+    const unchangedMountedTextRefresh = Boolean(
+      tab.loaded
+      && !tab.dirty
+      && !tab.error
+      && !tab.refreshError
+      && !tab.directKind
+      && !incomingBinary
+      && !incomingOffice
+      && !tab.office
+      && !shouldReloadMedia
+      && workspaceMountedEditor?.tab === tab
+      && tab.savedContent === savedContent
+      && tab.draftContent === savedContent
+      && tab.readonly === incomingReadonly
+      && tab.truncated === incomingTruncated
+      && tab.binary === incomingBinary
+      && tab.encoding === (data?.encoding || '')
+      && workspacePendingLinePath !== filePath,
+    )
     if (tab.loaded && tab.dirty) {
       const doc = existingDocument ?? workspaceDocumentFor(tab)
       if (incomingBinary) {
@@ -1922,7 +1946,7 @@ export async function loadWorkspaceFile(filePath: string, { force = false, reloa
     if (workspaceTabIsEditable(tab)) workspaceDocumentFor(tab)
     syncWorkspaceActiveTabGlobals(tab)
     updateWorkspaceFileChromeForTab(tab)
-    renderWorkspaceFileContent(shouldReloadMedia)
+    if (!unchangedMountedTextRefresh) renderWorkspaceFileContent(shouldReloadMedia)
   } catch (err) {
     if (seq !== workspaceFileLoadSeq || requestSessionId !== activeWorkspaceScopeId()) return
     tab.loading = false
@@ -1936,6 +1960,7 @@ function renderWorkspaceSelection() {
 }
 
 export function hideWorkspaceMainView() {
+  clearPendingWorkspaceLine()
   releaseWorkspaceEditor()
   unbindWorkspaceImageMenu?.(); unbindWorkspaceImageMenu = undefined
   ++workspaceFileLoadSeq
@@ -1992,9 +2017,10 @@ export function showWorkspaceMainView({ openPanel = true, revealAndFocus = false
   deps.renderSessionList()
 }
 
-function selectWorkspaceFile(node: WorkspaceNode, { openMain = true, preview = false, forceReload = false } = {}) {
+function selectWorkspaceFile(node: WorkspaceNode, { openMain = true, preview = false, forceReload = false, preservePendingLine = false } = {}) {
   const scopeId = activeWorkspaceScopeId()
   if (!node?.path || node.isDir || !scopeId) return
+  if (!preservePendingLine) clearPendingWorkspaceLine()
   const tabs = getWorkspaceTabs(scopeId)
   const existing = findWorkspaceTab(node.path, scopeId)
   const targetPath = existing?.path || node.path
@@ -2038,8 +2064,8 @@ export function openWorkspaceFilePath(path: string, options?: { line?: number; c
   const targetPath = existing?.path || path
   workspacePendingLine = options?.line && options.line > 0 ? Math.floor(options.line) : undefined
   workspacePendingColumn = options?.column
-  workspacePendingLinePath = targetPath
-  selectWorkspaceFile({ path: targetPath }, { openMain: true, forceReload: true })
+  workspacePendingLinePath = workspacePendingLine ? targetPath : ''
+  selectWorkspaceFile({ path: targetPath }, { openMain: true, forceReload: true, preservePendingLine: Boolean(workspacePendingLine) })
 }
 
 /** A citation's line, consumed by the next render of that same file. */
@@ -2047,14 +2073,20 @@ let workspacePendingLine: number | undefined
 let workspacePendingColumn: number | undefined
 let workspacePendingLinePath = ''
 
+function clearPendingWorkspaceLine(): void {
+  workspacePendingLine = undefined
+  workspacePendingColumn = undefined
+  workspacePendingLinePath = ''
+}
+
 function applyPendingWorkspaceLine(filePath: string): void {
   const line = workspacePendingLine
   if (!line || workspaceFileContentPath !== filePath || workspacePendingLinePath !== filePath) return
   const mounted = workspaceMountedEditor
   if (mounted?.tab.path !== filePath) return
-  workspacePendingLine = undefined
-  mounted.handle.goToLine(line, workspacePendingColumn)
-  workspacePendingColumn = undefined
+  const column = workspacePendingColumn
+  clearPendingWorkspaceLine()
+  mounted.handle.goToLine(line, column)
 }
 
 export async function openWorkspaceImageTab(image: PreviewImage): Promise<boolean> {
