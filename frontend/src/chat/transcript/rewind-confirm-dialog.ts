@@ -7,6 +7,20 @@ export interface RewindPreviewSnapshot {
   error?: string
 }
 
+export interface RewindPreviewFetchResult {
+  preview: RewindPreviewSnapshot | null
+  error?: string
+}
+
+export interface RewindDialogSession {
+  setPreview(preview: RewindPreviewSnapshot | null): void
+  setSubmitting(): void
+  close(): void
+  isClosed(): boolean
+  isSubmitting(): boolean
+  readonly decision: Promise<RewindScopeChoice | null>
+}
+
 const ESC_MAP: Record<string, string> = {
   '&': '&amp;',
   '<': '&lt;',
@@ -49,22 +63,32 @@ export function normalizeRewindPreview(raw: unknown): RewindPreviewSnapshot | nu
   }
 }
 
+export async function fetchRewindPreviewResult(
+  api: any,
+  sessionId: string,
+  messageUuid: string,
+  turnId?: string,
+): Promise<RewindPreviewFetchResult> {
+  const fn = api?.chat?.rewindPreview
+  if (typeof fn !== 'function') return { preview: null }
+  try {
+    const raw = turnId
+      ? await fn(sessionId, messageUuid, turnId)
+      : await fn(sessionId, messageUuid)
+    return { preview: normalizeRewindPreview(raw) }
+  } catch (err: any) {
+    return { preview: null, error: String(err?.message || err || '') }
+  }
+}
+
 export async function fetchRewindPreview(
   api: any,
   sessionId: string,
   messageUuid: string,
   turnId?: string,
 ): Promise<RewindPreviewSnapshot | null> {
-  const fn = api?.chat?.rewindPreview
-  if (typeof fn !== 'function') return null
-  try {
-    const raw = turnId
-      ? await fn(sessionId, messageUuid, turnId)
-      : await fn(sessionId, messageUuid)
-    return normalizeRewindPreview(raw)
-  } catch {
-    return null
-  }
+  const res = await fetchRewindPreviewResult(api, sessionId, messageUuid, turnId)
+  return res.preview
 }
 
 function ensureDialogRoot(doc: Document): HTMLElement {
@@ -79,23 +103,31 @@ function ensureDialogRoot(doc: Document): HTMLElement {
 
 const MAX_VISIBLE_FILES = 6
 
-export function renderRewindDialogCardHtml(
-  preview: RewindPreviewSnapshot,
+export function renderRewindPreviewBodyHtml(
+  preview: RewindPreviewSnapshot | null | 'loading',
   initialScope: RewindScopeChoice = 'conversation',
 ): string {
+  if (preview === 'loading') {
+    const checkingLabel = tr('rewind_dialog_checking_files', 'Checking workspace file snapshots…')
+    return `
+      <div class="rewind-loading-note" role="status" aria-live="polite">
+        <span class="klaus-dialog-spinner rewind-inline-spinner" aria-hidden="true"></span>
+        <span>${esc(checkingLabel)}</span>
+      </div>
+    `
+  }
+
+  if (!preview) {
+    const unavailableText = tr(
+      'rewind_dialog_preview_unavailable',
+      'Could not check workspace file snapshots right now. You can still rewind the conversation without modifying files.',
+    )
+    return `<div class="rewind-fallback-note">${esc(unavailableText)}</div>`
+  }
+
   const hasFileRestore = preview.canRewind && preview.files.length > 0
   const selectedScope: RewindScopeChoice = hasFileRestore ? initialScope : 'conversation'
-  const title = tr('rewind_dialog_title', 'Rewind to This Message')
-  const desc = tr(
-    'rewind_dialog_desc',
-    'This message and its attachments will return to your input box, and later messages will be removed from conversation context.',
-  )
-  const cancelLabel = tr('cancel', 'Cancel')
-  const confirmConv = tr('rewind_dialog_confirm_conversation', 'Rewind Conversation')
-  const confirmBoth = tr('rewind_dialog_confirm_both', 'Rewind & Restore Files')
-  const confirmLabel = selectedScope === 'both' ? confirmBoth : confirmConv
 
-  let bodySection = ''
   if (hasFileRestore) {
     const count = preview.files.length
     const groupLabel = tr('rewind_dialog_scope_group_label', 'Rewind scope')
@@ -121,7 +153,7 @@ export function renderRewindDialogCardHtml(
       ? tr('rewind_dialog_files_more', '+{count} more file(s)', { count: hiddenCount })
       : ''
 
-    bodySection = `
+    return `
       <div class="rewind-scope-group" role="radiogroup" aria-label="${esc(groupLabel)}">
         <button type="button" class="rewind-scope-option${selectedScope === 'conversation' ? ' is-selected' : ''}" role="radio" aria-checked="${selectedScope === 'conversation' ? 'true' : 'false'}" data-rewind-scope="conversation">
           <span class="rewind-scope-radio" aria-hidden="true"><span class="rewind-scope-radio-dot"></span></span>
@@ -146,31 +178,227 @@ export function renderRewindDialogCardHtml(
         ${moreLabel ? `<div class="rewind-files-more">${esc(moreLabel)}</div>` : ''}
       </div>
     `
-  } else {
-    const noticeText = preview.canRewind
-      ? tr(
-          'rewind_dialog_no_file_changes',
-          'No workspace file differences were detected between now and this message snapshot. Files on disk will remain unchanged.',
-        )
-      : tr(
-          'rewind_dialog_no_checkpoint',
-          'No workspace file snapshot is available for this point. Only conversation history will be rewound; files on disk remain unchanged.',
-        )
-    bodySection = `<div class="rewind-fallback-note">${esc(noticeText)}</div>`
   }
+
+  const noticeText = preview.canRewind
+    ? tr(
+        'rewind_dialog_no_file_changes',
+        'No workspace file differences were detected between now and this message snapshot. Files on disk will remain unchanged.',
+      )
+    : tr(
+        'rewind_dialog_no_checkpoint',
+        'No workspace file snapshot is available for this point. Only conversation history will be rewound; files on disk remain unchanged.',
+      )
+  return `<div class="rewind-fallback-note">${esc(noticeText)}</div>`
+}
+
+export function renderRewindDialogCardHtml(
+  preview: RewindPreviewSnapshot | null | 'loading',
+  initialScope: RewindScopeChoice = 'conversation',
+): string {
+  const hasFileRestore = !!preview && preview !== 'loading' && preview.canRewind && preview.files.length > 0
+  const selectedScope: RewindScopeChoice = hasFileRestore ? initialScope : 'conversation'
+  const title = tr('rewind_dialog_title', 'Rewind to This Message')
+  const desc = tr(
+    'rewind_dialog_desc',
+    'This message and its attachments will return to your input box, and later messages will be removed from conversation context.',
+  )
+  const cancelLabel = tr('cancel', 'Cancel')
+  const confirmConv = tr('rewind_dialog_confirm_conversation', 'Rewind Conversation')
+  const confirmBoth = tr('rewind_dialog_confirm_both', 'Rewind & Restore Files')
+  const confirmLabel = selectedScope === 'both' ? confirmBoth : confirmConv
+  const stateAttr = preview === 'loading' ? 'loading-preview' : 'ready'
+  const bodySection = renderRewindPreviewBodyHtml(preview, selectedScope)
 
   return `
     <div class="klaus-dialog-backdrop"></div>
-    <div class="klaus-dialog-card rewind-dialog-card" role="dialog" aria-modal="true" aria-labelledby="rewind-dialog-title">
+    <div class="klaus-dialog-card rewind-dialog-card" role="dialog" aria-modal="true" aria-labelledby="rewind-dialog-title" data-rewind-state="${stateAttr}">
       <div class="klaus-dialog-title" id="rewind-dialog-title"><span>${esc(title)}</span></div>
       <div class="klaus-dialog-message rewind-dialog-lead">${esc(desc)}</div>
-      ${bodySection}
+      <div class="rewind-dialog-body" data-rewind-body>${bodySection}</div>
       <div class="klaus-dialog-footer">
         <button class="klaus-dialog-btn klaus-dialog-cancel" type="button">${esc(cancelLabel)}</button>
         <button class="klaus-dialog-btn klaus-dialog-confirm${selectedScope === 'both' ? ' klaus-dialog-danger' : ''}" type="button" data-confirm-conv="${esc(confirmConv)}" data-confirm-both="${esc(confirmBoth)}">${esc(confirmLabel)}</button>
       </div>
     </div>
   `
+}
+
+/**
+ * Whether the interactive DOM rewind dialog can open immediately on click.
+ * Unit tests that intercept `window.klausDialog.confirmRewind` or run without
+ * a DOM body keep using the contract hook path instead.
+ */
+export function canUseInteractiveRewindDialog(): boolean {
+  const win = typeof window !== 'undefined' ? (window as any) : undefined
+  if (typeof win?.klausDialog?.confirmRewind === 'function') return false
+  const doc: Document | undefined = typeof document !== 'undefined' ? document : undefined
+  return !!doc && typeof doc.createElement === 'function' && !!doc.body
+}
+
+/**
+ * Open the rewind dialog immediately (in loading or ready state) and keep it
+ * visible with a busy spinner while the confirmed rewind RPC executes.
+ */
+export function openRewindDialog(
+  initialPreview: RewindPreviewSnapshot | null | 'loading' = 'loading',
+): RewindDialogSession {
+  const doc = document
+  const root = ensureDialogRoot(doc)
+  const overlay = doc.createElement('div')
+  overlay.className = 'klaus-dialog-overlay'
+  overlay.innerHTML = renderRewindDialogCardHtml(initialPreview, 'conversation')
+  root.appendChild(overlay)
+  const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 0)
+  raf(() => overlay.classList.add('active'))
+
+  const card = overlay.querySelector<HTMLElement>('.rewind-dialog-card')!
+  const bodyEl = overlay.querySelector<HTMLElement>('[data-rewind-body]')!
+  const confirmBtn = overlay.querySelector<HTMLButtonElement>('.klaus-dialog-confirm')!
+  const cancelBtn = overlay.querySelector<HTMLButtonElement>('.klaus-dialog-cancel')!
+
+  let hasFileRestore = !!initialPreview && initialPreview !== 'loading' && initialPreview.canRewind && initialPreview.files.length > 0
+  let selectedScope: RewindScopeChoice = 'conversation'
+  let phase: 'loading-preview' | 'ready' | 'submitting' | 'closed' = initialPreview === 'loading' ? 'loading-preview' : 'ready'
+  let optionButtons: HTMLButtonElement[] = []
+  let decided = false
+  let resolveDecision!: (choice: RewindScopeChoice | null) => void
+
+  const decision = new Promise<RewindScopeChoice | null>((resolve) => {
+    resolveDecision = resolve
+  })
+
+  const settleDecision = (choice: RewindScopeChoice | null) => {
+    if (decided) return
+    decided = true
+    resolveDecision(choice)
+  }
+
+  const applyScope = (next: RewindScopeChoice) => {
+    if (!hasFileRestore || phase === 'submitting' || phase === 'closed') return
+    selectedScope = next
+    for (const btn of optionButtons) {
+      const active = btn.dataset.rewindScope === next
+      btn.classList.toggle('is-selected', active)
+      btn.setAttribute('aria-checked', active ? 'true' : 'false')
+    }
+    confirmBtn.textContent =
+      next === 'both'
+        ? confirmBtn.dataset.confirmBoth || 'Rewind & Restore Files'
+        : confirmBtn.dataset.confirmConv || 'Rewind Conversation'
+    confirmBtn.classList.toggle('klaus-dialog-danger', next === 'both')
+  }
+
+  const bindScopeOptions = () => {
+    optionButtons = Array.from(bodyEl.querySelectorAll<HTMLButtonElement>('[data-rewind-scope]'))
+    for (const btn of optionButtons) {
+      btn.addEventListener('click', () => {
+        if (phase === 'submitting' || phase === 'closed') return
+        const scope = btn.dataset.rewindScope === 'both' ? 'both' : 'conversation'
+        applyScope(scope)
+      })
+      btn.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (!hasFileRestore || phase === 'submitting' || phase === 'closed') return
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+          e.preventDefault()
+          const next: RewindScopeChoice = selectedScope === 'conversation' ? 'both' : 'conversation'
+          applyScope(next)
+          const target = optionButtons.find((item) => item.dataset.rewindScope === next)
+          target?.focus()
+        }
+      })
+    }
+  }
+
+  bindScopeOptions()
+
+  const close = () => {
+    if (phase === 'closed') return
+    phase = 'closed'
+    overlay.style.pointerEvents = 'none'
+    overlay.classList.remove('active')
+    doc.removeEventListener('keydown', onKey, true)
+    setTimeout(() => overlay.remove(), 160)
+    settleDecision(null)
+  }
+
+  const setSubmitting = () => {
+    if (phase === 'closed' || phase === 'submitting') return
+    phase = 'submitting'
+    card.dataset.rewindState = 'submitting'
+    confirmBtn.disabled = true
+    cancelBtn.disabled = true
+    for (const btn of optionButtons) btn.disabled = true
+    confirmBtn.classList.add('klaus-dialog-loading')
+    confirmBtn.setAttribute('aria-busy', 'true')
+    const rewindingLabel = tr('rewind_dialog_rewinding', 'Rewinding…')
+    confirmBtn.innerHTML = `<span class="klaus-dialog-spinner" aria-hidden="true"></span><span>${esc(rewindingLabel)}</span>`
+  }
+
+  const confirm = () => {
+    if (phase === 'closed' || phase === 'submitting') return
+    const choice = selectedScope
+    setSubmitting()
+    settleDecision(choice)
+  }
+
+  const setPreview = (preview: RewindPreviewSnapshot | null) => {
+    if (phase !== 'loading-preview') return
+    phase = 'ready'
+    hasFileRestore = !!(preview && preview.canRewind && preview.files.length > 0)
+    selectedScope = 'conversation'
+    card.dataset.rewindState = 'ready'
+    bodyEl.innerHTML = renderRewindPreviewBodyHtml(preview, selectedScope)
+    bindScopeOptions()
+  }
+
+  const onKey = (e: KeyboardEvent) => {
+    if (phase === 'submitting') {
+      if (e.key === 'Escape' || e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      close()
+    } else if (e.key === 'Enter') {
+      const activeEl = doc.activeElement
+      if (activeEl === cancelBtn) {
+        e.preventDefault()
+        e.stopPropagation()
+        close()
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      confirm()
+    }
+  }
+
+  doc.addEventListener('keydown', onKey, true)
+  overlay.querySelector('.klaus-dialog-backdrop')?.addEventListener('click', () => {
+    if (phase !== 'submitting') close()
+  })
+  cancelBtn.addEventListener('click', () => {
+    if (phase !== 'submitting') close()
+  })
+  confirmBtn.addEventListener('click', confirm)
+
+  setTimeout(() => {
+    if (phase !== 'closed') confirmBtn.focus()
+  }, 0)
+
+  return {
+    setPreview,
+    setSubmitting,
+    close,
+    isClosed: () => phase === 'closed',
+    isSubmitting: () => phase === 'submitting',
+    decision,
+  }
 }
 
 export async function promptRewindScope(
@@ -197,90 +425,8 @@ export async function promptRewindScope(
     return ok ? 'conversation' : null
   }
 
-  const hasFileRestore = preview.canRewind && preview.files.length > 0
-  let selectedScope: RewindScopeChoice = 'conversation'
-
-  return new Promise<RewindScopeChoice | null>((resolve) => {
-    const root = ensureDialogRoot(doc)
-    const overlay = doc.createElement('div')
-    overlay.className = 'klaus-dialog-overlay'
-    overlay.innerHTML = renderRewindDialogCardHtml(preview, selectedScope)
-    root.appendChild(overlay)
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 0)
-    raf(() => overlay.classList.add('active'))
-
-    const confirmBtn = overlay.querySelector<HTMLButtonElement>('.klaus-dialog-confirm')!
-    const cancelBtn = overlay.querySelector<HTMLButtonElement>('.klaus-dialog-cancel')!
-    const optionButtons = Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-rewind-scope]'))
-
-    const applyScope = (next: RewindScopeChoice) => {
-      if (!hasFileRestore) return
-      selectedScope = next
-      for (const btn of optionButtons) {
-        const active = btn.dataset.rewindScope === next
-        btn.classList.toggle('is-selected', active)
-        btn.setAttribute('aria-checked', active ? 'true' : 'false')
-      }
-      confirmBtn.textContent =
-        next === 'both'
-          ? confirmBtn.dataset.confirmBoth || 'Rewind & Restore Files'
-          : confirmBtn.dataset.confirmConv || 'Rewind Conversation'
-      confirmBtn.classList.toggle('klaus-dialog-danger', next === 'both')
-    }
-
-    for (const btn of optionButtons) {
-      btn.addEventListener('click', () => {
-        const scope = btn.dataset.rewindScope === 'both' ? 'both' : 'conversation'
-        applyScope(scope)
-      })
-      btn.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (!hasFileRestore) return
-        if (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
-          e.preventDefault()
-          const next: RewindScopeChoice = selectedScope === 'conversation' ? 'both' : 'conversation'
-          applyScope(next)
-          const target = optionButtons.find((item) => item.dataset.rewindScope === next)
-          target?.focus()
-        }
-      })
-    }
-
-    let closed = false
-    const close = (result: RewindScopeChoice | null) => {
-      if (closed) return
-      closed = true
-      overlay.classList.remove('active')
-      doc.removeEventListener('keydown', onKey, true)
-      setTimeout(() => overlay.remove(), 160)
-      resolve(result)
-    }
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        close(null)
-      } else if (e.key === 'Enter') {
-        const activeEl = doc.activeElement
-        if (activeEl === cancelBtn) {
-          e.preventDefault()
-          e.stopPropagation()
-          close(null)
-          return
-        }
-        e.preventDefault()
-        e.stopPropagation()
-        close(selectedScope)
-      }
-    }
-
-    doc.addEventListener('keydown', onKey, true)
-    overlay.querySelector('.klaus-dialog-backdrop')?.addEventListener('click', () => close(null))
-    cancelBtn.addEventListener('click', () => close(null))
-    confirmBtn.addEventListener('click', () => close(selectedScope))
-
-    setTimeout(() => {
-      confirmBtn.focus()
-    }, 0)
-  })
+  const dialog = openRewindDialog(preview)
+  const choice = await dialog.decision
+  dialog.close()
+  return choice
 }

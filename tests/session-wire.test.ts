@@ -64,7 +64,7 @@ import { recordCompletedSessionReply, recordInitialSessionRecency } from '../mai
 import { readSessionTitle } from '../main/services/session-titles';
 import { vectorPath } from '../main/paths';
 import type { ReverseRequest } from '../main/engine/protocol';
-import { projectSessionHistory } from '../main/sessions/history';
+import { projectSessionHistory, projectUserMessageForDraft } from '../main/sessions/history';
 import type { Json } from '../main/ipc/contract';
 import { object } from '../main/ipc/arguments';
 import { ChannelRegistry } from '../main/ipc/registry';
@@ -4551,6 +4551,151 @@ h.test('rewind resolves pre-compaction messages across compact_boundary via orig
   const sentRewind = client.sent('session/rewind')[0] as { numTurns: number; scope: string };
   assertEqual(sentRewind.numTurns, 2, 'engine receives full cross-compaction turn count');
   assertEqual(sentRewind.scope, 'both', 'engine receives requested both scope');
+});
+
+h.test('post-compaction rewind plans directly from active history without session/follow', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('session/history', {
+      history: [
+        { type: 'compact_boundary', uuid: 'cb-1', summary: 'Compacted earlier turns' },
+        { type: 'user', uuid: 'u3', content: [{ type: 'text', text: 'first post-compact prompt' }] },
+        { type: 'assistant', uuid: 'a3', content: [{ type: 'text', text: 'first post-compact reply' }] },
+        { type: 'user', uuid: 'u4', content: [{ type: 'text', text: 'second post-compact prompt' }] },
+        { type: 'assistant', uuid: 'a4', content: [{ type: 'text', text: 'second post-compact reply' }] },
+      ],
+      historyTurnIds: { u3: 't3', a3: 't3', u4: 't4', a4: 't4' },
+    })
+    .reply('session/rewindPreview', {
+      rewindPreview: { canRewind: false, files: [], droppedTurns: 2 },
+    })
+    .replyAcknowledged('session/rewind', {
+      rewound: { scope: 'conversation', droppedTurns: 2, remainingTurns: 2, filesRestored: false },
+    });
+  const { service, state } = serviceWith(client, root);
+  await service.client();
+  state.rememberSession('thread', 'live', {});
+  const original = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method, params) => {
+    if (method !== 'session/rewind') return original(method, params);
+    const result = await original(method, params);
+    client.emit('event', {
+      type: 'rawSessionEvent',
+      params: {
+        event: {
+          submissionId: 'fixture-submission',
+          rewound: { scope: 'conversation', droppedTurns: 2, remainingTurns: 2, filesRestored: false },
+        },
+      },
+    });
+    return result;
+  };
+
+  const preview = await service.rewind('thread', 'u3', 'both', true) as { canRewind: boolean; droppedTurns: number };
+  assertEqual(preview.droppedTurns, 2, 'post-compaction preview computes exact trailing turn count');
+  const outcome = await service.rewind('thread', 'u3', 'conversation', false) as { ok: boolean; text: string };
+  assertEqual(outcome.ok, true, 'post-compaction rewind succeeds');
+  assertEqual(outcome.text, 'first post-compact prompt', 'post-compaction rewind restores target prompt');
+  assertEqual(client.sent('session/follow').length, 0, 'post-compaction preview and execute skip full original-history session/follow');
+  const sentRewind = client.sent('session/rewind')[0] as { numTurns: number; scope: string };
+  assertEqual(sentRewind.numTurns, 2, 'engine receives exact post-compaction turn count');
+});
+
+h.test('pre-compaction rewind reuses original-history snapshot from preview until invalidated', async () => {
+  const root = byoRoot();
+  const client = new FakeClient()
+    .reply('session/history', {
+      history: [
+        { type: 'compact_boundary', uuid: 'cb-1', summary: 'Compacted earlier turns' },
+        { type: 'user', uuid: 'u3', content: [{ type: 'text', text: 'post-compact prompt' }] },
+        { type: 'assistant', uuid: 'a3', content: [{ type: 'text', text: 'post-compact reply' }] },
+      ],
+      historyTurnIds: { u3: 't3', a3: 't3' },
+    })
+    .reply('session/follow', {
+      mode: 'snapshot',
+      streamId: 's',
+      revision: 4,
+      snapshot: {
+        coveredMessageIds: ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'],
+        activeItems: [],
+        history: [
+          { type: 'user', uuid: 'u1', content: [{ type: 'text', text: 'first prompt' }] },
+          { type: 'assistant', uuid: 'a1', content: [{ type: 'text', text: 'first reply' }] },
+          { type: 'user', uuid: 'u2', content: [{ type: 'text', text: 'second pre-compact prompt' }] },
+          { type: 'assistant', uuid: 'a2', content: [{ type: 'text', text: 'second reply' }] },
+          { type: 'user', uuid: 'u3', content: [{ type: 'text', text: 'post-compact prompt' }] },
+          { type: 'assistant', uuid: 'a3', content: [{ type: 'text', text: 'post-compact reply' }] },
+        ],
+        historyTurnIds: { u1: 't1', a1: 't1', u2: 't2', a2: 't2', u3: 't3', a3: 't3' },
+      },
+    })
+    .reply('session/rewindPreview', {
+      rewindPreview: { canRewind: true, files: ['src/feature.ts'], droppedTurns: 2 },
+    })
+    .replyAcknowledged('session/rewind', {
+      rewound: { scope: 'conversation', droppedTurns: 2, remainingTurns: 1, filesRestored: false },
+    });
+  const { service, state } = serviceWith(client, root);
+  await service.client();
+  state.rememberSession('thread', 'live', {});
+  const original = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method, params) => {
+    if (method !== 'session/rewind') return original(method, params);
+    const result = await original(method, params);
+    client.emit('event', {
+      type: 'rawSessionEvent',
+      params: {
+        event: {
+          submissionId: 'fixture-submission',
+          rewound: { scope: 'conversation', droppedTurns: 2, remainingTurns: 1, filesRestored: false },
+        },
+      },
+    });
+    return result;
+  };
+
+  await service.rewind('thread', 'u2', 'both', true);
+  assertEqual(client.sent('session/follow').length, 1, 'initial pre-compaction preview fetches original history once');
+  await service.rewind('thread', 'u2', 'conversation', false);
+  assertEqual(client.sent('session/follow').length, 1, 'subsequent pre-compaction execute reuses fresh original-history snapshot');
+
+  // Rewind invalidates the memo, so a later pre-compaction preview fetches fresh original history.
+  await service.rewind('thread', 'u2', 'both', true);
+  assertEqual(client.sent('session/follow').length, 2, 'rewind invalidates the memoized original-history snapshot');
+});
+
+h.test('projectUserMessageForDraft matches full history projection for the target user message', () => {
+  const displayEnvelope = {
+    type: 'system',
+    subtype: 'user_display',
+    text: JSON.stringify({
+      messageUuid: 'u-target',
+      displayMetadata: {
+        displayText: 'Check the diff',
+        selectedTextAttachments: [{ text: 'quoted snippet', requestOffset: 0 }],
+        pastedCards: [{ text: 'line1\nline2', requestOffset: 14 }],
+      },
+    }),
+  };
+  const reply = {
+    history: [
+      { type: 'user', uuid: 'u-old', content: [{ type: 'text', text: 'earlier turn' }] },
+      { type: 'assistant', uuid: 'a-old', content: [{ type: 'text', text: 'earlier reply' }] },
+      { type: 'user', uuid: 'u-target', content: [{ type: 'text', text: 'Check the diff' }] },
+      displayEnvelope,
+      { type: 'assistant', uuid: 'a-target', content: [{ type: 'text', text: 'later reply' }] },
+    ],
+    historyTurnIds: { 'u-old': 't1', 'a-old': 't1', 'u-target': 't2', 'a-target': 't2' },
+  };
+  const fullProjected = projectSessionHistory(reply as Json, 'thread') as { messages: Array<Record<string, Json>> };
+  const expected = fullProjected.messages.find(row => row.uuid === 'u-target')!;
+  const single = projectUserMessageForDraft(reply as Json, 'u-target', 'thread')!;
+  assertDeepEqual(
+    { uuid: single.uuid, role: single.role, text: single.text, turnId: single.turnId, contentBlocks: single.contentBlocks },
+    { uuid: expected.uuid, role: expected.role, text: expected.text, turnId: expected.turnId, contentBlocks: expected.contentBlocks },
+    'single-row draft projection matches full session history projection for draft fields',
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,15 @@ import { TranscriptFrameIndex } from './transcript-frame-index'
 import { handleSubmittedContentClick } from './submitted-content-actions'
 import { restoreComposerDocument, snapshotComposerDocument } from '../composer/document-model'
 import { ApprovalReviewCard, ApprovalReviewNotice } from './approval-review'
-import { fetchRewindPreview, promptRewindScope } from './rewind-confirm-dialog'
+import {
+  canUseInteractiveRewindDialog,
+  fetchRewindPreview,
+  fetchRewindPreviewResult,
+  openRewindDialog,
+  promptRewindScope,
+  type RewindDialogSession,
+  type RewindScopeChoice,
+} from './rewind-confirm-dialog'
 import { approvalReview, type ApprovalReview } from '../../../../contracts/approval-review'
 import { knownCursorErrorText } from '../../app/cursor-errors'
 import { knownAntigravityErrorText } from '../../app/antigravity-errors'
@@ -309,7 +317,7 @@ export function makeTranscriptClickHandler(
       const turnId = bar?.dataset?.turnId
         || group?.closest?.<HTMLElement>('[data-klaus-transcript-turn-id]')?.dataset?.klausTranscriptTurnId
         || ''
-      void runMessageAction(action, sessionId, uuid, group, turnId)
+      void runMessageAction(action, sessionId, uuid, group, turnId, actionBtn)
       return
     }
     handleTranscriptClick(event as unknown as React.MouseEvent, sessionId)
@@ -509,7 +517,14 @@ export function resolveForkCutOptions(
   return { ok: true, options: {} }
 }
 
-async function runMessageAction(action: string, sessionId: string, uuid: string, group: HTMLElement | null, turnId = ''): Promise<void> {
+async function runMessageAction(
+  action: string,
+  sessionId: string,
+  uuid: string,
+  group: HTMLElement | null,
+  turnId = '',
+  actionBtn: HTMLButtonElement | null = null,
+): Promise<void> {
   const lockKey = `${sessionId}:${uuid || turnId || 'tail'}:${action}`
   if (actionInFlight.has(lockKey)) return
   const api = w().klaus
@@ -523,22 +538,65 @@ async function runMessageAction(action: string, sessionId: string, uuid: string,
   if (action === 'rewind') {
     if (!uuid || actionInFlight.has(lockKey)) return
     actionInFlight.add(lockKey)
+    const prevBtnDisabled = actionBtn?.disabled ?? false
+    if (actionBtn) {
+      actionBtn.disabled = true
+      actionBtn.classList?.add('is-loading')
+      actionBtn.setAttribute?.('aria-busy', 'true')
+    }
+    let dialog: RewindDialogSession | null = null
     try {
       const liveTurnId = liveTurnIdForMessage(sessionId, uuid)
-      const preview = await fetchRewindPreview(api, sessionId, uuid, liveTurnId)
-      if (preview && !preview.canRewind && (preview.error === 'uuid-not-found' || preview.error === 'turn-not-in-history')) {
-        await loadSessionHistory(sessionId, { reconcile: true })
-        await w().klausDialog.alert(tGlobalText('msg_rewind_stale'))
-        return
+      let chosenScope: RewindScopeChoice | null = null
+      const useInteractiveDialog = canUseInteractiveRewindDialog() && typeof api?.chat?.rewindPreview === 'function'
+      if (useInteractiveDialog) {
+        // Open the dialog synchronously on click so the user sees immediate feedback
+        // while workspace snapshot inspection runs in the background.
+        dialog = openRewindDialog('loading')
+        let previewFatal: 'stale' | 'busy' | null = null
+        const previewTask = fetchRewindPreviewResult(api, sessionId, uuid, liveTurnId).then((res) => {
+          if (!dialog || dialog.isClosed() || dialog.isSubmitting()) return
+          if (res.preview && !res.preview.canRewind && (res.preview.error === 'uuid-not-found' || res.preview.error === 'turn-not-in-history')) {
+            previewFatal = 'stale'
+            dialog.close()
+            return
+          }
+          if (!res.preview && res.error && /\bSESSION_BUSY\b|Stop the current turn/i.test(res.error)) {
+            previewFatal = 'busy'
+            dialog.close()
+            return
+          }
+          dialog.setPreview(res.preview)
+        })
+        chosenScope = await dialog.decision
+        if (!chosenScope) {
+          void previewTask
+          if (previewFatal === 'stale') {
+            await loadSessionHistory(sessionId, { reconcile: true })
+            await w().klausDialog.alert(tGlobalText('msg_rewind_stale'))
+          } else if (previewFatal === 'busy') {
+            await w().klausDialog.alert(tGlobalText('msg_actions_busy'))
+          }
+          return
+        }
+      } else {
+        const preview = await fetchRewindPreview(api, sessionId, uuid, liveTurnId)
+        if (preview && !preview.canRewind && (preview.error === 'uuid-not-found' || preview.error === 'turn-not-in-history')) {
+          await loadSessionHistory(sessionId, { reconcile: true })
+          await w().klausDialog.alert(tGlobalText('msg_rewind_stale'))
+          return
+        }
+        chosenScope = await promptRewindScope(preview)
+        if (!chosenScope) return
       }
-      const chosenScope = await promptRewindScope(preview)
-      if (!chosenScope) return
       const res = liveTurnId
         ? await api.chat.rewindFrom(sessionId, uuid, liveTurnId, ...(chosenScope === 'both' ? ['both' as const] : []))
         : chosenScope === 'both'
           ? await api.chat.rewindFrom(sessionId, uuid, undefined, 'both')
           : await api.chat.rewindFrom(sessionId, uuid)
       if (!res?.ok && !res?.conversationChanged) {
+        dialog?.close()
+        dialog = null
         if (res?.reason === 'unsupported-by-engine') { await w().klausDialog.alert(tGlobalText('msg_rewind_unsupported')); return }
         if (res?.reason === 'uuid-not-found' || res?.reason === 'turn-not-in-history') {
           await loadSessionHistory(sessionId, { reconcile: true })
@@ -549,6 +607,11 @@ async function runMessageAction(action: string, sessionId: string, uuid: string,
         await w().klausDialog.alert(`${prefix && prefix !== 'rewind_dialog_failed_prefix' ? prefix : 'Rewind failed: '}${res?.reason || 'unknown'}`)
         return
       }
+      // Drop the rewound message and its tail before closing the dialog and refilling
+      // the composer so the updated transcript and focused input appear in one step.
+      forgetRewoundTurn(sessionId, uuid, liveTurnId)
+      dialog?.close()
+      dialog = null
       try {
         if (w().restoreRewoundMessage) {
           await w().restoreRewoundMessage(sessionId, res)
@@ -575,16 +638,20 @@ async function runMessageAction(action: string, sessionId: string, uuid: string,
           }
         }
       } finally {
-        // Drop the message and everything after it before the history round trip.
-        // A stopped turn stays on screen until that copy is removed, and a reload
-        // of the pre-rewind snapshot must not be allowed to draw it again.
-        forgetRewoundTurn(sessionId, uuid, liveTurnId)
         await loadSessionHistory(sessionId, { reconcile: true, rewoundLiveTail: true })
       }
       if (!res.ok) await w().klausDialog.alert(String(res.reason || 'Conversation rewind failed'))
     } catch (err: any) {
+      dialog?.close()
+      dialog = null
       await w().klausDialog.alert(String(err?.message || err))
     } finally {
+      dialog?.close()
+      if (actionBtn) {
+        actionBtn.classList?.remove('is-loading')
+        actionBtn.removeAttribute?.('aria-busy')
+        actionBtn.disabled = prevBtnDisabled
+      }
       actionInFlight.delete(lockKey)
     }
     return

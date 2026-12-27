@@ -59,7 +59,7 @@ import { applySessionAgent, assertSessionAgent, bindSessionAgent, sessionAgent, 
 import { requestAcknowledged } from '../engine/acknowledged';
 import type { ClientEvent } from '../engine/protocol';
 import type { RpcRequestOptions } from '../engine/request-scheduler';
-import { projectSessionHistory, projectSessionHistoryForRenderer } from './history';
+import { projectSessionHistory, projectSessionHistoryForRenderer, projectUserMessageForDraft } from './history';
 import { readStoredHistory, captureStoredHistory, type ProvenRevision } from './stored-history';
 import { ThreadHistoryCache, type ThreadHistoryCacheEntry, threadHistoryMetrics, threadHistoryRevision, mergeThreadHistoryMetadata } from './thread-history-cache';
 import { SessionViewInterests } from './view-interests';
@@ -75,7 +75,7 @@ import type { ExtensionDiscovery } from '../services/extensions/discovery';
 import { DirectoryLeases } from '../services/directory-leases';
 import { buildMessageInput } from '../services/attachments';
 import { inputKind, presentUserInput, withInputPresentation } from '../../contracts/steer-marker';
-import { editPrepareFromRow, historyTurnIds, planEditResend, planRewind, rawHistoryMessages, resolveEditTarget, userDisplayMetadata, userMessageUuidForTurn } from './lifecycle';
+import { editPrepareFromRow, historyTurnIds, planEditResend, planRewind, planRewindFromActiveHistory, rawHistoryMessages, resolveEditTarget, userDisplayMetadata, userMessageUuidForTurn } from './lifecycle';
 import { SideQuestions, querySideQuestion, type SideQuestionIdentity, type SideQuestionInput } from './side-questions';
 import { MentionTitleOverrides, SessionMentionCatalog } from '../services/session-mention-catalog';
 import { decodeSessionMentionCursor, normalizeSessionMentionQuery, SESSION_MENTION_CURSOR_MAX_BYTES, SESSION_MENTION_DEFAULT_LIMIT, SESSION_MENTION_MAX_LIMIT, SESSION_MENTION_QUERY_MAX_CHARS, type SessionMentionPage, type SessionMentionRequest } from '../../shared/session-mentions';
@@ -639,6 +639,12 @@ export class SessionService {
    * event-driven, not TTL-blind — see thread-history-cache.ts.
    */
   private readonly threadHistoryCache = new ThreadHistoryCache();
+  /**
+   * Short-lived memo of the authoritative `includeOriginalHistory: true` snapshot fetched
+   * during a cross-compaction rewind preview, so confirming seconds later does not flush
+   * and re-transfer a multi-megabyte rollout twice. Invalidated on any history-moving event.
+   */
+  private readonly rewindOriginalHistoryCache = new Map<string, { engineId: string; client: EngineClientLike; snapshot: Json; capturedAt: number }>();
   /** Sessions whose client queue is already being dispatched, one turn at a time. */
   private readonly clientQueueDispatching = new Set<string>();
   private readonly pendingQueuePauses = new Map<string, Promise<void>>();
@@ -872,6 +878,7 @@ export class SessionService {
       if (!rawId) continue;
       const sessionId = this.deps.state.bindings().find(row => row.engineId === rawId)?.rendererId ?? rawId;
       this.threadHistoryCache.noteProjectedEvent(sessionId, String(chat.type));
+      this.rewindOriginalHistoryCache.delete(sessionId);
     }
     if (event.type === 'rawSessionEvent' || event.type === 'sessionEvent' || event.type === 'engineEvent') {
       const params = object(event.params) ?? {}, envelope = object(params.event) ?? params;
@@ -880,6 +887,7 @@ export class SessionService {
         if (rawId && !rawId.startsWith('__')) {
           const sessionId = this.deps.state.bindings().find(row => row.engineId === rawId)?.rendererId ?? rawId;
           this.threadHistoryCache.invalidateSession(sessionId);
+          this.rewindOriginalHistoryCache.delete(sessionId);
         }
       }
     }
@@ -1847,6 +1855,7 @@ export class SessionService {
     this.followUps.retireSession(id);
     this.deps.state.forgetSession(id, 'session-closed');
     this.threadHistoryCache.invalidateSession(id);
+    this.rewindOriginalHistoryCache.delete(id);
     this.pendingSessionCloses.delete(id);
     this.pendingActivations.delete(id);
     this.retirementFailures.delete(id);
@@ -2021,6 +2030,7 @@ export class SessionService {
     // A new engine generation retires every binding: captures taken against the old
     // one cannot be trusted to name the same rollout.
     this.threadHistoryCache.invalidateGeneration(engine.generation);
+    this.rewindOriginalHistoryCache.clear();
     this.startingTurns.clear();
     this.notificationStartingTurns.clear();
     this.pendingSessionCloses.clear();
@@ -3938,28 +3948,42 @@ export class SessionService {
       this.ensureCurrentClient(client);
       let messages = rawHistoryMessages(raw);
       let turnIds = historyTurnIds(raw);
-      const hasCompactBoundary = messages.some(message => object(message)?.type === 'compact_boundary');
       let targetUuid = messageUuid;
-      let plan = hasCompactBoundary ? 'uuid-not-found' : planRewind(messages, targetUuid, turnIds);
-      if (plan === 'uuid-not-found' && turnId && !hasCompactBoundary) {
-        const resolved = userMessageUuidForTurn(messages, turnIds, turnId);
-        if (resolved) { targetUuid = resolved; plan = planRewind(messages, resolved, turnIds); }
-      }
-      if (hasCompactBoundary || plan === 'uuid-not-found') {
+      const activeAttempt = planRewindFromActiveHistory(messages, targetUuid, turnIds, turnId);
+      let plan: ReturnType<typeof planRewind>;
+      if (typeof activeAttempt !== 'string') {
+        targetUuid = activeAttempt.targetUuid;
+        plan = activeAttempt.plan;
+      } else if (activeAttempt !== 'needs-original-history') {
+        plan = activeAttempt;
+      } else {
         // An active prompt snapshot after compaction hides pre-compaction messages and
         // collapses earlier user-turn counts. Load the complete original rollout history
-        // so cross-compaction targets resolve their draft and exact total turn count.
-        try {
-          const follow = object(await this.request('session/follow', { sessionId: engineId, includeOriginalHistory: true }));
-          this.ensureCurrentClient(client);
-          const snapshot = object(follow?.snapshot);
-          if (snapshot && (Array.isArray(snapshot.history) || Array.isArray(snapshot.messages))) {
-            raw = snapshot as Json;
-            messages = rawHistoryMessages(raw);
-            turnIds = historyTurnIds(raw);
+        // (reusing a fresh event-invalidated preview capture when available) so
+        // cross-compaction targets resolve their draft and exact total turn count.
+        const memo = this.rewindOriginalHistoryCache.get(rendererId);
+        if (memo && memo.engineId === engineId && memo.client === client && Date.now() - memo.capturedAt <= 30_000) {
+          raw = memo.snapshot;
+          messages = rawHistoryMessages(raw);
+          turnIds = historyTurnIds(raw);
+        } else {
+          try {
+            const follow = object(await this.request('session/follow', { sessionId: engineId, includeOriginalHistory: true }));
+            this.ensureCurrentClient(client);
+            const snapshot = object(follow?.snapshot);
+            if (snapshot && (Array.isArray(snapshot.history) || Array.isArray(snapshot.messages))) {
+              raw = snapshot as Json;
+              messages = rawHistoryMessages(raw);
+              turnIds = historyTurnIds(raw);
+              if (this.rewindOriginalHistoryCache.size >= 8) {
+                const oldestKey = this.rewindOriginalHistoryCache.keys().next().value;
+                if (oldestKey !== undefined) this.rewindOriginalHistoryCache.delete(oldestKey);
+              }
+              this.rewindOriginalHistoryCache.set(rendererId, { engineId, client, snapshot: raw, capturedAt: Date.now() });
+            }
+          } catch {
+            // Fall back to the active history snapshot when original-history follow is unavailable.
           }
-        } catch {
-          // Fall back to the active history snapshot when original-history follow is unavailable.
         }
         targetUuid = messageUuid;
         plan = planRewind(messages, targetUuid, turnIds);
@@ -3980,9 +4004,8 @@ export class SessionService {
       this.ensureCurrentClient(client);
       if (this.deps.state.isWorking(rendererId)) throw new IpcHandlerError('SESSION_BUSY', 'The conversation started running before the rewind');
       // Materialize media before rewind removes the draft's source message.
-      const projected = scope !== 'files' ? projectSessionHistory(raw, rendererId, this.configRoot) : null;
-      const rows = Array.isArray(object(projected)?.messages) ? object(projected)!.messages as Array<Record<string, Json>> : [];
-      const draft = scope !== 'files' ? editPrepareFromRow(targetUuid, rows.find(message => message.uuid === targetUuid), plan.displayMetadata) : null;
+      const targetRow = scope !== 'files' ? projectUserMessageForDraft(raw, targetUuid, rendererId, this.configRoot) : undefined;
+      const draft = scope !== 'files' ? editPrepareFromRow(targetUuid, targetRow, plan.displayMetadata) : null;
       const outcome = object(await requestAcknowledged(client, 'session/rewind', { sessionId: engineId, numTurns: plan.numTurns, scope }, 'rewound', 60_000));
       this.ensureCurrentClient(client);
       if (outcome?.scope !== scope || !Number.isSafeInteger(outcome.droppedTurns) || typeof outcome.filesRestored !== 'boolean') throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned an invalid rewind outcome');
@@ -3990,6 +4013,7 @@ export class SessionService {
       // A rewind rewrites the rollout (a rollback record): any capture taken before it
       // names rows that no longer exist.
       this.threadHistoryCache.invalidateSession(rendererId);
+      this.rewindOriginalHistoryCache.delete(rendererId);
       const displayMetadata = scope !== 'files' ? plan.displayMetadata : null;
       const displayText = object(displayMetadata)?.displayText;
       const text = scope !== 'files' ? (typeof displayText === 'string' ? displayText : draft?.text ?? plan.text) : null;
@@ -4041,9 +4065,7 @@ export class SessionService {
     const messages = rawHistoryMessages(reply);
     const target = resolveEditTarget(messages, historyTurnIds(reply), messageUuid, turnId);
     if (typeof target === 'string') return { ok: false, reason: target } as Json;
-    const projected = projectSessionHistory(reply, rendererId, this.configRoot);
-    const rows = Array.isArray(object(projected)?.messages) ? object(projected)!.messages as Array<Record<string, Json>> : [];
-    const row = rows.find(candidate => candidate?.uuid === target.uuid);
+    const row = projectUserMessageForDraft(reply, target.uuid, rendererId, this.configRoot);
     const prepare = editPrepareFromRow(target.uuid, row, userDisplayMetadata(messages, target.uuid));
     return { ok: true, ...prepare } as Json;
   }
@@ -4109,6 +4131,7 @@ export class SessionService {
       }
       // The replacement turn rewrites the rollout's tail: the pre-edit capture is gone.
       this.threadHistoryCache.invalidateSession(rendererId);
+      this.rewindOriginalHistoryCache.delete(rendererId);
       return { ok: true } as Json;
     }));
   }
@@ -6390,6 +6413,7 @@ export class SessionService {
     this.mentionTitles.delete(rendererId);
     this.readableHistories.delete(rendererId);
     this.threadHistoryCache.invalidateSession(rendererId);
+    this.rewindOriginalHistoryCache.delete(rendererId);
     // The successful engine deletion includes its durable queue and receipts.
     this.clientQueue.forget(rendererId);
     forgetEphemeralPreferences(rendererId, this.configRoot);
@@ -6439,6 +6463,7 @@ export class SessionService {
       this.mentionTitles.delete(id);
       this.readableHistories.delete(id);
       this.threadHistoryCache.invalidateSession(id);
+      this.rewindOriginalHistoryCache.delete(id);
       changed = true;
     }
     if (!changed) return;

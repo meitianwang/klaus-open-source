@@ -12,6 +12,9 @@ export const rewindDialogEn: Record<string, string> = {
   rewind_dialog_no_checkpoint: 'No workspace file snapshot is available for this point. Only conversation history will be rewound; files on disk remain unchanged.',
   rewind_dialog_confirm_conversation: 'Rewind Conversation',
   rewind_dialog_confirm_both: 'Rewind & Restore Files',
+  rewind_dialog_checking_files: 'Checking workspace file snapshots…',
+  rewind_dialog_rewinding: 'Rewinding…',
+  rewind_dialog_preview_unavailable: 'Could not check workspace file snapshots right now. You can still rewind the conversation without modifying files.',
   rewind_dialog_failed_prefix: 'Rewind failed: ',
 }
 
@@ -29,5 +32,8 @@ export const rewindDialogZh: Record<string, string> = {
   rewind_dialog_no_checkpoint: '该回退点没有可用的工作区文件快照，本次仅回退对话历史，磁盘文件保持不变。',
   rewind_dialog_confirm_conversation: '仅回退对话',
   rewind_dialog_confirm_both: '回退并还原文件',
+  rewind_dialog_checking_files: '正在检查可还原的工作区文件…',
+  rewind_dialog_rewinding: '回退中…',
+  rewind_dialog_preview_unavailable: '暂未获取到工作区文件快照信息，仍可仅回退对话，磁盘文件保持不变。',
   rewind_dialog_failed_prefix: '回退失败：',
 }
