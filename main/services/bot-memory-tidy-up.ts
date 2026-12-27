@@ -615,6 +615,10 @@ export interface BotMemoryTidyUpDeps {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
+    modelOverride?: string;
+    inheritModelFromSessionId?: string;
+    thinkingOverride?: string;
+    preserveThinkingDefault?: boolean;
     orchestrationModeOverride?: boolean;
     ultraModeOverride?: boolean;
     hostMetadata: Record<string, Json>;
@@ -1088,6 +1092,12 @@ export class BotMemoryTidyUpService {
         title: `${bot.name} · Memory Tidy-up`,
         localWorkdir: bot.botDir,
         runtimePolicyOverride: readOnlyPolicy,
+        ...(bot.model
+          ? { modelOverride: bot.model }
+          : bot.homeSessionId
+            ? { inheritModelFromSessionId: bot.homeSessionId }
+            : {}),
+        ...(bot.thinkingLevel ? { thinkingOverride: bot.thinkingLevel, preserveThinkingDefault: true } : {}),
         orchestrationModeOverride: false,
         ultraModeOverride: false,
         hostMetadata: {

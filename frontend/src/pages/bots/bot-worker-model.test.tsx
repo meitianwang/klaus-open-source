@@ -19,6 +19,7 @@ import {
   resetBotWorkerModelCatalogCacheForTests,
   resolveBotWorkerModelDraft,
   shouldCacheBotWorkerModelCatalog,
+  supportedBotModelThinkingLevels,
 } from './BotWorkerModelPicker'
 import { applyBotsSnapshot, setBotSettingsOpenInPanel, syncBotPanelSurfaceState } from './store'
 
@@ -401,4 +402,38 @@ test('BotWorkerModelPicker does not cache per-source error snapshots across remo
       resetBotWorkerModelCatalogCacheForTests()
     }
   })
+})
+
+test('Bot model and thinking effort i18n keys, supported levels, and dual pickers stay synchronized without tooltips', () => {
+  const keys = Object.keys(botsEn).filter(k => k.startsWith('bots_model_') || k.startsWith('bots_thinking_level_'))
+  expect(keys.length).toBeGreaterThanOrEqual(14)
+  for (const key of keys) {
+    expect(typeof botsZh[key]).toBe('string')
+    expect(botsZh[key].length).toBeGreaterThan(0)
+  }
+
+  expect(supportedBotModelThinkingLevels('', '', undefined)).toEqual(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
+  expect(supportedBotModelThinkingLevels('subscription', 'claude-opus-4-7', {
+    modelId: 'claude-opus-4-7',
+    label: 'Claude Opus 4.7',
+    supportedThinkingLevels: ['off', 'medium', 'high', 'max', 'ultra'],
+  })).toEqual(['off', 'medium', 'high', 'max'])
+
+  const html = renderToStaticMarkup(
+    <BotWorkerModelPicker
+      idPrefix="bot-own-model"
+      mode="bot"
+      compact
+      compactHintInPopover
+      draft={{ source: 'codex', modelId: 'gpt-5.4' }}
+      thinkingLevel="high"
+      onChange={() => {}}
+      onThinkingLevelChange={() => {}}
+    />,
+  )
+  expect(html).toContain('bot-own-model-source-trigger')
+  expect(html).toContain('bot-own-model-model-trigger')
+  expect(html).toContain('bot-own-model-thinking-trigger')
+  expect(html).not.toContain(' title=')
+  expect(html).not.toContain('data-klaus-tip')
 })

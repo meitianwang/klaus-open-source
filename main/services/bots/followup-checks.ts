@@ -103,6 +103,8 @@ export interface BotFollowupCheckServiceDeps {
     runtimePolicyOverride: RuntimePolicy;
     modelOverride?: string;
     inheritModelFromSessionId?: string;
+    thinkingOverride?: string;
+    preserveThinkingDefault?: boolean;
     orchestrationModeOverride: boolean;
     ultraModeOverride: boolean;
     hostMetadata: Record<string, Json>;
@@ -1481,9 +1483,17 @@ export class BotFollowupCheckService {
           runtimePolicyOverride: checkPolicy,
           ...(bot.workerModel
             ? { modelOverride: bot.workerModel }
-            : bot.homeSessionId
-              ? { inheritModelFromSessionId: bot.homeSessionId }
-              : {}),
+            : bot.model
+              ? { modelOverride: bot.model }
+              : bot.homeSessionId
+                ? { inheritModelFromSessionId: bot.homeSessionId }
+                : {}),
+          ...((bot.workerThinkingLevel || (!bot.workerModel ? bot.thinkingLevel : null))
+            ? {
+              thinkingOverride: (bot.workerThinkingLevel || bot.thinkingLevel)!,
+              preserveThinkingDefault: true,
+            }
+            : {}),
           orchestrationModeOverride: false,
           ultraModeOverride: false,
           hostMetadata: {

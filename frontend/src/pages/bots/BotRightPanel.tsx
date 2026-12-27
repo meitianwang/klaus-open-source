@@ -277,9 +277,14 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
     normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY),
   )
   const [standingRules, setStandingRules] = useState<BotStandingRulesConfig | null>(bot.standingRules ?? null)
+  const [modelDraft, setModelDraft] = useState<BotWorkerModelDraft>(() =>
+    parseBotWorkerModelDraft(bot.model),
+  )
+  const [thinkingLevel, setThinkingLevel] = useState<string | null>(bot.thinkingLevel ?? null)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() =>
     parseBotWorkerModelDraft(bot.workerModel),
   )
+  const [workerThinkingLevel, setWorkerThinkingLevel] = useState<string | null>(bot.workerThinkingLevel ?? null)
   const [skills, setSkills] = useState<string[]>(bot.skills)
   const [skillDraft, setSkillDraft] = useState('')
   const [addingSkill, setAddingSkill] = useState(false)
@@ -456,7 +461,10 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
       setNotificationPolicy(normalizeBotNotificationPolicy(bot.notificationPolicy ?? DEFAULT_BOT_NOTIFICATION_POLICY))
     }
     if (canSync('standingRules')) setStandingRules(bot.standingRules ?? null)
+    if (canSync('model')) setModelDraft(parseBotWorkerModelDraft(bot.model))
+    if (canSync('thinkingLevel')) setThinkingLevel(bot.thinkingLevel ?? null)
     if (canSync('workerModel')) setWorkerModelDraft(parseBotWorkerModelDraft(bot.workerModel))
+    if (canSync('workerThinkingLevel')) setWorkerThinkingLevel(bot.workerThinkingLevel ?? null)
     if (canSync('skills')) setSkills(bot.skills)
     if (canSync('lookAround')) {
       setLookOn(Boolean(nextLook.on))
@@ -801,10 +809,34 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
           />
 
           <BotWorkerModelPicker
+            idPrefix="bots-settings-model"
+            mode="bot"
+            compact
+            compactHintInPopover
+            draft={modelDraft}
+            thinkingLevel={thinkingLevel}
+            onChange={nextDraft => {
+              setModelDraft(nextDraft)
+              const resolved = resolveBotWorkerModelDraft(nextDraft)
+              if (resolved.ok) {
+                markDirty('model')
+                queueBotPatch({ model: resolved.value }, 'immediate')
+              }
+            }}
+            onThinkingLevelChange={nextLevel => {
+              setThinkingLevel(nextLevel)
+              markDirty('thinkingLevel')
+              queueBotPatch({ thinkingLevel: nextLevel }, 'immediate')
+            }}
+          />
+
+          <BotWorkerModelPicker
             idPrefix="bots-settings-worker-model"
+            mode="worker"
             compact
             compactHintInPopover
             draft={workerModelDraft}
+            thinkingLevel={workerThinkingLevel}
             onChange={nextDraft => {
               setWorkerModelDraft(nextDraft)
               const resolved = resolveBotWorkerModelDraft(nextDraft)
@@ -812,6 +844,11 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                 markDirty('workerModel')
                 queueBotPatch({ workerModel: resolved.value }, 'immediate')
               }
+            }}
+            onThinkingLevelChange={nextLevel => {
+              setWorkerThinkingLevel(nextLevel)
+              markDirty('workerThinkingLevel')
+              queueBotPatch({ workerThinkingLevel: nextLevel }, 'immediate')
             }}
           />
         </section>

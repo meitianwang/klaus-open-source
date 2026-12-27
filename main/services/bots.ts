@@ -38,9 +38,11 @@ import {
   normalizeBotSkills,
   normalizeBotStandingRules,
   normalizeBotTidyUp,
+  normalizeStoredBotThinkingLevel,
   normalizeStoredBotWorkerModel,
   normalizeWorkerHostId,
   parseBotAvatarDataUrl,
+  parseBotThinkingLevelInput,
   parseBotWorkerModelInput,
   parseWorkerSessionKey,
   patchBotLookAround,
@@ -348,6 +350,8 @@ export interface BotsServiceDeps {
       runtimePolicyOverride?: RuntimePolicy;
       modelOverride?: string;
       inheritModelFromSessionId?: string;
+      thinkingOverride?: string;
+      preserveThinkingDefault?: boolean;
       orchestrationModeOverride?: boolean;
       ultraModeOverride?: boolean;
       hostMetadata?: Record<string, Json>;
@@ -370,9 +374,10 @@ export interface BotsServiceDeps {
   onHomeSessionCreated?: (row: JsonObject) => void;
   onSessionContextChanged?: (sessionId?: string) => void;
   onSessionPermissionChanged?: (sessionId: string, mode: 'default' | 'bypassPermissions') => Promise<unknown> | unknown;
+  onSessionModelChanged?: (sessionId: string, model: string | null, thinkingLevel: string | null) => Promise<unknown> | unknown;
   isWindowFocused?: () => boolean;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
-  validateWorkerModel?: (workerModel: string) => Promise<string>;
+  validateWorkerModel?: (workerModel: string, thinkingLevel?: string | null) => Promise<string>;
   projectRoots?: () => string[];
   projectsSummary?: () => Promise<string> | string;
   cronStore?: {
@@ -1959,7 +1964,10 @@ export class BotsService {
       skills: [],
       autonomy: 'ask',
       notificationPolicy: DEFAULT_BOT_NOTIFICATION_POLICY,
+      model: null,
+      thinkingLevel: null,
       workerModel: null,
+      workerThinkingLevel: null,
       paused: false,
       boundChannels: [],
       disabledConnectors: [],
@@ -1995,7 +2003,10 @@ export class BotsService {
       autonomy: detail.autonomy,
       notificationPolicy: normalizeBotNotificationPolicy(detail.notificationPolicy),
       ...(detail.standingRules ? { standingRules: detail.standingRules } : {}),
+      model: detail.model ?? null,
+      thinkingLevel: detail.thinkingLevel ?? null,
       workerModel: detail.workerModel ?? null,
+      workerThinkingLevel: detail.workerThinkingLevel ?? null,
       paused: detail.paused,
       boundChannels: detail.boundChannels,
       disabledConnectors: detail.disabledConnectors,
@@ -2109,7 +2120,10 @@ export class BotsService {
       const autonomy: BotAutonomy = isBotAutonomy(raw.autonomy) ? raw.autonomy : 'ask';
       const notificationPolicy: BotNotificationPolicy = normalizeBotNotificationPolicy(raw.notificationPolicy);
       const standingRules = normalizeBotStandingRules(raw.standingRules, autonomy);
+      const model = normalizeStoredBotWorkerModel(raw.model);
+      const thinkingLevel = normalizeStoredBotThinkingLevel(raw.thinkingLevel);
       const workerModel = normalizeStoredBotWorkerModel(raw.workerModel);
+      const workerThinkingLevel = normalizeStoredBotThinkingLevel(raw.workerThinkingLevel);
       const paused = raw.paused === true;
       const boundChannels = normalizeBotIdArray(raw.boundChannels, 16);
       const disabledConnectors = normalizeBotIdArray(raw.disabledConnectors, 32);
@@ -2134,7 +2148,10 @@ export class BotsService {
         autonomy,
         notificationPolicy,
         ...(standingRules ? { standingRules } : {}),
+        model,
+        thinkingLevel,
         workerModel,
+        workerThinkingLevel,
         paused,
         boundChannels,
         disabledConnectors,
@@ -2462,6 +2479,7 @@ export class BotsService {
     botTone: BotTone;
     botGlyph: BotGlyph;
     workerModel: string | null;
+    workerThinkingLevel: string | null;
     homeSessionId: string | null;
     role: 'coordinator' | 'automation';
   } | null {
@@ -2475,6 +2493,7 @@ export class BotsService {
       botTone: bot.tone,
       botGlyph: bot.glyph,
       workerModel: bot.workerModel ?? null,
+      workerThinkingLevel: bot.workerThinkingLevel ?? null,
       homeSessionId: bot.homeSessionId ?? null,
       role: coordinator ? 'coordinator' : 'automation',
     };
@@ -2584,6 +2603,8 @@ export class BotsService {
       const created = object(await this.deps.sessions.newSession({
         localWorkdir: current.botDir,
         title: current.name,
+        ...(current.model ? { modelOverride: current.model } : {}),
+        ...(current.thinkingLevel ? { thinkingOverride: current.thinkingLevel, preserveThinkingDefault: true } : {}),
         orchestrationModeOverride: false,
         ultraModeOverride: false,
         ...(current.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),
@@ -2673,13 +2694,31 @@ export class BotsService {
     const autonomy: BotAutonomy = isBotAutonomy(input.autonomy) ? input.autonomy : (template?.autonomy ?? 'ask');
     const notificationPolicy: BotNotificationPolicy = normalizeBotNotificationPolicy(input.notificationPolicy);
     const standingRules = normalizeBotStandingRules(input.standingRules, autonomy);
-    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel);
+    const parsedModel = parseBotWorkerModelInput(input.model, 'model');
+    if (!parsedModel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedModel.message);
+    }
+    const parsedThinkingLevel = parseBotThinkingLevelInput(input.thinkingLevel, 'thinkingLevel');
+    if (!parsedThinkingLevel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedThinkingLevel.message);
+    }
+    const thinkingLevel: string | null = parsedThinkingLevel.value ?? null;
+    let model: string | null = parsedModel.value ?? null;
+    if (model && this.deps.validateWorkerModel) {
+      model = await this.deps.validateWorkerModel(model, thinkingLevel);
+    }
+    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel, 'workerModel');
     if (!parsedWorkerModel.ok) {
       throw new IpcHandlerError('BAD_REQUEST', parsedWorkerModel.message);
     }
+    const parsedWorkerThinkingLevel = parseBotThinkingLevelInput(input.workerThinkingLevel, 'workerThinkingLevel');
+    if (!parsedWorkerThinkingLevel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedWorkerThinkingLevel.message);
+    }
+    const workerThinkingLevel: string | null = parsedWorkerThinkingLevel.value ?? null;
     let workerModel: string | null = parsedWorkerModel.value ?? null;
     if (workerModel && this.deps.validateWorkerModel) {
-      workerModel = await this.deps.validateWorkerModel(workerModel);
+      workerModel = await this.deps.validateWorkerModel(workerModel, workerThinkingLevel);
     }
     const paused = input.paused === true;
     const boundChannels = normalizeBotIdArray(input.boundChannels, 16);
@@ -2703,7 +2742,10 @@ export class BotsService {
       autonomy,
       notificationPolicy,
       ...(standingRules ? { standingRules } : {}),
+      model,
+      thinkingLevel,
       workerModel,
+      workerThinkingLevel,
       paused,
       boundChannels,
       disabledConnectors,
@@ -2768,14 +2810,36 @@ export class BotsService {
     const nextGlyph = isBotGlyph(input.glyph) ? input.glyph : existing.glyph;
     const nextTone = isBotTone(input.tone) ? input.tone : existing.tone;
     const nextDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 280) : existing.description;
-    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel);
+    const parsedModel = parseBotWorkerModelInput(input.model, 'model');
+    if (!parsedModel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedModel.message);
+    }
+    const parsedThinkingLevel = parseBotThinkingLevelInput(input.thinkingLevel, 'thinkingLevel');
+    if (!parsedThinkingLevel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedThinkingLevel.message);
+    }
+    const currentModel = existing.model ?? null;
+    const currentThinkingLevel = existing.thinkingLevel ?? null;
+    const nextThinkingLevel: string | null = parsedThinkingLevel.value === undefined ? currentThinkingLevel : parsedThinkingLevel.value;
+    let nextModel: string | null = parsedModel.value === undefined ? currentModel : parsedModel.value;
+    if (nextModel && (nextModel !== currentModel || nextThinkingLevel !== currentThinkingLevel) && this.deps.validateWorkerModel) {
+      nextModel = await this.deps.validateWorkerModel(nextModel, nextThinkingLevel);
+    }
+
+    const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel, 'workerModel');
     if (!parsedWorkerModel.ok) {
       throw new IpcHandlerError('BAD_REQUEST', parsedWorkerModel.message);
     }
+    const parsedWorkerThinkingLevel = parseBotThinkingLevelInput(input.workerThinkingLevel, 'workerThinkingLevel');
+    if (!parsedWorkerThinkingLevel.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', parsedWorkerThinkingLevel.message);
+    }
     const currentWorkerModel = existing.workerModel ?? null;
+    const currentWorkerThinkingLevel = existing.workerThinkingLevel ?? null;
+    const nextWorkerThinkingLevel: string | null = parsedWorkerThinkingLevel.value === undefined ? currentWorkerThinkingLevel : parsedWorkerThinkingLevel.value;
     let nextWorkerModel: string | null = parsedWorkerModel.value === undefined ? currentWorkerModel : parsedWorkerModel.value;
-    if (nextWorkerModel && nextWorkerModel !== currentWorkerModel && this.deps.validateWorkerModel) {
-      nextWorkerModel = await this.deps.validateWorkerModel(nextWorkerModel);
+    if (nextWorkerModel && (nextWorkerModel !== currentWorkerModel || nextWorkerThinkingLevel !== currentWorkerThinkingLevel) && this.deps.validateWorkerModel) {
+      nextWorkerModel = await this.deps.validateWorkerModel(nextWorkerModel, nextWorkerThinkingLevel);
     }
 
     const nextAutonomy: BotAutonomy = isBotAutonomy(input.autonomy) ? input.autonomy : existing.autonomy;
@@ -2795,7 +2859,10 @@ export class BotsService {
         ? normalizeBotNotificationPolicy(input.notificationPolicy)
         : normalizeBotNotificationPolicy(existing.notificationPolicy),
       ...(nextStandingRules ? { standingRules: nextStandingRules } : {}),
+      model: nextModel,
+      thinkingLevel: nextThinkingLevel,
       workerModel: nextWorkerModel,
+      workerThinkingLevel: nextWorkerThinkingLevel,
       paused: nextPaused,
       boundChannels: nextBoundChannels,
       disabledConnectors: nextDisabledConnectors,
@@ -2825,11 +2892,17 @@ export class BotsService {
 
     const affectedSessions = this.allCoordinatorSessionsForBot(existing.id, existing.homeSessionId);
     const autonomyChanged = record.autonomy !== existing.autonomy;
+    const modelChanged = nextModel !== currentModel || nextThinkingLevel !== currentThinkingLevel;
     const disabledConnectorsChanged = JSON.stringify(record.disabledConnectors) !== JSON.stringify(existing.disabledConnectors);
     const targetPermMode: 'default' | 'bypassPermissions' = record.autonomy === 'auto' ? 'bypassPermissions' : 'default';
     for (const sid of affectedSessions) {
       if (autonomyChanged && this.deps.onSessionPermissionChanged) {
         await Promise.resolve(this.deps.onSessionPermissionChanged(sid, targetPermMode)).catch(() => {});
+      }
+      if (modelChanged && (nextModel || nextThinkingLevel) && this.deps.onSessionModelChanged) {
+        await Promise.resolve(this.deps.onSessionModelChanged(sid, nextModel, nextThinkingLevel)).catch(error => {
+          this.deps.log?.(`failed applying bot model config to session ${sid}: ${String(error)}`);
+        });
       }
       if (disabledConnectorsChanged) {
         await this.deps.onBotConnectorsChanged?.(sid);
