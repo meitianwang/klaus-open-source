@@ -122,7 +122,7 @@ import {
 } from '../services/session-store';
 import { resolveModelVisionCapability, type CustomModelCapabilityRow } from '../services/computer-use/fast-track';
 import { EngineSettings } from '../services/engine-settings';
-import { resolveExplicitModelSelection, resolveExplicitModelSelectionWithThinking } from '../services/model-tier-catalog';
+import { resolveExplicitModelSelectionWithThinking } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
 import { FeatureGatesService } from '../services/feature-gates';
 import { registerFeatureGateHandlers } from '../ipc/handlers/feature-gates';
@@ -1393,17 +1393,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     botStandingRulesProvenanceLines: botId => bots?.standingRulesProvenanceLinesForBot(botId) ?? [],
     onBeforeBotWorkerInit: (botId, threadId, title) => bots?.registerPendingWorkerSession(botId, threadId, title),
     authorizeBotModelOverride: info => bots?.authorizeWorkerModelOverride(info),
-    resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId) => {
+    resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId, thinkingLevel) => {
       const preferredSource = callerSessionId
         ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
         : undefined;
-      return resolveExplicitModelSelection(requestedModel, preferredSource, {
+      return resolveExplicitModelSelectionWithThinking(requestedModel, thinkingLevel, {
         configRoot,
         request,
         engine: new EngineSettings(request),
         sourceStatus: modelSourceStatus,
         log: (kind, detail) => log.write(kind, detail),
-      });
+      }, preferredSource);
     },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info) ?? false,
@@ -3191,7 +3191,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         sourceStatus: modelSourceStatus,
         log: (kind, detail) => log.write(kind, detail),
       });
-      return resolved.selection;
+      return {
+        selection: resolved.selection,
+        ...(resolved.supportedThinkingLevels !== undefined
+          ? { supportedThinkingLevels: resolved.supportedThinkingLevels }
+          : {}),
+      };
     },
     projectRoots: () => {
       const roots = object(workspaces.projectsList())?.roots;

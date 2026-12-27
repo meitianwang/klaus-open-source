@@ -183,18 +183,30 @@ export function BotWorkerModelPicker({
     supportedBotModelThinkingLevels(draft.source, draft.modelId, selectedModelOption)
   ), [draft.source, draft.modelId, selectedModelOption])
 
-  const showThinkingPicker = Boolean(
-    onThinkingLevelChange
-    && (!draft.source || !draft.modelId || supportedThinkingLevels.length > 1 || normalizedThinking.length > 0),
+  const thinkingUnsupportedForModel = Boolean(
+    draft.source
+    && draft.modelId
+    && selectedModelOption
+    && supportedThinkingLevels.length <= 1,
   )
+  const showThinkingPicker = Boolean(onThinkingLevelChange)
+  const effectiveThinkingValue = (
+    thinkingUnsupportedForModel
+    || (Boolean(draft.source) && !draft.modelId)
+  )
+    ? ''
+    : normalizedThinking
 
   const thinkingItems = useMemo<DropdownSelectItem[]>(() => {
+    if (thinkingUnsupportedForModel) {
+      return [{ value: '', label: t('bots_thinking_level_unsupported') }]
+    }
     const defaultLabel = mode === 'worker' && !draft.source
       ? t('bots_thinking_level_follow_bot')
       : t('bots_thinking_level_default')
     const levels = [...supportedThinkingLevels]
-    if (normalizedThinking && !levels.includes(normalizedThinking)) {
-      levels.push(normalizedThinking)
+    if (effectiveThinkingValue && !levels.includes(effectiveThinkingValue)) {
+      levels.push(effectiveThinkingValue)
     }
     return [
       { value: '', label: defaultLabel },
@@ -203,7 +215,7 @@ export function BotWorkerModelPicker({
         label: formatBotThinkingLevelLabel(level, t),
       })),
     ]
-  }, [mode, draft.source, supportedThinkingLevels, normalizedThinking, t])
+  }, [thinkingUnsupportedForModel, mode, draft.source, supportedThinkingLevels, effectiveThinkingValue, t])
 
   const renderSourceIcon = (source: string) => {
     if (!source) return undefined
@@ -282,7 +294,9 @@ export function BotWorkerModelPicker({
       source: nextSource,
       modelId: nextModelId,
     })
-    reconcileThinkingForSelection(nextSource, nextModelId)
+    if (nextModelId) {
+      reconcileThinkingForSelection(nextSource, nextModelId)
+    }
   }
 
   const handleModelChange = (nextModelId: string) => {
@@ -315,6 +329,17 @@ export function BotWorkerModelPicker({
   const hintText = mode === 'bot'
     ? (draft.source ? t('bots_model_hint_pinned') : t('bots_model_hint_follow'))
     : (draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow'))
+
+  const thinkingDisabled = Boolean(
+    disabled
+    || thinkingUnsupportedForModel
+    || (Boolean(draft.source) && (
+      !draft.modelId
+      || loading
+      || Boolean(loadError)
+      || (catalog !== null && sourceRow?.status !== 'ready')
+    )),
+  )
 
   return (
     <div
@@ -374,7 +399,10 @@ export function BotWorkerModelPicker({
         ) : null}
 
         {showThinkingPicker ? (
-          <div className={styles.workerModelSubfield}>
+          <div
+            className={styles.workerModelSubfield}
+            data-thinking-unsupported={thinkingUnsupportedForModel ? 'true' : undefined}
+          >
             <span id={thinkingLabelId} className={styles.workerModelSublabel}>
               {t('bots_thinking_level_label')}
             </span>
@@ -383,8 +411,8 @@ export function BotWorkerModelPicker({
               triggerId={`${idPrefix}-thinking-trigger`}
               ariaLabelledBy={thinkingLabelId}
               block
-              disabled={disabled || (Boolean(draft.source) && !draft.modelId)}
-              value={normalizedThinking}
+              disabled={thinkingDisabled}
+              value={effectiveThinkingValue}
               items={thinkingItems}
               onChange={handleThinkingChange}
             />

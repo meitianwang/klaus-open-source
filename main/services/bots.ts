@@ -377,7 +377,10 @@ export interface BotsServiceDeps {
   onSessionModelChanged?: (sessionId: string, model: string | null, thinkingLevel: string | null) => Promise<unknown> | unknown;
   isWindowFocused?: () => boolean;
   onBotConnectorsChanged?: (sessionId?: string) => Promise<void> | void;
-  validateWorkerModel?: (workerModel: string, thinkingLevel?: string | null) => Promise<string>;
+  validateWorkerModel?: (
+    workerModel: string,
+    thinkingLevel?: string | null,
+  ) => Promise<string | { selection: string; supportedThinkingLevels?: string[] }>;
   projectRoots?: () => string[];
   projectsSummary?: () => Promise<string> | string;
   cronStore?: {
@@ -2792,10 +2795,12 @@ export class BotsService {
     if (!parsedThinkingLevel.ok) {
       throw new IpcHandlerError('BAD_REQUEST', parsedThinkingLevel.message);
     }
-    const thinkingLevel: string | null = parsedThinkingLevel.value ?? null;
+    let thinkingLevel: string | null = parsedThinkingLevel.value ?? null;
     let model: string | null = parsedModel.value ?? null;
     if (model && this.deps.validateWorkerModel) {
-      model = await this.deps.validateWorkerModel(model, thinkingLevel);
+      const validated = await this.validateBotModelSelection(model, thinkingLevel);
+      model = validated.model;
+      thinkingLevel = validated.thinkingLevel;
     }
     const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel, 'workerModel');
     if (!parsedWorkerModel.ok) {
@@ -2805,10 +2810,12 @@ export class BotsService {
     if (!parsedWorkerThinkingLevel.ok) {
       throw new IpcHandlerError('BAD_REQUEST', parsedWorkerThinkingLevel.message);
     }
-    const workerThinkingLevel: string | null = parsedWorkerThinkingLevel.value ?? null;
+    let workerThinkingLevel: string | null = parsedWorkerThinkingLevel.value ?? null;
     let workerModel: string | null = parsedWorkerModel.value ?? null;
     if (workerModel && this.deps.validateWorkerModel) {
-      workerModel = await this.deps.validateWorkerModel(workerModel, workerThinkingLevel);
+      const validated = await this.validateBotModelSelection(workerModel, workerThinkingLevel);
+      workerModel = validated.model;
+      workerThinkingLevel = validated.thinkingLevel;
     }
     const paused = input.paused === true;
     const boundChannels = normalizeBotIdArray(input.boundChannels, 16);
@@ -2854,6 +2861,27 @@ export class BotsService {
     const snapshot = this.list();
     this.notifyChanged(snapshot);
     return { bot: ensured.bot, snapshot };
+  }
+
+  private async validateBotModelSelection(
+    modelRef: string,
+    thinkingLevel: string | null,
+  ): Promise<{ model: string; thinkingLevel: string | null }> {
+    if (!this.deps.validateWorkerModel) {
+      return { model: modelRef, thinkingLevel };
+    }
+    const result = await this.deps.validateWorkerModel(modelRef, thinkingLevel);
+    if (typeof result === 'string') {
+      return { model: result, thinkingLevel };
+    }
+    const levels = result.supportedThinkingLevels;
+    const supported = !thinkingLevel
+      || levels === undefined
+      || (levels.length > 1 && levels.includes(thinkingLevel));
+    return {
+      model: result.selection,
+      thinkingLevel: supported ? thinkingLevel : null,
+    };
   }
 
   async update(raw: BotUpdateInput | Json): Promise<{ bot: BotDetail; snapshot: BotListSnapshot }> {
@@ -2910,10 +2938,12 @@ export class BotsService {
     }
     const currentModel = existing.model ?? null;
     const currentThinkingLevel = existing.thinkingLevel ?? null;
-    const nextThinkingLevel: string | null = parsedThinkingLevel.value === undefined ? currentThinkingLevel : parsedThinkingLevel.value;
+    let nextThinkingLevel: string | null = parsedThinkingLevel.value === undefined ? currentThinkingLevel : parsedThinkingLevel.value;
     let nextModel: string | null = parsedModel.value === undefined ? currentModel : parsedModel.value;
     if (nextModel && (nextModel !== currentModel || nextThinkingLevel !== currentThinkingLevel) && this.deps.validateWorkerModel) {
-      nextModel = await this.deps.validateWorkerModel(nextModel, nextThinkingLevel);
+      const validated = await this.validateBotModelSelection(nextModel, nextThinkingLevel);
+      nextModel = validated.model;
+      nextThinkingLevel = validated.thinkingLevel;
     }
 
     const parsedWorkerModel = parseBotWorkerModelInput(input.workerModel, 'workerModel');
@@ -2926,10 +2956,12 @@ export class BotsService {
     }
     const currentWorkerModel = existing.workerModel ?? null;
     const currentWorkerThinkingLevel = existing.workerThinkingLevel ?? null;
-    const nextWorkerThinkingLevel: string | null = parsedWorkerThinkingLevel.value === undefined ? currentWorkerThinkingLevel : parsedWorkerThinkingLevel.value;
+    let nextWorkerThinkingLevel: string | null = parsedWorkerThinkingLevel.value === undefined ? currentWorkerThinkingLevel : parsedWorkerThinkingLevel.value;
     let nextWorkerModel: string | null = parsedWorkerModel.value === undefined ? currentWorkerModel : parsedWorkerModel.value;
     if (nextWorkerModel && (nextWorkerModel !== currentWorkerModel || nextWorkerThinkingLevel !== currentWorkerThinkingLevel) && this.deps.validateWorkerModel) {
-      nextWorkerModel = await this.deps.validateWorkerModel(nextWorkerModel, nextWorkerThinkingLevel);
+      const validated = await this.validateBotModelSelection(nextWorkerModel, nextWorkerThinkingLevel);
+      nextWorkerModel = validated.model;
+      nextWorkerThinkingLevel = validated.thinkingLevel;
     }
 
     const nextAutonomy: BotAutonomy = isBotAutonomy(input.autonomy) ? input.autonomy : existing.autonomy;

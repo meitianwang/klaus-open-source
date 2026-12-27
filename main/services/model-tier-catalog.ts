@@ -1,4 +1,4 @@
-import { antigravityVariantForThinking, pickAntigravityModelMetadata } from '../../shared/antigravity-model-catalog';
+import { antigravityThinkingLevels, antigravityVariantForThinking, pickAntigravityModelMetadata } from '../../shared/antigravity-model-catalog';
 import { pickTraeModelMetadata, traeThinkingLevels, traeVariantForThinking } from '../../shared/trae-model-catalog';
 import { kiroThinkingLevels, kiroVariantForThinking, pickKiroModelMetadata } from '../../shared/kiro-model-catalog';
 import type { Json } from '../ipc/contract';
@@ -10,7 +10,7 @@ import { withSettingsDb } from './settings';
 import { MODEL_TIERS, type ModelTierMapping, type ModelReference } from './model-tier-settings';
 import { type EngineRequest, type JsonObject, object, string, errorMessage } from './service-types';
 import { visibleLanguageModelOptions } from '../../shared/language-model-options';
-import { cursorVariantForThinking, modelOptionForValue, modelOptionIsSelectable, pickCursorModelMetadata } from '../../shared/cursor-model-catalog';
+import { cursorThinkingLevels, cursorVariantForThinking, modelOptionForValue, modelOptionIsSelectable, pickCursorModelMetadata } from '../../shared/cursor-model-catalog';
 
 export interface TierCatalogDeps {
   configRoot: string;
@@ -130,6 +130,62 @@ export interface ResolvedExplicitModelSelection {
   source: string;
   modelId: string;
   selection: string;
+  supportedThinkingLevels?: string[];
+}
+
+export function supportedThinkingLevelsForCatalogOption(
+  source: string,
+  modelId: string,
+  option: JsonObject | undefined,
+): string[] | undefined {
+  if (!option) return undefined;
+  const fullValue = `${source}:${modelId}`;
+  if (source === 'cursor') {
+    const meta = pickCursorModelMetadata(option);
+    if (meta.cursorVariants?.length) return cursorThinkingLevels(meta, fullValue);
+  }
+  if (source === 'antigravity') {
+    const meta = pickAntigravityModelMetadata(option);
+    if (meta.antigravityVariants?.length) return antigravityThinkingLevels(meta, fullValue);
+  }
+  if (source === 'trae') {
+    const meta = pickTraeModelMetadata(option);
+    if (meta.traeVariants?.length) return traeThinkingLevels(meta);
+  }
+  if (source === 'kiro') {
+    const meta = pickKiroModelMetadata(option);
+    if (meta.kiroVariants?.length) return kiroThinkingLevels(meta);
+  }
+  if (Array.isArray(option.supportedThinkingLevels)) {
+    return option.supportedThinkingLevels
+      .filter((level): level is string => typeof level === 'string' && level.trim().length > 0)
+      .map(level => level.trim());
+  }
+  return undefined;
+}
+
+export function isThinkingLevelSupportedByCatalog(
+  level: string | null | undefined,
+  supportedThinkingLevels: readonly string[] | undefined,
+): boolean {
+  const normalized = typeof level === 'string' ? level.trim() : '';
+  if (!normalized) return true;
+  if (supportedThinkingLevels === undefined) return true;
+  return supportedThinkingLevels.length > 1 && supportedThinkingLevels.includes(normalized);
+}
+
+function resolvedEntry(
+  source: string,
+  modelId: string,
+  option?: JsonObject,
+): ResolvedExplicitModelSelection {
+  const supportedThinkingLevels = supportedThinkingLevelsForCatalogOption(source, modelId, option);
+  return {
+    source,
+    modelId,
+    selection: `${source}:${modelId}`,
+    ...(supportedThinkingLevels !== undefined ? { supportedThinkingLevels } : {}),
+  };
 }
 
 const SOURCE_ALIASES: Readonly<Record<string, string>> = {
@@ -173,7 +229,7 @@ function pickDefaultSelectableForSource(
     const remembered = modelOptionForValue(rows, rememberedId);
     if (remembered && modelOptionIsSelectable(remembered, source)) {
       const canonical = string(remembered.modelId) || rememberedId;
-      return { source, modelId: canonical, selection: `${source}:${canonical}` };
+      return resolvedEntry(source, canonical, remembered);
     }
   }
   const visible = visibleLanguageModelOptions(rows, source);
@@ -181,7 +237,7 @@ function pickDefaultSelectableForSource(
     ?? visible.find(row => modelOptionIsSelectable(row, source));
   if (!recommended) return null;
   const canonical = string(recommended.modelId);
-  return canonical ? { source, modelId: canonical, selection: `${source}:${canonical}` } : null;
+  return canonical ? resolvedEntry(source, canonical, recommended) : null;
 }
 
 /**
@@ -233,7 +289,7 @@ export async function resolveExplicitModelSelection(
     const matched = modelOptionForValue(rows, modelId);
     if (matched && modelOptionIsSelectable(matched, source)) {
       const canonical = string(matched.modelId) || modelId;
-      return { source, modelId: canonical, selection: `${source}:${canonical}` };
+      return resolvedEntry(source, canonical, matched);
     }
     const candidates = selectableCatalogEntries(sourceRow);
     const reason = matched
@@ -250,7 +306,7 @@ export async function resolveExplicitModelSelection(
     const preferredMatch = modelOptionForValue(preferredRows, trimmed);
     if (preferredMatch && modelOptionIsSelectable(preferredMatch, preferredSource)) {
       const canonical = string(preferredMatch.modelId) || trimmed;
-      return { source: preferredSource, modelId: canonical, selection: `${preferredSource}:${canonical}` };
+      return resolvedEntry(preferredSource, canonical, preferredMatch);
     }
   }
 
@@ -268,7 +324,7 @@ export async function resolveExplicitModelSelection(
     const found = modelOptionForValue(rows, trimmed);
     if (found && modelOptionIsSelectable(found, source)) {
       const canonical = string(found.modelId) || trimmed;
-      matches.push({ source, modelId: canonical, selection: `${source}:${canonical}` });
+      matches.push(resolvedEntry(source, canonical, found));
     }
   }
 
@@ -295,8 +351,9 @@ export async function resolveExplicitModelSelectionWithThinking(
   requestedModel: string,
   thinkingLevel: string | null | undefined,
   deps: TierCatalogDeps,
+  preferredSource?: string,
 ): Promise<ResolvedExplicitModelSelection> {
-  const resolved = await resolveExplicitModelSelection(requestedModel, undefined, deps);
+  const resolved = await resolveExplicitModelSelection(requestedModel, preferredSource, deps);
   const effort = typeof thinkingLevel === 'string' ? thinkingLevel.trim() : '';
   if (!effort) return resolved;
   if (!['cursor', 'antigravity', 'trae', 'kiro'].includes(resolved.source)) {
@@ -311,20 +368,20 @@ export async function resolveExplicitModelSelectionWithThinking(
     const meta = pickCursorModelMetadata(matched);
     const target = cursorVariantForThinking(meta, fullValue, effort);
     if (target?.value && target.value.startsWith('cursor:')) {
-      return { source: 'cursor', modelId: target.value.slice('cursor:'.length), selection: target.value };
+      return resolvedEntry('cursor', target.value.slice('cursor:'.length), matched);
     }
   } else if (resolved.source === 'antigravity') {
     const meta = pickAntigravityModelMetadata(matched);
     const target = antigravityVariantForThinking(meta, fullValue, effort);
     if (target?.value && target.value.startsWith('antigravity:')) {
-      return { source: 'antigravity', modelId: target.value.slice('antigravity:'.length), selection: target.value };
+      return resolvedEntry('antigravity', target.value.slice('antigravity:'.length), matched);
     }
   } else if (resolved.source === 'trae') {
     const meta = pickTraeModelMetadata(matched);
     if (traeThinkingLevels(meta).length > 0) {
       const target = traeVariantForThinking(meta, fullValue, effort);
       if (target?.value && target.value.startsWith('trae:')) {
-        return { source: 'trae', modelId: target.value.slice('trae:'.length), selection: target.value };
+        return resolvedEntry('trae', target.value.slice('trae:'.length), matched);
       }
     }
   } else if (resolved.source === 'kiro') {
@@ -332,7 +389,7 @@ export async function resolveExplicitModelSelectionWithThinking(
     if (kiroThinkingLevels(meta).length > 0) {
       const target = kiroVariantForThinking(meta, fullValue, effort);
       if (target?.value && target.value.startsWith('kiro:')) {
-        return { source: 'kiro', modelId: target.value.slice('kiro:'.length), selection: target.value };
+        return resolvedEntry('kiro', target.value.slice('kiro:'.length), matched);
       }
     }
   }
