@@ -174,7 +174,7 @@ test('BotWorkerModelPicker and BotRightPanel render follow and pinned states wit
 })
 
 async function withHappyDom<T>(run: (domWindow: Window) => Promise<T>): Promise<T> {
-  const keys = ['window', 'document', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'IS_REACT_ACT_ENVIRONMENT'] as const
+  const keys = ['window', 'document', 'HTMLElement', 'Node', 'Event', 'CustomEvent', 'getComputedStyle', 'IS_REACT_ACT_ENVIRONMENT'] as const
   const saved = new Map<string, unknown>()
   for (const key of keys) saved.set(key, (globalThis as any)[key])
   const domWindow = new Window({ url: 'http://localhost/' })
@@ -185,6 +185,7 @@ async function withHappyDom<T>(run: (domWindow: Window) => Promise<T>): Promise<
   ;(globalThis as any).Node = domWindow.Node
   ;(globalThis as any).Event = domWindow.Event
   ;(globalThis as any).CustomEvent = domWindow.CustomEvent
+  ;(globalThis as any).getComputedStyle = domWindow.getComputedStyle.bind(domWindow)
   ;(domWindow as any).currentLang = 'en'
   try {
     return await run(domWindow)
@@ -436,4 +437,196 @@ test('Bot model and thinking effort i18n keys, supported levels, and dual picker
   expect(html).toContain('bot-own-model-thinking-trigger')
   expect(html).not.toContain(' title=')
   expect(html).not.toContain('data-klaus-tip')
+})
+
+test('BotWorkerModelPicker dynamically loads Antigravity levels, converges thinking on model switch, and disables unsupported models', async () => {
+  resetBotWorkerModelCatalogCacheForTests()
+  await withHappyDom(async domWindow => {
+    ;(domWindow as any).currentLang = 'zh'
+    const catalog: GlobalModelTierOptions = {
+      ok: true,
+      sources: [
+        {
+          source: 'antigravity',
+          status: 'ready',
+          options: [
+            {
+              modelId: 'gemini-4-neon-high',
+              label: 'Gemini Neon',
+              available: true,
+              antigravityFamilyId: 'gemini-4-neon',
+              antigravityVariants: [
+                { value: 'antigravity:gemini-4-neon-low', thinkingLevel: 'low', available: true },
+                { value: 'antigravity:gemini-4-neon-medium', thinkingLevel: 'medium', available: true },
+                { value: 'antigravity:gemini-4-neon-high', thinkingLevel: 'high', available: true, isDefault: true },
+              ],
+            },
+            {
+              modelId: 'gemini-flash-fixed',
+              label: 'Gemini Flash Fixed',
+              available: true,
+              supportedThinkingLevels: [],
+            },
+          ],
+        },
+        {
+          source: 'codex',
+          status: 'ready',
+          options: [
+            {
+              modelId: 'gpt-5.4',
+              label: 'GPT-5.4',
+              available: true,
+              supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+            },
+            {
+              modelId: 'gpt-5.3',
+              label: 'GPT-5.3',
+              available: true,
+              supportedThinkingLevels: ['low', 'medium', 'high'],
+            },
+          ],
+        },
+      ],
+      tiers: EMPTY_TIERS,
+    }
+    ;(domWindow as any).settingsApi = {
+      models: {
+        tierOptions: async () => catalog,
+      },
+    }
+
+    const host = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(host)
+    const root = createRoot(host as unknown as Element)
+    const thinkingChanges: Array<string | null> = []
+    const draftChanges: Array<{ source: string; modelId: string }> = []
+
+    const openAndPick = async (triggerSelector: string, optionText: string) => {
+      const trigger = host.querySelector(triggerSelector) as HTMLButtonElement | null
+      expect(trigger).not.toBeNull()
+      await act(async () => {
+        trigger!.click()
+      })
+      const openListbox = domWindow.document.querySelector('[role="listbox"]:not([hidden])')
+      expect(openListbox).not.toBeNull()
+      const options = Array.from(openListbox!.querySelectorAll('[role="option"]')) as unknown as HTMLButtonElement[]
+      const match = options.find(el => el.textContent?.trim() === optionText)
+      expect(match).toBeDefined()
+      await act(async () => {
+        match!.click()
+      })
+    }
+
+    try {
+      // 1. Antigravity Gemini Neon exposes dynamic [Default, Low, Medium, High] levels.
+      await act(async () => {
+        root.render(
+          <BotWorkerModelPicker
+            idPrefix="worker-ag"
+            mode="worker"
+            compact
+            compactHintInPopover
+            draft={{ source: 'antigravity', modelId: 'gemini-4-neon-high' }}
+            thinkingLevel="high"
+            onChange={next => draftChanges.push(next)}
+            onThinkingLevelChange={next => thinkingChanges.push(next)}
+          />,
+        )
+      })
+      const agThinkingTrigger = host.querySelector('#worker-ag-thinking-trigger') as HTMLButtonElement | null
+      expect(agThinkingTrigger).not.toBeNull()
+      expect(agThinkingTrigger?.disabled).toBe(false)
+      await act(async () => {
+        agThinkingTrigger!.click()
+      })
+      const agListbox = domWindow.document.querySelector('[role="listbox"]:not([hidden])')
+      expect(agListbox).not.toBeNull()
+      const agOptions = Array.from(agListbox!.querySelectorAll('[role="option"]')).map(el => el.textContent?.trim())
+      expect(agOptions).toEqual([
+        botsZh.bots_thinking_level_default,
+        botsZh.bots_thinking_level_low,
+        botsZh.bots_thinking_level_medium,
+        botsZh.bots_thinking_level_high,
+      ])
+      // Close menu.
+      await act(async () => { agThinkingTrigger!.click() })
+
+      // 2. Switching to a non-adjustable model under the same source resets thinkingLevel to null.
+      await openAndPick('#worker-ag-model-trigger', 'Gemini Flash Fixed')
+      expect(draftChanges.at(-1)).toEqual({ source: 'antigravity', modelId: 'gemini-flash-fixed' })
+      expect(thinkingChanges.at(-1)).toBeNull()
+
+      // 3. Rendering an unsupported model disables the thinking selector and shows concise unsupported text.
+      await act(async () => {
+        root.render(
+          <BotWorkerModelPicker
+            idPrefix="worker-ag"
+            mode="worker"
+            compact
+            compactHintInPopover
+            draft={{ source: 'antigravity', modelId: 'gemini-flash-fixed' }}
+            thinkingLevel="high"
+            onChange={next => draftChanges.push(next)}
+            onThinkingLevelChange={next => thinkingChanges.push(next)}
+          />,
+        )
+      })
+      const unsupportedSubfield = host.querySelector('[data-thinking-unsupported="true"]')
+      expect(unsupportedSubfield).not.toBeNull()
+      const unsupportedTrigger = host.querySelector('#worker-ag-thinking-trigger') as HTMLButtonElement | null
+      expect(unsupportedTrigger?.disabled).toBe(true)
+      expect(unsupportedTrigger?.textContent).toContain(botsZh.bots_thinking_level_unsupported)
+
+      // 4. Switching model from xhigh to a narrower model converges thinking to null; switching source with empty modelId does NOT emit premature thinking reset.
+      thinkingChanges.length = 0
+      await act(async () => {
+        root.render(
+          <BotWorkerModelPicker
+            idPrefix="worker-codex"
+            mode="worker"
+            compact
+            compactHintInPopover
+            draft={{ source: 'codex', modelId: 'gpt-5.4' }}
+            thinkingLevel="xhigh"
+            onChange={next => draftChanges.push(next)}
+            onThinkingLevelChange={next => thinkingChanges.push(next)}
+          />,
+        )
+      })
+      await openAndPick('#worker-codex-model-trigger', 'GPT-5.3')
+      expect(draftChanges.at(-1)).toEqual({ source: 'codex', modelId: 'gpt-5.3' })
+      expect(thinkingChanges).toEqual([null])
+
+      // Source switch with no matching modelId keeps thinkingChanges untouched until a model is picked.
+      thinkingChanges.length = 0
+      await openAndPick('#worker-codex-source-trigger', 'Antigravity')
+      expect(draftChanges.at(-1)).toEqual({ source: 'antigravity', modelId: '' })
+      expect(thinkingChanges).toEqual([])
+
+      // Follow-Bot mode renders Follow Bot default option and remains tooltip-free.
+      await act(async () => {
+        root.render(
+          <BotWorkerModelPicker
+            idPrefix="worker-follow"
+            mode="worker"
+            compact
+            compactHintInPopover
+            draft={{ source: '', modelId: '' }}
+            thinkingLevel={null}
+            onChange={() => {}}
+            onThinkingLevelChange={() => {}}
+          />,
+        )
+      })
+      const followTrigger = host.querySelector('#worker-follow-thinking-trigger') as HTMLButtonElement | null
+      expect(followTrigger?.disabled).toBe(false)
+      expect(followTrigger?.textContent).toContain(botsZh.bots_thinking_level_follow_bot)
+      expect(host.innerHTML).not.toContain(' title=')
+      expect(host.innerHTML).not.toContain('data-klaus-tip')
+    } finally {
+      await act(async () => { root.unmount() })
+      resetBotWorkerModelCatalogCacheForTests()
+    }
+  })
 })

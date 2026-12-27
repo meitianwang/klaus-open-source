@@ -46,7 +46,7 @@ import {
   setSessionFastMode,
   storedSessionSource,
 } from '../main/services/session-store';
-import { resolveExplicitModelSelection, type TierCatalogDeps } from '../main/services/model-tier-catalog';
+import { resolveExplicitModelSelection, resolveExplicitModelSelectionWithThinking, type TierCatalogDeps } from '../main/services/model-tier-catalog';
 import type { EngineSettings } from '../main/services/engine-settings';
 import type { Json } from '../main/ipc/contract';
 import { SIDEBAR_PROMOTE_ON_REPLY_KEY } from '../shared/sidebar-preferences';
@@ -7385,6 +7385,225 @@ test('stale rate-limited workers settle on item closure, reset expiry, session d
     assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === wLive && w.status === 'waiting'), true);
     assert.equal(actAfterGhost.trackedWorkers?.some(w => w.threadId === 'remote-live-1' && w.hostId === 'host-win-1'), true);
 
+    await bots.close();
+  });
+});
+
+test('Worker thinking effort enforces dispatch priority, resolves Antigravity variants, converges unsupported saved levels, and preserves legacy bot.json', async () => {
+  await withTempEnv(async configRoot => {
+    const repoPath = join(configRoot, 'repo-thinking');
+    mkdirSync(repoPath, { recursive: true });
+
+    const newSessionCalls: Array<Record<string, unknown>> = [];
+    const deliveries: Array<{ id: string; request: Record<string, unknown> }> = [];
+    let sessionSeq = 0;
+
+    const sessionsMock = {
+      async newSession(options: {
+        workdir?: string;
+        localWorkdir?: string;
+        title?: string;
+        modelOverride?: string;
+        inheritModelFromSessionId?: string;
+        inheritModelFallbackSessionId?: string;
+        thinkingOverride?: string;
+        preserveThinkingDefault?: boolean;
+      }) {
+        const id = `wt-session-${++sessionSeq}`;
+        newSessionCalls.push({ id, ...options });
+        if (options.modelOverride) pinSessionModel(configRoot, id, options.modelOverride);
+        if (options.thinkingOverride) {
+          applySessionThinkingSelection(id, options.thinkingOverride, configRoot, undefined, { updateDefaults: false });
+        }
+        return { id, title: options.title ?? '' };
+      },
+      async request() { return {}; },
+      async rename() { return null; },
+      async directory() { return repoPath; },
+      async listSessions() { return []; },
+      async listArchivedSessions() { return []; },
+      async readSession() { return { session: {}, messages: [] }; },
+      async forkSession() { return { id: 'unused-fork' }; },
+      async setPinned() { return { ok: true }; },
+      async setArchived() { return { ok: true }; },
+      async deliverDelegation(id: string, request: unknown) {
+        deliveries.push({ id, request: (request ?? {}) as Record<string, unknown> });
+        return { ok: true as const, route: 'turn' as const, archived: false, overridesApplied: true };
+      },
+    };
+
+    const catalogDeps = (): TierCatalogDeps => ({
+      configRoot,
+      sourceStatus: async source => ({ loggedIn: source === 'antigravity' || source === 'subscription' || source === 'codex' }),
+      engine: {
+        providers: async () => ({}),
+      } as unknown as EngineSettings,
+      request: async method => {
+        if (method === 'antigravity/models') {
+          return {
+            models: [
+              { key: 'gemini-4-neon-low', display_name: 'Gemini Neon (Low)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
+              { key: 'gemini-4-neon-medium', display_name: 'Gemini Neon (Medium)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 2 } },
+              { key: 'gemini-4-neon-high', display_name: 'Gemini Neon (High)', isDefault: true, inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+              { key: 'gemini-flash-fixed', display_name: 'Gemini Flash Fixed', inRecommendedSort: true, providerMetadata: { supportsThinking: false, modelProvider: 'MODEL_PROVIDER_GOOGLE' } },
+            ],
+          };
+        }
+        if (method === 'codex/models') {
+          return {
+            models: [
+              { id: 'gpt-5.4', name: 'GPT-5.4', supportedReasoningLevels: ['low', 'medium', 'high', 'xhigh'], defaultReasoning: 'medium' },
+            ],
+          };
+        }
+        if (method === 'subscription/models') {
+          return {
+            models: [
+              { alias: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', tier: 'sonnet', effortLevels: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+              { alias: 'claude-fixed', label: 'Claude Fixed', tier: 'haiku', effortLevels: [] },
+            ],
+          };
+        }
+        return {};
+      },
+      log: () => {},
+    });
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: sessionsMock,
+      validateWorkerModel: async (workerModel, thinkingLevel) => {
+        const resolved = await resolveExplicitModelSelectionWithThinking(workerModel, thinkingLevel, catalogDeps());
+        return {
+          selection: resolved.selection,
+          ...(resolved.supportedThinkingLevels !== undefined ? { supportedThinkingLevels: resolved.supportedThinkingLevels } : {}),
+        };
+      },
+    });
+
+    const threadTools = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => bots.isInternalThread(id),
+      projectRoots: () => [repoPath],
+      projects: async () => [{ path: repoPath, isGitRepository: true }],
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId, thinkingLevel) => {
+        const preferredSource = callerSessionId
+          ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
+          : undefined;
+        return resolveExplicitModelSelectionWithThinking(requestedModel, thinkingLevel, catalogDeps(), preferredSource);
+      },
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+    });
+
+    // 1. Legacy bot.json without workerThinkingLevel loads cleanly as null without losing existing fields.
+    const { bot } = await bots.create({
+      name: 'Thinking Dispatch Bot',
+      workerModel: 'antigravity:gemini-4-neon-high',
+      workerThinkingLevel: 'medium',
+    });
+    assert.equal(bot.workerModel, 'antigravity:gemini-4-neon-medium');
+    assert.equal(bot.workerThinkingLevel, 'medium');
+
+    const botJsonPath = join(bot.botDir, 'bot.json');
+    const rawJson = JSON.parse(readFileSync(botJsonPath, 'utf8')) as Record<string, unknown>;
+    delete rawJson.workerThinkingLevel;
+    delete rawJson.thinkingLevel;
+    delete rawJson.model;
+    writeFileSync(botJsonPath, JSON.stringify(rawJson, null, 2));
+    const legacyReloaded = new BotsService({ configRoot, sessions: sessionsMock });
+    const legacyBot = legacyReloaded.get(bot.id);
+    assert.equal(legacyBot?.name, 'Thinking Dispatch Bot');
+    assert.equal(legacyBot?.workerModel, 'antigravity:gemini-4-neon-medium');
+    assert.equal(legacyBot?.workerThinkingLevel, null);
+    await legacyReloaded.close();
+
+    // Restore workerThinkingLevel: 'medium' and get home session + projectId.
+    await bots.update({ id: bot.id, workerModel: 'antigravity:gemini-4-neon-high', workerThinkingLevel: 'medium' });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+    const projRes = await threadTools.execute(
+      'list_projects',
+      {},
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const projectId = (JSON.parse(projRes.contentItems[0]!.text) as { projects: Array<{ projectId: string }> }).projects[0]!.projectId;
+
+    // 2. Priority: omitted args.thinking uses Bot's workerThinkingLevel ('medium') and resolves Antigravity variant.
+    const resFromBot = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Use bot worker thinking',
+        prompt: 'Run analysis.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerFromBot = (JSON.parse(resFromBot.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.equal(readSessionModel(workerFromBot, configRoot).mode, 'antigravity:gemini-4-neon-medium');
+    assert.equal(readSessionThinkingLevel(workerFromBot, configRoot), 'medium');
+
+    // 3. Priority: explicit args.thinking ('low') overrides Bot's workerThinkingLevel ('medium') and resolves Antigravity variant to low!
+    const resExplicit = await threadTools.execute(
+      'create_thread',
+      {
+        title: 'Explicit thinking wins',
+        prompt: 'Quick check.',
+        thinking: 'low',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const workerExplicit = (JSON.parse(resExplicit.contentItems[0]!.text) as { threadId: string }).threadId;
+    assert.equal(readSessionModel(workerExplicit, configRoot).mode, 'antigravity:gemini-4-neon-low');
+    assert.equal(readSessionThinkingLevel(workerExplicit, configRoot), 'low');
+    assert.equal(deliveries.at(-1)?.request.effort, 'low');
+
+    // 4. Updating workerModel to a model that does NOT support existing workerThinkingLevel converges workerThinkingLevel to null on save.
+    await bots.update({ id: bot.id, workerModel: 'codex:gpt-5.4', workerThinkingLevel: 'xhigh' });
+    const converged = await bots.update({ id: bot.id, workerModel: 'subscription:claude-sonnet-4-6' });
+    assert.equal(converged.bot.workerModel, 'subscription:claude-sonnet-4-6');
+    assert.equal(converged.bot.workerThinkingLevel, null);
+
+    // 5. Stale/unsupported stored workerThinkingLevel on disk is safely ignored at create_thread time without blocking dispatch!
+    const staleJson = JSON.parse(readFileSync(botJsonPath, 'utf8')) as Record<string, unknown>;
+    staleJson.workerModel = 'subscription:claude-fixed';
+    staleJson.workerThinkingLevel = 'xhigh';
+    writeFileSync(botJsonPath, JSON.stringify(staleJson, null, 2));
+    // Re-read into a fresh BotsService instance to simulate a persisted stale config after catalog change.
+    const botsWithStale = new BotsService({ configRoot, sessions: sessionsMock });
+    const threadToolsStale = new ThreadToolsService({
+      sessions: sessionsMock,
+      isPrivateThread: () => false,
+      isHiddenTargetThread: id => botsWithStale.isInternalThread(id),
+      projectRoots: () => [repoPath],
+      projects: async () => [{ path: repoPath, isGitRepository: true }],
+      botAttribution: callerId => botsWithStale.attributionForCaller(callerId),
+      resolveCreateThreadModel: (requestedModel, callerSessionId, fallbackSessionId, thinkingLevel) => {
+        const preferredSource = callerSessionId
+          ? storedSessionSource(callerSessionId, configRoot, fallbackSessionId)
+          : undefined;
+        return resolveExplicitModelSelectionWithThinking(requestedModel, thinkingLevel, catalogDeps(), preferredSource);
+      },
+      onBotThreadDispatched: (botId, info) => botsWithStale.recordDispatchedThread(botId, info),
+    });
+    const prevCallCount = newSessionCalls.length;
+    const resStale = await threadToolsStale.execute(
+      'create_thread',
+      {
+        title: 'Stale thinking fallback',
+        prompt: 'Do not block on unsupported stored thinking.',
+        target: { type: 'project', projectId, environment: { type: 'local' } },
+      },
+      { sessionId: homeId, unattended: false, signal: new AbortController().signal, assertCurrent() {} },
+    ) as { contentItems: Array<{ text: string }> };
+    const stalePayload = JSON.parse(resStale.contentItems[0]!.text) as { ok: boolean; threadId: string };
+    assert.equal(stalePayload.ok, true);
+    const staleNewSession = newSessionCalls[prevCallCount];
+    assert.equal(staleNewSession?.modelOverride, 'subscription:claude-fixed');
+    assert.equal(staleNewSession?.thinkingOverride, undefined);
+
+    await botsWithStale.close();
     await bots.close();
   });
 });

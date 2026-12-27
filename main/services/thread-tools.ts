@@ -191,7 +191,8 @@ export interface ThreadToolsDeps {
     requestedModel: string,
     callerSessionId?: string,
     fallbackSessionId?: string | null,
-  ): Promise<{ selection: string; source: string; modelId: string }>;
+    thinkingLevel?: string | null,
+  ): Promise<{ selection: string; source: string; modelId: string; supportedThinkingLevels?: string[] }>;
   /** Optional notification when a Bot creates a new task conversation (local or remote). */
   onBotThreadDispatched?(botId: string, info: {
     callerSessionId: string;
@@ -1753,19 +1754,28 @@ export class ThreadToolsService {
     const configuredBotWorkerModel = typeof attribution?.workerModel === 'string' && attribution.workerModel.trim()
       ? attribution.workerModel.trim()
       : null;
+    const configuredBotWorkerThinking = typeof attribution?.workerThinkingLevel === 'string' && attribution.workerThinkingLevel.trim()
+      ? attribution.workerThinkingLevel.trim()
+      : undefined;
+    const explicitThinking = persistedThinkingLevel(args.thinking);
+    const requestedThinkingForResolution = explicitThinking
+      ?? (isLocalCaller ? configuredBotWorkerThinking : undefined);
 
     let pinnedModelOverride: string | undefined;
     let modelPinnedOnSession = false;
+    let resolvedSupportedThinkingLevels: string[] | undefined;
     if (args.model !== undefined) {
       if (this.deps.resolveCreateThreadModel) {
         const resolved = await this.deps.resolveCreateThreadModel(
           args.model,
           isLocalCaller ? context.sessionId : undefined,
           attribution?.homeSessionId ?? null,
+          requestedThinkingForResolution,
         );
         check();
         pinnedModelOverride = resolved.selection;
         modelPinnedOnSession = true;
+        resolvedSupportedThinkingLevels = resolved.supportedThinkingLevels;
       }
     } else if (isLocalCaller && configuredBotWorkerModel) {
       if (this.deps.resolveCreateThreadModel) {
@@ -1774,10 +1784,12 @@ export class ThreadToolsService {
             configuredBotWorkerModel,
             context.sessionId,
             attribution?.homeSessionId ?? null,
+            requestedThinkingForResolution,
           );
           check();
           pinnedModelOverride = resolved.selection;
           modelPinnedOnSession = true;
+          resolvedSupportedThinkingLevels = resolved.supportedThinkingLevels;
         } catch (error) {
           throw new Error(
             `Bot "${attribution?.botName ?? 'Bot'}" is configured to run dispatched tasks on "${configuredBotWorkerModel}", which is currently unavailable: ${errorMessage(error)} Update the Bot's Worker task model in Bot Settings or sign in to that model source.`,
@@ -1821,11 +1833,14 @@ export class ThreadToolsService {
         throw new Error('Unknown projectId. Call list_projects to find available projects.');
       }
     }
-    const configuredBotWorkerThinking = typeof attribution?.workerThinkingLevel === 'string' && attribution.workerThinkingLevel.trim()
-      ? attribution.workerThinkingLevel.trim()
-      : undefined;
-    const thinkingOverride = persistedThinkingLevel(args.thinking)
-      ?? (isLocalCaller && configuredBotWorkerThinking ? persistedThinkingLevel(configuredBotWorkerThinking) : undefined);
+    const configuredBotThinkingSupported = Boolean(configuredBotWorkerThinking) && (
+      resolvedSupportedThinkingLevels === undefined
+      || (resolvedSupportedThinkingLevels.length > 1 && resolvedSupportedThinkingLevels.includes(configuredBotWorkerThinking!))
+    );
+    const thinkingOverride = explicitThinking
+      ?? (isLocalCaller && configuredBotThinkingSupported
+        ? persistedThinkingLevel(configuredBotWorkerThinking)
+        : undefined);
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
     const row = object(await this.deps.sessions.newSession({
       ...(workdir === undefined ? {} : { workdir }),
