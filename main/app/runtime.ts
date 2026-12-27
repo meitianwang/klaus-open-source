@@ -548,8 +548,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   // both spellings or a file under a symlinked directory (/tmp on macOS) would be
   // admitted at grant time and refused at serve time — a blank image with no error.
   const artifactPaths = new SessionArtifactPaths({
-    canonicalize: path => realpathSync(path), publishedImageRoot: join(configRoot, 'artifacts'),
+    canonicalize: path => realpathSync(path), publishedImageRoot: join(configRoot, 'artifacts'), configRoot,
   });
+  const hydratedPreviewSessions = new Set<string>();
   const rawBotDuplicateNotificationPref = (): string | undefined => {
     const rawSetting = kvGet(NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY, configRoot);
     return isFailure(rawSetting) ? undefined : (rawSetting ?? undefined);
@@ -1227,6 +1228,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       events.agentTasks.forget(id);
       files?.stopWatching(id); mediaLifecycle.onSessionDeleted(id); workspaces.forgetSession(id);
       artifactPaths.forget(id);
+      hydratedPreviewSessions.delete(id);
       digram.releaseSession(id);
       model3d.releaseSession(id);
       await prototype.releaseSession(id, { deleted: true });
@@ -2463,6 +2465,26 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     },
     pickDirectory: async () => null, pickDirectories: async () => [] });
+  const hydrateOnePreviewSession = async (targetId: string): Promise<void> => {
+    if (!targetId || hydratedPreviewSessions.has(targetId)) return;
+    hydratedPreviewSessions.add(targetId);
+    try {
+      await sessions.storedHistory(targetId);
+    } catch {
+      // Unstored or unavailable sessions simply contribute no history paths.
+    }
+  };
+  const hydratePreviewSession = async (sessionId: string): Promise<void> => {
+    await hydrateOnePreviewSession(sessionId);
+    if (bots) {
+      for (const text of bots.groupReplyTextsForSession(sessionId)) {
+        artifactPaths.recordPublishedFiles(sessionId, text);
+      }
+      for (const associatedId of bots.associatedPreviewSessions(sessionId)) {
+        await hydrateOnePreviewSession(associatedId);
+      }
+    }
+  };
   files = registerFileHandlers(registry, {
     workspaces, push,
     openPath: async path => { const error = await shell.openPath(path); if (error) throw new Error(error); },
@@ -2474,6 +2496,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     widgetSnapshot: (id, widgetId, revision, path) => widgets.snapshotPath(id, widgetId, revision, path),
     mediaScope,
     producedBySession: (path, id) => artifactPaths.has(id, path),
+    citedBySession: (path, id) => artifactPaths.hasCited(id, path),
+    associatedPreviewSessions: id => bots?.associatedPreviewSessions(id) ?? [],
+    prepareAssociatedSession: id => sessions.prepareSessionMedia(id),
+    hydratePreviewSession,
     authorizePreviewPath: (path, id) => artifactPaths.record(id, path, true),
     sshFiles, sshOwner: sshOwnerOf,
     log: message => log.write('files', message),
