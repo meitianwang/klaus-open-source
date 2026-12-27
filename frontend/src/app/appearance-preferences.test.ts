@@ -100,4 +100,43 @@ describe('appearance preference application', () => {
       delete appWindow.loadSettingsTab
     }
   })
+
+  test('realtime voice preference broadcasts notify in place without remounting the voice settings tab', async () => {
+    const { handleAppPreferencesChanged } = await import('./i18n')
+    const dispatched: Event[] = []
+    let loadSettingsCalls = 0
+    let kvReads = 0
+    const prevDispatch = appWindow.dispatchEvent
+    const prevKvGet = appWindow.klaus.settings.kv.get
+    appWindow.settingsVisible = true
+    appWindow.currentSettingsTab = 'voiceInput'
+    appWindow.loadSettingsTab = () => { loadSettingsCalls += 1 }
+    appWindow.dispatchEvent = (event: Event) => { dispatched.push(event) }
+    appWindow.klaus.settings.kv.get = async (key: string) => {
+      kvReads += 1
+      return preferences.get(key) ?? null
+    }
+    try {
+      handleAppPreferencesChanged({ key: 'desktop_pet.realtime_voice.codex' })
+      handleAppPreferencesChanged({ key: 'desktop_pet.realtime_provider' })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(loadSettingsCalls).toBe(0)
+      expect(kvReads).toBe(0)
+      expect(dispatched).toHaveLength(2)
+      expect(dispatched.map(event => event.type)).toEqual([
+        'klaus:realtime-settings-changed',
+        'klaus:realtime-settings-changed',
+      ])
+      expect(dispatched.map(event => (event as CustomEvent<{ key?: string; external?: boolean }>).detail)).toEqual([
+        { key: 'desktop_pet.realtime_voice.codex', external: true },
+        { key: 'desktop_pet.realtime_provider', external: true },
+      ])
+    } finally {
+      appWindow.dispatchEvent = prevDispatch
+      appWindow.klaus.settings.kv.get = prevKvGet
+      appWindow.settingsVisible = false
+      delete appWindow.currentSettingsTab
+      delete appWindow.loadSettingsTab
+    }
+  })
 })

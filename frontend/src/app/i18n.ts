@@ -671,6 +671,12 @@ export function handleAppPreferencesChanged(payload?: { key?: string }): void {
     window.dispatchEvent(new CustomEvent('klaus:network-proxy-changed', { detail: { external: true } }))
     return
   }
+  // Realtime voice writes do not affect language or theme; notify the voice
+  // settings section in place instead of tearing down and remounting the tab mid-save.
+  if (key === 'desktop_pet.realtime_provider' || key?.startsWith('desktop_pet.realtime_voice.')) {
+    window.dispatchEvent(new CustomEvent('klaus:realtime-settings-changed', { detail: { key, external: true } }))
+    return
+  }
   const refreshModels = key === 'model_tiers:global' || key === 'advisor' || key === 'orchestrator'
     || key === 'feature_models' || key?.startsWith('model_catalog:')
     || (w().settingsVisible && w().currentSettingsTab === 'modelTiers')

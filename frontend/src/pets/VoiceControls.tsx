@@ -187,7 +187,7 @@ export function VoiceControls({
         </button>
       </div>
       {!state ? (
-        <p role="status">{m.loading}</p>
+        <p role="status">{m.realtimeLoading}</p>
       ) : !state.available ? (
         <p role="status">
           {petVoiceError(state.unavailableReason || 'realtime-source-unsupported', language)}

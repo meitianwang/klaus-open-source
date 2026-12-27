@@ -307,6 +307,19 @@ h.test('scheduler coalesces concurrent picker catalog reads and selection resolu
   f.client.close();
 });
 
+h.test('scheduler coalesces concurrent realtime capability probes for the same source', async () => {
+  const f = fakeEngine();
+  const codexA = f.client.request('session/realtimeCapabilities', { authMode: 'codex' });
+  const codexB = f.client.request('session/realtimeCapabilities', { authMode: 'codex' });
+  const qoder = f.client.request('session/realtimeCapabilities', { authMode: 'qoder' });
+  assertEqual(requests(f).length, 2, 'identical realtime capability probes share one wire request while distinct sources run separately');
+  for (const frame of requests(f)) f.reply(frame.id, { available: true, voices: ['cove'], defaultVoice: 'cove' });
+  assertDeepEqual(await codexA, await codexB, 'coalesced realtime probes receive the same capability snapshot');
+  await qoder;
+  assertDeepEqual(f.client.schedulingStats(), { running: 0, queued: 0, consumers: 0 }, 'coalescing leaves no retained jobs');
+  f.client.close();
+});
+
 h.test('scheduler caps concurrent critical work so a reconfiguration storm cannot starve interactive reads', async () => {
   const f = fakeEngine(), pending: Promise<unknown>[] = [];
   for (let index = 0; index < schedulerVector.critical + 2; index++) {
