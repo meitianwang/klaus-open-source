@@ -279,6 +279,16 @@
   white-space: nowrap;
 }
 
+.cm-index-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
 /* Content match rows */
 .cm-content-row {
   flex-direction: column;

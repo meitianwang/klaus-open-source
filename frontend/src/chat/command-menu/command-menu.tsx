@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type {
   SessionSearchCancelResponse,
+  SessionSearchIndexStatus,
   SessionSearchRequest,
   SessionSearchResponse,
 } from '../../../../contracts/session-search'
@@ -70,6 +71,7 @@ export interface CommandMenuDeps {
   currentScope?(): CommandMenuScopeContext | null
   projectLabelForSession?(session: Record<string, unknown>): string | null
   searchSessions?(request: SessionSearchRequest): Promise<SessionSearchResponse>
+  searchIndexStatus?(): Promise<SessionSearchIndexStatus>
   cancelSearch?(operationId: string): Promise<SessionSearchCancelResponse>
   switchSession(id: string): void
   openSearchHit?(hit: CommandMenuContentHit): void
@@ -175,6 +177,8 @@ export function CommandMenu({
   const [contentNextCursor, setContentNextCursor] = useState<string | null>(null)
   const [contentComplete, setContentComplete] = useState(true)
   const [retryNonce, setRetryNonce] = useState(0)
+  const [indexStatus, setIndexStatus] = useState<SessionSearchIndexStatus | null>(null)
+  const [indexPollTrigger, setIndexPollTrigger] = useState(0)
   const searchSeqRef = useRef(0)
   const activeOpIdRef = useRef<string | null>(null)
 
@@ -400,7 +404,7 @@ export function CommandMenu({
     setContentError(null)
     setContentNextCursor(null)
     setContentComplete(true)
-    const delayMs = deps.searchDebounceMs ?? 160
+    const delayMs = deps.searchDebounceMs ?? 200
     const timer = window.setTimeout(() => {
       if (seq !== searchSeqRef.current) return
       const opId = `cm-${Date.now().toString(36)}-${seq}`
@@ -454,6 +458,9 @@ export function CommandMenu({
           setContentHasMore(res.hasMore === true)
           setContentNextCursor(typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null)
           setContentComplete(res.complete !== false)
+          if (res.indexState === 'building' || res.indexState === 'degraded') {
+            setIndexPollTrigger(n => n + 1)
+          }
           setContentError(null)
           setContentLoading(false)
         })
@@ -617,6 +624,34 @@ export function CommandMenu({
     }
   }, [mode, rows, highlighted, returnToRoot, onClose, onHighlightedChange, selectRow])
 
+  useEffect(() => {
+    if (!open || mode !== 'root') {
+      setIndexStatus(null)
+      return
+    }
+    const readStatus = deps.searchIndexStatus
+      ?? (typeof window !== 'undefined' && typeof (window as any).klaus?.sessions?.searchIndexStatus === 'function'
+        ? () => (window as any).klaus.sessions.searchIndexStatus() as Promise<SessionSearchIndexStatus>
+        : null)
+    if (!readStatus) return
+    let cancelled = false
+    let timer: number | null = null
+    const poll = () => {
+      void readStatus().then((status) => {
+        if (cancelled || !status) return
+        setIndexStatus(status)
+        if (status.state === 'building') {
+          timer = window.setTimeout(poll, 1200)
+        }
+      }).catch(() => {})
+    }
+    poll()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [open, mode, deps.searchIndexStatus, indexPollTrigger])
+
   if (!open) return null
 
   const subViewHeaderTitle = mode === 'files'
@@ -744,6 +779,28 @@ export function CommandMenu({
                   </span>
                 </button>
               </div>
+            ) : null}
+            {indexStatus && (indexStatus.state === 'building' || indexStatus.state === 'degraded') ? (
+              <span
+                className={styles['cm-index-status']}
+                data-cm-index-state={indexStatus.state}
+                role="status"
+                aria-live="polite"
+              >
+                {indexStatus.state === 'building' ? (
+                  <>
+                    <span className={styles['cm-spinner']} aria-hidden="true" />
+                    <span>
+                      {te('cm_search_index_building', {
+                        indexed: indexStatus.indexedSessions,
+                        total: Math.max(indexStatus.totalSessions, indexStatus.indexedSessions),
+                      })}
+                    </span>
+                  </>
+                ) : (
+                  <span>{te('cm_search_index_degraded')}</span>
+                )}
+              </span>
             ) : null}
           </div>
         ) : null}
