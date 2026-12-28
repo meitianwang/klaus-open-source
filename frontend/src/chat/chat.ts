@@ -52,7 +52,7 @@ import type { PetMainCapture } from '../../../contracts/desktop-pet-appshot'
 import { appshotContextText } from '../../../contracts/appshot-context'
 const klausApi = window.klaus
 // 流式状态 store（Batch 4）：chatEvent 全事件镜像入 store，功能域随迁移逐个改为订阅。
-import { ingestPlanningQuestion, ingestGoalCompletion, ingestTaskGoalSnapshot, ingestPlanningSnapshot, ingestChatEvent, ingestChatFrameEvent, isStoppedTurnFrame, retireSessionStream, reviveSessionStream, isSessionStreamRetired, registerSessionRetentionParticipant, trimSessionStreamCache, ingestEngineStatus, ingestLiveApproval, requestTurnInterrupt, clearTurnInterruptRequest, canContinueTurn, getSessionStream, ingestLocalUserTurn, retractLocalUserTurn, retractLocalUserMessage, observeEditedUserTurn, commitEditedUserTurn, noteOnScreenCollapseStats, resolveLiveApproval, chatStreamStore, loadSessionHistory, reconcileSessionWorking, reconcileNativeSessionRuntime, prepareSubagentStream, seedSubagentTasks, subagentOwnerStreamId, reopenAsyncQuestionsForSession } from './stream-store'
+import { ingestPlanningQuestion, ingestGoalCompletion, ingestTaskGoalSnapshot, ingestPlanningSnapshot, ingestChatEvent, ingestChatFrameEvent, isStoppedTurnFrame, retireSessionStream, reviveSessionStream, isSessionStreamRetired, registerSessionRetentionParticipant, trimSessionStreamCache, ingestEngineStatus, ingestLiveApproval, requestTurnInterrupt, clearTurnInterruptRequest, canContinueTurn, getSessionStream, ingestLocalUserTurn, retractLocalUserTurn, retractLocalUserMessage, observeEditedUserTurn, commitEditedUserTurn, noteOnScreenCollapseStats, resolveLiveApproval, chatStreamStore, loadSessionHistory, loadSessionHistoryAroundTurn, reconcileSessionWorking, reconcileNativeSessionRuntime, prepareSubagentStream, seedSubagentTasks, subagentOwnerStreamId, reopenAsyncQuestionsForSession } from './stream-store'
 import { configureQuestionReplySender } from './transcript/async-question-controller'
 import { isTurnInProgressRefusal } from './send-refusal'
 import type { EditedUserTurnSnapshot } from './stream-store'
@@ -9126,7 +9126,7 @@ function commandMenuCurrentScope(): { workspaceId?: string; projectRoot?: string
   return { projectRoot: rawRoot, label: project?.name || fallbackName }
 }
 
-async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boolean; messageUuid?: string; rawSession?: Record<string, unknown> }) {
+async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boolean; turnId?: string; messageUuid?: string; searchQuery?: string; rawSession?: Record<string, unknown> }) {
   const id = typeof hit?.sessionId === 'string' ? hit.sessionId : ''
   if (!id) return
   const sequence = ++scheduledJumpSequence
@@ -9143,14 +9143,21 @@ async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boo
     void listArchivedSessions()
   }
   await switchSession(id)
-  if (!hit.messageUuid || window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
-  if (getSessionStream(id).history === null) await loadSessionHistory(id)
+  if ((!hit.messageUuid && !hit.turnId) || window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  const hasMessage = hit.messageUuid
+    ? Boolean(getSessionStream(id).history?.some((row: any) => row?.uuid === hit.messageUuid))
+    : false
+  if (hit.turnId && !hasMessage) {
+    await loadSessionHistoryAroundTurn(id, hit.turnId)
+  } else if (getSessionStream(id).history === null) {
+    await loadSessionHistory(id)
+  }
   if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
-  const targetUuid = hit.messageUuid
+  const detail = { uuid: hit.messageUuid, turnId: hit.turnId, query: hit.searchQuery }
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
-      messagesEl.dispatchEvent(new CustomEvent('klaus-transcript-jump', { detail: { uuid: targetUuid } }))
+      messagesEl.dispatchEvent(new CustomEvent('klaus-transcript-jump', { detail }))
     })
   })
 }

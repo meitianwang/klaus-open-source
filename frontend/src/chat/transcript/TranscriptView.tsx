@@ -73,6 +73,7 @@ import { hasPendingTurnStart, canContinueTurn, useChatStream, forgetRewoundTurn,
 import { transcriptScrollControllerFor, type TranscriptScrollController } from '../transcript-scroll-controller'
 import { VirtualTranscript, latestTurnPhase } from './virtual-transcript'
 import type { VirtualTurnListApi } from './virtual-turn-list'
+import { applySearchJumpHighlight, findJumpTargetElement, type TranscriptJumpDetail, type TranscriptJumpTarget } from './search-jump'
 import { savedTurn, type TurnItemsPagination, type TurnBoundaryRequest } from '../saved-transcript'
 // 回合改动区块与 composer 胶囊读同一份按回合的产物记录，两处不各存一份副本。
 import { artifactTurn, artifactsVersion, subscribeArtifacts } from '../overview'
@@ -3033,12 +3034,13 @@ export function TurnWorkDivider({ startedAtMs, completedAtMs = null, gutter }: {
   )
 }
 
-export function CompactionEvent({ loading, trigger, restoredText, hasSummary, onOpenSummary }: {
+export function CompactionEvent({ loading, trigger, restoredText, hasSummary, onOpenSummary, dataUuid }: {
   loading: boolean
   trigger?: string
   restoredText?: string
   hasSummary?: boolean
   onOpenSummary?: () => void
+  dataUuid?: string
 }) {
   const t = useT()
   const [expanded, setExpanded] = useState(false)
@@ -3046,7 +3048,7 @@ export function CompactionEvent({ loading, trigger, restoredText, hasSummary, on
   const openLabel = translateTranscriptReading('compaction_summary_open')
   const canOpenSummary = Boolean(onOpenSummary && hasSummary)
   const contents = <><Icon name="compaction" size={16} /><span className={styles['compaction-label']}>{label}</span></>
-  return <div className={`msg-group system ${styles['compaction-row']}`} data-state={loading ? 'running' : 'completed'}>
+  return <div className={`msg-group system ${styles['compaction-row']}`} data-state={loading ? 'running' : 'completed'} data-uuid={dataUuid || undefined}>
     {loading ? <div className={`${styles['compaction-pill']} is-loading`} role="status" aria-live="polite">{contents}</div>
       : canOpenSummary && restoredText ? <div className={styles['compaction-head-row']}>
           <button
@@ -3613,10 +3615,10 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
         }
       : undefined
     return <CompactionEvent loading={!!msg.isCompactionStart} trigger={trigger}
-      restoredText={unit.restoredText} hasSummary={hasSummary} onOpenSummary={onOpenSummary} />
+      restoredText={unit.restoredText} hasSummary={hasSummary} onOpenSummary={onOpenSummary} dataUuid={msg.uuid || undefined} />
   }
   if (unit.type === 'compact-file-restore') {
-    return <div className={`msg-group system ${styles['compaction-row']}`}>
+    return <div className={`msg-group system ${styles['compaction-row']}`} data-uuid={msg.uuid || undefined}>
       <details className={styles['compaction-restored']}>
         <summary>{t('compaction_restored_files')}</summary>
         <pre>{msg.text || ''}</pre>
@@ -3625,7 +3627,7 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
   }
   if (unit.type === 'compact-summary') {
     const summaryId = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : typeof msg.id === 'string' && msg.id ? msg.id : unit.key
-    return <CompactSummaryCard text={msg.text || ''} sessionId={sessionId} summaryId={summaryId} readOnly={readOnly} />
+    return <CompactSummaryCard text={msg.text || ''} sessionId={sessionId} summaryId={summaryId} readOnly={readOnly} dataUuid={msg.uuid || undefined} />
   }
   if (unit.type === 'turn-status') {
     return <TurnTerminalStatus durationMs={msg?.durationMs} />
@@ -3739,7 +3741,7 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
   const segment = unit.segment!
   if (segment.kind === 'thinking') {
     return (
-      <div className={`thinking-done${isThinkingExpanded(unit.key) ? ' open' : ''}`}>
+      <div className={`thinking-done${isThinkingExpanded(unit.key) ? ' open' : ''}`} data-uuid={msg?.uuid || undefined}>
         <RawHtml className={`${styles['thinking-toggle']}`} onClick={() => onToggleThinking(unit.key)}
           html={`<span><span data-i18n="thought_for">${t('thought_for') || 'Thought for '}</span>${segment.durationLabel}</span>${rawIconHtml('chevron-right', { cls: styles['thinking-chevron'] })}`} />
         <RawHtml className={`${styles['thinking-detail']}`} html={formatThinkingHtml(segment.thinking)} />
@@ -3758,18 +3760,19 @@ function UnitView({ unit, isThinkingExpanded, onToggleThinking, archived, runnin
       inlineVis={segment.inlineVis}
       endResourceTurn={readOnly ? null : unit.endResourceTurn}
       turnId={unit.turnId}
+      dataUuid={msg?.uuid || undefined}
       mediaScopeKey={unit.turnId || unit.key}
       actionsHtml={unit.hasActions ? renderMsgActionsHtml({ ts: unit.ts, copyText: '', uuid: msg?.uuid, turnId: unit.turnId, kind: 'assistant', archived, running, readOnly, goalCompletion: unit.goalCompletion }) : ''}
     />
     return unit.friendFollowUp ? <FriendFollowUp text={unit.resolvedText ?? segment.text ?? ''}>{bubble}</FriendFollowUp> : bubble
   }
-  return <HistoryToolCards tools={segment.tools || []} sessionId={sessionId} stateSessionId={streamSessionId} turnKey={unit.turnId} suppressFigurePaths={unit.suppressFigurePaths} readOnly={readOnly} />
+  return <HistoryToolCards tools={segment.tools || []} sessionId={sessionId} stateSessionId={streamSessionId} turnKey={unit.turnId} suppressFigurePaths={unit.suppressFigurePaths} readOnly={readOnly} dataUuid={msg?.uuid || undefined} />
 }
 
-export function HistoryToolCards({ tools, sessionId = '', stateSessionId = sessionId, turnKey = '', suppressFigurePaths, readOnly }: {
-  tools: SegmentTool[]; sessionId?: string; stateSessionId?: string; turnKey?: string; suppressFigurePaths?: ReadonlySet<string>; readOnly?: boolean
+export function HistoryToolCards({ tools, sessionId = '', stateSessionId = sessionId, turnKey = '', suppressFigurePaths, readOnly, dataUuid }: {
+  tools: SegmentTool[]; sessionId?: string; stateSessionId?: string; turnKey?: string; suppressFigurePaths?: ReadonlySet<string>; readOnly?: boolean; dataUuid?: string
 }) {
-  return <div className={styles['tool-container']} data-done="1">
+  return <div className={styles['tool-container']} data-done="1" data-uuid={dataUuid || undefined}>
     {tools.map(tool => <HistoryActivityTool key={tool.toolCallId} tool={tool}
       sessionId={sessionId} stateSessionId={stateSessionId} turnKey={turnKey} suppressFigurePaths={suppressFigurePaths} readOnly={readOnly} />)}
   </div>
@@ -4421,7 +4424,7 @@ function markCitationSource(html: string, cwd?: string): string {
   return html.replaceAll('class="md-file-citation"', () => 'class="md-file-citation" data-file-cwd="' + escapeHtml(cwd || '') + '"')
 }
 
-export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImagePaths, sessionId = '', navigationAnswer = true, inlineVis, endResourceTurn, turnId = '', mediaScopeKey }: { cwd?: string; mediaScopeKey?: string; endResourceTurn?: { turnId: string; status: string } | null; turnId?: string; text: string; actionsHtml?: string; suppressImagePaths?: ReadonlySet<string>; sessionId?: string; navigationAnswer?: boolean; inlineVis?: readonly InlineVisFragment[] }) {
+export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImagePaths, sessionId = '', navigationAnswer = true, inlineVis, endResourceTurn, turnId = '', mediaScopeKey, dataUuid }: { cwd?: string; mediaScopeKey?: string; endResourceTurn?: { turnId: string; status: string } | null; turnId?: string; dataUuid?: string; text: string; actionsHtml?: string; suppressImagePaths?: ReadonlySet<string>; sessionId?: string; navigationAnswer?: boolean; inlineVis?: readonly InlineVisFragment[] }) {
   const source = suppressImagePaths?.size ? stripMarkdownImagesForPaths(text, suppressImagePaths) : text
   const { projected, present } = useTurnEndResources(sessionId, navigationAnswer ? endResourceTurn : null, source, cwd ?? null)
   // A line that only links a file the resource card shows says the same thing
@@ -4435,6 +4438,7 @@ export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImag
   return (
     <InlineVisualizationHtml
       className="msg-group assistant"
+      dataUuid={dataUuid}
       html={`<div class="msg assistant"${navigationAnswer ? ' data-nav-answer="true"' : ''} data-md="${escapeHtml(source || '')}">${html}</div>${actionsHtml}`}
       message={projected.length ? { html, markdown: source, answer: navigationAnswer, actionsHtml } : undefined}
       afterContent={present.length ? <EndResourceCards resources={present} sessionId={sessionId} /> : undefined}
@@ -4446,7 +4450,7 @@ export function FinalAssistantBubble({ text, cwd, actionsHtml = '', suppressImag
 }
 
 
-function CompactSummaryCard({ text, sessionId, summaryId, readOnly }: { text: string; sessionId?: string; summaryId?: string; readOnly?: boolean }) {
+function CompactSummaryCard({ text, sessionId, summaryId, readOnly, dataUuid }: { text: string; sessionId?: string; summaryId?: string; readOnly?: boolean; dataUuid?: string }) {
   const t = useT()
   const bodyRef = useRef<HTMLDivElement>(null)
   const [hasToggle, setHasToggle] = useState(false)
@@ -4458,7 +4462,7 @@ function CompactSummaryCard({ text, sessionId, summaryId, readOnly }: { text: st
   const openSidebarLabel = translateTranscriptReading('compaction_summary_open_sidebar')
   const canOpenSidebar = !readOnly && Boolean(sessionId)
   return (
-    <div className={`msg-group system ${styles['compact-summary-row']}`}>
+    <div className={`msg-group system ${styles['compact-summary-row']}`} data-uuid={dataUuid || undefined}>
       <div className={`${styles['compact-summary-card']}${hasToggle ? ' has-toggle' : ''}${expanded ? ' expanded' : ''}`}>
         <div className={styles['compact-summary-head-row']}>
           <RawHtml className={`${styles['compact-summary-head']}`}
@@ -6262,19 +6266,56 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
   const historyFrameIndex = useRef(new TranscriptFrameIndex<HistoryTurnGroup>())
   const listApi = useRef<VirtualTurnListApi | null>(null)
   const onListApiChange = useCallback((api: VirtualTurnListApi | null) => { listApi.current = api }, [])
-  const jumpTargets = useRef(new Map<string, string>())
+  const jumpTargets = useRef(new Map<string, TranscriptJumpTarget>())
   useEffect(() => {
     if (!container) return
     const jump = (event: Event) => {
-      const uuid = (event as CustomEvent<{ uuid?: string }>).detail?.uuid
-      const key = uuid ? jumpTargets.current.get(uuid) : undefined
-      if (!key || !uuid) return
+      const detail = (event as CustomEvent<TranscriptJumpDetail>).detail ?? {}
+      const target = (detail.uuid ? jumpTargets.current.get(detail.uuid) : undefined)
+        ?? (detail.turnId ? jumpTargets.current.get(`turn:${detail.turnId}`) : undefined)
+      if (!target) return
+      const stateOwner = unitProps.streamSessionId || sessionId
+      let expanded = false
+      if (target.foldKey && stateOwner) {
+        setTurnCollapsed(stateOwner, target.foldKey, false)
+        expanded = true
+      }
+      if (target.toolCallIds?.length && stateOwner) {
+        for (const callId of target.toolCallIds) setTurnCollapsed(stateOwner, `tool:${callId}`, false)
+        expanded = true
+      }
       timeline?.controller?.holdViewport()
-      void listApi.current?.scrollToKey(key, row => Array.from(row.querySelectorAll<HTMLElement>('[data-uuid]')).find(element => element.dataset.uuid === uuid) ?? null)
+      const performScroll = () => {
+        let matchedEl: HTMLElement | null = null
+        const scrollPromise = listApi.current?.scrollToKey(
+          target.frameKey,
+          row => {
+            matchedEl = findJumpTargetElement(row, detail)
+            return matchedEl
+          },
+          { align: 'center' },
+        )
+        void Promise.resolve(scrollPromise).then(() => {
+          const resolved = matchedEl
+            ?? (detail.uuid
+              ? Array.from(container.querySelectorAll<HTMLElement>('[data-uuid]')).find(el => el.dataset.uuid === detail.uuid) ?? null
+              : null)
+            ?? container.querySelector<HTMLElement>(`[data-klaus-transcript-turn-key="${CSS.escape(target.frameKey)}"]`)
+          if (resolved) {
+            if (!listApi.current) resolved.scrollIntoView({ block: 'center', behavior: 'smooth' })
+            applySearchJumpHighlight(resolved, detail.query)
+          }
+        })
+      }
+      if (expanded) {
+        requestAnimationFrame(() => requestAnimationFrame(performScroll))
+      } else {
+        performScroll()
+      }
     }
     container.addEventListener('klaus-transcript-jump', jump)
     return () => container.removeEventListener('klaus-transcript-jump', jump)
-  }, [container, timeline?.controller])
+  }, [container, sessionId, unitProps.streamSessionId, timeline?.controller])
   const liveUnits = useChatStream(state => state.sessions[sessionId]?.liveUnits ?? EMPTY_LIVE)
   const tools = useChatStream(state => state.sessions[sessionId]?.tools ?? EMPTY_TOOLS)
   const agentTasks = useChatStream(state => state.sessions[sessionId]?.agentTasks ?? EMPTY_AGENT_TASKS)
@@ -6539,11 +6580,26 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
       .map(ref => framesByKey.get(ref.key))
       .filter((frame): frame is TurnFrame => frame != null)
     const frameByKey = new Map(visibleFrames.map(frame => [frame.key, frame]))
-    const targets = new Map<string, string>()
+    const targets = new Map<string, TranscriptJumpTarget>()
     for (const frame of visibleFrames) {
+      const frameTurnId = frame.saved?.turnId ?? frame.live?.owner
+      if (frameTurnId && frameTurnId !== 'live' && !targets.has(`turn:${frameTurnId}`)) {
+        targets.set(`turn:${frameTurnId}`, { frameKey: frame.key, turnId: frameTurnId })
+      }
       for (const node of frame.saved?.nodes ?? []) {
+        const foldKey = node.kind === 'turn-fold' ? node.foldKey : undefined
         for (const item of node.kind === 'turn-fold' ? node.items : [node]) {
-          if (item.kind === 'unit' && item.unit.msg?.uuid) targets.set(item.unit.msg.uuid, frame.key)
+          if (item.kind === 'unit' && item.unit.msg?.uuid) {
+            const toolCallIds = item.unit.segment?.kind === 'tools'
+              ? (item.unit.segment.tools ?? []).map(tool => tool.toolCallId).filter(Boolean)
+              : undefined
+            targets.set(item.unit.msg.uuid, {
+              frameKey: frame.key,
+              ...(foldKey ? { foldKey } : {}),
+              ...(toolCallIds && toolCallIds.length > 0 ? { toolCallIds } : {}),
+              ...(item.unit.turnId ? { turnId: item.unit.turnId } : {}),
+            })
+          }
         }
       }
     }

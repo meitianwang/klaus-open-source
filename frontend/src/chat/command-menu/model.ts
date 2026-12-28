@@ -12,6 +12,7 @@
 //   - sub-views (`files`, `model`, `thinking`, `theme`): in-panel secondary lists
 //     with live filtering and `Escape` returning to `root`.
 
+import type { SessionSearchHighlightSpan, SessionSearchHitRole } from '../../../../contracts/session-search'
 import { matchScore, matchFragments, type MatchFragment } from './matcher'
 
 export type CommandMenuMode = 'root' | 'files' | 'model' | 'thinking' | 'theme'
@@ -47,10 +48,18 @@ export interface CommandMenuContentHit {
   title: string
   projectLabel: string | null
   archived: boolean
-  role: 'user' | 'assistant' | 'tool' | 'summary'
+  role: SessionSearchHitRole
   snippet: string
+  highlightSpans?: SessionSearchHighlightSpan[]
   matches: number
+  turnId?: string
   messageUuid?: string
+  matchedAt?: number
+  subagentId?: string
+  subagentTitle?: string
+  deviceId?: string
+  deviceName?: string
+  searchQuery?: string
   updatedAt: number
   rawSession: Record<string, unknown>
 }
@@ -186,6 +195,39 @@ export function splitLiteralHighlight(text: string, query: string): SnippetPart[
     parts.push({ text: text.slice(idx, idx + needle.length), hit: true })
     cursor = idx + needle.length
   }
+  return parts
+}
+
+/**
+ * Split a snippet using pre-computed UTF-16 `highlightSpans` from the engine,
+ * falling back to literal substring matching when spans are omitted or invalid.
+ */
+export function splitHighlightSpans(
+  text: string,
+  spans: readonly SessionSearchHighlightSpan[] | undefined,
+  fallbackQuery: string,
+): SnippetPart[] {
+  if (!text) return []
+  if (!spans || spans.length === 0) return splitLiteralHighlight(text, fallbackQuery)
+  const sorted = [...spans]
+    .filter(span => Number.isFinite(span.start) && Number.isFinite(span.end) && span.end > span.start)
+    .map(span => ({
+      start: Math.max(0, Math.min(text.length, Math.floor(span.start))),
+      end: Math.max(0, Math.min(text.length, Math.floor(span.end))),
+    }))
+    .filter(span => span.end > span.start)
+    .sort((a, b) => a.start - b.start)
+  if (sorted.length === 0) return splitLiteralHighlight(text, fallbackQuery)
+  const parts: SnippetPart[] = []
+  let cursor = 0
+  for (const span of sorted) {
+    const start = Math.max(cursor, span.start)
+    if (span.end <= start) continue
+    if (start > cursor) parts.push({ text: text.slice(cursor, start), hit: false })
+    parts.push({ text: text.slice(start, span.end), hit: true })
+    cursor = span.end
+  }
+  if (cursor < text.length) parts.push({ text: text.slice(cursor), hit: false })
   return parts
 }
 

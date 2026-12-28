@@ -422,51 +422,51 @@ export class WorkspaceStore {
     const workspaceId = typeof scope.workspaceId === 'string' && scope.workspaceId.trim() ? scope.workspaceId.trim() : undefined;
     const rawProjectRoot = typeof scope.projectRoot === 'string' && scope.projectRoot.trim() ? normalizeProjectPath(scope.projectRoot.trim()) : undefined;
     if (!workspaceId && !rawProjectRoot) return null;
-    if (rawProjectRoot?.startsWith('ssh://')) return { cwds: [], isRemoteOnly: true };
+    const normalizeRootEntry = (value: unknown): string | undefined => {
+      const normalized = normalizeProjectPath(value);
+      if (!normalized) return undefined;
+      if (normalized.startsWith('ssh://')) return normalized.replace(/\/+$/, '') || normalized;
+      return resolve(normalized);
+    };
+    const defaultRoot = rawProjectRoot ? normalizeRootEntry(rawProjectRoot) : undefined;
     return this.readExistingSettings<{ cwds: string[]; isRemoteOnly: boolean }>(
-      { cwds: rawProjectRoot ? [resolve(rawProjectRoot)] : [], isRemoteOnly: false },
+      { cwds: defaultRoot ? [defaultRoot] : [], isRemoteOnly: false },
       db => {
-        const localRoots = new Set<string>();
-        let hadRemoteRoot = false;
-        const addLocal = (value: unknown) => {
-          const normalized = normalizeProjectPath(value);
-          if (!normalized) return;
-          if (normalized.startsWith('ssh://')) {
-            hadRemoteRoot = true;
-            return;
-          }
-          localRoots.add(resolve(normalized));
+        const roots = new Set<string>();
+        const addRoot = (value: unknown) => {
+          const entry = normalizeRootEntry(value);
+          if (entry) roots.add(entry);
         };
         const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => String(row.name)));
         if (workspaceId) {
           const group = tables.has('settings') ? groups(db).find(item => item.id === workspaceId) : undefined;
-          for (const root of group?.roots ?? []) addLocal(root);
+          for (const root of group?.roots ?? []) addRoot(root);
           if (tables.has('session_workspaces') && tables.has('session_workdirs')) {
             const rows = db.prepare('SELECT d.workdir FROM session_workspaces w JOIN session_workdirs d ON d.session_id = w.session_id WHERE w.workspace_id = ?').all(workspaceId);
-            for (const row of rows) addLocal(row.workdir);
+            for (const row of rows) addRoot(row.workdir);
           }
         }
         if (rawProjectRoot) {
-          addLocal(rawProjectRoot);
+          addRoot(rawProjectRoot);
           if (tables.has('session_project_assignments') && tables.has('session_workdirs')) {
             const rows = db.prepare('SELECT d.workdir FROM session_project_assignments p JOIN session_workdirs d ON d.session_id = p.session_id WHERE p.project_root = ?').all(rawProjectRoot);
-            for (const row of rows) addLocal(row.workdir);
+            for (const row of rows) addRoot(row.workdir);
           }
         }
-        if (tables.has('managed_worktree_origins') && localRoots.size > 0) {
-          const baseRoots = [...localRoots];
+        const localBaseRoots = [...roots].filter(item => !item.startsWith('ssh://'));
+        if (tables.has('managed_worktree_origins') && localBaseRoots.length > 0) {
           const origins = db.prepare('SELECT path, repo_root FROM managed_worktree_origins').all();
           for (const row of origins) {
             const repoRoot = normalizeProjectPath(row.repo_root);
             const wtPath = normalizeProjectPath(row.path);
             if (!repoRoot || !wtPath || repoRoot.startsWith('ssh://') || wtPath.startsWith('ssh://')) continue;
             const resolvedRepo = resolve(repoRoot);
-            if (baseRoots.some(base => resolvedRepo === base || pathInside(resolvedRepo, base))) {
-              localRoots.add(resolve(wtPath));
+            if (localBaseRoots.some(base => resolvedRepo === base || pathInside(resolvedRepo, base))) {
+              roots.add(resolve(wtPath));
             }
           }
         }
-        return { cwds: [...localRoots], isRemoteOnly: localRoots.size === 0 && hadRemoteRoot };
+        return { cwds: [...roots], isRemoteOnly: false };
       },
     );
   }

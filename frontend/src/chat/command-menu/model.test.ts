@@ -20,6 +20,7 @@ import {
   rowSearchScore,
   shortenDisplayPath,
   shouldRunContentSearch,
+  splitHighlightSpans,
   splitLiteralHighlight,
   splitSessionGroups,
   type CommandMenuCommand,
@@ -297,6 +298,21 @@ describe('cross-session content search helpers', () => {
       { text: '<script>alert("', hit: false },
       { text: 'foo.*', hit: true },
       { text: '")</script>', hit: false },
+    ])
+  })
+
+  test('splitHighlightSpans slices UTF-16 spans directly and falls back cleanly when omitted', () => {
+    const snippet = '🔥 连接池 deadlock 修复'
+    // UTF-16 offset of '连接池': surrogate pair (2) + space (1) = 3..6
+    expect(splitHighlightSpans(snippet, [{ start: 3, end: 6 }], 'ignored')).toEqual([
+      { text: '🔥 ', hit: false },
+      { text: '连接池', hit: true },
+      { text: ' deadlock 修复', hit: false },
+    ])
+    expect(splitHighlightSpans(snippet, undefined, 'deadlock')).toEqual([
+      { text: '🔥 连接池 ', hit: false },
+      { text: 'deadlock', hit: true },
+      { text: ' 修复', hit: false },
     ])
   })
 

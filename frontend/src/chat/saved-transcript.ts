@@ -219,6 +219,39 @@ export function commitOlderTurns(previous: SavedTranscript, request: TurnBoundar
   return result.status === 'applied' ? { ...result.history, entitiesByKey } : null
 }
 
+/** Merge a turn window fetched via `aroundTurnId` into the saved transcript. */
+export function commitAroundTurn(previous: SavedTranscript | null, reply: TranscriptPageReply, aroundTurnId: string, generation: number): SavedTranscript | null {
+  const shells = pageShells(reply)
+  if (shells.length === 0) return previous
+  const rows = Array.isArray(reply.messages) ? reply.messages : []
+  const entitiesByKey: Record<string, SavedTurn> = { ...(previous?.entitiesByKey ?? {}) }
+  const existing = Object.values(entitiesByKey)
+  const fallback = existing.reduce((earliest, turn) => Math.min(earliest, turn.position), 0) - shells.length
+  const entries = shells.map((shell, index) => {
+    const key = turnKey(shell.id)
+    const position = shell.ordinal ?? entitiesByKey[key]?.position ?? fallback + index
+    entitiesByKey[key] = summaryTurn(shell, rows, previous?.entitiesByKey[key], position)
+    return { key, value: key }
+  })
+  entries.push(...auxiliaryRows(entitiesByKey, rows, shells, generation))
+  const olderCursor = nextCursor(reply)
+  const backwardsCursor = reply.page && typeof reply.page === 'object'
+    && typeof reply.page.backwardsCursor === 'string' && reply.page.backwardsCursor
+    ? reply.page.backwardsCursor
+    : null
+  const base: SavedTranscript = previous
+    ? { ...previous, generation, entitiesByKey }
+    : { generation, isComplete: false, islands: [], entitiesByKey }
+  return {
+    ...insertHistorySegment(base, `around:${aroundTurnId}:${generation}`, {
+      entries,
+      olderBoundary: boundary(olderCursor, shells[0]?.id ?? null),
+      newerBoundary: boundary(backwardsCursor, shells[shells.length - 1]?.id ?? null),
+    }, policy(entitiesByKey)),
+    entitiesByKey,
+  }
+}
+
 export function patchSavedTurn(history: SavedTranscript, turnId: string, patch: (turn: SavedTurn) => SavedTurn): SavedTranscript {
   const key = turnKey(turnId), turn = history.entitiesByKey[key]
   return turn ? { ...history, entitiesByKey: { ...history.entitiesByKey, [key]: patch(turn) } } : history

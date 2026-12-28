@@ -419,6 +419,8 @@ expose('klaus', {
     listArchived: () => call('session:list-archived'),
     search: (opts: import('../../contracts/session-search').SessionSearchRequest): Promise<import('../../contracts/session-search').SessionSearchResponse> =>
       call('session:search', opts),
+    searchIndexStatus: (): Promise<import('../../contracts/session-search').SessionSearchIndexStatus> =>
+      call('session:search-index-status'),
     cancelSearch: (operationId: string): Promise<import('../../contracts/session-search').SessionSearchCancelResponse> =>
       call('session:cancel-search', { operationId }),
     scanMissing: (): Promise<import('../../contracts/missing-sessions').MissingSessionScanResult> =>
@@ -455,10 +457,11 @@ expose('klaus', {
     /** One page of saved turns with their turn shells; the renderer drives
      *  transcript pagination through this plus `historyItems` instead of
      *  assembling the whole transcript in one call. */
-    historyPage: (sessionId: string, opts?: { cursor?: string | null; limit?: number; itemsView?: string; sortDirection?: string }) =>
+    historyPage: (sessionId: string, opts?: { cursor?: string | null; aroundTurnId?: string | null; limit?: number; itemsView?: string; sortDirection?: string }) =>
       call('session:history-page', {
         sessionId,
         ...(opts?.cursor ? { cursor: opts.cursor } : {}),
+        ...(opts?.aroundTurnId ? { aroundTurnId: opts.aroundTurnId } : {}),
         ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
         ...(opts?.itemsView ? { itemsView: opts.itemsView } : {}),
         ...(opts?.sortDirection ? { sortDirection: opts.sortDirection } : {}),

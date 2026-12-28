@@ -4090,6 +4090,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "session:recovery-resolve": "resuming or dismissing interrupted local turns is the user's explicit recovery decision",
   "session:scan-missing": "scanning local session files and backfilling missing index entries is an explicit user maintenance action",
   "session:search": "interactive command-palette full-text transcript search for the owning desktop window",
+  "session:search-index-status": "read-only full-text search index health and progress indicator for the command palette",
   "session:cancel-search": "cancelling an in-flight interactive command-palette search for the owning desktop window",
   "chat:send": "turn transport",
   "chat:interrupt": "turn transport",

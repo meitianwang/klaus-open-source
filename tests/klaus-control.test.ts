@@ -324,7 +324,9 @@ void (async () => {
       // 915 adds the sixteen owner Screen Companion, task notes, review archive, diagnostics HUD, shortcut conflict, and macOS permission companion transports in CONTROL_EXCLUSIONS.
       // 916 adds `quick-input:set-form`, the floating island's three-state window geometry transport in CONTROL_EXCLUSIONS.
       // 922 adds the six owner Screen Companion realtime voice transports in CONTROL_EXCLUSIONS.
-      assert.equal(channels.size, 922);
+      // 923 adds `session:search-index-status`, the read-only search index progress
+      // indicator displayed inside the command palette.
+      assert.equal(channels.size, 923);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {
