@@ -74,6 +74,7 @@ import { createCursorMediaFacade } from '../services/media-generation/cursor-fac
 import { createQoderMediaFacade } from '../services/media-generation/qoder-facade';
 import { createMinimaxMediaFacade } from '../services/media-generation/minimax-facade';
 import { createBailianMediaFacade } from '../services/media-generation/bailian-facade';
+import { isBotNotificationPolicy } from '../../shared/bots';
 import { KLAUS_CONTROL_CHANNELS, KlausControlService, productContextNote, registerKlausControlTools } from '../services/klaus-control';
 import { registerChannelHandlers } from '../ipc/handlers/channels';
 import { registerWechatPairingHandlers } from '../ipc/handlers/wechat-pairing';
@@ -5034,6 +5035,23 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (value === 'off') await keymap.update(commandId, { type: 'clear' });
         else if (value === 'default') await keymap.update(commandId, { type: 'reset' });
         else await keymap.update(commandId, { type: 'set', accelerator: value });
+      },
+    },
+    bots: {
+      list: () => {
+        if (!bots) throw new IpcHandlerError('CHANNEL_UNAVAILABLE', 'Resident Bots service is unavailable');
+        return bots.list();
+      },
+      get: botId => {
+        if (!bots) throw new IpcHandlerError('CHANNEL_UNAVAILABLE', 'Resident Bots service is unavailable');
+        return bots.get(botId);
+      },
+      setNotificationPolicy: async (botId, notificationPolicy) => {
+        if (!bots) throw new IpcHandlerError('CHANNEL_UNAVAILABLE', 'Resident Bots service is unavailable');
+        if (!isBotNotificationPolicy(notificationPolicy)) {
+          throw new IpcHandlerError('BAD_REQUEST', `Invalid notificationPolicy: ${String(notificationPolicy)}`);
+        }
+        return (await bots.update({ id: botId, notificationPolicy })).bot;
       },
     },
   });

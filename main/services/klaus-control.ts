@@ -1,8 +1,16 @@
+import { DEFAULT_BOT_NOTIFICATION_POLICY, normalizeBotNotificationPolicy, type BotDetail, type BotListSnapshot, type BotNotificationPolicy } from '../../shared/bots';
 import { isFastModePreferenceKey } from '../../shared/model-fast-mode';
 import type { Json } from '../ipc/contract';
 import type { DynamicTools } from '../sessions/dynamic-tools';
 import { toolText } from './cron-tools';
 import { object, string, errorMessage, type JsonObject } from './service-types';
+import {
+  BOT_NOTIFICATION_POLICY_CATALOG,
+  parseBotGetPayload,
+  parseBotListPayload,
+  parseSetBotNotificationPolicyPayload,
+  summarizeBotForControl,
+} from './klaus-control/bot-policy';
 import { CONTROL_SURFACES, NAV_SETTINGS_TABS, NAV_VIEWS, type ControlSurface } from './klaus-control/catalog';
 import { manualResult } from './klaus-control/manual';
 import { PREFERENCES, normalizePreference, preferenceLine, takesEffect } from './klaus-control/preferences';
@@ -49,6 +57,11 @@ export interface KlausControlDependencies {
      * back to the registry default, or a concrete Electron accelerator string.
      */
     setShortcut(which: 'main' | 'quickInput', value: string): Promise<void>;
+  };
+  bots?: {
+    list(): BotListSnapshot | Promise<BotListSnapshot>;
+    get(botId: string): BotDetail | null | Promise<BotDetail | null>;
+    setNotificationPolicy(botId: string, notificationPolicy: BotNotificationPolicy): Promise<BotDetail>;
   };
 }
 const UNTRUSTED = new Set(['session', 'memory', 'dream', 'channel', 'channelDiscord', 'skill', 'plugin', 'mcp', 'mcpProject', 'mcpLocal', 'connector']);
@@ -237,6 +250,7 @@ export class KlausControlService {
       } catch { return toolText('Stored settings could not be read. Open Settings to review the configuration.', false); }
     }
     if (action.startsWith('preference.')) return this.preference(action.slice(11), payload, context);
+    if (action.startsWith('bot.')) return this.bot(action.slice(4), payload, context);
     if (action === 'quickInput.shortcuts' || action === 'quickInput.card') {
       const value = await (action.endsWith('shortcuts') ? this.deps.quickInput.shortcuts() : this.deps.quickInput.card());
       context.assertCurrent(); return toolText(renderResult(action, value));
@@ -280,6 +294,47 @@ export class KlausControlService {
     await this.call(context, 'settings:kv:set', { key: pref.row, value: stored });
     await this.deps.preferencesChanged(pref.row, context); context.assertCurrent();
     return toolText(`${pref.name} is now ${stored || 'at its default: ' + pref.unset}. ${takesEffect(pref.row)}`);
+  }
+  private async bot(action: string, payload: JsonObject, context: ControlCallContext): Promise<Json> {
+    if (!this.deps.bots) {
+      throw new Error('Resident Bot management is unavailable in this runtime.');
+    }
+    if (action === 'list') {
+      parseBotListPayload(payload);
+      const snapshot = await this.deps.bots.list();
+      context.assertCurrent();
+      return toolText(renderResult('bot.list', {
+        bots: snapshot.bots.map(summarizeBotForControl),
+        defaultNotificationPolicy: DEFAULT_BOT_NOTIFICATION_POLICY,
+        notificationPolicies: BOT_NOTIFICATION_POLICY_CATALOG,
+      } as unknown as Json));
+    }
+    if (action === 'get') {
+      const botId = parseBotGetPayload(payload);
+      const bot = await this.deps.bots.get(botId);
+      context.assertCurrent();
+      if (!bot) throw new Error(`Bot not found: ${botId}. Use bot.list to inspect existing Bots.`);
+      return toolText(renderResult('bot.get', {
+        bot: summarizeBotForControl(bot),
+        defaultNotificationPolicy: DEFAULT_BOT_NOTIFICATION_POLICY,
+        notificationPolicies: BOT_NOTIFICATION_POLICY_CATALOG,
+      } as unknown as Json));
+    }
+    if (action === 'setNotificationPolicy') {
+      const { botId, notificationPolicy } = parseSetBotNotificationPolicyPayload(payload);
+      const existing = await this.deps.bots.get(botId);
+      context.assertCurrent();
+      if (!existing) throw new Error(`Bot not found: ${botId}. Use bot.list to inspect existing Bots.`);
+      const previousNotificationPolicy = normalizeBotNotificationPolicy(existing.notificationPolicy);
+      const updated = await this.deps.bots.setNotificationPolicy(botId, notificationPolicy);
+      context.assertCurrent();
+      return toolText(renderResult('bot.setNotificationPolicy', {
+        updated: true,
+        previousNotificationPolicy,
+        bot: summarizeBotForControl(updated),
+      } as unknown as Json));
+    }
+    throw new Error(`Unknown bot control action: ${action}.`);
   }
 }
 /** Reject a bare key, malformed modifier chain or an unknown key before changing a global binding. */

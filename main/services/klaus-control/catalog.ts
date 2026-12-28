@@ -1783,6 +1783,37 @@ export const CONTROL_SURFACES: ControlSurface[] = [
     ]
   },
   {
+    "key": "bot",
+    "about": "Resident Bots: inspect Bot summaries and notification routing policy (`notificationPolicy`), and update a Bot's `notificationPolicy` (`urgent_only` default / 仅异常外推, `all` / 全部外推, `desktop_only` / 仅留桌面). Updates persist through the same host update path as the Bot panel and broadcast live desktop and mobile refreshes immediately without restarting. Other Bot settings (`skills`, `autonomy`, `standingRules`, `paused`, `boundChannels`, `SOUL.md`, `MEMORY.md`, connectors, models) stay owner-managed in the Bot panel. Distinct from the global `botTaskSessionNotifications` (`notification.botTaskSessionDuplicate`) preference, which controls duplicate notifications on the original task chat.",
+    "reads": [
+      {
+        "action": "list",
+        "channel": "@bot.list",
+        "args": "no arguments — lists all resident Bots (`id`, `name`, `paused`, `notificationPolicy`, labels, `boundChannels`, `homeSessionId`, `updatedAt`) together with the valid `notificationPolicy` enum reference",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "get",
+        "channel": "@bot.get",
+        "args": "{ id: string } (alias: { botId: string }) — returns one Bot's summary, current `notificationPolicy`, and all valid `notificationPolicy` values with desktop, mobile, IM, and scheduled `all_runs` behavior",
+        "confirm": false,
+        "currentSession": false
+      }
+    ],
+    "writes": [
+      {
+        "action": "setNotificationPolicy",
+        "channel": "@bot.setNotificationPolicy",
+        "args": "{ id: string, notificationPolicy: 'urgent_only' | 'all' | 'desktop_only' } (alias for id: botId) — updates only `notificationPolicy` via the host BotsService update path; strictly rejects invalid enum values and any other Bot fields",
+        "confirm": false,
+        "currentSession": false
+      }
+    ],
+    "manualHeading": "常驻 Bot 与多 Bot 群聊",
+    "elsewhere": "the Bot rail in the primary left sidebar; select a Bot and open its right-hand Configuration tab → Behavior & Model → Notification routing (提醒外推策略)."
+  },
+  {
     "key": "channel",
     "about": "Messaging channels: external IM accounts (Feishu, DingTalk, WeChat, WeCom, QQ, Telegram, Discord, WhatsApp) whose conversations arrive in Klaus. Login flows that need a QR scan are not drivable from here. Each channel can bind a responder Bot.",
     "reads": [
@@ -4133,9 +4164,9 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "session:pick-workdirs": "native picker",
   "feedback:pick-attachments": "native picker",
   "clipboard:read-file-paths": "the clipboard belongs to whoever is typing",
-  "bots:list": "owner Bot directory transport for the main window; models discover peer Bots from their session context note",
+  "bots:list": "owner Bot directory transport returning full SOUL.md, standing rules, and avatar blobs for the main window; models inspect non-sensitive summaries via bot.list / bot.get",
   "bots:create": "creating a persistent Bot profile and standing instructions is the owner's decision",
-  "bots:update": "editing a Bot's standing instructions, skills, and autonomy policy is the owner's decision",
+  "bots:update": "editing a Bot's standing instructions, skills, autonomy, paused state, and bound channels is the owner's decision; notificationPolicy is exposed narrowly via bot.setNotificationPolicy",
   "bots:delete": "deleting a Bot profile and retiring its home conversation is the owner's decision",
   "bots:reorder": "sidebar Bot ordering is the owner's UI organization",
   "bots:ensure-home-session": "renderer transport for opening a Bot's home conversation; peer Bots message one another via send_message_to_bot",

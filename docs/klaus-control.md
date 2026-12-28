@@ -52,11 +52,12 @@ later updater errors, or skip draining unrelated control work.
 
 ## Behavior and boundaries
 
-The catalog currently spans 73 surfaces and accounts for all 807 committed
+The catalog currently spans 74 surfaces and accounts for all 923 committed
 renderer invokes through either a named model operation or a deliberate entry in
-`CONTROL_EXCLUSIONS` (including owner-only surfaces such as resident Bots, multi-Bot rooms, the desktop companion,
+`CONTROL_EXCLUSIONS` (including owner-only surfaces such as most resident Bot configuration, multi-Bot rooms, the desktop companion,
 composer predictions, local computer-history settings, browser password/autofill
-management, and native studio editor panels driven through their own plugin tools).
+management, and native studio editor panels driven through their own plugin tools;
+the `bot` surface exposes only read-only Bot summaries and `notificationPolicy` updates).
 These counts move as channels are added or retired, so treat them as indicative:
 `tests/klaus-control.test.ts` is the authority, and it fails whenever a committed
 invoke has neither an operation nor an exclusion, or whenever a surface's

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerSettingsHandlers } from '../main/ipc/handlers/settings';
+import { BotsService } from '../main/services/bots';
 import { KlausControlService, registerKlausControlTools, KLAUS_CONTROL_SPECS, KLAUS_CONTROL_CHANNELS, delegationProtocolNote, productContextNote, validateAccelerator, type KlausControlDependencies, type ControlCallContext } from '../main/services/klaus-control';
 import { CONTROL_EXCLUSIONS, CONTROL_SURFACES, NAV_SETTINGS_TABS, NAV_VIEWS } from '../main/services/klaus-control/catalog';
 import { findHeading, manualHeadings, manualResult } from '../main/services/klaus-control/manual';
@@ -11,6 +12,7 @@ import { normalizePreference, PREFERENCES, takesEffect } from '../main/services/
 import { boundedText, redact, REDACTED } from '../main/services/klaus-control/redaction';
 import { kvGet, kvSnapshot, kvSet, isFailure } from '../main/services/settings';
 import { object, type JsonObject } from '../main/services/service-types';
+import { isBotNotificationPolicy, type BotListSnapshot } from '../shared/bots';
 import { Harness, waitFor } from './harness';
 import { runMediaControlPrivacyTests } from './klaus-control-media-privacy';
 
@@ -374,7 +376,9 @@ void (async () => {
       // Each new account source owns its explicit authentication surface.
       // Auxiliary task model picks add `featureModels` (72) beside the advisor.
       // Outbound proxy routing and diagnostics add `networkProxy` (73).
-      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 73);
+      // Resident Bot summary reads and scoped `notificationPolicy` updates add `bot` (74)
+      // through `@bot.*` special handlers while keeping full `bots:*` IPC channels excluded.
+      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 74);
     });
     await h.test('model control cannot grant itself preview access or acquire the owner activity projection', async () => {
       const preview = JSON.parse(await readFile(join(root, 'contracts/vectors/artifact-preview-access-vectors.json'), 'utf8')).controlAccess;
@@ -777,6 +781,174 @@ void (async () => {
       assert.equal(object(await f.action('networkProxy', 'set', { mode: 'manual', host: '127.0.0.1', port: 7890, password: 'secret' }, true)).success, false, 'passwords stay in the settings UI');
       assert.equal(object(await f.action('networkProxy', 'set', { mode: 'manual', host: '127.0.0.1', port: 7890, sourceOverrides: { qoder: false } }, true)).success, true);
       assert.equal(object(await f.action('setting', 'set', { key: 'desktop.networkProxy', value: '{}' }, true)).success, false, 'raw setting write cannot bypass networkProxy.set');
+    });
+    await h.test('bot control surface reads summaries and updates only notificationPolicy with strict validation and live sync', async () => {
+      const botConfigRoot = await mkdtemp(join(directory, 'bots-control-'));
+      let seq = 0;
+      const emittedSnapshots: BotListSnapshot[] = [];
+      const botsService = new BotsService({
+        configRoot: botConfigRoot,
+        sessions: {
+          newSession: async () => ({ id: `bot-sess-${++seq}`, title: `Bot Session ${seq}` }),
+          rename: async () => null,
+          retireSession: async () => null,
+          deliverDelegation: async () => ({ ok: true, route: 'turn', archived: false, overridesApplied: true }),
+        },
+        emitChanged: snapshot => { emittedSnapshots.push(snapshot); },
+      });
+      const created = await botsService.create({
+        name: 'Release Watchdog',
+        description: 'Monitors release pipelines',
+        skills: ['push-code'],
+        autonomy: 'ask',
+        notificationPolicy: 'urgent_only',
+        soulMarkdown: '# Private Soul\nDo not leak this through bot.list.',
+      });
+      const botId = created.bot.id;
+      emittedSnapshots.length = 0;
+
+      const f = fixture({
+        bots: {
+          list: () => botsService.list(),
+          get: id => botsService.get(id),
+          setNotificationPolicy: async (id, notificationPolicy) => {
+            if (!isBotNotificationPolicy(notificationPolicy)) {
+              throw new Error(`Invalid notificationPolicy: ${String(notificationPolicy)}`);
+            }
+            return (await botsService.update({ id, notificationPolicy })).bot;
+          },
+        },
+      });
+
+      // Tool descriptions advertise the `bot` surface.
+      for (const spec of KLAUS_CONTROL_SPECS) {
+        assert.match(String(object(spec).description), /\bbot\b/, 'tool roster lists bot surface');
+      }
+
+      // Read actions: list & get return safe summary + full enum reference without SOUL.md or avatars.
+      const listRes = await f.query('bot', 'list');
+      assert.equal(object(listRes).success, true);
+      const listData = JSON.parse(text(listRes));
+      assert.equal(listData.defaultNotificationPolicy, 'urgent_only');
+      assert.deepEqual(listData.notificationPolicies.map((p: { value: string }) => p.value), ['urgent_only', 'all', 'desktop_only']);
+      const listed = listData.bots.find((b: { id: string }) => b.id === botId);
+      assert(listed, 'created Bot appears in bot.list');
+      assert.equal(listed.name, 'Release Watchdog');
+      assert.equal(listed.paused, false);
+      assert.equal(listed.notificationPolicy, 'urgent_only');
+      assert.equal(listed.notificationPolicyLabelZh, '仅异常外推');
+      assert.equal(Object.hasOwn(listed, 'soulMarkdown'), false, 'bot.list omits SOUL.md');
+      assert.equal(Object.hasOwn(listed, 'avatarDataUrl'), false, 'bot.list omits avatar blobs');
+
+      const getById = await f.query('bot', 'get', { id: botId });
+      assert.equal(object(getById).success, true);
+      assert.equal(JSON.parse(text(getById)).bot.id, botId);
+      const getByAlias = await f.query('bot', 'get', { botId });
+      assert.equal(object(getByAlias).success, true);
+      assert.equal(JSON.parse(text(getByAlias)).bot.notificationPolicy, 'urgent_only');
+      assert.equal(object(await f.query('bot', 'get', { id: 'bot-missing' })).success, false);
+      assert.equal(object(await f.query('bot', 'get', { id: botId, botId: 'bot-other' })).success, false);
+      assert.equal(object(await f.query('bot', 'list', { extra: true })).success, false);
+
+      const botJsonPath = join(botConfigRoot, 'bots', botId, 'bot.json');
+      const readPolicyOnDisk = async () => JSON.parse(await readFile(botJsonPath, 'utf8')).notificationPolicy;
+
+      // Write action: transitions across all three legal values persist to disk and broadcast live sync.
+      for (const [nextPolicy, expectedPrev, expectedZh] of [
+        ['all', 'urgent_only', '全部外推'],
+        ['desktop_only', 'all', '仅留桌面'],
+        ['urgent_only', 'desktop_only', '仅异常外推'],
+      ] as const) {
+        const beforeEmits = emittedSnapshots.length;
+        const res = await f.action('bot', 'setNotificationPolicy', { id: botId, notificationPolicy: nextPolicy });
+        assert.equal(object(res).success, true, `setNotificationPolicy(${nextPolicy}) succeeds`);
+        const data = JSON.parse(text(res));
+        assert.equal(data.updated, true);
+        assert.equal(data.previousNotificationPolicy, expectedPrev);
+        assert.equal(data.bot.notificationPolicy, nextPolicy);
+        assert.equal(data.bot.notificationPolicyLabelZh, expectedZh);
+        assert.equal(await readPolicyOnDisk(), nextPolicy, `bot.json reflects ${nextPolicy}`);
+        assert.equal(botsService.get(botId)?.notificationPolicy, nextPolicy, 'live service read reflects updated policy');
+        assert.equal(emittedSnapshots.length, beforeEmits + 1, 'bots:changed broadcast fired immediately');
+        const broadcastedBot = emittedSnapshots.at(-1)?.bots.find(b => b.id === botId);
+        assert.equal(broadcastedBot?.notificationPolicy, nextPolicy);
+      }
+
+      // Set to `all` and verify an unrelated host update never reverts notificationPolicy from stale state.
+      assert.equal(object(await f.action('bot', 'setNotificationPolicy', { botId, notificationPolicy: 'all' })).success, true);
+      await botsService.update({ id: botId, description: 'Updated description only' });
+      assert.equal(await readPolicyOnDisk(), 'all', 'unrelated update retains persisted notificationPolicy');
+      assert.equal(JSON.parse(text(await f.query('bot', 'get', { id: botId }))).bot.notificationPolicy, 'all');
+
+      // Strict enum validation: invalid values are rejected with clear error and zero disk/broadcast side effects.
+      const emitsBeforeInvalid = emittedSnapshots.length;
+      for (const badValue of ['', 'URGENT_ONLY', 'none', 'silent', 'all_runs', 'failed_runs_only', 'urgent_only ', null, 123, true]) {
+        const res = await f.action('bot', 'setNotificationPolicy', { id: botId, notificationPolicy: badValue as Json });
+        assert.equal(object(res).success, false, `rejects invalid notificationPolicy=${JSON.stringify(badValue)}`);
+        assert.match(text(res), /urgent_only.*all.*desktop_only/, 'error enumerates valid notificationPolicy values');
+      }
+      assert.equal(object(await f.action('bot', 'setNotificationPolicy', { id: botId })).success, false, 'rejects missing notificationPolicy');
+      assert.equal(object(await f.action('bot', 'setNotificationPolicy', { id: 'bot-missing', notificationPolicy: 'desktop_only' })).success, false, 'rejects missing Bot');
+      assert.equal(await readPolicyOnDisk(), 'all', 'invalid writes never silently fall back to urgent_only');
+      assert.equal(emittedSnapshots.length, emitsBeforeInvalid, 'invalid writes emit no bots:changed broadcast');
+
+      // Strict scope boundary: privileged/disallowed fields and raw bots:update are rejected without side effects.
+      for (const [field, value] of [
+        ['skills', ['other-skill']],
+        ['autonomy', 'auto'],
+        ['paused', true],
+        ['boundChannels', ['feishu']],
+        ['standingRules', { categories: {} }],
+        ['soulMarkdown', 'hijacked'],
+        ['model', 'openai:gpt-5'],
+        ['workerModel', 'openai:gpt-5'],
+        ['disabledConnectors', ['mail']],
+        ['name', 'Renamed'],
+      ] as [string, Json][]) {
+        const res = await f.action('bot', 'setNotificationPolicy', {
+          id: botId,
+          notificationPolicy: 'desktop_only',
+          [field]: value,
+        });
+        assert.equal(object(res).success, false, `rejects disallowed field ${field}`);
+        assert(text(res).includes(field), `error names disallowed field ${field}`);
+      }
+      assert.equal(object(await f.action('bot', 'update', { id: botId, paused: true })).success, false);
+      assert.equal(object(await f.run('klaus_action', { channel: 'bots:update', arguments: { id: botId, paused: true } })).success, false);
+      assert.equal(await readPolicyOnDisk(), 'all', 'rejected privileged writes never touch bot.json');
+      const finalBot = botsService.get(botId)!;
+      assert.deepEqual(finalBot.skills, ['push-code']);
+      assert.equal(finalBot.autonomy, 'ask');
+      assert.equal(finalBot.paused, false);
+      assert.deepEqual(finalBot.boundChannels, []);
+      assert.equal(emittedSnapshots.length, emitsBeforeInvalid, 'rejected privileged writes emit no broadcast');
+    });
+    await h.test('manual docs.search and docs.section cover Bot notificationPolicy semantics and keywords', async () => {
+      const f = fixture();
+      for (const query of ['notificationPolicy', '提醒外推策略', '紧急']) {
+        const res = await f.query('docs', 'search', { query });
+        assert.equal(object(res).success, true, `docs.search(${query}) succeeds`);
+        const body = text(res);
+        assert(body.includes('提醒外推策略（notificationPolicy）'), `docs.search(${query}) hits the Bot notificationPolicy section`);
+      }
+      const section = await f.query('docs', 'section', { name: '常驻 Bot 与多 Bot 群聊' });
+      assert.equal(object(section).success, true);
+      const sectionText = text(section);
+      for (const token of [
+        'urgent_only',
+        'all',
+        'desktop_only',
+        '仅异常外推',
+        '全部外推',
+        '仅留桌面',
+        'all_runs',
+        'botTaskSessionNotifications',
+        'notification.botTaskSessionDuplicate',
+        'bot.json',
+        'bot.setNotificationPolicy',
+      ]) {
+        assert(sectionText.includes(token), `manual Bot section mentions ${token}`);
+      }
     });
   } finally { await Promise.all(services.map(service => service.close())); await rm(directory, { recursive: true, force: true }); }
   process.exitCode = await h.finish(join(__dirname, 'klaus-control-result.json'), 'klaus-control');
