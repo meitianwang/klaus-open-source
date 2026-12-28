@@ -2,7 +2,7 @@ import type { ComputerUseApp, ComputerUseApprovalContext } from './policy';
 
 export type Row = Record<string, unknown>;
 export interface Bounds { x: number; y: number; width: number; height: number }
-export interface AppIdentity extends ComputerUseApp { name: string; path: string; pid?: number; windowCount?: number }
+export interface AppIdentity extends ComputerUseApp { name: string; path: string; pid?: number; windowCount?: number; windowTitle?: string }
 export interface Element {
   index: string; path: string; depth: number; role?: string; subrole?: string; roleDescription?: string;
   name?: string; title?: string; label?: string; identifier?: string; value?: string; description?: string; help?: string;
@@ -11,22 +11,45 @@ export interface Element {
 export interface AppSnapshot {
   app: AppIdentity; windowId: number; bounds: Bounds; elements: Element[];
   treeTruncated?: boolean; loading?: boolean; observationChanged?: boolean;
+  windowTitle?: string;
+  secureInputActive?: boolean;
+  secureInputPid?: number;
   screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds; lumaGrid?: string };
 }
 export type ComputerUseImageDetail = 'standard' | 'fast' | 'original';
 export interface CropRegion { x: number; y: number; width: number; height: number }
+export interface DesktopDisplayInfo {
+  id?: number;
+  index?: number;
+  bounds: Bounds;
+  width: number;
+  height: number;
+  scaleFactor?: number;
+  isPrimary?: boolean;
+  isPointerDisplay?: boolean;
+}
 export interface DesktopSnapshot {
   /** The foreground application at capture time; null when no identity is resolvable. */
   app: AppIdentity | null;
   screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds; lumaGrid?: string };
-  /** Physical pixel rectangle spanned by all visible displays. */
+  /** Virtual rectangle spanned by all visible displays. */
   virtualBounds: Bounds;
-  displays: Array<{ bounds: Bounds; width: number; height: number }>;
+  displays: DesktopDisplayInfo[];
+  activeDisplayId?: number;
+  pointerDisplayId?: number;
+  pointerDisplayIndex?: number;
   sourceWidth: number; sourceHeight: number;
+  windowTitle?: string;
+  foregroundWindowId?: number;
+  foregroundWindowBounds?: Bounds;
+  secureInputActive?: boolean;
+  secureInputPid?: number;
+  secureDesktopActive?: boolean;
+  redactedWindowCount?: number;
 }
 export interface NativeRequest {
   resourceId: string; operationId: string; generation: number; sequence: number;
-  method: 'listApps' | 'resolve' | 'activate' | 'state' | 'action' | 'appshot' | 'desktopState' | 'desktopAction'; args: Row;
+  method: 'listApps' | 'resolve' | 'activate' | 'state' | 'action' | 'appshot' | 'desktopState' | 'desktopAction' | 'foregroundWindow'; args: Row;
 }
 export interface ComputerUseBackend {
   availability(): { available: boolean; error?: string };
@@ -56,7 +79,8 @@ export function appIdentity(value: unknown): AppIdentity {
   return { input: string(row.input, 'app'), name: string(row.name, 'app name'), path: string(row.path, 'app path'),
     ...(row.bundleId == null || row.bundleId === '' ? {} : { bundleId: string(row.bundleId, 'bundle identifier') }),
     ...(row.pid == null ? {} : { pid: number(row.pid, 'pid', 1, 0x7fffffff, true) }),
-    ...(row.windowCount == null ? {} : { windowCount: number(row.windowCount, 'window count', 0, 4096, true) }) };
+    ...(row.windowCount == null ? {} : { windowCount: number(row.windowCount, 'window count', 0, 4096, true) }),
+    ...(typeof row.windowTitle === 'string' && row.windowTitle.trim() ? { windowTitle: row.windowTitle.slice(0, 1024) } : {}) };
 }
 export function sameApp(a: AppIdentity, b: AppIdentity): boolean {
   return a.path === b.path && a.bundleId === b.bundleId && (a.pid === undefined || a.pid === b.pid);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { appendPrivateJsonLine } from './private-file';
+import { appendPrivateJsonLine, ensurePrivateDirectory, ensurePrivateFileMode } from './private-file';
 
 export const COMPUTER_USE_ACTION_LEDGER_FILE = 'computer-use-action-ledger.jsonl';
 export const COMPUTER_USE_ACTION_LEDGER_MAX_BYTES = 1024 * 1024;
@@ -106,6 +106,12 @@ export function classifyToolAction(toolName: string, hasPreviousFocusApp = false
   }
   if (toolName === 'clear_screen_guide') {
     return { actionKind: 'guide', undoHint: 'none' };
+  }
+  if (toolName === 'open_app') {
+    return {
+      actionKind: 'app',
+      undoHint: hasPreviousFocusApp ? 'restore_focus' : 'none',
+    };
   }
   if (toolName === 'get_app_state' || toolName === 'get_desktop_screenshot' || toolName === 'list_apps') {
     return {
@@ -245,5 +251,59 @@ export class ComputerUseActionLedger {
       }
     }
     return { ok: true, removedFiles };
+  }
+
+  /**
+   * Delete action-ledger records for completed sessions while preserving every
+   * record belonging to active or paused sessions.
+   */
+  clearCompleted(protectedSessionIds: ReadonlySet<string>): { ok: true; removedEntries: number; keptEntries: number } {
+    const all = [...readJsonLines(this.previousPath), ...readJsonLines(this.filePath)];
+    const kept = all.filter(entry => protectedSessionIds.has(entry.sessionId));
+    const removedEntries = all.length - kept.length;
+    if (existsSync(this.previousPath)) {
+      rmSync(this.previousPath, { force: true });
+    }
+    if (kept.length === 0) {
+      if (existsSync(this.filePath)) rmSync(this.filePath, { force: true });
+      return { ok: true, removedEntries, keptEntries: 0 };
+    }
+    ensurePrivateDirectory(this.root);
+    const tmp = `${this.filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    writeFileSync(tmp, `${kept.map(item => JSON.stringify(item)).join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+    ensurePrivateFileMode(tmp);
+    renameSync(tmp, this.filePath);
+    ensurePrivateFileMode(this.filePath);
+    return { ok: true, removedEntries, keptEntries: kept.length };
+  }
+
+  /** Build a compact turn-completion receipt directly from persisted ledger entries. */
+  summarizeTurnReceipt(sessionId: string, turnId?: string): {
+    sessionId: string;
+    completedAt: string;
+    stepCount: number;
+    totalDurationMs: number;
+    appName?: string;
+    steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
+  } | undefined {
+    const all = [...readJsonLines(this.previousPath), ...readJsonLines(this.filePath)]
+      .filter(entry => entry.sessionId === sessionId && (!turnId || entry.turnId === turnId));
+    if (!all.length) return undefined;
+    const recent = all.slice(-12);
+    const totalDurationMs = recent.reduce((sum, entry) => sum + entry.durationMs, 0);
+    const lastWithApp = [...recent].reverse().find(entry => entry.appSelector);
+    return {
+      sessionId,
+      completedAt: recent[recent.length - 1]!.at,
+      stepCount: all.length,
+      totalDurationMs,
+      ...(lastWithApp?.appSelector ? { appName: lastWithApp.appSelector } : {}),
+      steps: recent.map(entry => ({
+        toolName: entry.toolName,
+        ...(entry.targetSummary ? { targetSummary: entry.targetSummary } : {}),
+        status: entry.status,
+        durationMs: entry.durationMs,
+      })),
+    };
   }
 }

@@ -119,9 +119,10 @@ export class KeymapService {
     const legacy: Array<{ commandId: string; kv: string }> = [
       { commandId: 'summonMainWindow', kv: 'global_shortcut' },
       { commandId: 'openQuickInput', kv: 'quick_input_shortcut' },
+      { commandId: 'toggleDesktopPet', kv: 'desktop_pet_shortcut' },
     ];
     let changed = false;
-    let bindings = this.state.bindings;
+    let bindings = [...this.state.bindings];
     for (const { commandId, kv } of legacy) {
       if (bindings.some(row => row.command === commandId)) continue;
       const stored = readKV(kv);
@@ -129,6 +130,23 @@ export class KeymapService {
       const trimmed = stored.trim();
       bindings = [...bindings, { command: commandId, key: !trimmed || trimmed === 'off' ? null : trimmed }];
       changed = true;
+    }
+    // Smooth upgrade for existing profiles that persisted `toggleDesktopPet = Alt+Space`
+    // before Screen Companion claimed `Alt+Space` as its default summon key.
+    // Only migrate when `toggleScreenCompanion` has not been customized away from its default.
+    const hasCustomScreenCompanion = bindings.some(row => row.command === 'toggleScreenCompanion');
+    if (!hasCustomScreenCompanion) {
+      const normalize = (value: string | null | undefined): string =>
+        typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, '') : '';
+      const isLegacyAltSpace = (value: string | null | undefined): boolean => {
+        const norm = normalize(value);
+        return norm === 'alt+space' || norm === 'option+space';
+      };
+      const nextBindings = bindings.filter(row => !(row.command === 'toggleDesktopPet' && isLegacyAltSpace(row.key)));
+      if (nextBindings.length !== bindings.length) {
+        bindings = nextBindings;
+        changed = true;
+      }
     }
     if (!changed) return false;
     this.state = { supported: true, keymapPath: this.deps.keymapPath, bindings };

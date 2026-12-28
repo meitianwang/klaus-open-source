@@ -15,6 +15,7 @@ export interface RealtimeVoiceOptions {
   level?(value: number): void;
   outputLevel?(value: number): void;
   outputBands?(value: number[]): void;
+  onSpeechStarted?(): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
   resumeOnStopFailure?: boolean;
   media?(): Promise<MediaStream>;
@@ -55,6 +56,7 @@ interface Call {
   playbackAnalyser?: AnalyserNode;
   playbackTime?: number;
   playbackSources?: Set<AudioBufferSourceNode>;
+  bargeInMuted?: boolean;
 }
 function object(value: unknown): Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
@@ -116,8 +118,24 @@ export class PetRealtimeClient {
     const transcript = this.value.transcript;
     if (this.draining && value.phase === 'inactive' && value.generation > (this.draining.generation ?? -1)) this.release(this.draining);
     this.value = { ...value, transcript };
-    if (this.call) this.applyMute(this.call);
+    if (this.call) {
+      if (this.call.bargeInMuted && (value.activity === 'thinking' || value.activity === 'speaking')) {
+        this.call.bargeInMuted = false;
+      }
+      this.applyMute(this.call);
+    }
     this.publish();
+  }
+  /** Handle an authoritative engine speech_started signal (including Frameless sideband lines). */
+  speechStarted(generation?: number): void {
+    const call = this.call;
+    if (!call || this.disposed) return;
+    if (generation !== undefined && call.generation !== undefined && generation !== call.generation) return;
+    const wasSpeaking = this.value.activity === 'speaking' || (call.playbackSources?.size ?? 0) > 0;
+    if (wasSpeaking) {
+      this.flushPlayback(call);
+    }
+    this.options.onSpeechStarted?.();
   }
   async refresh(): Promise<PetLiveVoiceState> { const value = await this.options.transport.state(); this.applyState(value); return this.snapshot(); }
   start(targetSessionId?: string, preflight?: PetLiveVoiceState): Promise<PetLiveVoiceState> {
@@ -232,7 +250,12 @@ export class PetRealtimeClient {
       this.value.phase = 'active'; this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening'; this.applyMute(call); this.publish();
     } catch (failure) { this.fail(call, error(failure)); }
   }
-  private applyMute(call: Call): void { call.stream?.getAudioTracks().forEach(track => { track.enabled = call.released && this.value.phase === 'active' && !this.value.microphoneMuted; }); if (call.output) call.output.muted = this.value.speakerMuted; if (call.playbackGain) call.playbackGain.gain.value = this.value.speakerMuted ? 0 : 1; }
+  private applyMute(call: Call): void {
+    call.stream?.getAudioTracks().forEach(track => { track.enabled = call.released && this.value.phase === 'active' && !this.value.microphoneMuted; });
+    const outputMuted = this.value.speakerMuted || call.bargeInMuted === true;
+    if (call.output) call.output.muted = outputMuted;
+    if (call.playbackGain) call.playbackGain.gain.value = outputMuted ? 0 : 1;
+  }
   /** Websocket-line counterpart of `connected`: no peer or data channel gate. */
   private async connectedNow(call: Call): Promise<void> {
     if (!this.current(call) || call.generation === undefined || call.released) return;
@@ -314,6 +337,10 @@ export class PetRealtimeClient {
   audio(event: { generation: number; audio: string }): void {
     const call = this.call;
     if (!call || this.disposed || this.draining === call || call.generation !== event.generation || !call.playback || !call.playbackGain) return;
+    if (call.bargeInMuted) {
+      call.bargeInMuted = false;
+      this.applyMute(call);
+    }
     let binary: string;
     try { binary = atob(event.audio); } catch { return; }
     const frames = Math.floor(binary.length / 2);
@@ -338,6 +365,11 @@ export class PetRealtimeClient {
     for (const source of call.playbackSources ?? []) { try { source.onended = null; source.stop(); } catch { /* the source already finished */ } }
     call.playbackSources?.clear();
     if (call.playback) call.playbackTime = call.playback.currentTime;
+    // Immediately silence WebRTC remote <audio> playback on barge-in until the next response audio arrives.
+    if (call.output) {
+      call.bargeInMuted = true;
+      call.output.muted = true;
+    }
   }
   private refreshCapture(call: Call): Promise<void> {
     if (!this.current(call) || !call.capture) return Promise.resolve();
@@ -429,10 +461,22 @@ export class PetRealtimeClient {
     const type = text(event.type), response = object(event.response), item = object(event.item);
     const previousActivity = this.value.activity, previousResponse = this.value.responseId, previousError = this.value.error;
     let changed = false;
-    if (type === 'input_audio_buffer.speech_started') this.value.activity = 'listening';
+    if (type === 'input_audio_buffer.speech_started') {
+      const wasSpeaking = previousActivity === 'speaking' || (call.playbackSources?.size ?? 0) > 0;
+      this.value.activity = 'listening';
+      if (wasSpeaking) this.flushPlayback(call);
+      this.options.onSpeechStarted?.();
+    }
     else if (type === 'input_audio_buffer.speech_stopped') this.value.activity = 'recognizing';
-    else if (type === 'response.created') { this.value.activity = 'thinking'; this.value.responseId = text(response.id); }
-    else if (['response.audio.delta', 'response.output_audio.delta'].includes(type)) this.value.activity = 'speaking';
+    else if (type === 'response.created') {
+      if (call.bargeInMuted) { call.bargeInMuted = false; this.applyMute(call); }
+      this.value.activity = 'thinking';
+      this.value.responseId = text(response.id);
+    }
+    else if (['response.audio.delta', 'response.output_audio.delta'].includes(type)) {
+      if (call.bargeInMuted) { call.bargeInMuted = false; this.applyMute(call); }
+      this.value.activity = 'speaking';
+    }
     else if (type === 'response.done') this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening';
     const userDelta = type === 'conversation.item.input_audio_transcription.delta', userFinal = type === 'conversation.item.input_audio_transcription.completed';
     const assistantDelta = ['response.audio_transcript.delta', 'response.output_audio_transcript.delta', 'response.text.delta', 'response.output_text.delta'].includes(type);
@@ -462,9 +506,11 @@ export class PetRealtimeClient {
   }
   async interrupt(): Promise<void> {
     const call = this.call; if (!call || call.generation === undefined) return;
-    if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && !this.value.canInterrupt) return;
-    if (this.value.protocol === 'public' && call.channel?.readyState === 'open') call.channel.send(JSON.stringify({ type: 'output_audio_buffer.clear' }));
-    if (this.value.protocol === 'qoder') this.flushPlayback(call);
+    if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && !this.value.canInterrupt && this.value.activity !== 'speaking') return;
+    if (call.channel?.readyState === 'open' && this.value.protocol === 'public') {
+      try { call.channel.send(JSON.stringify({ type: 'output_audio_buffer.clear' })); } catch { /* channel closing */ }
+    }
+    this.flushPlayback(call);
     await this.options.transport.control({ requestId: call.requestId, generation: call.generation, action: 'interrupt' });
   }
   private release(call: Call): void {

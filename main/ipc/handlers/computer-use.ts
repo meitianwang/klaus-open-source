@@ -6,6 +6,11 @@ import type {
   ComputerUseUndoResult,
 } from '../../services/computer-use/action-ledger';
 import type { QuotaGuardDecision } from '../../services/computer-use/quota-guard';
+import type { TaskNoteItem } from '../../services/computer-use/task-notes';
+import type { ComputerUseDiagnosticsSnapshot } from '../../services/computer-use/diagnostics-trace';
+import type { ArchivedSessionSummary } from '../../services/computer-use/session-archive';
+import type { ShortcutState } from '../../app/shortcuts';
+import type { QuickInputTurnReceipt } from '../../app/quick-input';
 import type { Json } from '../contract';
 import { ChannelRegistry } from '../registry';
 import { arg0 } from '../binary';
@@ -20,6 +25,10 @@ export interface ComputerUseCompanionControlHandlers {
     status?: 'controlling' | 'guiding' | 'paused';
     guideCount: number;
     appName?: string;
+    pointerSpeed?: 'slow' | 'medium' | 'fast';
+    keepActiveOnHide?: boolean;
+    companionEnabled?: boolean;
+    lastReceipt?: QuickInputTurnReceipt;
   };
   quotaGuardRespond?(payload: {
     promptId: string;
@@ -29,6 +38,18 @@ export interface ComputerUseCompanionControlHandlers {
   ledgerList?(options?: ComputerUseLedgerListOptions): ComputerUseLedgerEntry[];
   ledgerUndo?(entryId: string): Promise<ComputerUseUndoResult>;
   ledgerClear?(): { ok: true; removedFiles: number };
+  onWorkspaceOptionsUpdated?(): void;
+  taskNotesList?(sessionId?: string): TaskNoteItem[];
+  taskNotesUpsert?(payload: { sessionId: string; id?: string; title: string; content: string }): { note: TaskNoteItem; clamped: boolean };
+  taskNotesRemove?(noteId: string): { ok: boolean };
+  clearCompletedHistory?(): { ok: true; removedNotes: number; keptNotes: number; removedLedgerEntries: number; keptLedgerEntries: number; prunedArchiveSessions: number };
+  diagnosticsGet?(): ComputerUseDiagnosticsSnapshot;
+  diagnosticsOpenDir?(): Promise<{ ok: boolean; path?: string; error?: string }>;
+  archiveList?(): ArchivedSessionSummary[];
+  archivePickDir?(): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
+  shortcutConflicts?(): ShortcutState[];
+  applySafeShortcut?(slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string): Promise<{ ok: boolean; state?: ShortcutState; error?: string }>;
+  openCompanion?(): Promise<{ ok: boolean; error?: string }>;
 }
 
 function optionalSessionId(payload: unknown): string | undefined {
@@ -54,6 +75,11 @@ export function registerComputerUseSettingsHandlers(
     'settings:computer-use:set-quota-guard': async context => await service.setQuotaGuard(arg0(context.args)) as unknown as Json,
     'settings:computer-use:set-custom-rules': async context => await service.setCustomRules(arg0(context.args)) as unknown as Json,
     'settings:computer-use:reset-custom-rules': async () => await service.resetCustomRules() as unknown as Json,
+    'settings:computer-use:set-workspace-options': async context => {
+      const result = await service.setWorkspaceOptions(arg0(context.args));
+      companion?.onWorkspaceOptionsUpdated?.();
+      return result as unknown as Json;
+    },
     'settings:computer-use:clear-screen-guide': context => {
       const sessionId = optionalSessionId(arg0(context.args));
       const clearedCount = clearScreenGuide ? clearScreenGuide(sessionId) : 0;
@@ -125,6 +151,69 @@ export function registerComputerUseSettingsHandlers(
     'computer-use:ledger:clear': () => {
       if (!companion?.ledgerClear) return { ok: true, removedFiles: 0 } as unknown as Json;
       return companion.ledgerClear() as unknown as Json;
+    },
+    'computer-use:task-notes:list': context => {
+      const sessionId = optionalSessionId(arg0(context.args));
+      const notes = companion?.taskNotesList ? companion.taskNotesList(sessionId) : [];
+      return { notes } as unknown as Json;
+    },
+    'computer-use:set-pointer-speed': async context => await service.setPointerSpeed(arg0(context.args)) as unknown as Json,
+    'computer-use:task-notes:upsert': context => {
+      const payload = arg0(context.args);
+      const row = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      if (!companion?.taskNotesUpsert) throw new Error('Task notes service is unavailable');
+      const sessionId = typeof row.sessionId === 'string' && row.sessionId.trim() ? row.sessionId.trim() : 'default';
+      const title = typeof row.title === 'string' ? row.title : '';
+      const content = typeof row.content === 'string' ? row.content : '';
+      const id = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : undefined;
+      return companion.taskNotesUpsert({ sessionId, ...(id ? { id } : {}), title, content }) as unknown as Json;
+    },
+    'computer-use:task-notes:remove': context => {
+      const payload = arg0(context.args);
+      const row = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const noteId = typeof row.noteId === 'string' ? row.noteId : '';
+      if (!companion?.taskNotesRemove) return { ok: false } as unknown as Json;
+      return companion.taskNotesRemove(noteId) as unknown as Json;
+    },
+    'computer-use:history:clear-completed': () => {
+      if (!companion?.clearCompletedHistory) {
+        return { ok: true, removedNotes: 0, keptNotes: 0, removedLedgerEntries: 0, keptLedgerEntries: 0, prunedArchiveSessions: 0 } as unknown as Json;
+      }
+      return companion.clearCompletedHistory() as unknown as Json;
+    },
+    'computer-use:diagnostics:get': () => {
+      if (!companion?.diagnosticsGet) return { available: false } as unknown as Json;
+      return companion.diagnosticsGet() as unknown as Json;
+    },
+    'computer-use:diagnostics:open-dir': async () => {
+      if (!companion?.diagnosticsOpenDir) return { ok: false, error: 'Diagnostics folder is unavailable' } as unknown as Json;
+      return await companion.diagnosticsOpenDir() as unknown as Json;
+    },
+    'computer-use:archive:list': () => {
+      const sessions = companion?.archiveList ? companion.archiveList() : [];
+      return { sessions } as unknown as Json;
+    },
+    'computer-use:archive:pick-dir': async () => {
+      if (!companion?.archivePickDir) return { ok: false, canceled: true } as unknown as Json;
+      return await companion.archivePickDir() as unknown as Json;
+    },
+    'computer-use:shortcuts:conflicts': () => {
+      const states = companion?.shortcutConflicts ? companion.shortcutConflicts() : [];
+      return { states } as unknown as Json;
+    },
+    'computer-use:shortcuts:apply-safe': async context => {
+      const payload = arg0(context.args);
+      const row = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const slot = row.slot === 'main' || row.slot === 'quickInput' || row.slot === 'screenCompanion' || row.slot === 'screenCompanionStop'
+        ? row.slot
+        : 'screenCompanion';
+      const accelerator = typeof row.accelerator === 'string' ? row.accelerator.trim() : '';
+      if (!accelerator || !companion?.applySafeShortcut) return { ok: false, error: 'Shortcut update is unavailable' } as unknown as Json;
+      return await companion.applySafeShortcut(slot, accelerator) as unknown as Json;
+    },
+    'computer-use:open-companion': async () => {
+      if (!companion?.openCompanion) return { ok: false, error: 'Quick input companion is unavailable' } as unknown as Json;
+      return await companion.openCompanion() as unknown as Json;
     },
   }, 'computer-use-settings');
 }

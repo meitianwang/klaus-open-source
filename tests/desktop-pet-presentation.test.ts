@@ -103,9 +103,9 @@ h.test('platform shortcut defaults agree with the registered global command', ()
   assertEqual(command.kind, 'host-only', 'global command owned by host'); assertEqual(command.shortcutScope, 'os-global', 'global registration scope');
   assertEqual(command.platformDefaultKeybindings?.macOS?.[0]?.key, vector.shortcuts.macOS, 'macOS shortcut');
   assertEqual(command.platformDefaultKeybindings?.default?.[0]?.key, vector.shortcuts.default, 'other platform shortcut');
-  assertEqual(captureShortcut({ key: ' ', code: 'Space', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false }), vector.shortcuts.macOS, 'physical Space captures the default');
+  assertEqual(captureShortcut({ key: ' ', code: 'Space', altKey: true, ctrlKey: false, shiftKey: true, metaKey: false }), vector.shortcuts.macOS, 'physical Space captures the default');
   assertEqual(captureShortcut({ key: 'p', code: 'KeyP', altKey: true, ctrlKey: false, shiftKey: false, metaKey: true }), vector.shortcuts.default, 'modifier capture preserves the default');
-  assertEqual(shortcutLabel(vector.shortcuts.macOS, true), '⌥ Space', 'macOS display label');
+  assertEqual(shortcutLabel(vector.shortcuts.macOS, true), '⌥ ⇧ Space', 'macOS display label');
 });
 h.test('presentation role grants retain the companion namespace and exact shared voice channels', () => {
   const table = RoleTable.load(), role = table.contract.roles.find(role => role.role === vector.permissions.role); assert(role, 'companion role exists');

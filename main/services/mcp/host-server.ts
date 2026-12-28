@@ -74,7 +74,7 @@ export class HostMcpServer {
       });
     });
   }
-  async hostCapabilities(sessionId: string): Promise<Record<string, Json>> {
+  async hostCapabilities(sessionId: string, options?: { alwaysLoad?: boolean }): Promise<Record<string, Json>> {
     if (!sessionId || sessionId.length > 256) throw new Error('Invalid host conversation identity');
     if (!this.enabled()) return { mcpServers: [], runtimeCapabilityRoots: [] };
     let owner = this.owners.get(sessionId);
@@ -86,9 +86,17 @@ export class HostMcpServer {
     }
     const base = await this.start();
     this.valid(owner);
-    // Deferred by default: tool schemas are surfaced through tool_search
-    // instead of riding along in every model request.
-    return { mcpServers: [{ name: this.deps.name, transport: 'http', url: `${base}/mcp/${owner.token}?session=${encodeURIComponent(sessionId)}` }], runtimeCapabilityRoots: [] };
+    // Deferred by default for ordinary chat sessions; dedicated companion sessions
+    // opt into alwaysLoad so their tools are directly visible on turn 1.
+    return {
+      mcpServers: [{
+        name: this.deps.name,
+        transport: 'http',
+        url: `${base}/mcp/${owner.token}?session=${encodeURIComponent(sessionId)}`,
+        ...(options?.alwaysLoad === true ? { alwaysLoad: true } : {}),
+      }],
+      runtimeCapabilityRoots: [],
+    };
   }
   private send(response: ServerResponse, status: number, value?: unknown) {
     if (response.destroyed || response.writableEnded) return;

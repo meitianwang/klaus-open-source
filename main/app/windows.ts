@@ -280,12 +280,21 @@ export function createArtifactWindow(productName = 'Klaus'): BrowserWindow {
  */
 export function createQuickInputWindow(): BrowserWindow {
   return createTrustedWindow({
-    title: 'Klaus Quick Input',
-    width: 680,
-    height: 104,
+    title: 'Klaus Screen Companion',
+    width: 540,
+    height: 152,
     show: false,
     ...TRANSIENT,
-    webPreferences: securePreferences('quick-input'),
+    ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+    acceptFirstMouse: true,
+    fullscreenable: false,
+    transparent: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      ...securePreferences('quick-input'),
+      backgroundThrottling: false,
+    },
   });
 }
 

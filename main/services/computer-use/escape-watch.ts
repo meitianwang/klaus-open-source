@@ -7,19 +7,27 @@ export interface EscapeWatchDependencies {
   command?: ComputerUseHelperCommand;
   available(): boolean;
   log(message: string): void;
-  /** A physical Escape arrived for the attributed turn. */
+  /** A physical Escape emergency stop arrived for the attributed turn. */
   onEscape(sessionId: string, turnId: string): void;
+  /** Optional clock override for deterministic double-Escape window tests. */
+  now?(): number;
+  /** Number of physical Escape presses required within the window (default 2). */
+  requiredPresses?: number;
+  /** Double-Escape window in milliseconds (default 450). */
+  doublePressWindowMs?: number;
   /** The idle fallback fired; the attributed session's in-use surface should hide. */
   onIdleStop?(sessionId: string): void;
 }
 const STARTED_MARKER = 'klaus-escape-watch-started';
 /** Fallback stop when a turn-end event never arrives. */
 const IDLE_STOP_MS = 15 * 60 * 1000;
+export const DOUBLE_ESCAPE_WINDOW_MS = 450;
 
 interface Active {
   sessionId: string; turnId: string; child: ChildProcessWithoutNullStreams;
   settled: boolean; started: boolean; idle?: NodeJS.Timeout; startTimer?: NodeJS.Timeout;
   finished: Promise<void>;
+  lastEscapeAtMs?: number;
 }
 
 /**
@@ -142,9 +150,24 @@ export class ComputerUseEscapeWatcher {
     const reason = typeof frame.reason === 'string' && frame.reason ? `: ${frame.reason.slice(0, 512)}` : '';
     switch (frame.event) {
       case 'escape':
-        // Attribution is read at delivery time: Escape stops the turn that is
-        // in flight now, even when the watch outlived several short turns.
-        if (this.active === active && !active.settled) this.deps.onEscape(active.sessionId, active.turnId);
+        // Require a deliberate double-Escape within the configured window so a
+        // single Esc press inside the foreground app (dismissing a menu/dialog)
+        // never aborts Screen Companion or Computer Use prematurely.
+        if (this.active === active && !active.settled) {
+          const required = Math.max(1, Math.round(this.deps.requiredPresses ?? 2));
+          if (required <= 1) {
+            this.deps.onEscape(active.sessionId, active.turnId);
+            break;
+          }
+          const nowMs = this.deps.now ? this.deps.now() : Date.now();
+          const windowMs = Math.max(50, this.deps.doublePressWindowMs ?? DOUBLE_ESCAPE_WINDOW_MS);
+          if (active.lastEscapeAtMs !== undefined && nowMs - active.lastEscapeAtMs <= windowMs) {
+            active.lastEscapeAtMs = undefined;
+            this.deps.onEscape(active.sessionId, active.turnId);
+          } else {
+            active.lastEscapeAtMs = nowMs;
+          }
+        }
         break;
       case 'tapDisabled':
         this.deps.log(`escape watch input tap was re-armed${reason}`);

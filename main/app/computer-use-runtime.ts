@@ -1,4 +1,4 @@
-import { app, nativeImage, type BrowserWindow } from 'electron';
+import { app, nativeImage, shell, type BrowserWindow } from 'electron';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -22,6 +22,9 @@ import {
   type CustomModelCapabilityRow,
   type FastTrackCompleteTextRequest,
   type FastTrackCompleteTextResponse,
+  type FastTrackCompleteMultimodalRequest,
+  type FastTrackCompleteMultimodalResponse,
+  type SameSourceCatalogModel,
 } from '../services/computer-use/fast-track';
 import {
   ComputerUseQuotaGuard,
@@ -39,6 +42,8 @@ import {
 } from '../services/computer-use/fast-commands';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
 import { ScreenGuideService } from '../services/computer-use/screen-guide';
+import { InPlaceConfirmCoordinator } from '../services/computer-use/in-place-confirm';
+import { SoftYieldController } from '../services/computer-use/soft-yield';
 import { ComputerUseUserYieldWatcher } from '../services/computer-use/user-yield-watch';
 import { storeBytes } from '../services/media';
 import { HostMcpServer, type HostMcpCallContext } from '../services/mcp/host-server';
@@ -47,10 +52,18 @@ import type { RecordingCommand } from '../services/recording/helper';
 import { RecordingService, type RecordingEnded } from '../services/recording/service';
 import type { PipService } from '../services/pip';
 import { RecorderPanel } from './recorder-panel';
+import { AiCursorOverlay } from './ai-cursor-overlay';
+import { ComputerUseConfirmCard } from './computer-use-confirm-card';
+import { ComputerUseDiagnosticsHud } from './computer-use-diagnostics-hud';
 import { ComputerUseOverlay } from './computer-use-overlay';
 import { ComputerUseYieldBar } from './computer-use-yield-bar';
 import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
+import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services/computer-use/task-notes';
+import { ComputerUseSessionArchive } from '../services/computer-use/session-archive';
+import { ComputerUseDiagnosticsCollector } from '../services/computer-use/diagnostics-trace';
+import type { ShortcutState } from './shortcuts';
+import type { QuickInputTurnReceipt } from './quick-input';
 
 export interface ComputerUseRuntimeDependencies {
   configRoot: string;
@@ -73,8 +86,12 @@ export interface ComputerUseRuntimeDependencies {
   computerUseRefusal?(sessionId: string): string | undefined;
   /** Fires whenever active control, guide visibility, or soft-pause state changes. */
   onControlStateChange?(): void;
+  /** Returns true when Klaus's companion floating input bar currently holds focus so typing steers instead of triggering yield. */
+  isSelfCompanionFocused?(): boolean;
   /** Resolve the active session's model and vision capability for adaptive routing. */
   activeModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
+  /** Read-only same-source model catalog lookup for visual fast-track routing. */
+  availableModelsForSource?(source: string): Promise<readonly SameSourceCatalogModel[]> | readonly SameSourceCatalogModel[];
   /** Optional override for read-only same-source alternate account availability checks. */
   hasSameSourceAlternateAccount?(source: string, rawUsage?: Json): Promise<boolean> | boolean;
   /** Read-only usage snapshot query across supported model sources. */
@@ -91,12 +108,34 @@ export interface ComputerUseRuntimeDependencies {
     | { kind: 'notice'; notice: QuotaGuardNoticeEvent }
     | { kind: 'prompt'; prompt: QuotaGuardPromptEvent }
     | { kind: 'resolved'; promptId: string; decision: string; targetModel?: string }): void;
-  /** Host text completion hook for zero-engine-change fast-track AX screening. */
+  /** Host text and multimodal completion hooks for fast-track AX and visual target screening. */
   completeText?(request: FastTrackCompleteTextRequest): Promise<FastTrackCompleteTextResponse>;
   cancelTextCompletion?(operationId: string): Promise<void> | void;
+  completeMultimodal?(request: FastTrackCompleteMultimodalRequest): Promise<FastTrackCompleteMultimodalResponse>;
+  cancelMultimodalCompletion?(operationId: string): Promise<void> | void;
+  /** Optional host hooks for global shortcut diagnostics, archive directory picker, and summoning Quick Input. */
+  shortcutConflicts?(): ShortcutState[];
+  applySafeShortcut?(slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string): Promise<{ ok: boolean; state?: ShortcutState; error?: string }>;
+  pickArchiveDirectory?(): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
+  openCompanion?(): Promise<{ ok: boolean; error?: string }>;
+  /** Interrupt a running session turn when Stop is triggered from Screen Companion before tool calls begin. */
+  interruptSession?(sessionId: string): Promise<unknown> | void;
+  /** Optional callback invoked when the user clears completed companion history. Receives active/protected session ids. */
+  onClearCompletedHistory?(protectedSessions: ReadonlySet<string>): Promise<unknown> | void;
+  /** Read real context-window usage percentage (0-100) for a companion session (e.g. via `session/contextSnapshot`). */
+  getSessionContextPercent?(sessionId: string): Promise<number | undefined>;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** Read-only toolset exposed when Screen Companion is enabled without full Computer Use control. */
+const COMPANION_READONLY_TOOLS = new Set([
+  'get_desktop_screenshot',
+  'show_screen_guide',
+  'clear_screen_guide',
+  'write_task_note',
+  'read_task_notes',
+]);
 
 /** Computer tools, approval transport and recording share one authenticated task owner. */
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
@@ -118,16 +157,51 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
   };
   const owners = new Map<string, Owner>(), turns = new Map<string, string>(), background = new Set<Promise<unknown>>();
+  const lastCompanionSteerAt = new Map<string, number>();
+  const lastReceiptsBySession = new Map<string, QuickInputTurnReceipt>();
+  const companionReplyBuffers = new Map<string, string>();
+  const contextResetNeededSessions = new Set<string>();
+  const activeStepLabels = new Map<string, string>();
+  let latestReceipt: QuickInputTurnReceipt | undefined;
+  let activeCompanionSessionId: string | undefined;
+
+  const formatActiveStepLabel = (toolName: string, args: Record<string, unknown>, lang: 'zh' | 'en'): string => {
+    const appName = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
+    if (toolName === 'open_app') return lang === 'zh' ? (appName ? `正在打开 ${appName}…` : '正在打开应用…') : (appName ? `Opening ${appName}…` : 'Opening app…');
+    if (toolName === 'get_desktop_screenshot' || toolName === 'get_app_state') return lang === 'zh' ? (appName ? `正在查看 ${appName} 界面…` : '正在查看屏幕…') : (appName ? `Inspecting ${appName}…` : 'Inspecting screen…');
+    if (toolName === 'desktop_click' || toolName === 'click') return lang === 'zh' ? '正在点击目标…' : 'Clicking target…';
+    if (toolName === 'desktop_type_text' || toolName === 'type_text' || toolName === 'desktop_paste' || toolName === 'paste') return lang === 'zh' ? '正在输入内容…' : 'Typing text…';
+    if (toolName === 'desktop_press_key' || toolName === 'press_key') return lang === 'zh' ? '正在发送快捷键…' : 'Pressing shortcut…';
+    if (toolName === 'desktop_scroll' || toolName === 'scroll') return lang === 'zh' ? '正在滚动页面…' : 'Scrolling view…';
+    if (toolName === 'batch_actions') return lang === 'zh' ? '正在执行连续步骤…' : 'Running action sequence…';
+    if (toolName === 'show_screen_guide') return lang === 'zh' ? '正在绘制屏幕引导…' : 'Drawing screen guide…';
+    if (toolName === 'list_apps') return lang === 'zh' ? '正在查找应用…' : 'Listing applications…';
+    return lang === 'zh' ? '正在操作屏幕…' : 'Working on screen…';
+  };
+  let occlusionPollTimer: NodeJS.Timeout | undefined;
+  let occlusionPollInFlight = false;
   let closing = false, shutdownFlight: Promise<{ complete: boolean }> | undefined;
   // The local usage ledger and the admin-provisioned enterprise policy are both
   // data on disk; neither contacts a network.
   const telemetry = new ComputerUseTelemetry(deps.configRoot, { log: message => deps.log('computer-use-telemetry', message) });
   const actionLedger = new ComputerUseActionLedger(deps.configRoot, { log: message => deps.log('computer-use-ledger', message) });
+  const taskNotes = new ComputerUseTaskNotes(deps.configRoot, { log: message => deps.log('computer-use-notes', message) });
+  const sessionArchive = new ComputerUseSessionArchive(deps.configRoot, { log: message => deps.log('computer-use-archive', message) });
+  const diagnostics = new ComputerUseDiagnosticsCollector(deps.configRoot);
+  const diagnosticsHud = new ComputerUseDiagnosticsHud({
+    language: () => resolvedLanguage(),
+    log: message => deps.log('computer-use-diagnostics-hud', message),
+  });
+  diagnostics.subscribe(snapshot => {
+    diagnosticsHud.update(snapshot);
+  });
   const fastTrack = deps.completeText
     ? new ComputerUseFastTrack({
         configRoot: deps.configRoot,
         completeText: deps.completeText,
         cancelTextCompletion: deps.cancelTextCompletion,
+        completeMultimodal: deps.completeMultimodal,
+        cancelMultimodalCompletion: deps.cancelMultimodalCompletion,
         log: message => deps.log('computer-use-fast-track', message),
       })
     : undefined;
@@ -136,10 +210,28 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const policy: ComputerUsePolicyService = new ComputerUsePolicyService({ configRoot: deps.configRoot, availability: () => backend.availability(),
     loginPassword: native.loginPassword, taskScope: deps.taskScope, managedPolicy: () => managedPolicy.read(), telemetry,
     enabledChanged: async (enabled, signal) => {
-      if (!enabled) await Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession));
+      if (!enabled && !policy.get().companionEnabled) {
+        await Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession));
+      }
       signal.throwIfAborted(); await deps.enabledChanged(signal);
     },
   });
+  const syncWorkspaceSettings = (): void => {
+    const current = policy.get();
+    sessionArchive.configure({
+      enabled: current.reviewRecordingEnabled,
+      ...(current.reviewRecordingDir ? { directory: current.reviewRecordingDir } : { directory: join(deps.configRoot, 'computer-use-archives') }),
+      retentionMinutes: current.reviewRecordingRetentionMinutes,
+      maxMb: current.reviewRecordingMaxMb,
+    });
+    diagnostics.configure({
+      hudEnabled: current.diagnosticsHudEnabled,
+      drawingTraceEnabled: current.drawingTraceEnabled,
+    });
+    if (current.diagnosticsHudEnabled) diagnosticsHud.update(diagnostics.snapshot());
+    else diagnosticsHud.hide();
+  };
+  syncWorkspaceSettings();
   const panel = new RecorderPanel({ createWindow: deps.createRecorderWindow, registerOwner: deps.registerRecorderOwner,
     unregisterOwner: deps.unregisterRecorderOwner, log: message => deps.log('recorder-panel', message) });
   const recording = new RecordingService({ recordingsRoot: join(deps.configRoot, 'computer-use-recordings'), command: deps.recordingCommand,
@@ -153,13 +245,146 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
   const screenGuideOverlay = new ScreenGuideOverlay({
     log: message => deps.log('screen-guide-overlay', message),
-    onDisplayTopologyChanged: () => { screenGuide.clearAll(); },
+    onDisplayTopologyChanged: displays => { screenGuide.reconcileDisplays(displays); },
+    onDismissGroup: groupId => { screenGuide.dismissGroup(groupId); },
   });
+  const syncOcclusionPoll = (): void => {
+    const needsGuidePoll = screenGuide.hasWindowAnchoredAnnotations();
+    const needsHudPoll = policy.get().diagnosticsHudEnabled;
+    const shouldPoll = !closing && (needsGuidePoll || needsHudPoll) && metadataNative.availability().available;
+    if (!shouldPoll) {
+      if (occlusionPollTimer) {
+        clearInterval(occlusionPollTimer);
+        occlusionPollTimer = undefined;
+      }
+      return;
+    }
+    if (occlusionPollTimer) return;
+    const sample = (): void => {
+      const wantGuide = screenGuide.hasWindowAnchoredAnnotations();
+      const wantHud = policy.get().diagnosticsHudEnabled;
+      if (closing || occlusionPollInFlight || (!wantGuide && !wantHud)) {
+        if (!wantGuide && !wantHud && occlusionPollTimer) {
+          clearInterval(occlusionPollTimer);
+          occlusionPollTimer = undefined;
+        }
+        return;
+      }
+      occlusionPollInFlight = true;
+      const ac = new AbortController();
+      const timeout = setTimeout(() => ac.abort(), 1500);
+      timeout.unref?.();
+      void metadataNative.request({
+        resourceId: 'screen-guide-occlusion',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: 'foregroundWindow',
+        args: {},
+      }, ac.signal).then(raw => {
+        if (closing) return;
+        const row = object(raw);
+        const pid = typeof row.pid === 'number' && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : undefined;
+        const windowId = typeof row.windowId === 'number' && Number.isSafeInteger(row.windowId) && row.windowId > 0 ? row.windowId : undefined;
+        const bundleId = typeof row.bundleId === 'string' && row.bundleId.trim() ? row.bundleId.trim() : undefined;
+        const appName = typeof row.appName === 'string' && row.appName.trim()
+          ? row.appName.trim()
+          : typeof row.name === 'string' && row.name.trim()
+            ? row.name.trim()
+            : undefined;
+        const rawBounds = row.bounds && typeof row.bounds === 'object' && !Array.isArray(row.bounds)
+          ? row.bounds as Record<string, unknown>
+          : undefined;
+        const fgBounds = rawBounds
+          && typeof rawBounds.x === 'number' && typeof rawBounds.y === 'number'
+          && typeof rawBounds.width === 'number' && typeof rawBounds.height === 'number'
+          && rawBounds.width > 0 && rawBounds.height > 0
+          ? { x: rawBounds.x, y: rawBounds.y, width: rawBounds.width, height: rawBounds.height }
+          : undefined;
+        const secureInputActive = typeof row.secureInputActive === 'boolean' ? row.secureInputActive : undefined;
+        const secureInputPid = typeof row.secureInputPid === 'number' && Number.isSafeInteger(row.secureInputPid) && row.secureInputPid > 0
+          ? row.secureInputPid
+          : undefined;
+        if (screenGuide.hasWindowAnchoredAnnotations()) {
+          screenGuide.updateWindowOcclusion(
+            pid !== undefined || bundleId !== undefined || windowId !== undefined
+              ? {
+                  ...(windowId !== undefined ? { windowId } : {}),
+                  ...(bundleId !== undefined ? { bundleId } : {}),
+                  ...(pid !== undefined ? { pid } : {}),
+                  ...(fgBounds ? { bounds: fgBounds } : {}),
+                  coordinateSpace: process.platform === 'win32' ? 'physical' : 'logical',
+                }
+              : null,
+          );
+        }
+        diagnostics.recordForeground({
+          appName,
+          bundleId,
+          pid,
+          windowId,
+          bounds: fgBounds,
+          windowTitle: typeof row.title === 'string' ? row.title : undefined,
+          ...(secureInputActive !== undefined ? { secureInputActive } : {}),
+          ...(secureInputPid !== undefined ? { secureInputPid } : {}),
+        });
+      }).catch(() => {
+        // Best-effort live occlusion refresh; helper unavailability never breaks guides.
+      }).finally(() => {
+        clearTimeout(timeout);
+        occlusionPollInFlight = false;
+      });
+    };
+    occlusionPollTimer = setInterval(sample, 700);
+    occlusionPollTimer.unref?.();
+  };
   const screenGuide = new ScreenGuideService({
     displays: () => screenGuideOverlay.displays(),
     convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
     onChange: (annotations, nowMs) => {
       screenGuideOverlay.render(annotations, nowMs);
+      syncOcclusionPoll();
+      deps.onControlStateChange?.();
+    },
+    onDismissed: event => {
+      deps.log('screen-guide-dismissed', JSON.stringify(event));
+      deps.onControlStateChange?.();
+    },
+  });
+  let confirmCoordinator!: InPlaceConfirmCoordinator;
+  const confirmCard = new ComputerUseConfirmCard({
+    language: () => deps.language?.(),
+    log: message => deps.log('computer-use-confirm-card', message),
+    isVoiceConfirmSurfaceFocused: () => deps.isSelfCompanionFocused?.() === true,
+    onDecision: (requestId, decision, method) => {
+      confirmCoordinator.respond(requestId, decision, method);
+    },
+  });
+  confirmCoordinator = new InPlaceConfirmCoordinator({
+    present: card => confirmCard.present(card),
+    dismiss: requestId => { confirmCard.dismiss(requestId); },
+    displays: () => confirmCard.displays(),
+    convertPoint: (point, space) => confirmCard.convertPoint(point, space),
+    onStateChange: () => { deps.onControlStateChange?.(); },
+  });
+  const aiCursorOverlay = new AiCursorOverlay({
+    log: message => deps.log('ai-cursor-overlay', message),
+    convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
+  });
+  const softYield = new SoftYieldController({
+    isSelfCompanionFocused: () => deps.isSelfCompanionFocused?.() === true,
+    onEscalateHardPause: (sessionId, turnId, source) => {
+      const normalized = source === 'keyboard' ? 'keyboard' : source === 'wheel' ? 'wheel' : 'mouse';
+      pauseActiveControl(sessionId, turnId, normalized);
+    },
+    onStateChange: () => {
+      const target = resolveActiveControlSession();
+      const activeYield = target ? softYield.snapshot(target) : undefined;
+      diagnostics.recordSoftYield(
+        activeYield && activeYield.active
+          ? `yielding:${activeYield.category ?? 'input'}`
+          : 'idle',
+      );
       deps.onControlStateChange?.();
     },
   });
@@ -167,12 +392,37 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     screenGuide,
     screenGuideCoordinateSpace: process.platform === 'win32' ? 'physical' : 'logical',
     // The full-desktop surface stitches every visible display and drives global
-    // input; only the Windows native helper implements it.
-    desktopAvailable: process.platform === 'win32',
+    // input on both macOS and Windows.
+    desktopAvailable: process.platform === 'win32' || process.platform === 'darwin',
     escapeStopMessage: process.platform === 'win32' ? ESCAPE_STOP_MESSAGES.windows : ESCAPE_STOP_MESSAGES.macos,
     currentModelCapabilities: deps.activeModelCapabilities,
+    availableModelsForSource: deps.availableModelsForSource,
     fastTrack,
+    requestInPlaceConfirm: request => confirmCoordinator.request(request),
+    waitIfSoftYielding: (sessionId, signal) => softYield.waitIfYielding(sessionId, signal),
+    recentSoftYieldResume: sessionId => softYield.recentResumeGrace(sessionId),
+    shouldRestoreTargetFocus: sessionId => {
+      const steeredAt = lastCompanionSteerAt.get(sessionId);
+      if (steeredAt === undefined) return false;
+      if (Date.now() - steeredAt > 3_000) {
+        lastCompanionSteerAt.delete(sessionId);
+        return false;
+      }
+      return true;
+    },
+    onPointerActivity: event => {
+      if (event.kind === 'click') {
+        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left' });
+      } else if (event.kind === 'drag' && event.to) {
+        aiCursorOverlay.animateDrag(event.point, event.to, { space: event.space });
+      } else {
+        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'moving' });
+      }
+    },
     onLedgerEntry: entry => { actionLedger.record(entry); },
+    taskNotes,
+    sessionArchive,
+    diagnostics,
     onAutoUnlocked: (sessionId, turnId) => {
       // The screen just went from locked to unlocked by automation: guard it with
       // the re-lock watch (higher priority than unlocked user-yield) and face
@@ -206,16 +456,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   };
   const hideOverlayFor = (id: string): void => {
     let changed = false;
-    if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); changed = true; }
+    softYield.clearSession(id);
+    if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); aiCursorOverlay.hide(); changed = true; }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
     if (changed) deps.onControlStateChange?.();
   };
   const resolveActiveControlSession = (requested?: string): string | undefined => {
-    if (requested && owners.has(requested)) return requested;
+    if (requested && (owners.has(requested) || activeCompanionSessionId === requested)) return requested;
     if (yieldBarOwner?.sessionId) return yieldBarOwner.sessionId;
     if (overlayOwner) return overlayOwner;
     const activeGuides = screenGuide.list();
-    return activeGuides[0]?.sessionId;
+    if (activeGuides[0]?.sessionId) return activeGuides[0].sessionId;
+    return activeCompanionSessionId;
   };
   const pauseActiveControl = (
     sessionId: string,
@@ -226,6 +478,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (lockedUseWatcher.watching || connector.turnStopped(sessionId, turnId)) return false;
     const paused = connector.pauseTurn(sessionId, turnId, source, message);
     if (!paused) return false;
+    softYield.clearSession(sessionId);
+    confirmCoordinator.cancelSession(sessionId, 'cancel');
+    aiCursorOverlay.hide();
     void userYieldWatcher.stop();
     overlay.hide();
     yieldBarOwner = { sessionId, turnId };
@@ -361,6 +616,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (targetSessionId && turnId) {
       connector.stopTurn(targetSessionId, turnId);
     }
+    const hadCompanionSession = Boolean(activeCompanionSessionId && (!targetSessionId || activeCompanionSessionId === targetSessionId));
+    if (hadCompanionSession && activeCompanionSessionId) {
+      const interruptId = activeCompanionSessionId;
+      activeCompanionSessionId = undefined;
+      try { void Promise.resolve(deps.interruptSession?.(interruptId)).catch(() => {}); } catch { /* ignore */ }
+    }
+    if (targetSessionId) softYield.clearSession(targetSessionId);
+    else softYield.clearAll();
+    confirmCoordinator.cancelSession(targetSessionId, 'cancel');
+    aiCursorOverlay.hide();
     overlayOwner = undefined;
     overlayTurn = undefined;
     yieldBarOwner = undefined;
@@ -372,7 +637,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     native.invalidateCapture();
     restrictedNative.invalidateCapture();
     deps.onControlStateChange?.();
-    const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0);
+    const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0 || hadCompanionSession);
     return {
       ok: stopped,
       stopped,
@@ -386,26 +651,75 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     status?: 'controlling' | 'guiding' | 'paused';
     guideCount: number;
     appName?: string;
+    activeStepLabel?: string;
+    pointerSpeed?: 'slow' | 'medium' | 'fast';
+    keepActiveOnHide?: boolean;
+    companionEnabled?: boolean;
+    companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+    companionDefaultInput?: 'voice' | 'text';
+    companionAutoVoice?: boolean;
+    companionSoundCue?: boolean;
+    companionTtsSummary?: boolean;
+    companionFocusLock?: boolean;
+    lastReceipt?: QuickInputTurnReceipt;
+    notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
   } => {
     const targetSessionId = resolveActiveControlSession(requestedSessionId);
     const guides = targetSessionId ? screenGuide.list(targetSessionId) : screenGuide.list();
     const guideCount = guides.length;
     const summary = targetSessionId ? connector.activeControlSummary(targetSessionId) : undefined;
+    const settingsSnap = policy.get();
+    const receipt = (requestedSessionId ? lastReceiptsBySession.get(requestedSessionId) : undefined)
+      ?? (targetSessionId ? lastReceiptsBySession.get(targetSessionId) : undefined)
+      ?? latestReceipt;
+    const activeStepLabel = (targetSessionId ? activeStepLabels.get(targetSessionId) : undefined)
+      ?? (activeCompanionSessionId ? activeStepLabels.get(activeCompanionSessionId) : undefined);
+    const notes = taskNotes.list().slice(0, 6).map(entry => ({
+      id: entry.id,
+      title: entry.title,
+      preview: entry.content.replace(/\s+/g, ' ').trim().slice(0, 160),
+      updatedAt: entry.updatedAt,
+    }));
+    const companionPrefs = {
+      pointerSpeed: settingsSnap.pointerSpeed,
+      keepActiveOnHide: settingsSnap.keepActiveOnHide,
+      companionEnabled: settingsSnap.companionEnabled,
+      companionModelSpeed: settingsSnap.companionModelSpeed,
+      companionDefaultInput: settingsSnap.companionDefaultInput,
+      companionAutoVoice: settingsSnap.companionAutoVoice,
+      companionSoundCue: settingsSnap.companionSoundCue,
+      companionTtsSummary: settingsSnap.companionTtsSummary,
+      companionFocusLock: settingsSnap.companionFocusLock,
+      ...(notes.length > 0 ? { notes } : {}),
+    };
     const paused = Boolean(
       (yieldBarOwner && (!targetSessionId || yieldBarOwner.sessionId === targetSessionId))
       || summary?.paused,
     );
     const controlling = Boolean(overlayOwner && (!targetSessionId || overlayOwner === targetSessionId));
-    if (!paused && !controlling && guideCount === 0) {
-      return { mode: 'new-conversation', guideCount: 0 };
+    const companionSessionActive = Boolean(activeCompanionSessionId && (!targetSessionId || activeCompanionSessionId === targetSessionId));
+    if (!paused && !controlling && guideCount === 0 && !companionSessionActive) {
+      return {
+        mode: 'new-conversation',
+        guideCount: 0,
+        ...companionPrefs,
+        ...(receipt ? { lastReceipt: receipt } : {}),
+      };
     }
-    const status = paused ? 'paused' : controlling ? 'controlling' : 'guiding';
+    const status = paused
+      ? 'paused'
+      : controlling || (companionSessionActive && settingsSnap.enabled)
+        ? 'controlling'
+        : 'guiding';
     return {
       mode: 'control-companion',
       ...(targetSessionId ? { sessionId: targetSessionId } : {}),
       status,
       guideCount,
       ...(summary?.appName ? { appName: summary.appName } : {}),
+      ...(activeStepLabel ? { activeStepLabel } : {}),
+      ...companionPrefs,
+      ...(receipt && status !== 'controlling' && !companionSessionActive ? { lastReceipt: receipt } : {}),
     };
   };
   const pretranscriptionDedup = new FastCommandPretranscriptionDeduplicator();
@@ -416,6 +730,25 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     source?: 'final' | 'pretranscription';
     silenceMs?: number;
   }): Promise<FastCommandResult> => {
+    if (payload.text === '__receipt_undo__') {
+      const lang = resolvedLanguage();
+      const sessionId = payload.sessionId ?? latestReceipt?.sessionId ?? activeCompanionSessionId;
+      const entries = actionLedger.list(sessionId ? { sessionId, limit: 1 } : { limit: 1 });
+      const latest = entries[0];
+      if (!latest || latest.undoHint === 'none') {
+        return {
+          handled: true,
+          reason: 'no-target',
+          feedback: lang === 'zh' ? '当前没有可撤销的操作' : 'Nothing to undo',
+        };
+      }
+      const undone = await undoLedgerEntry(latest.id);
+      return {
+        handled: true,
+        reason: undone.ok ? 'executed' : 'failed',
+        feedback: undone.message || (undone.ok ? (lang === 'zh' ? '已撤销上一步操作' : 'Undid last action') : (lang === 'zh' ? '无法撤销上一步操作' : 'Could not undo last action')),
+      };
+    }
     const targetSessionId = resolveActiveControlSession(payload.sessionId);
     const guideCount = (targetSessionId ? screenGuide.list(targetSessionId) : screenGuide.list()).length;
     const summary = targetSessionId ? connector.activeControlSummary(targetSessionId) : undefined;
@@ -425,11 +758,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       || summary?.paused,
     );
     const guidesVisible = guideCount > 0;
-    if (!controlActive && !guidesVisible) return { handled: false, reason: 'inactive' };
+    const confirmPending = confirmCoordinator.pending;
+    if (!controlActive && !guidesVisible && !confirmPending) return { handled: false, reason: 'inactive' };
     const isPretranscription = payload.source === 'pretranscription';
     const matched = isPretranscription
-      ? matchPretranscriptionFastCommand(payload.text, { controlActive, guidesVisible, silenceMs: payload.silenceMs })
-      : matchFastCommand(payload.text, { controlActive, guidesVisible });
+      ? matchPretranscriptionFastCommand(payload.text, { controlActive, guidesVisible, confirmPending, silenceMs: payload.silenceMs })
+      : matchFastCommand(payload.text, { controlActive, guidesVisible, confirmPending });
     if (!matched) return { handled: false, reason: 'no-match' };
     const lang = resolvedLanguage();
     if (pretranscriptionDedup.isDuplicate({
@@ -497,6 +831,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           feedback: fastCommandFeedback('clear_guides', lang),
         };
       }
+      case 'confirm_allow':
+      case 'confirm_deny': {
+        const allow = matched.kind === 'confirm_allow';
+        const resolved = confirmCoordinator.resolveByVoice(allow ? 'allow' : 'deny');
+        if (!resolved) return { handled: false, action: matched.kind, reason: 'no-target' };
+        recordPretranscriptionIfNeeded(true);
+        return {
+          handled: true,
+          action: matched.kind,
+          reason: 'executed',
+          feedback: fastCommandFeedback(matched.kind, lang),
+        };
+      }
       case 'scroll_up':
       case 'scroll_down': {
         if (!targetSessionId) return { handled: false, action: matched.kind, reason: 'no-target' };
@@ -536,6 +883,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('computer-use-escape', message),
     onEscape: (sessionId, turnId) => {
       screenGuide.clearAll();
+      softYield.clearAll();
+      confirmCoordinator.cancelSession(undefined, 'escape');
+      aiCursorOverlay.hide();
       connector.stopTurn(sessionId, turnId);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
@@ -552,6 +902,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('computer-use-locked', message),
     onPhysicalInput: (sessionId, turnId, relocked) => {
       screenGuide.clearAll();
+      softYield.clearAll();
+      confirmCoordinator.cancelSession(undefined, 'cancel');
+      aiCursorOverlay.hide();
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
@@ -560,15 +913,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       deps.onControlStateChange?.();
     },
     onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
-  // Unlocked collaborative yield watcher: soft-pauses control when physical
-  // keyboard/mouse input arrives (never locks the screen; lower priority than
-  // locked-use and physical Escape).
+  // Unlocked collaborative yield watcher: routes physical pointer/keyboard/click
+  // events through the three-tier soft-yield silence controller so brief human
+  // nudges pause only for their quiet period and auto-resume, while sustained
+  // takeover escalates cleanly into a hard pause.
   const userYieldWatcher = new ComputerUseUserYieldWatcher({ command: deps.command,
     available: () => backend.availability().available,
+    continuous: true,
     log: message => deps.log('computer-use-yield', message),
     onPhysicalInput: (sessionId, turnId, source) => {
       if (!policy.yieldOnInputEnabled()) return;
-      pauseActiveControl(sessionId, turnId, source);
+      if (confirmCoordinator.pending) return;
+      softYield.recordInput(sessionId, turnId, source);
     },
     onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   const recordingNames = new Set(RECORDING_TOOLS.map(tool => tool.name));
@@ -580,9 +936,23 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       for (const id of owners.keys()) {
         try { if (policy.taskScope(id) && policy.sessionSettings(id).enabled) return true; } catch { /* Invalid task scope is unavailable. */ }
       }
-      try { return policy.get().enabled; } catch { return false; }
+      try {
+        const s = policy.get();
+        return s.enabled || s.companionEnabled;
+      } catch { return false; }
     },
-    tools: () => [...connector.tools, ...RECORDING_TOOLS],
+    tools: () => {
+      try {
+        if (policy.get().enabled) return [...connector.tools, ...RECORDING_TOOLS];
+        for (const id of owners.keys()) {
+          try { if (policy.taskScope(id) && policy.sessionSettings(id).enabled) return [...connector.tools, ...RECORDING_TOOLS]; } catch { /* ignore */ }
+        }
+        if (policy.get().companionEnabled) {
+          return connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
+        }
+      } catch { /* fall through */ }
+      return [...connector.tools, ...RECORDING_TOOLS];
+    },
     call: async (name, args, context) => {
       const started = performance.now();
       let terminalStatus: 'completed' | 'error' | 'cancelled' = 'completed';
@@ -603,15 +973,24 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   });
   async function dispatchToolCall(name: string, args: Record<string, unknown>, context: HostMcpCallContext): Promise<unknown> {
     context.assertCurrent();
-    if (policy.taskScope(context.sessionId) !== undefined) {
+    const scoped = policy.taskScope(context.sessionId) !== undefined;
+    if (scoped) {
       policy.guardSession(context.sessionId);
       if (recordingNames.has(name)) throw new Error('Friend tasks cannot record computer activity');
+    } else if (!policy.get().enabled) {
+      if (!policy.get().companionEnabled || !COMPANION_READONLY_TOOLS.has(name)) {
+        throw new Error('Computer Use is disabled; enable Computer Use to operate applications.');
+      }
+      if (name === 'get_desktop_screenshot' && !connector.turnStopped(context.sessionId, context.turnId)) {
+        escapeWatcher.ensure(context.sessionId, context.turnId);
+      }
+      return connector.call(name, args, context);
     }
     if (recordingNames.has(name)) return recordingConnector.call(name, args, context);
     // Read-only screen guide overlays never inject input and must not trigger
     // the active-control banner. Any already-armed Escape watch still clears
     // them immediately through onEscape and connector.stopTurn.
-    if (name === 'show_screen_guide' || name === 'clear_screen_guide') {
+    if (name === 'show_screen_guide' || name === 'clear_screen_guide' || name === 'write_task_note' || name === 'read_task_notes') {
       return connector.call(name, args, context);
     }
     // The in-use banner and physical watchers share the turn's lifetime; an
@@ -625,9 +1004,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       quotaGuard.startSession(context.sessionId, context.turnId, true);
       deps.onControlStateChange?.();
     }
-    const result = await connector.call(name, args, context);
-    if (name === 'set_computer_use_policy') await recording.updatePolicy();
-    return result;
+    const stepLabel = formatActiveStepLabel(name, args, resolvedLanguage());
+    activeStepLabels.set(context.sessionId, stepLabel);
+    deps.onControlStateChange?.();
+    try {
+      const result = await connector.call(name, args, context);
+      if (name === 'set_computer_use_policy') await recording.updatePolicy();
+      return result;
+    } finally {
+      if (activeStepLabels.get(context.sessionId) === stepLabel) {
+        activeStepLabels.delete(context.sessionId);
+        deps.onControlStateChange?.();
+      }
+    }
   }
   const bundleIcon = async (bundleRoot: string): Promise<string | undefined> => {
     const bundled = icnsIconDataUrl(bundleIconPathFromRoot(bundleRoot) ?? '');
@@ -682,6 +1071,70 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     ledgerList: options => actionLedger.list(options),
     ledgerUndo: undoLedgerEntry,
     ledgerClear: () => actionLedger.clear(),
+    onWorkspaceOptionsUpdated: () => {
+      syncWorkspaceSettings();
+      syncOcclusionPoll();
+      const current = policy.get();
+      if (!current.companionEnabled) screenGuide.clearAll();
+      if (!current.enabled && !current.companionEnabled) {
+        report(Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession)));
+      }
+      report(deps.enabledChanged(new AbortController().signal));
+      deps.onControlStateChange?.();
+    },
+    taskNotesList: sessionId => taskNotes.list(sessionId),
+    taskNotesUpsert: payload => {
+      const saved = taskNotes.upsert({
+        sessionId: payload.sessionId,
+        ...(payload.id ? { id: payload.id } : {}),
+        title: payload.title,
+        content: payload.content,
+        author: 'user',
+      });
+      return { note: saved.note, clamped: saved.truncated };
+    },
+    taskNotesRemove: noteId => ({ ok: taskNotes.remove(noteId) }),
+    clearCompletedHistory: () => {
+      const protectedSessions = new Set<string>();
+      for (const id of turns.keys()) protectedSessions.add(id);
+      if (overlayOwner) protectedSessions.add(overlayOwner);
+      if (yieldBarOwner) protectedSessions.add(yieldBarOwner.sessionId);
+      if (activeCompanionSessionId) protectedSessions.add(activeCompanionSessionId);
+      const notesResult = taskNotes.clearCompleted(protectedSessions);
+      const ledgerResult = actionLedger.clearCompleted(protectedSessions);
+      void Promise.resolve(deps.onClearCompletedHistory?.(protectedSessions)).catch(() => {});
+      const archiveResult = sessionArchive.prune(protectedSessions);
+      return {
+        ok: true,
+        removedNotes: notesResult.removedNotes,
+        keptNotes: notesResult.keptNotes,
+        removedLedgerEntries: ledgerResult.removedEntries,
+        keptLedgerEntries: ledgerResult.keptEntries,
+        prunedArchiveSessions: archiveResult.removedSessions,
+      };
+    },
+    diagnosticsGet: () => diagnostics.snapshot(),
+    diagnosticsOpenDir: async () => {
+      try {
+        const dir = diagnostics.directory();
+        const err = await shell.openPath(dir);
+        return err ? { ok: false, path: dir, error: err } : { ok: true, path: dir };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    archiveList: () => sessionArchive.listSessions(),
+    archivePickDir: () => deps.pickArchiveDirectory ? deps.pickArchiveDirectory() : Promise.resolve({ ok: false, canceled: true }),
+    shortcutConflicts: () => deps.shortcutConflicts ? deps.shortcutConflicts() : [],
+    applySafeShortcut: (slot, accelerator) => deps.applySafeShortcut
+      ? deps.applySafeShortcut(slot, accelerator)
+      : Promise.resolve({ ok: false, error: 'Shortcut update is unavailable' }),
+    openCompanion: () => {
+      if (!policy.get().companionEnabled) {
+        return Promise.resolve({ ok: false, error: 'Screen Companion is disabled' });
+      }
+      return deps.openCompanion ? deps.openCompanion() : Promise.resolve({ ok: false, error: 'Quick input is unavailable' });
+    },
   });
   registerRecordingHandlers(registry, panel);
 
@@ -689,6 +1142,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const owner = owners.get(id); if (!owner) return;
     if (owner.closing) return owner.closing;
     owner.retiring = true; turns.delete(id);
+    if (activeCompanionSessionId === id) { activeCompanionSessionId = undefined; deps.onControlStateChange?.(); }
     quotaGuard.stopSession(id);
     screenGuide.clearSession(id);
     escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
@@ -714,11 +1168,86 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
   return {
-    policy, recording, actionLedger, quotaGuard, fastTrack,
+    policy, recording, actionLedger, taskNotes, sessionArchive, diagnostics, quotaGuard, fastTrack,
     controlState: currentControlState,
     fastCommand: dispatchFastCommand,
+    pauseTurn(requestedSessionId?: string): boolean {
+      const targetSessionId = resolveActiveControlSession(requestedSessionId);
+      const turnId = targetSessionId
+        ? (overlayOwner === targetSessionId ? overlayTurn : undefined) ?? turns.get(targetSessionId)
+        : undefined;
+      if (!targetSessionId || !turnId) return false;
+      return pauseActiveControl(targetSessionId, turnId, 'command');
+    },
     resumeTurn: resumeActiveControl,
     stopTurn: stopActiveControl,
+    onCompanionFocusChanged(focused: boolean): void {
+      confirmCard.onVoiceSurfaceFocusChanged(focused);
+    },
+    noteCompanionSteer(sessionId: string): void {
+      if (sessionId) lastCompanionSteerAt.set(sessionId, Date.now());
+    },
+    markCompanionSession(sessionId: string): void {
+      if (!sessionId) return;
+      policy.markCompanionSession(sessionId);
+    },
+    isCompanionSession(sessionId: string): boolean {
+      return policy.isCompanionSession(sessionId);
+    },
+    preemptPendingActions(sessionId: string, turnId?: string): boolean {
+      return connector.preemptBatch(sessionId, turnId);
+    },
+    recordVoiceSoftYield(sessionId: string, turnId?: string, quietMs = 1800): boolean {
+      const target = resolveActiveControlSession(sessionId);
+      if (!target) return false;
+      const state = currentControlState(target);
+      if (state.mode !== 'control-companion' || (state.status !== 'controlling' && state.status !== 'guiding')) {
+        return false;
+      }
+      softYield.recordVoiceYield(target, turnId ?? deps.currentTurn(target) ?? 'voice-soft-yield', quietMs);
+      return true;
+    },
+    captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string } | undefined> {
+      return connector.captureForegroundContext();
+    },
+    captureFastCompanionFirstFrame(sessionId: string): Promise<{
+      path: string;
+      mimeType: string;
+      base64: string;
+      width: number;
+      height: number;
+      summary: string;
+      appName?: string;
+      bundleId?: string;
+      windowTitle?: string;
+    } | undefined> {
+      return connector.captureFastCompanionFirstFrame(sessionId);
+    },
+    isControlling(sessionId?: string): boolean {
+      const target = resolveActiveControlSession(sessionId);
+      if (!target) return false;
+      const state = currentControlState(target);
+      return state.mode === 'control-companion' && (state.status === 'controlling' || state.status === 'guiding');
+    },
+    consumeContextResetNeeded(sessionId: string): boolean {
+      if (!contextResetNeededSessions.has(sessionId)) return false;
+      contextResetNeededSessions.delete(sessionId);
+      return true;
+    },
+    registerCompanionSession(sessionId: string): void {
+      if (!sessionId) return;
+      policy.markCompanionSession(sessionId);
+      lastReceiptsBySession.delete(sessionId);
+      latestReceipt = undefined;
+      activeCompanionSessionId = sessionId;
+      deps.onControlStateChange?.();
+    },
+    clearCompanionSession(sessionId?: string): void {
+      if (!activeCompanionSessionId) return;
+      if (sessionId && activeCompanionSessionId !== sessionId) return;
+      activeCompanionSessionId = undefined;
+      deps.onControlStateChange?.();
+    },
     async captureAppshot(sourceId?: string, signal = new AbortController().signal, applicationToken?: string, soundEnabled = true) {
       if (closing) throw new Error('Application capture is shutting down');
       const match = sourceId?.match(/^window:(\d+)(?::\d+)?$/), windowId = match ? Number(match[1]) : undefined;
@@ -728,16 +1257,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return petAppshot(await native.request({ resourceId: randomUUID(), operationId: randomUUID(), generation: 1, sequence: 1, method: 'appshot', args: { ...(windowId ? { windowId } : {}), ...(processId ? { processId } : {}), soundEnabled } }, signal));
     },
     ownerAppsAvailable: () => restrictedNative.availability(),
-    async hostCapabilities(id: string): Promise<Record<string, Json>> {
+    async hostCapabilities(id: string, options?: { alwaysLoad?: boolean }): Promise<Record<string, Json>> {
       if (closing) throw new Error('Computer Use is shutting down');
       const initialScope = policy.taskScopeIdentity(id);
-      if (!policy.sessionSettings(id).enabled) return { mcpServers: [], runtimeCapabilityRoots: [] };
+      const sessionPolicy = policy.sessionSettings(id);
+      if (!sessionPolicy.enabled && !sessionPolicy.companionEnabled) return { mcpServers: [], runtimeCapabilityRoots: [] };
       if (owners.get(id)?.retiring) await releaseSession(id);
       if (closing) throw new Error('Computer Use is shutting down');
       let owner = owners.get(id);
       if (!owner) { connector.attachSession(id); owner = { retiring: false }; owners.set(id, owner); }
       try {
-        const capabilities = await mcp.hostCapabilities(id);
+        const alwaysLoad = options?.alwaysLoad === true || policy.isCompanionSession(id);
+        const capabilities = await mcp.hostCapabilities(id, { alwaysLoad });
         if (!serverLaunchRecorded) {
           serverLaunchRecorded = true;
           telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.serverLaunched, transport: 'http' });
@@ -752,27 +1283,88 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     observe(events: readonly unknown[]): void {
       for (const raw of events) {
         const event = object(raw), id = typeof event.sessionId === 'string' ? event.sessionId : '';
-        if (!id || !owners.has(id)) continue;
+        if (!id || (!owners.has(id) && activeCompanionSessionId !== id)) continue;
         const prior = turns.get(id), turn = typeof event.turnId === 'string' ? event.turnId : prior;
         if (event.type === 'stream_mode' && event.mode === 'requesting' && turn) {
           if (prior && prior !== turn) mcp.cancelTurn(id, prior); turns.set(id, turn);
+          if (policy.isCompanionSession(id)) {
+            companionReplyBuffers.set(id, '');
+            lastReceiptsBySession.delete(id);
+            latestReceipt = undefined;
+            deps.onControlStateChange?.();
+          }
+        } else if (policy.isCompanionSession(id) && event.type === 'text_delta' && typeof event.text === 'string') {
+          const prev = companionReplyBuffers.get(id) ?? '';
+          if (prev.length < 1200) companionReplyBuffers.set(id, (prev + event.text).slice(0, 1200));
         } else if (event.type === 'done' || event.type === 'interrupted' || (event.type === 'api_error' && event.terminal === true)) {
           if (turn) mcp.cancelTurn(id, turn); turns.delete(id);
+          activeStepLabels.delete(id);
+          if (activeCompanionSessionId === id) activeCompanionSessionId = undefined;
           quotaGuard.stopSession(id);
-          screenGuide.clearSession(id);
+          if (event.type === 'done') {
+            if (policy.isCompanionSession(id) && deps.getSessionContextPercent) {
+              void Promise.resolve(deps.getSessionContextPercent(id))
+                .then(pct => {
+                  if (typeof pct === 'number' && Number.isFinite(pct) && pct >= DEFAULT_CONTEXT_RESET_PERCENT) {
+                    contextResetNeededSessions.add(id);
+                  }
+                })
+                .catch(() => {});
+            }
+            const rawReply = (companionReplyBuffers.get(id) ?? '').replace(/\s+/g, ' ').trim();
+            companionReplyBuffers.delete(id);
+            const summaryText = rawReply ? rawReply.slice(0, 240) : undefined;
+            const rawReceipt = actionLedger.summarizeTurnReceipt(id, turn);
+            const ledgerRows = actionLedger.list({ sessionId: id, limit: 1 });
+            const canUndo = Boolean(ledgerRows[0] && ledgerRows[0].undoHint !== 'none');
+            const receipt: QuickInputTurnReceipt | undefined = rawReceipt
+              ? { ...rawReceipt, ...(summaryText ? { summaryText } : {}), ...(canUndo ? { canUndo } : {}) }
+              : (summaryText && policy.isCompanionSession(id)
+                ? {
+                    sessionId: id,
+                    completedAt: new Date().toISOString(),
+                    stepCount: 0,
+                    totalDurationMs: 0,
+                    summaryText,
+                    steps: [],
+                  }
+                : undefined);
+            if (receipt) {
+              lastReceiptsBySession.set(id, receipt);
+              latestReceipt = receipt;
+            }
+            const protectedSessions = new Set<string>([...turns.keys()]);
+            if (overlayOwner && overlayOwner !== id) protectedSessions.add(overlayOwner);
+            if (yieldBarOwner && yieldBarOwner.sessionId !== id) protectedSessions.add(yieldBarOwner.sessionId);
+            sessionArchive.prune(protectedSessions);
+          } else {
+            companionReplyBuffers.delete(id);
+          }
+          // Preserve persistent screen guides across normal turn completion (`done`)
+          // until explicitly cleared or dismissed by the user; interrupted/terminal
+          // errors still clear everything.
+          screenGuide.clearSession(id, event.type === 'done' ? { preservePersistent: true } : undefined);
           escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
+          deps.onControlStateChange?.();
         }
       }
     },
     shutdown(): Promise<{ complete: boolean }> {
       if (shutdownFlight) return shutdownFlight;
       closing = true;
+      if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }
+      lastCompanionSteerAt.clear();
       const tasks = [releaseAll(), mcp.shutdown()];
       const task = (async () => {
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
         quotaGuard.close();
+        softYield.clearAll();
+        confirmCoordinator.cancelSession(undefined, 'aborted');
+        confirmCard.destroy();
+        diagnosticsHud.destroy();
+        aiCursorOverlay.destroy();
         screenGuide.destroy();
         screenGuideOverlay.destroy();
         yieldBar.destroy();

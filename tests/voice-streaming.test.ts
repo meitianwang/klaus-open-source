@@ -415,4 +415,38 @@ for (const source of ['claude', 'codex', 'workbuddy', 'antigravity', 'trae', 'qo
   });
 }
 
+h.test('empty final event recovers last non-empty partial transcript while true silence emits empty-transcript', async () => {
+  let publish!: (event: Row) => Promise<void>, release!: () => void;
+  const events: Row[] = [], done = new Promise<void>(resolve => { release = resolve; });
+  const service = new VoiceService({ configRoot: root, platform: 'win32',
+    listModels: async () => [], readModelCredential: async () => null,
+    transcribeAudio: async () => { throw new Error('Unexpected file transcription'); },
+    micPermission: async () => ({ ok: true }), deliver: async (_id, _channel, event) => { events.push(event as Row); },
+    streaming: { available: async () => true, create: (_id, _source, _signal, onEvent) => {
+      publish = onEvent;
+      return { ready: Promise.resolve(), done, audio: async () => {}, stop: async () => {}, close: release };
+    } },
+  });
+  service.attachOwner(1); kvSet('voice.input.source', 'qwenwork', root); kvSet('voice.input.experience', 'realtime', root);
+  kvSet('voice.polish.enabled', 'off', root); service.store.clearHistory();
+  try {
+    // Case 1: Helper emitted a partial then sent an empty final -> recovers lastPartial.
+    assert.equal((await service.start(1, { operationId: 'recover-partial' })).ok, true);
+    await publish({ type: 'partial', text: '打开微信' });
+    await service.stop(1, { sessionId: 'recover-partial' });
+    await publish({ type: 'final', text: '' });
+    assert.equal(events.at(-1)?.type, 'final');
+    assert.equal(events.at(-1)?.text, '打开微信');
+    assert.equal(events.some(event => event.type === 'error' && event.code === 'empty-transcript'), false);
+
+    // Case 2: True silence (no partial + empty final) -> emits empty-transcript cleanly.
+    events.length = 0;
+    assert.equal((await service.start(1, { operationId: 'true-silence' })).ok, true);
+    await service.stop(1, { sessionId: 'true-silence' });
+    await publish({ type: 'final', text: '   ' });
+    assert.equal(events.at(-1)?.type, 'error');
+    assert.equal(events.at(-1)?.code, 'empty-transcript');
+  } finally { await service.shutdown(); }
+});
+
 void h.finish(join(root, 'result.json'), 'voice-streaming').then(code => { if (!code) rmSync(root, { recursive: true, force: true }); process.exitCode = code; });

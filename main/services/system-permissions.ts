@@ -45,6 +45,9 @@ export interface SystemPermissionDependencies {
   /** Presents a floating drag-and-drop helper panel beneath System Settings for list-based panes. */
   showDragGuide?(options: PermissionGuideOptions): boolean;
   closeDragGuide?(restorePreviousApp?: boolean): void;
+  /** Presents a live companion checklist card beside System Settings for Computer Use permissions. */
+  showCompanionGuide?(focusedKind: string): Promise<boolean> | boolean;
+  closeCompanionGuide?(): void;
 }
 async function fullDiskAccess(): Promise<Status> {
   try {
@@ -78,6 +81,10 @@ export class SystemPermissions {
       accessibility: safely(() => this.deps.preferences.isTrustedAccessibilityClient(false) ? 'granted' : 'unknown'),
       screenRecording: safely(() => {
         const status = this.deps.preferences.getMediaAccessStatus('screen');
+        return status === 'granted' ? 'granted' : status === 'denied' || status === 'restricted' ? 'denied' : 'unknown';
+      }),
+      microphone: safely(() => {
+        const status = this.deps.preferences.getMediaAccessStatus('microphone');
         return status === 'granted' ? 'granted' : status === 'denied' || status === 'restricted' ? 'denied' : 'unknown';
       }),
       automation, photosLibrary, location, notification,
@@ -127,6 +134,14 @@ export class SystemPermissions {
         this.activeGuideKind = null;
         try { this.deps.closeDragGuide?.(false); } catch { /* ignore cleanup failure */ }
       }
+      if (key && (key === 'screenRecording' || key === 'accessibility' || key === 'microphone') && this.deps.showCompanionGuide) {
+        try {
+          const companionShown = Boolean(await this.deps.showCompanionGuide(key));
+          if (companionShown) guideShown = true;
+        } catch {
+          // Companion checklist is best-effort.
+        }
+      }
       return {
         ok: true,
         ...(guideShown ? { guideShown: true } : {}),
@@ -135,8 +150,23 @@ export class SystemPermissions {
       };
     } catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'settings-open-failed' }; }
   }
+  async showCompanion(focusedKind?: string): Promise<Json> {
+    if ((this.deps.platform ?? process.platform) !== 'darwin') return { ok: false, error: 'unsupported platform' };
+    if (!this.deps.showCompanionGuide) return { ok: false, error: 'companion guide unavailable' };
+    try {
+      const shown = Boolean(await this.deps.showCompanionGuide(focusedKind || 'screenRecording'));
+      return { ok: true, shown };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'companion-guide-failed' };
+    }
+  }
+  closeCompanion(): Json {
+    try { this.deps.closeCompanionGuide?.(); } catch { /* ignore */ }
+    return { ok: true };
+  }
   close(): void {
     this.activeGuideKind = null;
     try { this.deps.closeDragGuide?.(false); } catch { /* ignore shutdown cleanup failure */ }
+    try { this.deps.closeCompanionGuide?.(); } catch { /* ignore shutdown cleanup failure */ }
   }
 }

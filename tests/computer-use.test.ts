@@ -60,11 +60,11 @@ function fixture(override?: ComputerUseBackend['request'], hooks: Partial<Pick<C
   return { connector, policy, requests, approvals, currentState, context, configRoot,
     read: (ctx = context()) => connector.call('get_app_state', { app: app.input }, ctx) };
 }
-h.test('twenty-six named tools preserve explicit read and write effect annotations', () => {
-  strict.equal(COMPUTER_USE_TOOLS.length, 27); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 27);
+h.test('thirty named tools preserve explicit read and write effect annotations', () => {
+  strict.equal(COMPUTER_USE_TOOLS.length, 30); strict.equal(new Set(COMPUTER_USE_TOOLS.map(tool => tool.name)).size, 30);
   for (const tool of COMPUTER_USE_TOOLS) {
     strict.equal(tool.inputSchema.additionalProperties, false);
-    strict.equal(tool.annotations.readOnlyHint, ['list_apps', 'get_app_state', 'get_computer_use_policy', 'get_desktop_screenshot', 'show_screen_guide', 'clear_screen_guide'].includes(tool.name));
+    strict.equal(tool.annotations.readOnlyHint, ['list_apps', 'get_app_state', 'get_computer_use_policy', 'get_desktop_screenshot', 'show_screen_guide', 'clear_screen_guide', 'read_task_notes'].includes(tool.name));
   }
 });
 h.test('app discovery retains the exact path, bundle identifier and running process for recovery', async () => {
@@ -1148,7 +1148,7 @@ h.test('the configured platform stop wording is delivered verbatim before any na
   const next = await f.read(f.context('a', 'turn2'));
   strict.ok(next.content[0]?.text);
 });
-h.test('the escape watcher reports a physical escape for the attributed turn and settles on stop', async () => {
+h.test('the escape watcher reports a double physical escape for the attributed turn and ignores a single press', async () => {
   const script = fakeWatcherScript('escape-watcher', `
 process.stderr.write('klaus-escape-watch-started\\n');
 let buffer = '';
@@ -1158,6 +1158,7 @@ process.stdin.on('data', chunk => {
   if (buffer.includes('"stop":true')) { process.stdout.write('{"event":"stopped"}\\n'); process.exit(0); }
 });
 setTimeout(() => process.stdout.write('{"event":"escape"}\\n'), 50);
+setTimeout(() => process.stdout.write('{"event":"escape"}\\n'), 140);
 `);
   const escapes: Array<[string, string]> = [];
   const watcher = new ComputerUseEscapeWatcher({ command: watcherCommand(script), available: () => true, log: () => {},

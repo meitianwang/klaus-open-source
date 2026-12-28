@@ -1,6 +1,28 @@
 interface Receipt { text: string; state: 'preparing' | 'dispatched' | 'confirmed' | 'uncertain'; done: Promise<void> }
 export interface QuickInputSubmission { text: string; submissionId: string }
 
+/**
+ * Deterministic refusal thrown when a submission is known NOT to have been
+ * accepted or sent, so the caller can surface the real error and retry safely.
+ */
+export class QuickInputRejectedError extends Error {
+  readonly definite = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuickInputRejectedError';
+  }
+}
+
+export function isDefiniteQuickInputRejection(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof QuickInputRejectedError) return true;
+  const candidate = error as { definite?: unknown; message?: unknown };
+  if (candidate.definite === true) return true;
+  // Explicit renderer NAK from AcknowledgedPush.acknowledge(..., false) proves
+  // the consumer rejected before accepting the message.
+  return candidate.message === 'Renderer could not consume output';
+}
+
 /** A missing renderer ACK is ambiguous; resending it could create a second conversation. */
 export class QuickInputDelivery {
   private readonly receipts = new Map<string, Receipt>();
@@ -31,7 +53,10 @@ export class QuickInputDelivery {
       await this.deps.deliver(value);
       receipt.state = 'confirmed';
     }).catch(error => {
-      if (receipt.state === 'preparing') { this.receipts.delete(value.submissionId); throw error; }
+      if (receipt.state === 'preparing' || isDefiniteQuickInputRejection(error)) {
+        this.receipts.delete(value.submissionId);
+        throw error;
+      }
       receipt.state = 'uncertain'; throw new Error('quick-input-submission-unconfirmed');
     });
     return receipt.done;

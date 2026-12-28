@@ -34,3 +34,87 @@ export function normalizeKeyChord(specification: string): string {
   }
   return [...new Set(normalized), final].join('+');
 }
+
+const CANONICAL_MODIFIER_GROUP: Record<string, 'super' | 'ctrl' | 'alt' | 'shift'> = {
+  super: 'super', meta: 'super', cmd: 'super', command: 'super', controlormeta: 'super',
+  super_l: 'super', super_r: 'super', meta_l: 'super', meta_r: 'super',
+  ctrl: 'ctrl', control: 'ctrl', control_l: 'ctrl', control_r: 'ctrl',
+  alt: 'alt', option: 'alt', alt_l: 'alt', alt_r: 'alt',
+  shift: 'shift', shift_l: 'shift', shift_r: 'shift',
+};
+
+const SYMBOLIC_HOTKEY_DESCRIPTIONS: Record<string, string> = {
+  'super+space': 'Spotlight search',
+  'alt+super+space': 'Finder search window',
+  'ctrl+space': 'Input source switcher',
+  'alt+ctrl+space': 'Next input source switcher',
+  'super+tab': 'Application switcher',
+  'shift+super+tab': 'Reverse application switcher',
+  'ctrl+super+q': 'Lock screen',
+  'alt+super+escape': 'Force Quit Applications',
+  'ctrl+up': 'Mission Control',
+  'ctrl+down': 'Application windows overview',
+  'ctrl+left': 'Move left a Space',
+  'ctrl+right': 'Move right a Space',
+  'shift+super+3': 'System screenshot',
+  'shift+super+4': 'System selection screenshot',
+  'shift+super+5': 'System screenshot and recording toolbar',
+  'ctrl+shift+super+3': 'System screenshot to clipboard',
+  'ctrl+shift+super+4': 'System selection screenshot to clipboard',
+};
+
+/**
+ * Identify system-global symbolic hotkey chords that trigger OS-level overlays,
+ * input-source switching, screen locking, or workspace switching.
+ */
+export function isSymbolicHotkeyChord(normalizedKey: string): { symbolic: boolean; description?: string } {
+  const parts = normalizedKey.split('+').map(part => part.trim().toLowerCase()).filter(Boolean);
+  if (parts.length < 2) return { symbolic: false };
+  let mainKey = parts.pop()!;
+  if (mainKey === 'esc') mainKey = 'escape';
+  const mods = new Set<'super' | 'ctrl' | 'alt' | 'shift'>();
+  for (const part of parts) {
+    const group = CANONICAL_MODIFIER_GROUP[part];
+    if (!group) return { symbolic: false };
+    mods.add(group);
+  }
+  const canonical = [...[...mods].sort(), mainKey].join('+');
+  const description = SYMBOLIC_HOTKEY_DESCRIPTIONS[canonical];
+  return description ? { symbolic: true, description } : { symbolic: false };
+}
+
+/**
+ * Split literal text into chunks for Unicode keyboard posting while keeping
+ * surrogate pairs intact and preventing consecutive-space runs from being
+ * broken into isolated single spaces that trigger macOS double-space period
+ * substitution.
+ */
+export function segmentTextForPeriodGuard(text: string, maxChunkUnits = 20): string[] {
+  const limit = Math.max(2, Math.floor(maxChunkUnits));
+  if (!text) return [];
+  const chunks: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(text.length, offset + limit);
+    if (end < text.length) {
+      // Never split a UTF-16 surrogate pair.
+      const prevCode = text.charCodeAt(end - 1);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff && end > offset + 1) end -= 1;
+      // Avoid splitting a trailing run of consecutive spaces across chunks.
+      // If the entire chunk is spaces (run length > limit), keep the full chunk
+      // intact instead of degenerating to single-space events.
+      if (text[end - 1] === ' ' && text[end] === ' ') {
+        let back = end;
+        while (back > offset && text[back - 1] === ' ') {
+          back -= 1;
+        }
+        if (back > offset) {
+          end = back;
+        }
+      }
+    }
+    chunks.push(text.slice(offset, end));
+    offset = end;
+  }
+  return chunks;
+}

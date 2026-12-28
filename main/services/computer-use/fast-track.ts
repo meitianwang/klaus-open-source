@@ -238,10 +238,68 @@ export interface FastTrackCompleteTextResponse {
   text: string;
 }
 
+export type FastTrackImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+export type FastTrackImageDetail = 'auto' | 'low' | 'high' | 'original';
+
+export interface FastTrackMultimodalImage {
+  mimeType: FastTrackImageMimeType;
+  base64: string;
+  detail?: FastTrackImageDetail;
+}
+
+export interface FastTrackCompleteMultimodalRequest {
+  operationId: string;
+  source: string;
+  modelId: string;
+  system: string;
+  prompt: string;
+  images: readonly FastTrackMultimodalImage[];
+  maxOutputTokens: number;
+  timeoutMs: number;
+}
+
+export interface FastTrackCompleteMultimodalResponse {
+  source: string;
+  modelId: string;
+  text: string;
+}
+
+export interface VisualTargetCandidate {
+  x: number;
+  y: number;
+  label?: string;
+  confidence?: number;
+}
+
+export interface VisualScreeningRequest {
+  instruction: string;
+  images: readonly FastTrackMultimodalImage[];
+  activeSource: string;
+  activeModelId: string;
+  availableModels?: readonly SameSourceCatalogModel[];
+  allowCrossSourceOverride?: boolean;
+  appName?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface VisualScreeningResult {
+  usedFastTrack: boolean;
+  source?: string;
+  modelId?: string;
+  routingReason?: SameSourceVisionFastResolution['reason'];
+  targets?: VisualTargetCandidate[];
+  guidanceText?: string;
+  durationMs: number;
+  reason: 'ok' | 'unconfigured' | 'unsupported' | 'invalid_request' | 'cross_source_blocked' | 'timeout' | 'cancelled' | 'error' | 'invalid_response';
+}
+
 export interface ComputerUseFastTrackDependencies {
   configRoot: string;
   completeText(request: FastTrackCompleteTextRequest): Promise<FastTrackCompleteTextResponse>;
   cancelTextCompletion?(operationId: string): Promise<void> | void;
+  completeMultimodal?(request: FastTrackCompleteMultimodalRequest): Promise<FastTrackCompleteMultimodalResponse>;
+  cancelMultimodalCompletion?(operationId: string): Promise<void> | void;
   defaultTimeoutMs?: number;
   log?(message: string): void;
 }
@@ -270,6 +328,12 @@ const FAST_TRACK_SYSTEM_PROMPT = [
   'Pick at most 3 element indices that best match the instruction, or [] if none match.',
 ].join('\n');
 
+const FAST_TRACK_VISUAL_SYSTEM_PROMPT = [
+  'You locate clickable visual targets in the provided screenshot(s) for a single user goal.',
+  'Return strict JSON only: {"targets":[{"x":123,"y":456,"label":"short label","confidence":0.9}],"guidanceText":"short hint"}.',
+  'Coordinates must be screenshot pixel integers. Pick at most 3 targets, or [] if none match.',
+].join('\n');
+
 function parseFastTrackJson(raw: string): { candidateIndices: string[]; guidanceText?: string } | null {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   if (!cleaned) return null;
@@ -290,9 +354,42 @@ function parseFastTrackJson(raw: string): { candidateIndices: string[]; guidance
   }
 }
 
+function parseVisualFastTrackJson(raw: string): { targets: VisualTargetCandidate[]; guidanceText?: string } | null {
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rawTargets = Array.isArray(parsed.targets) ? parsed.targets : [];
+    const targets: VisualTargetCandidate[] = [];
+    for (const item of rawTargets) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const row = item as Record<string, unknown>;
+      if (typeof row.x !== 'number' || typeof row.y !== 'number' || !Number.isFinite(row.x) || !Number.isFinite(row.y)) continue;
+      const label = typeof row.label === 'string' && row.label.trim() ? row.label.trim().slice(0, 120) : undefined;
+      const confidence = typeof row.confidence === 'number' && Number.isFinite(row.confidence)
+        ? Math.max(0, Math.min(1, row.confidence))
+        : undefined;
+      targets.push({
+        x: Math.round(row.x),
+        y: Math.round(row.y),
+        ...(label ? { label } : {}),
+        ...(confidence !== undefined ? { confidence } : {}),
+      });
+      if (targets.length >= 3) break;
+    }
+    const guidanceText = typeof parsed.guidanceText === 'string' && parsed.guidanceText.trim()
+      ? parsed.guidanceText.trim().slice(0, 240)
+      : undefined;
+    return { targets, ...(guidanceText ? { guidanceText } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Host-owned fast-track text/AX screening helper built directly on the existing
- * `engine/completeText` facade method (zero Rust engine changes).
+ * Host-owned fast-track AX and multimodal screening helper built on the
+ * `engine/completeText` and `engine/completeMultimodal` facade methods.
  *
  * Every call carries an independent `operationId` and strict timeout ceiling so
  * timeouts, cancellations, or unavailable fast models degrade immediately to
@@ -303,6 +400,10 @@ export class ComputerUseFastTrack {
 
   configuredTarget(): { source: string; modelId: string } | null {
     return readFeatureModelReference('computer_use_fast', this.deps.configRoot);
+  }
+
+  hasMultimodalTrack(): boolean {
+    return typeof this.deps.completeMultimodal === 'function';
   }
 
   resolveSameSourceVisionTarget(options: {
@@ -396,6 +497,133 @@ export class ComputerUseFastTrack {
         this.deps.log?.(`fast-track screening degraded to main model: ${String(error)}`);
       }
       return { usedFastTrack: false, source: target.source, modelId: target.modelId, durationMs: Date.now() - started, reason };
+    } finally {
+      if (timer) clearTimeout(timer);
+      request.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async screenVisualTargets(request: VisualScreeningRequest): Promise<VisualScreeningResult> {
+    const started = Date.now();
+    if (!this.deps.completeMultimodal) {
+      return { usedFastTrack: false, durationMs: Date.now() - started, reason: 'unsupported' };
+    }
+    const activeSource = request.activeSource.trim();
+    const activeModelId = request.activeModelId.trim();
+    if (!activeSource || !activeModelId || !request.instruction.trim()
+      || request.images.length < 1 || request.images.length > 2
+      || request.images.some(img => !img.base64.trim())) {
+      return { usedFastTrack: false, durationMs: Date.now() - started, reason: 'invalid_request' };
+    }
+
+    const configured = this.configuredTarget();
+    if (
+      configured
+      && configured.source.trim()
+      && configured.source.trim() !== activeSource
+      && request.allowCrossSourceOverride !== true
+    ) {
+      return {
+        usedFastTrack: false,
+        source: configured.source.trim(),
+        modelId: configured.modelId.trim(),
+        durationMs: Date.now() - started,
+        reason: 'cross_source_blocked',
+      };
+    }
+
+    const resolution = this.resolveSameSourceVisionTarget({
+      source: activeSource,
+      currentModelId: activeModelId,
+      availableModels: request.availableModels,
+      allowCrossSourceOverride: request.allowCrossSourceOverride === true,
+    });
+    if (resolution.reason === 'current_model_fallback') {
+      return {
+        usedFastTrack: false,
+        source: resolution.source,
+        modelId: resolution.modelId,
+        routingReason: resolution.reason,
+        durationMs: Date.now() - started,
+        reason: 'unconfigured',
+      };
+    }
+    if (request.signal?.aborted) {
+      return {
+        usedFastTrack: false,
+        source: resolution.source,
+        modelId: resolution.modelId,
+        routingReason: resolution.reason,
+        durationMs: Date.now() - started,
+        reason: 'cancelled',
+      };
+    }
+
+    const operationId = `cu-vfast-${randomUUID()}`;
+    const timeoutMs = Math.max(
+      250,
+      Math.min(FAST_TRACK_MAX_TIMEOUT_MS, Math.floor(request.timeoutMs ?? this.deps.defaultTimeoutMs ?? FAST_TRACK_DEFAULT_TIMEOUT_MS)),
+    );
+    const prompt = [
+      request.appName ? `App: ${request.appName}` : '',
+      `Instruction: ${request.instruction.trim().slice(0, 500)}`,
+    ].filter(Boolean).join('\n');
+
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cancel = (): void => {
+      try { void Promise.resolve(this.deps.cancelMultimodalCompletion?.(operationId)).catch(() => {}); } catch { /* ignore */ }
+    };
+    const onAbort = (): void => { cancel(); };
+    request.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const completion = this.deps.completeMultimodal({
+        operationId,
+        source: resolution.source,
+        modelId: resolution.modelId,
+        system: FAST_TRACK_VISUAL_SYSTEM_PROMPT,
+        prompt,
+        images: request.images,
+        maxOutputTokens: FAST_TRACK_MAX_OUTPUT_TOKENS,
+        timeoutMs,
+      });
+      const response = await Promise.race([
+        completion,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            cancel();
+            reject(new Error('fast_track_timeout'));
+          }, timeoutMs);
+        }),
+      ]);
+      if (request.signal?.aborted) {
+        return { usedFastTrack: false, source: resolution.source, modelId: resolution.modelId, routingReason: resolution.reason, durationMs: Date.now() - started, reason: 'cancelled' };
+      }
+      if (response.source !== resolution.source || response.modelId !== resolution.modelId || typeof response.text !== 'string') {
+        return { usedFastTrack: false, source: resolution.source, modelId: resolution.modelId, routingReason: resolution.reason, durationMs: Date.now() - started, reason: 'invalid_response' };
+      }
+      const parsed = parseVisualFastTrackJson(response.text);
+      if (!parsed) {
+        return { usedFastTrack: false, source: resolution.source, modelId: resolution.modelId, routingReason: resolution.reason, durationMs: Date.now() - started, reason: 'invalid_response' };
+      }
+      return {
+        usedFastTrack: true,
+        source: resolution.source,
+        modelId: resolution.modelId,
+        routingReason: resolution.reason,
+        targets: parsed.targets,
+        ...(parsed.guidanceText ? { guidanceText: parsed.guidanceText } : {}),
+        durationMs: Date.now() - started,
+        reason: 'ok',
+      };
+    } catch (error) {
+      const reason = request.signal?.aborted ? 'cancelled' : timedOut ? 'timeout' : 'error';
+      if (reason === 'error') {
+        this.deps.log?.(`multimodal fast-track degraded to main model: ${String(error)}`);
+      }
+      return { usedFastTrack: false, source: resolution.source, modelId: resolution.modelId, routingReason: resolution.reason, durationMs: Date.now() - started, reason };
     } finally {
       if (timer) clearTimeout(timer);
       request.signal?.removeEventListener('abort', onAbort);

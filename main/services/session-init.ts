@@ -385,6 +385,17 @@ export function hostCapabilityDirectives(
  *                    scratch one; decides `plansDirectory`.
  * @param runtimePolicyOverride  A scoped host caller can supply a complete execution policy.
  */
+export const SCREEN_COMPANION_BASE_PROMPT = [
+  'You are Klaus Screen Companion, a fast, lightweight on-screen assistant.',
+  'Your computer-use tools are already loaded directly in this session. Never search for tools, skills, or workspace code.',
+  'Action rules:',
+  '- To launch, open, or switch to an application (for example "打开微信", "open Safari", "switch to Finder"), call `open_app` immediately as your first and only action unless the user asks for further steps inside the app.',
+  '- To inspect what is currently on screen, call `get_desktop_screenshot` (or `get_app_state` for a specific window).',
+  '- To point out UI elements without clicking, call `show_screen_guide`.',
+  '- To perform multi-step UI interactions, prefer `batch_actions` over slow single-step round trips.',
+  '- Keep replies ultra-concise (1-2 short sentences confirming what was done or observed).',
+].join('\n');
+
 export interface SessionInitOptions {
   rendererId: string;
   cwd: string;
@@ -394,6 +405,8 @@ export interface SessionInitOptions {
   collaborationMode?: 'plan' | 'default';
   /** Lock a coordinator/internal Bot session to default work, plan, and goal modes. */
   forceDefaultWorkMode?: boolean;
+  /** Lightweight isolated Screen Companion session (excluded from main catalog, direct computer-use tools only). */
+  screenCompanion?: boolean;
   configRoot?: string;
   resolvedAuth?: SessionAuthResolution;
 }
@@ -470,6 +483,22 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
 
   if (resolved.modelTierTargets !== undefined) init.modelTierTargets = resolved.modelTierTargets;
   init.modelSource = { source: resolved.source, modelId: resolved.selection.replace(new RegExp('^' + resolved.source + ':'), ''), selection: resolved.selection };
+  if (options.screenCompanion) {
+    init.sessionRole = 'companion';
+    init.baseInstructions = SCREEN_COMPANION_BASE_PROMPT;
+    init.dynamicTools = [];
+    const cfg = init.config as Record<string, Json>;
+    if (resolved.source === 'codex' || resolved.supportsFastMode === true) {
+      cfg.fastMode = true;
+    }
+    const existingAllow = Array.isArray(cfg.allow)
+      ? cfg.allow.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    if (!existingAllow.includes('mcp__computer-use__*')) {
+      cfg.allow = [...existingAllow, 'mcp__computer-use__*'];
+    }
+    delete init.developerInstructions;
+  }
   return { ok: true, init };
 }
 

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { deadline, string } from './types';
 import type { ComputerUseHelperCommand } from '../../native/computer-use';
 
-export type UserYieldInputSource = 'mouse' | 'keyboard' | 'wheel';
+export type UserYieldInputSource = 'mouse' | 'pointer' | 'keyboard' | 'click' | 'wheel';
 
 export interface UserYieldWatchDependencies {
   command?: ComputerUseHelperCommand;
@@ -17,6 +17,8 @@ export interface UserYieldWatchDependencies {
   moveThresholdPx?: number;
   /** Startup grace window in milliseconds to ignore click-release tails. */
   graceMs?: number;
+  /** Keep listening after reporting physical input so soft-yield quiet periods can extend or escalate. */
+  continuous?: boolean;
 }
 
 export const USER_YIELD_WATCH_STARTED_MARKER = 'klaus-user-yield-watch-started';
@@ -36,7 +38,8 @@ interface Active {
 }
 
 function normalizeSource(value: unknown): UserYieldInputSource {
-  return value === 'keyboard' || value === 'wheel' ? value : 'mouse';
+  if (value === 'keyboard' || value === 'wheel' || value === 'click' || value === 'pointer') return value;
+  return 'mouse';
 }
 
 /**
@@ -124,13 +127,14 @@ export class ComputerUseUserYieldWatcher {
     child.stdin.on('error', () => { /* a broken pipe settles through close */ });
     const moveThresholdPx = Math.max(4, Math.min(256, Math.round(this.deps.moveThresholdPx ?? USER_YIELD_DEFAULT_MOVE_THRESHOLD_PX)));
     const graceMs = Math.max(0, Math.min(5000, Math.round(this.deps.graceMs ?? USER_YIELD_DEFAULT_GRACE_MS)));
+    const continuous = this.deps.continuous === true;
     child.stdin.write(JSON.stringify({
       resourceId: randomUUID(),
       operationId: randomUUID(),
       generation: 1,
       sequence: 1,
       method: 'watchUserYield',
-      args: { moveThresholdPx, graceMs },
+      args: { moveThresholdPx, graceMs, ...(continuous ? { continuous: true } : {}) },
     }) + '\n');
     this.armIdle(current);
   }

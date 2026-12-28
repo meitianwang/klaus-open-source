@@ -1,0 +1,416 @@
+import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { DesktopPetRealtime, registerCompanionRealtimeHandlers } from '../main/pets/realtime';
+import { resolveSameSourceRealtimeProvider } from '../main/pets/realtime-source';
+import { shouldCaptureCompanionFirstFrame } from '../main/services/computer-use/connector';
+import { ChannelRegistry } from '../main/ipc/registry';
+import type { Json } from '../main/ipc/contract';
+
+async function run(): Promise<void> {
+  // 1. Strict same-source priority: honor explicit preference, auto-map only matching active source, NEVER cross-source switch.
+  assert.equal(resolveSameSourceRealtimeProvider('subscription:zhipu', 'codex'), 'subscription:zhipu');
+  assert.equal(resolveSameSourceRealtimeProvider(undefined, 'codex'), 'subscription:codex');
+  assert.equal(resolveSameSourceRealtimeProvider('', 'zhipu'), 'subscription:zhipu');
+  assert.equal(resolveSameSourceRealtimeProvider('  ', 'qoder'), 'subscription:qoder');
+  assert.equal(resolveSameSourceRealtimeProvider(undefined, 'anthropic'), undefined);
+  assert.equal(resolveSameSourceRealtimeProvider(undefined, 'deepseek'), undefined);
+  assert.equal(resolveSameSourceRealtimeProvider(undefined, 'openai'), undefined);
+  assert.equal(resolveSameSourceRealtimeProvider(undefined, undefined), undefined);
+
+  // 2. First-frame parallel pre-capture heuristic: skip pure app-launch commands, capture for visual/click/read commands.
+  assert.equal(shouldCaptureCompanionFirstFrame('打开微信'), false);
+  assert.equal(shouldCaptureCompanionFirstFrame('打开 Safari'), false);
+  assert.equal(shouldCaptureCompanionFirstFrame('open Finder'), false);
+  assert.equal(shouldCaptureCompanionFirstFrame('launch Slack'), false);
+  assert.equal(shouldCaptureCompanionFirstFrame('帮我点一下右上角的发布按钮'), true);
+  assert.equal(shouldCaptureCompanionFirstFrame('看看屏幕上这个报错怎么修'), true);
+  assert.equal(shouldCaptureCompanionFirstFrame('打开微信并给张三发消息'), true);
+  assert.equal(shouldCaptureCompanionFirstFrame('click the submit button'), true);
+
+  // 3. Companion realtime registration, custom instructions forwarding, 3-way audio lease exclusivity,
+  //    continuous multi-turn flow, barge-in preemption latency, and lock-screen releaseActive recovery.
+  const requests: Array<{ method: string; params: Record<string, Json> }> = [];
+  const emitted: Array<{ ownerId: number; event: unknown }> = [];
+  const preempted: Array<{ kind: string; sessionId?: string; latencyMs: number }> = [];
+  let peerReserved = false;
+
+  const companionRealtime = new DesktopPetRealtime({
+    owns: id => id === 42,
+    visible: () => true,
+    beforeStart: () => {
+      if (peerReserved) throw new Error('VOICE_BUSY');
+    },
+    availability: async () => ({
+      available: true,
+      sourceId: 'subscription:codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voices: ['alloy', 'verse'],
+      defaultVoice: 'verse',
+      voice: 'verse',
+    }),
+    prepare: async () => ({
+      sessionId: 'companion-session-1',
+      engineId: 'engine-companion-1',
+      authMode: 'codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voice: 'verse',
+      instructions: 'Current foreground window: Notes — Draft.',
+    }),
+    request: async (method, params): Promise<Json> => {
+      requests.push({ method, params });
+      if (method === 'session/realtimeStart') {
+        return {
+          callId: 'call-companion-1',
+          answerSdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+          protocol: 'frameless',
+          transcriptSource: 'engine',
+        };
+      }
+      return { ok: true };
+    },
+    emit: (ownerId, event) => {
+      emitted.push({ ownerId, event });
+    },
+    onEngineEvent: event => {
+      if (event.kind === 'input_audio_buffer.speech_started') {
+        preempted.push({ kind: 'speech_started', sessionId: event.sessionId, latencyMs: 0 });
+      }
+    },
+    onInterrupt: sessionId => {
+      preempted.push({ kind: 'interrupt', sessionId, latencyMs: 0 });
+    },
+  });
+
+  const registry = new ChannelRegistry();
+  registerCompanionRealtimeHandlers(registry, companionRealtime);
+  for (const ch of [
+    'screen-companion:realtime-state',
+    'screen-companion:negotiate-realtime',
+    'screen-companion:end-realtime',
+    'screen-companion:realtime-control',
+    'screen-companion:realtime-audio',
+  ]) {
+    assert.ok(registry.lookup(ch), `channel ${ch} must be registered`);
+  }
+
+  // Audio lease exclusivity check: rejects synchronously when another voice surface holds the mic.
+  peerReserved = true;
+  assert.throws(
+    () => companionRealtime.negotiate(42, {
+      requestId: 'req-blocked',
+      offerSdp: 'v=0\r\n',
+      microphoneMuted: false,
+      speakerMuted: false,
+    }),
+    /VOICE_BUSY/,
+  );
+  peerReserved = false;
+
+  // Negotiate full-duplex companion realtime call and verify instructions forwarding.
+  const answer = await companionRealtime.negotiate(42, {
+    requestId: 'req-1',
+    offerSdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  assert.equal(answer.sessionId, 'companion-session-1');
+  assert.equal(answer.protocol, 'frameless');
+  const startReq = requests.find(r => r.method === 'session/realtimeStart');
+  assert.ok(startReq, 'session/realtimeStart must be sent');
+  assert.equal(startReq!.params.authMode, 'codex');
+  assert.equal(startReq!.params.instructions, 'Current foreground window: Notes — Draft.');
+
+  // Engine confirms sideband ready before renderer signals WebRTC connected.
+  const emitRealtimeEvent = (eventPayload: Record<string, Json>, requestId = 'req-1') => {
+    companionRealtime.observeEngine({
+      type: 'productEvent',
+      method: 'session/realtimeEvent',
+      params: {
+        sessionId: 'engine-companion-1',
+        requestId,
+        event: eventPayload,
+      },
+    } as any);
+  };
+  emitRealtimeEvent({ type: 'started', callId: 'call-companion-1' });
+  await companionRealtime.control(42, { requestId: 'req-1', generation: answer.generation, action: 'connected' });
+  assert.equal(companionRealtime.snapshot().phase, 'active');
+  assert.equal(companionRealtime.snapshot().activity, 'listening');
+
+  // Continuous 3-turn hands-free conversation without ending/restarting the call.
+  for (let turn = 1; turn <= 3; turn++) {
+    const t0 = performance.now();
+    emitRealtimeEvent({ type: 'input_audio_buffer.speech_started' });
+    const speechPreemptMs = performance.now() - t0;
+    assert.ok(speechPreemptMs < 50, `speech_started preemption should be < 50ms, got ${speechPreemptMs}`);
+
+    emitRealtimeEvent({
+      type: 'conversation.item.input_audio_transcription.completed',
+      item_id: `u-${turn}`,
+      transcript: `turn ${turn} request`,
+    });
+    emitRealtimeEvent({
+      type: 'response.output_audio_transcript.done',
+      item_id: `a-${turn}`,
+      transcript: `turn ${turn} reply`,
+    });
+    emitRealtimeEvent({ type: 'response.done' });
+    // After each turn completes, call stays active & mic returns to listening automatically!
+    assert.equal(companionRealtime.snapshot().phase, 'active');
+    assert.equal(companionRealtime.snapshot().activity, 'listening');
+  }
+  assert.equal(companionRealtime.snapshot().transcript.length, 6);
+
+  // Explicit interrupt during an owned delegated task triggers immediate onInterrupt preemption.
+  emitRealtimeEvent({ type: 'task.started', handoffId: 'h-1', turnId: 'turn-owned-1', owned: true });
+  assert.equal(companionRealtime.snapshot().canInterrupt, true);
+  const tInt = performance.now();
+  await companionRealtime.control(42, { requestId: 'req-1', generation: answer.generation, action: 'interrupt' });
+  const interruptMs = performance.now() - tInt;
+  assert.ok(interruptMs < 50, `interrupt preemption should be < 50ms, got ${interruptMs}`);
+  assert.equal(preempted.filter(p => p.kind === 'speech_started').length, 3);
+  assert.equal(preempted.filter(p => p.kind === 'interrupt' && p.sessionId === 'companion-session-1').length, 1);
+
+  // Lock-screen releaseActive stops the current call cleanly WITHOUT permanently closing the service.
+  await companionRealtime.releaseActive();
+  assert.equal(companionRealtime.snapshot().phase, 'inactive');
+
+  // Verify a fresh call can still start after releaseActive (proving it was not permanently closed).
+  const answer2 = await companionRealtime.negotiate(42, {
+    requestId: 'req-2',
+    offerSdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  assert.equal(answer2.sessionId, 'companion-session-1');
+
+  // 7. Frameless speaking barge-in (no active task) succeeds without VOICE_TASK_UNAVAILABLE,
+  //    emits speech_started, and supports appendContext with preframe image payload.
+  const emittedEvents: unknown[] = [];
+  const engineRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let failNextStop = false;
+  const phaseTransitions: string[] = [];
+  const r8Realtime = new DesktopPetRealtime({
+    owns: id => id === 77,
+    visible: id => id === 77,
+    availability: async () => ({
+      available: true,
+      sourceId: 'subscription:codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voices: ['juniper', 'maple', 'spruce', 'ember', 'vale', 'breeze', 'arbor', 'sol', 'cove'],
+      defaultVoice: 'cove',
+      voice: 'cove',
+    }),
+    prepare: async () => ({
+      sessionId: 'companion-r8',
+      engineId: 'engine-r8',
+      authMode: 'codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voice: 'cove',
+    }),
+    request: async (method, params): Promise<Json> => {
+      engineRequests.push({ method, params: params as Record<string, unknown> });
+      if (method === 'session/realtimeStart') {
+        return { callId: 'call-r8-1', protocol: 'frameless', transcriptSource: 'engine', answerSdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n' };
+      }
+      if (method === 'session/realtimeStop' && failNextStop) {
+        failNextStop = false;
+        throw new Error('engine-process-gone');
+      }
+      return {};
+    },
+    emit: (_id, event) => { emittedEvents.push(event); },
+    onPhaseChange: phase => { phaseTransitions.push(phase); },
+  });
+  await r8Realtime.state(77);
+  const ansA = await r8Realtime.negotiate(77, {
+    requestId: 'req-r8-1',
+    offerSdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  r8Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-r8', requestId: 'req-r8-1', event: { type: 'started' } },
+  } as never);
+  await r8Realtime.control(77, { requestId: 'req-r8-1', generation: ansA.generation, action: 'connected' });
+  assert.ok(phaseTransitions.includes('active'), 'onPhaseChange observes active transition');
+
+  // Engine enters speaking state (no delegated task): frameless interrupt must succeed.
+  r8Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-r8', requestId: 'req-r8-1', event: { type: 'response.output_audio.delta', delta: 'AA==' } },
+  } as never);
+  assert.equal(r8Realtime.snapshot().activity, 'speaking');
+  const interruptedSnap = await r8Realtime.control(77, {
+    requestId: 'req-r8-1',
+    generation: ansA.generation,
+    action: 'interrupt',
+  });
+  assert.equal(interruptedSnap.activity, 'listening', 'frameless speaking interrupt transitions immediately to listening');
+  assert.ok(engineRequests.some(r => r.method === 'session/realtimeInterrupt'));
+
+  // Authoritative engine speech_started emits explicit speech_started event for renderer barge-in.
+  r8Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-r8', requestId: 'req-r8-1', event: { type: 'input_audio_buffer.speech_started' } },
+  } as never);
+  assert.ok(
+    emittedEvents.some(e => (e as { type?: string }).type === 'speech_started'),
+    'observeEngine emits speech_started event to renderer',
+  );
+
+  // appendContext forwards live screen preframe payload to session/realtimeAppendText.
+  const appended = await r8Realtime.appendContext('<screen_preframe>1024x640</screen_preframe>', {
+    role: 'system',
+    imageBase64: 'AAAA',
+    imageMimeType: 'image/jpeg',
+  });
+  assert.equal(appended, true);
+  const appendReq = engineRequests.find(r => r.method === 'session/realtimeAppendText');
+  assert.equal(appendReq?.params.imageBase64, 'AAAA');
+  assert.equal(appendReq?.params.imageMimeType, 'image/jpeg');
+
+  // 8. Fault-injection: failed realtimeStop during releaseActive must still release audio lease (no VOICE_BUSY).
+  failNextStop = true;
+  await r8Realtime.releaseActive().catch(() => {});
+  assert.equal(r8Realtime.reserved(), false, 'failed non-resumable teardown still releases audio lease');
+  assert.equal(r8Realtime.snapshot().phase, 'inactive');
+  const ansB = await r8Realtime.negotiate(77, {
+    requestId: 'req-r8-2',
+    offerSdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  assert.equal(ansB.sessionId, 'companion-r8', 'subsequent call acquires lease cleanly without VOICE_BUSY');
+  await r8Realtime.close();
+
+  // 9. SoftYieldController voice soft-yield pauses briefly without escalating single ambient noises to hard pause.
+  const { SoftYieldController } = await import('../main/services/computer-use/soft-yield');
+  let hardPaused = 0;
+  let nowMs = 1000;
+  const sy = new SoftYieldController({
+    onEscalateHardPause: () => { hardPaused += 1; },
+    now: () => nowMs,
+  });
+  const y1 = sy.recordVoiceYield('s-voice', 't1', 1500);
+  assert.equal(y1.outcome, 'soft_yield');
+  assert.equal(sy.snapshot('s-voice').active, true);
+  assert.equal(hardPaused, 0);
+  nowMs += 1600;
+  assert.equal(sy.snapshot('s-voice').active, false, 'voice soft-yield auto-resumes after quiet period');
+  assert.equal(hardPaused, 0, 'ambient speech onset does not hard-pause batch');
+
+  // 10. Frameless assistantDelta sets activity to speaking and speech_started -> interrupt avoids VOICE_TASK_UNAVAILABLE race.
+  const r9Requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const r9Emitted: unknown[] = [];
+  const r9Realtime = new DesktopPetRealtime({
+    owns: id => id === 88,
+    visible: () => true,
+    availability: async () => ({
+      available: true,
+      sourceId: 'subscription:codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voices: ['cove'],
+      defaultVoice: 'cove',
+      voice: 'cove',
+    }),
+    prepare: async () => ({
+      sessionId: 'companion-r9',
+      engineId: 'engine-r9',
+      authMode: 'codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voice: 'cove',
+    }),
+    request: async (method, params): Promise<Json> => {
+      r9Requests.push({ method, params: params as Record<string, unknown> });
+      if (method === 'session/realtimeStart') {
+        return { callId: 'call-r9-1', protocol: 'frameless', transcriptSource: 'engine', answerSdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n' };
+      }
+      return {};
+    },
+    emit: (_id, event) => { r9Emitted.push(event); },
+  });
+  const ansR9 = await r9Realtime.negotiate(88, {
+    requestId: 'req-r9-1',
+    offerSdp: 'v=0\r\no=- 3 3 IN IP4 127.0.0.1\r\n',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  r9Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-r9', requestId: 'req-r9-1', event: { type: 'started' } },
+  } as never);
+  await r9Realtime.control(88, { requestId: 'req-r9-1', generation: ansR9.generation, action: 'connected' });
+  // Idle interrupt with no task and no speech still fails closed with VOICE_TASK_UNAVAILABLE.
+  await assert.rejects(
+    () => r9Realtime.control(88, { requestId: 'req-r9-1', generation: ansR9.generation, action: 'interrupt' }),
+    /VOICE_TASK_UNAVAILABLE|No task owned/,
+  );
+  // assistantDelta (Codex Frameless sideband transcript) transitions activity to speaking.
+  r9Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: {
+      sessionId: 'engine-r9',
+      requestId: 'req-r9-1',
+      event: { type: 'response.audio_transcript.delta', item_id: 'a-1', delta: '好的，我来帮你' },
+    },
+  } as never);
+  assert.equal(r9Realtime.snapshot().activity, 'speaking', 'assistantDelta sets Frameless activity to speaking');
+  // User interrupts mid-speech: observeEngine flips activity to listening and emits speech_started,
+  // and the renderer follow-up interrupt() succeeds without VOICE_TASK_UNAVAILABLE.
+  r9Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-r9', requestId: 'req-r9-1', event: { type: 'input_audio_buffer.speech_started' } },
+  } as never);
+  assert.equal(r9Realtime.snapshot().activity, 'listening');
+  assert.ok(r9Emitted.some(e => (e as { type?: string }).type === 'speech_started'));
+  await r9Realtime.control(88, { requestId: 'req-r9-1', generation: ansR9.generation, action: 'interrupt' });
+  assert.ok(
+    r9Requests.some(r => r.method === 'session/realtimeInterrupt'),
+    'interrupt immediately after speech_started reaches session/realtimeInterrupt without VOICE_TASK_UNAVAILABLE',
+  );
+  await r9Realtime.close();
+
+  // 11. Pre-frame gating: non-visual launch utterances skip pre-frame capture while visual actions request it,
+  //     and task.queued never bypasses the visual gate with an unconditional late pre-frame.
+  const { readFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  assert.equal(shouldCaptureCompanionFirstFrame('打开微信'), false, 'non-visual app launch skips pre-frame capture');
+  assert.equal(shouldCaptureCompanionFirstFrame('open Safari'), false, 'English app launch skips pre-frame capture');
+  assert.equal(shouldCaptureCompanionFirstFrame('帮我点击右上角的发送按钮'), true, 'visual click instruction requests pre-frame capture');
+  const runtimeSrc = readFileSync(join(__dirname, '../../main/app/runtime.ts'), 'utf8');
+  const taskQueuedSlice = runtimeSrc.slice(
+    runtimeSrc.indexOf("if (event.kind === 'task.queued')"),
+    runtimeSrc.indexOf("if (event.kind === 'task.queued')") + 320,
+  );
+  assert.ok(taskQueuedSlice.length > 0, 'located task.queued handler in runtime.ts');
+  assert.equal(
+    taskQueuedSlice.includes('primeRealtimePreFrame'),
+    false,
+    'task.queued must not unconditionally capture a stale post-delegation pre-frame',
+  );
+
+  await companionRealtime.close();
+  assert.equal(companionRealtime.snapshot().phase, 'inactive');
+
+  console.log('screen-companion-realtime: 11 passed, 0 failed, 0 info');
+  process.exitCode = 0;
+}
+
+run().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

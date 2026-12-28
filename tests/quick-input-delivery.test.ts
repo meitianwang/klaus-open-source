@@ -1,5 +1,16 @@
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
-import { QuickInputDelivery } from '../main/app/quick-input-delivery';
+import type { BrowserWindow } from 'electron';
+import { QuickInputDelivery, QuickInputRejectedError } from '../main/app/quick-input-delivery';
+import {
+  COMPANION_TOP_OFFSET_PT,
+  QuickInputRuntime,
+  computeQuickInputBounds,
+  computeQuickInputFormSize,
+  extractQuickInputOffset,
+  extractQuickInputErrorText,
+} from '../main/app/quick-input';
+import { DesktopShortcuts } from '../main/app/shortcuts';
 import { ClipboardFiles } from '../main/services/clipboard-files';
 import { Harness, assertEqual, assertRejects, waitFor } from './harness';
 
@@ -55,5 +66,305 @@ h.test('a stalled native clipboard read reports incomplete shutdown and its late
   const pending = clipboard.read();
   await assertRejects(()=>clipboard.close(5),'shutdown is bounded'); release();
   await assertRejects(()=>pending,'late clipboard data cannot escape a closed service'); await clipboard.close();
+});
+h.test('definite renderer or auth rejection surfaces real error and permits retrying identical text', async () => {
+  let signedIn = false, calls = 0;
+  const delivery = new QuickInputDelivery({
+    ready: async () => {},
+    deliver: async () => {
+      calls++;
+      if (!signedIn) throw new QuickInputRejectedError('请先登录模型账号');
+    },
+  });
+  const payload = { text: '打开微信', submissionId: 'same-id' };
+  let firstError = '';
+  try {
+    await delivery.submit(payload, signal());
+  } catch (error) {
+    firstError = error instanceof Error ? error.message : String(error);
+  }
+  assertEqual(firstError, '请先登录模型账号', 'real error message is preserved instead of uncertain');
+  signedIn = true;
+  await delivery.submit(payload, signal());
+  assertEqual(calls, 2, 'definite rejection releases the submission identity for clean retry');
+  delivery.close();
+});
+h.test('QuickInputRuntime submits companion prompts in background without touching main window and allows retry after auth error', async () => {
+  class FakeWebContents extends EventEmitter {
+    id = 77;
+    isDestroyed() { return false; }
+  }
+  class FakeWindow extends EventEmitter {
+    webContents = new FakeWebContents();
+    visible = false;
+    focused = false;
+    destroyed = false;
+    bounds = { x: 100, y: 100, width: 680, height: 124 };
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(next: { x: number; y: number; width: number; height: number }) { this.bounds = next; }
+    getBounds() { return this.bounds; }
+    show() { this.visible = true; this.focused = true; this.emit('focus'); }
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; this.focused = false; this.emit('hide'); }
+    focus() { this.focused = true; this.emit('focus'); }
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL() {
+      queueMicrotask(() => {
+        this.webContents.emit('did-finish-load');
+      });
+    }
+  }
+
+  let signedIn = false;
+  let mainSubmitCalls = 0;
+  let bgCalls = 0;
+  let companionEnabled = true;
+  const win = new FakeWindow();
+  const runtime = new QuickInputRuntime({
+    createWindow: () => win as unknown as BrowserWindow,
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled }),
+    submitCompanionBackground: async ({ text }) => {
+      bgCalls++;
+      if (!signedIn) throw new Error('尚未登录模型源，无法发起任务');
+      return { sessionId: `sess-bg-${bgCalls}`, feedback: `已发送：${text}` };
+    },
+    submitToMain: async () => {
+      mainSubmitCalls++;
+    },
+    log: () => {},
+  });
+
+  // Summon floating bar so the owner attaches cleanly.
+  const shown = await runtime.show();
+  assertEqual(shown.ok, true, 'floating bar opens cleanly');
+
+  // First attempt fails before sign-in -> real error returned, main window untouched, retry cleared.
+  const first = await runtime.submit(win.webContents.id, '打开微信');
+  assertEqual(first.ok, false, 'unauthenticated background launch returns failure');
+  assertEqual(first.error, '尚未登录模型源，无法发起任务', 'real auth error propagates to inline notice');
+  assertEqual(mainSubmitCalls, 0, 'main window composer is never invoked');
+  assertEqual(win.isVisible(), true, 'floating bar stays visible so user sees inline notice');
+
+  // After sign-in, retrying the exact same text succeeds in background without focusing main window.
+  signedIn = true;
+  const second = await runtime.submit(win.webContents.id, '打开微信');
+  assertEqual(second.ok, true, 'identical retry succeeds after sign-in');
+  assertEqual(second.backgroundLaunched, true, 'marked as background companion launch');
+  assertEqual(second.sessionId, 'sess-bg-2', 'returns dedicated companion sessionId');
+  assertEqual(mainSubmitCalls, 0, 'main window composer still never touched');
+  assertEqual(win.isVisible(), true, 'floating bar remains open in companion flow');
+
+  // When Screen Companion is disabled, idle submission still uses main window path.
+  companionEnabled = false;
+  const fallback = await runtime.submit(win.webContents.id, '普通对话');
+  assertEqual(fallback.ok, true, 'disabled companion falls back to main window');
+  assertEqual(mainSubmitCalls, 1, 'main window path runs when companionEnabled is false');
+
+  await runtime.shutdown();
+});
+
+h.test('extractQuickInputErrorText and QuickInputRuntime surface real bare RpcError reasons without degrading to quick-input-failed', async () => {
+  // Bare RpcError from engine session/prepare (not an Error instance).
+  const oauthRpcError = {
+    kind: 'server',
+    code: -32000,
+    message: 'administrator approval requirements failed: OAuth token refresh failed',
+  };
+  const zhAuth = extractQuickInputErrorText(oauthRpcError, 'zh');
+  assertEqual(zhAuth.includes('quick-input-failed'), false, 'never degrades bare RpcError to quick-input-failed');
+  assertEqual(zhAuth.includes('登录'), true, 'surfaces clear zh auth guidance');
+  const enAuth = extractQuickInputErrorText(oauthRpcError, 'en');
+  assertEqual(enAuth.includes('quick-input-failed'), false, 'en auth error never degrades');
+  assertEqual(enAuth.toLowerCase().includes('sign-in'), true, 'surfaces clear en auth guidance');
+
+  const customRpc = extractQuickInputErrorText({ kind: 'server', code: -32602, message: 'app-server rpc error -32602: model quota exceeded' }, 'zh');
+  assertEqual(customRpc, 'model quota exceeded', 'strips internal rpc prefix and preserves real message');
+
+  const timeoutMsg = extractQuickInputErrorText({ kind: 'timeout', method: 'session/prepare' }, 'zh');
+  assertEqual(timeoutMsg.includes('超时'), true, 'formats RpcError timeout cleanly');
+
+  const closedMsg = extractQuickInputErrorText({ kind: 'closed' }, 'en');
+  assertEqual(closedMsg.toLowerCase().includes('closed'), true, 'formats RpcError closed cleanly');
+
+  const sentinel = extractQuickInputErrorText(new Error('quick-input-submission-unconfirmed'), 'zh');
+  assertEqual(sentinel, 'quick-input-submission-unconfirmed', 'preserves unconfirmed sentinel for renderer');
+
+  // Verify QuickInputRuntime.submit catches bare RpcError rejections cleanly and permits retry.
+  class FakeWebContents extends EventEmitter {
+    id = 88;
+    isDestroyed() { return false; }
+  }
+  class FakeWindow extends EventEmitter {
+    webContents = new FakeWebContents();
+    visible = false;
+    focused = false;
+    destroyed = false;
+    bounds = { x: 100, y: 100, width: 680, height: 148 };
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(next: { x: number; y: number; width: number; height: number }) { this.bounds = next; }
+    getBounds() { return this.bounds; }
+    show() { this.visible = true; this.focused = true; this.emit('focus'); }
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; this.focused = false; this.emit('hide'); }
+    focus() { this.focused = true; this.emit('focus'); }
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL() { queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
+  }
+
+  let failWithRpc = true;
+  const logged: string[] = [];
+  const win = new FakeWindow();
+  const runtime = new QuickInputRuntime({
+    createWindow: () => win as unknown as BrowserWindow,
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => ({ x: 0, y: 0, width: 1440, height: 900 }),
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitCompanionBackground: async () => {
+      if (failWithRpc) throw oauthRpcError;
+      return { sessionId: 'sess-recovered-1', feedback: '已在后台启动屏幕协作' };
+    },
+    submitToMain: async () => {},
+    log: (...parts) => { logged.push(parts.join(' ')); },
+  });
+
+  await runtime.show();
+  const failed = await runtime.submit(win.webContents.id, '打开微信');
+  assertEqual(failed.ok, false, 'rpc rejection surfaces as submit failure');
+  assertEqual(failed.error !== 'quick-input-failed', true, 'must never return opaque quick-input-failed');
+  assertEqual(Boolean(failed.error?.includes('登录')), true, 'returns actionable auth expiry guidance');
+  assertEqual(logged.some(line => line.includes('quick-input-submit-failed') && line.includes('OAuth token refresh failed')), true, 'host log records underlying raw error');
+
+  // Retrying identical text after fixing sign-in succeeds without deadlocking on submissionId.
+  failWithRpc = false;
+  const ok = await runtime.submit(win.webContents.id, '打开微信');
+  assertEqual(ok.ok, true, 'identical text succeeds after auth recovery');
+  assertEqual(ok.sessionId, 'sess-recovered-1', 'returns created companion session');
+  await runtime.shutdown();
+});
+
+h.test('top-center 12pt island geometry, horizontal snap anchors, non-hiding collapsed blur, and companion shortcuts', async () => {
+  const area = { x: 0, y: 25, width: 1512, height: 957 };
+  const expandedSize = computeQuickInputFormSize({ form: 'expanded', isCompanion: false });
+  const topCenter = computeQuickInputBounds(area, expandedSize, 'new-conversation');
+  assertEqual(topCenter.y, area.y + COMPANION_TOP_OFFSET_PT, 'defaults to 12pt below menu bar safe area');
+  assertEqual(topCenter.x, Math.round((area.width - expandedSize.width) / 2), 'centered horizontally');
+
+  const leftOffset = extractQuickInputOffset(area, { x: 20, y: 40, width: 416, height: 76 });
+  assertEqual(leftOffset.anchor, 'left', 'top-left drag snaps to left anchor');
+  const rightOffset = extractQuickInputOffset(area, { x: 1080, y: 40, width: 416, height: 76 });
+  assertEqual(rightOffset.anchor, 'right', 'top-right drag snaps to right anchor');
+
+  const orbSize = computeQuickInputFormSize({ form: 'orb' });
+  const collapsedWithReceipt = computeQuickInputFormSize({ form: 'collapsed', hasReceipt: true });
+  assertEqual(orbSize.width < collapsedWithReceipt.width && collapsedWithReceipt.width < expandedSize.width, true, 'orb < collapsed < expanded widths');
+  assertEqual(collapsedWithReceipt.height > computeQuickInputFormSize({ form: 'collapsed', hasReceipt: false }).height, true, 'receipt expands collapsed height');
+
+  class FakeWebContents extends EventEmitter {
+    id = 99;
+    isDestroyed() { return false; }
+  }
+  class FakeWindow extends EventEmitter {
+    webContents = new FakeWebContents();
+    visible = false;
+    focused = false;
+    destroyed = false;
+    bounds = { x: 0, y: 0, width: 600, height: 168 };
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(next: { x: number; y: number; width: number; height: number }) { this.bounds = next; }
+    getBounds() { return this.bounds; }
+    show() { this.visible = true; this.focused = true; this.emit('focus'); }
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; this.focused = false; this.emit('hide'); }
+    focus() { this.focused = true; this.emit('focus'); }
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL() { queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
+  }
+
+  const win = new FakeWindow();
+  const runtime = new QuickInputRuntime({
+    createWindow: () => win as unknown as BrowserWindow,
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => area,
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    deliverState: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitToMain: async () => {},
+    log: () => {},
+  });
+  await runtime.show();
+  assertEqual(win.bounds.y, area.y + 12, 'window opens 12pt below menu bar');
+  runtime.setForm(win.webContents.id, { form: 'collapsed', hasReceipt: false });
+  assertEqual(win.bounds.width, 452, 'collapsed pill resizes cleanly');
+  win.focused = false;
+  win.emit('blur');
+  assertEqual(win.visible, true, 'collapsed top activity capsule stays visible on blur');
+  runtime.setForm(win.webContents.id, { form: 'orb' });
+  assertEqual(win.bounds.width, 68, 'orb form resizes cleanly');
+  win.emit('blur');
+  assertEqual(win.visible, true, 'orb stays visible on blur');
+  await runtime.shutdown();
+
+  const registered = new Map<string, () => void>();
+  let toggledCompanion = 0;
+  let stoppedCompanion = 0;
+  const shortcuts = new DesktopShortcuts({
+    shortcuts: {
+      register: (acc, cb) => { registered.set(acc, cb); return true; },
+      unregister: acc => { registered.delete(acc); },
+    },
+    read: () => undefined,
+    toggleMain: () => {},
+    toggleQuickInput: () => {},
+    toggleScreenCompanion: () => { toggledCompanion += 1; },
+    stopScreenCompanion: () => { stoppedCompanion += 1; },
+    log: () => {},
+  });
+  shortcuts.start();
+  assertEqual(shortcuts.state('main')?.active, 'CommandOrControl+Shift+K', 'main shortcut preserved');
+  assertEqual(shortcuts.state('quickInput')?.active, 'CommandOrControl+Shift+Space', 'quickInput shortcut preserved');
+  assertEqual(shortcuts.state('screenCompanion')?.active, 'Alt+Space', 'screenCompanion defaults to Alt+Space');
+  assertEqual(shortcuts.state('screenCompanionStop')?.active, 'CommandOrControl+Shift+.', 'screenCompanionStop defaults to CmdOrCtrl+Shift+.');
+  registered.get('Alt+Space')?.();
+  registered.get('CommandOrControl+Shift+.')?.();
+  assertEqual(toggledCompanion, 1, 'Alt+Space invokes toggleScreenCompanion');
+  assertEqual(stoppedCompanion, 1, 'CmdOrCtrl+Shift+. invokes stopScreenCompanion');
+  shortcuts.close();
 });
 void h.finish(join(__dirname,'quick-input-delivery-result.json'),'quick-input-delivery').then(code=>process.exitCode=code);

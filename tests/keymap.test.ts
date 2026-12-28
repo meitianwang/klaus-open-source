@@ -205,6 +205,37 @@ void (async () => {
     assert.equal(service.globalSlotValue('openQuickInput'), 'CmdOrCtrl+Shift+Space');
   });
 
+  await h.test('legacy toggleDesktopPet Alt+Space binding migrates smoothly to avoid colliding with Screen Companion default', async () => {
+    const path = join(root, 'migrate-pet-collision.json');
+    writeFileSync(path, JSON.stringify([{ command: 'toggleDesktopPet', key: 'Alt+Space' }], null, 2) + '\n', 'utf8');
+    const mac = new KeymapService({ registry: registryFor('darwin'), keymapPath: path, log: () => {}, onKeymapChanged: () => {} });
+    mac.loadSync();
+    assert.equal(mac.globalSlotValue('toggleDesktopPet'), 'Alt+Space');
+    assert.equal(await mac.migrateLegacyGlobalShortcuts(() => null), true);
+    assert.equal(mac.globalSlotValue('toggleDesktopPet'), 'Alt+Shift+Space');
+    assert.equal(mac.globalSlotValue('toggleScreenCompanion'), 'Alt+Space');
+    // Second migration run is a no-op.
+    assert.equal(await mac.migrateLegacyGlobalShortcuts(() => null), false);
+
+    // Legacy KV `desktop_pet_shortcut = Alt+Space` also migrates without colliding with Screen Companion.
+    const kvPath = join(root, 'migrate-pet-kv-collision.json');
+    const macKv = new KeymapService({ registry: registryFor('darwin'), keymapPath: kvPath, log: () => {}, onKeymapChanged: () => {} });
+    macKv.loadSync();
+    assert.equal(await macKv.migrateLegacyGlobalShortcuts(key => key === 'desktop_pet_shortcut' ? 'Alt+Space' : null), true);
+    assert.equal(macKv.globalSlotValue('toggleDesktopPet'), 'Alt+Shift+Space');
+    assert.equal(macKv.globalSlotValue('toggleScreenCompanion'), 'Alt+Space');
+  });
+
+  await h.test('explicitly customized Screen Companion shortcut preserves a user toggleDesktopPet Alt+Space binding', async () => {
+    const path = join(root, 'migrate-pet-custom-companion.json');
+    const mac = new KeymapService({ registry: registryFor('darwin'), keymapPath: path, log: () => {}, onKeymapChanged: () => {} });
+    await mac.update('toggleScreenCompanion', { type: 'set', accelerator: 'CmdOrCtrl+Shift+L' });
+    await mac.update('toggleDesktopPet', { type: 'set', accelerator: 'Alt+Space' });
+    assert.equal(await mac.migrateLegacyGlobalShortcuts(() => null), false);
+    assert.equal(mac.globalSlotValue('toggleDesktopPet'), 'Alt+Space');
+    assert.equal(mac.globalSlotValue('toggleScreenCompanion'), 'CmdOrCtrl+Shift+L');
+  });
+
   await h.test('the macOS ⌘W split is real: the work panel binds nothing there and Ctrl+W elsewhere', () => {
     const mac = new KeymapService({ registry: registryFor('darwin'), keymapPath: join(root, 'mac.json'), log: () => {}, onKeymapChanged: () => {} });
     const win = new KeymapService({ registry: registryFor('win32'), keymapPath: join(root, 'win.json'), log: () => {}, onKeymapChanged: () => {} });

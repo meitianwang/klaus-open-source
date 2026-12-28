@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { number, object, string, type AppSnapshot, type Bounds, type Row } from './types';
 
-export type ScreenGuideShape = 'circle' | 'rect' | 'arrow' | 'label';
-export type ScreenGuideColor = 'accent' | 'warning' | 'success' | 'danger';
+export type ScreenGuideShape = 'circle' | 'rect' | 'arrow' | 'label' | 'line' | 'polyline' | 'arc' | 'platter';
+export type ScreenGuideSemanticColor = 'accent' | 'warning' | 'success' | 'danger';
+export type ScreenGuideColor = ScreenGuideSemanticColor | `#${string}`;
 export type ScreenGuideMode = 'replace' | 'append';
 export type ScreenGuideSource = 'app' | 'desktop';
 export type ScreenGuideCoordinateSpace = 'logical' | 'physical';
@@ -14,16 +15,25 @@ export const SCREEN_GUIDE_MAX_PER_SESSION = 12;
 export const SCREEN_GUIDE_MAX_GLOBAL = 24;
 export const SCREEN_GUIDE_MAX_LABEL_LENGTH = 80;
 export const SCREEN_GUIDE_MAX_ID_LENGTH = 64;
+export const SCREEN_GUIDE_MAX_POLYLINE_POINTS = 64;
 export const SCREEN_GUIDE_STEP_MIN = 1;
 export const SCREEN_GUIDE_STEP_MAX = 99;
 export const SCREEN_GUIDE_FADE_MS = 300;
 const DEFAULT_CIRCLE_DIAMETER = 48;
+const DEFAULT_ARC_RADIUS = 36;
+const DEFAULT_PLATTER_RADIUS = 14;
 const CLAMP_MARGIN_DIP = 8;
 
-const SHAPES = new Set<ScreenGuideShape>(['circle', 'rect', 'arrow', 'label']);
-const COLORS = new Set<ScreenGuideColor>(['accent', 'warning', 'success', 'danger']);
+const SHAPES = new Set<ScreenGuideShape>(['circle', 'rect', 'arrow', 'label', 'line', 'polyline', 'arc', 'platter']);
+const SEMANTIC_COLORS = new Set<ScreenGuideSemanticColor>(['accent', 'warning', 'success', 'danger']);
+const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
 const MODES = new Set<ScreenGuideMode>(['replace', 'append']);
 const SOURCES = new Set<ScreenGuideSource>(['app', 'desktop']);
+
+export interface ScreenGuidePoint {
+  x: number;
+  y: number;
+}
 
 export interface ScreenGuideDisplay {
   id: number;
@@ -39,10 +49,29 @@ export interface ScreenGuideDesktopCache {
 
 export type ScreenGuideAnchor =
   | { kind: 'app'; snapshot: AppSnapshot; coordinateSpace: ScreenGuideCoordinateSpace }
-  | { kind: 'desktop'; desktop: ScreenGuideDesktopCache; coordinateSpace: 'physical' };
+  | { kind: 'desktop'; desktop: ScreenGuideDesktopCache; coordinateSpace: ScreenGuideCoordinateSpace };
+
+export interface ScreenGuideWindowAnchor {
+  windowId?: number;
+  bundleId?: string;
+  pid?: number;
+  appName?: string;
+  bounds?: Bounds;
+}
+
+export interface ScreenGuideDisplayRelative {
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  toX?: number;
+  toY?: number;
+  points?: ScreenGuidePoint[];
+}
 
 export interface ScreenGuideAnnotation {
   id: string;
+  groupId?: string;
   sessionId: string;
   shape: ScreenGuideShape;
   x: number;
@@ -51,18 +80,38 @@ export interface ScreenGuideAnnotation {
   height?: number;
   toX?: number;
   toY?: number;
+  points?: ScreenGuidePoint[];
+  startAngle?: number;
+  endAngle?: number;
+  radius?: number;
+  tint?: ScreenGuideColor;
   label?: string;
   step?: number;
   color: ScreenGuideColor;
   createdAtMs: number;
   expiresAtMs: number;
+  persistent?: boolean;
   clipped: boolean;
+  displayId?: number;
+  displayBounds?: Bounds;
+  displayRelative?: ScreenGuideDisplayRelative;
+  anchorWindow?: ScreenGuideWindowAnchor;
+  obscured?: boolean;
+}
+
+export interface ScreenGuideDismissalEvent {
+  sessionId: string;
+  groupId: string;
+  ids: string[];
+  dismissedAtMs: number;
 }
 
 export interface ScreenGuideShowResult {
   ids: string[];
+  groupId?: string;
   count: number;
-  expiresAtMs: number;
+  expiresAtMs: number | null;
+  persistent?: boolean;
   clipped: boolean;
   text: string;
 }
@@ -73,11 +122,77 @@ export interface ScreenGuideClearResult {
   text: string;
 }
 
+export interface ScreenGuideForegroundWindow {
+  windowId?: number;
+  bundleId?: string;
+  pid?: number;
+  bounds?: Bounds;
+  /** Coordinate space of `bounds` (`'physical'` for Win32 GetWindowRect; `'logical'` for macOS). */
+  coordinateSpace?: ScreenGuideCoordinateSpace;
+  /** Optional list of window IDs explicitly known to be occluded by another window. */
+  obscuredWindowIds?: readonly number[];
+}
+
+/**
+ * Normalize a foreground window rectangle into logical DIP coordinates so
+ * occlusion intersection checks stay accurate on high-DPI / mixed-DPI Windows
+ * displays where Win32 `GetWindowRect` returns physical pixels.
+ */
+export function normalizeForegroundBoundsToLogical(
+  bounds: Bounds,
+  displays: readonly ScreenGuideDisplay[],
+  coordinateSpace: ScreenGuideCoordinateSpace = 'logical',
+): Bounds {
+  if (coordinateSpace !== 'physical' || displays.length === 0) {
+    return { ...bounds };
+  }
+  const cx = bounds.x + bounds.width / 2;
+  const cy = bounds.y + bounds.height / 2;
+  let matched = displays[0]!;
+  let bestDist = Infinity;
+  for (const display of displays) {
+    const sf = typeof display.scaleFactor === 'number' && Number.isFinite(display.scaleFactor) && display.scaleFactor > 0
+      ? display.scaleFactor
+      : 1;
+    const px = display.bounds.x * sf;
+    const py = display.bounds.y * sf;
+    const pw = display.bounds.width * sf;
+    const ph = display.bounds.height * sf;
+    if (cx >= px && cx <= px + pw && cy >= py && cy <= py + ph) {
+      matched = display;
+      bestDist = 0;
+      break;
+    }
+    const dx = cx < px ? px - cx : cx > px + pw ? cx - (px + pw) : 0;
+    const dy = cy < py ? py - cy : cy > py + ph ? cy - (py + ph) : 0;
+    const dist = Math.hypot(dx, dy);
+    if (dist < bestDist) {
+      bestDist = dist;
+      matched = display;
+    }
+  }
+  const sf = typeof matched.scaleFactor === 'number' && Number.isFinite(matched.scaleFactor) && matched.scaleFactor > 0
+    ? matched.scaleFactor
+    : 1;
+  return {
+    x: bounds.x / sf,
+    y: bounds.y / sf,
+    width: bounds.width / sf,
+    height: bounds.height / sf,
+  };
+}
+
 export interface ScreenGuideServiceDependencies {
   displays(): readonly ScreenGuideDisplay[];
   convertPoint?(point: { x: number; y: number }, space: ScreenGuideCoordinateSpace): { x: number; y: number };
   now?(): number;
   onChange?(annotations: readonly ScreenGuideAnnotation[], nowMs: number): void;
+  onDismissed?(event: ScreenGuideDismissalEvent): void;
+}
+
+export function isValidScreenGuideColor(value: unknown): value is ScreenGuideColor {
+  if (typeof value !== 'string') return false;
+  return SEMANTIC_COLORS.has(value as ScreenGuideSemanticColor) || HEX_COLOR_PATTERN.test(value);
 }
 
 /** Map a validated screenshot point onto the source window coordinate space. */
@@ -121,6 +236,14 @@ function pointInside(x: number, y: number, rect: Bounds): boolean {
   return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
 }
 
+function sameBounds(a?: Bounds, b?: Bounds): boolean {
+  if (!a || !b) return false;
+  return Math.abs(a.x - b.x) < 0.5
+    && Math.abs(a.y - b.y) < 0.5
+    && Math.abs(a.width - b.width) < 0.5
+    && Math.abs(a.height - b.height) < 0.5;
+}
+
 function nearestDisplay(displays: readonly ScreenGuideDisplay[], x: number, y: number): ScreenGuideDisplay | undefined {
   let best: ScreenGuideDisplay | undefined;
   let bestDist = Infinity;
@@ -134,11 +257,28 @@ function nearestDisplay(displays: readonly ScreenGuideDisplay[], x: number, y: n
   return best;
 }
 
-/** Bounding box in DIP space used for display partitioning and clipping checks. */
-export function annotationVisualBounds(annotation: Pick<ScreenGuideAnnotation, 'shape' | 'x' | 'y' | 'width' | 'height' | 'toX' | 'toY' | 'label' | 'step'>): Bounds {
+function computeDisplayRelative(annotation: ScreenGuideAnnotation, display: ScreenGuideDisplay): ScreenGuideDisplayRelative {
+  const b = display.bounds;
+  const w = Math.max(1, b.width);
+  const h = Math.max(1, b.height);
+  return {
+    x: (annotation.x - b.x) / w,
+    y: (annotation.y - b.y) / h,
+    ...(annotation.width !== undefined ? { width: annotation.width / w } : {}),
+    ...(annotation.height !== undefined ? { height: annotation.height / h } : {}),
+    ...(annotation.toX !== undefined ? { toX: (annotation.toX - b.x) / w } : {}),
+    ...(annotation.toY !== undefined ? { toY: (annotation.toY - b.y) / h } : {}),
+    ...(annotation.points ? { points: annotation.points.map(pt => ({ x: (pt.x - b.x) / w, y: (pt.y - b.y) / h })) } : {}),
+  };
+}
+
+/** Bounding box in DIP space used for display partitioning, group badges, and clipping checks. */
+export function annotationVisualBounds(
+  annotation: Pick<ScreenGuideAnnotation, 'shape' | 'x' | 'y' | 'width' | 'height' | 'toX' | 'toY' | 'points' | 'radius' | 'label' | 'step'>,
+): Bounds {
   const labelPaddingX = annotation.label ? Math.min(340, annotation.label.length * 10 + 48) : (annotation.step !== undefined ? 36 : 0);
   const labelPaddingY = annotation.label || annotation.step !== undefined ? 44 : 0;
-  if (annotation.shape === 'rect') {
+  if (annotation.shape === 'rect' || annotation.shape === 'platter') {
     const w = Math.max(1, annotation.width ?? 1);
     const h = Math.max(1, annotation.height ?? 1);
     return {
@@ -148,9 +288,10 @@ export function annotationVisualBounds(annotation: Pick<ScreenGuideAnnotation, '
       height: h + labelPaddingY + 32,
     };
   }
-  if (annotation.shape === 'circle') {
-    const rx = Math.max(12, (annotation.width ?? DEFAULT_CIRCLE_DIAMETER) / 2);
-    const ry = Math.max(12, (annotation.height ?? DEFAULT_CIRCLE_DIAMETER) / 2);
+  if (annotation.shape === 'circle' || annotation.shape === 'arc') {
+    const defaultSize = annotation.shape === 'arc' ? (annotation.radius ?? DEFAULT_ARC_RADIUS) * 2 : DEFAULT_CIRCLE_DIAMETER;
+    const rx = Math.max(12, (annotation.width ?? defaultSize) / 2);
+    const ry = Math.max(12, (annotation.height ?? defaultSize) / 2);
     return {
       x: annotation.x - rx - 16,
       y: annotation.y - ry - labelPaddingY - 16,
@@ -158,7 +299,7 @@ export function annotationVisualBounds(annotation: Pick<ScreenGuideAnnotation, '
       height: ry * 2 + labelPaddingY + 32,
     };
   }
-  if (annotation.shape === 'arrow') {
+  if (annotation.shape === 'arrow' || annotation.shape === 'line') {
     const toX = annotation.toX ?? annotation.x;
     const toY = annotation.toY ?? annotation.y;
     const minX = Math.min(annotation.x, toX);
@@ -172,6 +313,24 @@ export function annotationVisualBounds(annotation: Pick<ScreenGuideAnnotation, '
       height: (maxY - minY) + labelPaddingY + 48,
     };
   }
+  if (annotation.shape === 'polyline' && annotation.points && annotation.points.length > 0) {
+    let minX = annotation.x;
+    let minY = annotation.y;
+    let maxX = annotation.x;
+    let maxY = annotation.y;
+    for (const pt of annotation.points) {
+      minX = Math.min(minX, pt.x);
+      minY = Math.min(minY, pt.y);
+      maxX = Math.max(maxX, pt.x);
+      maxY = Math.max(maxY, pt.y);
+    }
+    return {
+      x: minX - 20,
+      y: minY - labelPaddingY - 20,
+      width: Math.max(maxX - minX, labelPaddingX) + 40,
+      height: (maxY - minY) + labelPaddingY + 40,
+    };
+  }
   return {
     x: annotation.x - 16,
     y: annotation.y - 24,
@@ -180,14 +339,14 @@ export function annotationVisualBounds(annotation: Pick<ScreenGuideAnnotation, '
   };
 }
 
-/** Clamp a mapped annotation safely into the active display topology. */
+/** Clamp a mapped annotation safely into the active display topology and record its anchor display. */
 export function clampAnnotationToDisplays(
   annotation: ScreenGuideAnnotation,
   displays: readonly ScreenGuideDisplay[],
 ): ScreenGuideAnnotation {
   if (!displays.length) return { ...annotation, clipped: true };
   let clipped = annotation.clipped;
-  let { x, y, width, height, toX, toY } = annotation;
+  let { x, y, width, height, toX, toY, points } = annotation;
 
   const clampPoint = (px: number, py: number): { x: number; y: number } => {
     if (displays.some(display => pointInside(px, py, display.bounds))) return { x: px, y: py };
@@ -201,7 +360,7 @@ export function clampAnnotationToDisplays(
     };
   };
 
-  if (annotation.shape === 'rect') {
+  if (annotation.shape === 'rect' || annotation.shape === 'platter') {
     const w = Math.max(1, width ?? 1);
     const h = Math.max(1, height ?? 1);
     const rect: Bounds = { x, y, width: w, height: h };
@@ -222,20 +381,44 @@ export function clampAnnotationToDisplays(
       const bottomRightIn = displays.some(display => pointInside(x + w, y + h, display.bounds));
       if (!topLeftIn || !bottomRightIn) clipped = true;
     }
-  } else if (annotation.shape === 'arrow') {
+  } else if (annotation.shape === 'arrow' || annotation.shape === 'line') {
     const p1 = clampPoint(x, y);
     const p2 = clampPoint(toX ?? x, toY ?? y);
     x = p1.x;
     y = p1.y;
     toX = p2.x;
     toY = p2.y;
+  } else if (annotation.shape === 'polyline' && points && points.length > 0) {
+    const clampedPoints = points.map(pt => clampPoint(pt.x, pt.y));
+    points = clampedPoints;
+    x = clampedPoints[0]!.x;
+    y = clampedPoints[0]!.y;
   } else {
     const p = clampPoint(x, y);
     x = p.x;
     y = p.y;
   }
 
-  return { ...annotation, x, y, width, height, toX, toY, clipped };
+  const center = annotation.shape === 'rect' || annotation.shape === 'platter'
+    ? { x: x + (width ?? 0) / 2, y: y + (height ?? 0) / 2 }
+    : { x, y };
+  const ownerDisplay = nearestDisplay(displays, center.x, center.y);
+  const updated: ScreenGuideAnnotation = {
+    ...annotation,
+    x,
+    y,
+    width,
+    height,
+    toX,
+    toY,
+    ...(points ? { points } : {}),
+    clipped,
+    ...(ownerDisplay ? { displayId: ownerDisplay.id, displayBounds: { ...ownerDisplay.bounds } } : {}),
+  };
+  if (ownerDisplay) {
+    updated.displayRelative = computeDisplayRelative(updated, ownerDisplay);
+  }
+  return updated;
 }
 
 /** Validate raw `show_screen_guide` arguments and return normalized values. */
@@ -244,8 +427,11 @@ export function parseShowScreenGuideArgs(payload: unknown): {
   source?: ScreenGuideSource;
   app?: string;
   ttlMs: number;
+  persistent: boolean;
+  groupId?: string;
   annotations: Array<{
     id?: string;
+    groupId?: string;
     shape: ScreenGuideShape;
     x: number;
     y: number;
@@ -253,6 +439,11 @@ export function parseShowScreenGuideArgs(payload: unknown): {
     height?: number;
     toX?: number;
     toY?: number;
+    points?: ScreenGuidePoint[];
+    startAngle?: number;
+    endAngle?: number;
+    radius?: number;
+    tint?: ScreenGuideColor;
     label?: string;
     step?: number;
     color: ScreenGuideColor;
@@ -274,23 +465,40 @@ export function parseShowScreenGuideArgs(payload: unknown): {
   }
 
   const app = args.app === undefined ? undefined : string(args.app, 'app', 4096).trim();
+  const groupId = args.group_id === undefined ? undefined : string(args.group_id, 'group_id', SCREEN_GUIDE_MAX_ID_LENGTH).trim();
 
+  if (args.persist !== undefined && typeof args.persist !== 'boolean') {
+    throw new Error('Invalid screen guide persist flag');
+  }
+  let persistent = args.persist === true;
   let ttlMs = SCREEN_GUIDE_DEFAULT_TTL_MS;
   if (args.ttl_ms !== undefined) {
     if (typeof args.ttl_ms !== 'number' || !Number.isFinite(args.ttl_ms)) {
       throw new Error('Invalid screen guide ttl_ms');
     }
-    ttlMs = Math.round(clamp(args.ttl_ms, SCREEN_GUIDE_MIN_TTL_MS, SCREEN_GUIDE_MAX_TTL_MS));
+    if (args.ttl_ms === 0) {
+      persistent = true;
+      ttlMs = 0;
+    } else {
+      ttlMs = Math.round(clamp(args.ttl_ms, SCREEN_GUIDE_MIN_TTL_MS, SCREEN_GUIDE_MAX_TTL_MS));
+    }
+  } else if (persistent) {
+    ttlMs = 0;
   }
 
   if (!Array.isArray(args.annotations) || args.annotations.length < 1 || args.annotations.length > SCREEN_GUIDE_MAX_PER_SESSION) {
     throw new Error(`Screen guide annotations must contain between 1 and ${SCREEN_GUIDE_MAX_PER_SESSION} items`);
   }
 
+  const allowedKeys = new Set([
+    'id', 'group_id', 'shape', 'x', 'y', 'width', 'height', 'to_x', 'to_y',
+    'points', 'start_angle', 'end_angle', 'radius', 'tint', 'label', 'step', 'color',
+  ]);
+
   const annotations = args.annotations.map((raw, index) => {
     const item = object(raw, `annotation[${index}]`);
     for (const key of Object.keys(item)) {
-      if (!['id', 'shape', 'x', 'y', 'width', 'height', 'to_x', 'to_y', 'label', 'step', 'color'].includes(key)) {
+      if (!allowedKeys.has(key)) {
         throw new Error(`Unknown screen guide annotation field: ${key}`);
       }
     }
@@ -299,53 +507,90 @@ export function parseShowScreenGuideArgs(payload: unknown): {
       throw new Error(`Invalid screen guide shape at index ${index}`);
     }
     const shape = shapeRaw as ScreenGuideShape;
-    const x = number(item.x, `annotation[${index}].x`, 0, 4096);
-    const y = number(item.y, `annotation[${index}].y`, 0, 4096);
+    let points: ScreenGuidePoint[] | undefined;
+    if (item.points !== undefined) {
+      if (!Array.isArray(item.points) || item.points.length < 2 || item.points.length > SCREEN_GUIDE_MAX_POLYLINE_POINTS) {
+        throw new Error(`Screen guide polyline at index ${index} requires between 2 and ${SCREEN_GUIDE_MAX_POLYLINE_POINTS} points`);
+      }
+      points = item.points.map((ptRaw, ptIdx) => {
+        const pt = object(ptRaw, `annotation[${index}].points[${ptIdx}]`);
+        return {
+          x: number(pt.x, `annotation[${index}].points[${ptIdx}].x`, 0, 4096),
+          y: number(pt.y, `annotation[${index}].points[${ptIdx}].y`, 0, 4096),
+        };
+      });
+    }
+
+    const x = item.x === undefined && shape === 'polyline' && points
+      ? points[0]!.x
+      : number(item.x, `annotation[${index}].x`, 0, 4096);
+    const y = item.y === undefined && shape === 'polyline' && points
+      ? points[0]!.y
+      : number(item.y, `annotation[${index}].y`, 0, 4096);
     const width = item.width === undefined ? undefined : number(item.width, `annotation[${index}].width`, 1, 4096);
     const height = item.height === undefined ? undefined : number(item.height, `annotation[${index}].height`, 1, 4096);
     const toX = item.to_x === undefined ? undefined : number(item.to_x, `annotation[${index}].to_x`, 0, 4096);
     const toY = item.to_y === undefined ? undefined : number(item.to_y, `annotation[${index}].to_y`, 0, 4096);
+    const startAngle = item.start_angle === undefined ? undefined : number(item.start_angle, `annotation[${index}].start_angle`, -360, 720);
+    const endAngle = item.end_angle === undefined ? undefined : number(item.end_angle, `annotation[${index}].end_angle`, -360, 720);
+    const radius = item.radius === undefined ? undefined : number(item.radius, `annotation[${index}].radius`, 0, 2048);
+    if (shape === 'arc' && radius !== undefined && radius < 1) {
+      throw new Error(`Screen guide arc at index ${index} requires radius >= 1`);
+    }
     const id = item.id === undefined ? undefined : string(item.id, `annotation[${index}].id`, SCREEN_GUIDE_MAX_ID_LENGTH).trim();
+    const itemGroupId = item.group_id === undefined ? undefined : string(item.group_id, `annotation[${index}].group_id`, SCREEN_GUIDE_MAX_ID_LENGTH).trim();
     const label = item.label === undefined ? undefined : string(item.label, `annotation[${index}].label`, SCREEN_GUIDE_MAX_LABEL_LENGTH, true).trim() || undefined;
     const step = item.step === undefined ? undefined : number(item.step, `annotation[${index}].step`, SCREEN_GUIDE_STEP_MIN, SCREEN_GUIDE_STEP_MAX, true);
     const colorRaw = item.color === undefined ? 'accent' : item.color;
-    if (typeof colorRaw !== 'string' || !COLORS.has(colorRaw as ScreenGuideColor)) {
+    if (!isValidScreenGuideColor(colorRaw)) {
       throw new Error(`Invalid screen guide color at index ${index}`);
     }
-    const color = colorRaw as ScreenGuideColor;
-
-    if (shape === 'rect' && (width === undefined || height === undefined)) {
-      throw new Error(`Screen guide rect at index ${index} requires width and height`);
+    const color = colorRaw;
+    let tint: ScreenGuideColor | undefined;
+    if (item.tint !== undefined) {
+      if (!isValidScreenGuideColor(item.tint)) {
+        throw new Error(`Invalid screen guide tint at index ${index}`);
+      }
+      tint = item.tint;
     }
-    if (shape === 'arrow' && (toX === undefined || toY === undefined)) {
-      throw new Error(`Screen guide arrow at index ${index} requires to_x and to_y`);
+
+    if ((shape === 'rect' || shape === 'platter') && (width === undefined || height === undefined)) {
+      throw new Error(`Screen guide ${shape} at index ${index} requires width and height`);
+    }
+    if ((shape === 'arrow' || shape === 'line') && (toX === undefined || toY === undefined)) {
+      throw new Error(`Screen guide ${shape} at index ${index} requires to_x and to_y`);
+    }
+    if (shape === 'polyline' && (!points || points.length < 2)) {
+      throw new Error(`Screen guide polyline at index ${index} requires at least 2 points`);
     }
     if (shape === 'label' && !label && step === undefined) {
       throw new Error(`Screen guide label at index ${index} requires label or step`);
     }
-    return { id, shape, x, y, width, height, toX, toY, label, step, color };
+    return { id, groupId: itemGroupId, shape, x, y, width, height, toX, toY, points, startAngle, endAngle, radius, tint, label, step, color };
   });
 
-  return { mode, source, app, ttlMs, annotations };
+  return { mode, source, app, ttlMs, persistent, groupId, annotations };
 }
 
-export function parseClearScreenGuideArgs(payload: unknown): { id?: string; all: boolean } {
+export function parseClearScreenGuideArgs(payload: unknown): { id?: string; groupId?: string; all: boolean } {
   const args = object(payload);
   const id = args.id === undefined ? undefined : string(args.id, 'id', SCREEN_GUIDE_MAX_ID_LENGTH).trim();
+  const groupId = args.group_id === undefined ? undefined : string(args.group_id, 'group_id', SCREEN_GUIDE_MAX_ID_LENGTH).trim();
   if (args.all !== undefined && typeof args.all !== 'boolean') {
     throw new Error('Invalid screen guide all flag');
   }
-  const all = args.all ?? (id === undefined);
-  return { id, all };
+  const all = args.all ?? (id === undefined && groupId === undefined);
+  return groupId !== undefined ? { id, groupId, all } : { id, all };
 }
 
 /**
  * In-memory lifecycle manager for read-only click-through screen guide annotations.
- * Annotations never drive OS input, auto-expire via TTL, and clear immediately on
- * turn completion, Escape stop, display topology changes, or session release.
+ * Supports rich primitives, persistent per-display retention, window-occlusion
+ * hiding, per-group user dismissal notifications, and automatic display re-anchoring.
  */
 export class ScreenGuideService {
   private readonly annotations: ScreenGuideAnnotation[] = [];
+  private readonly pendingDismissals = new Map<string, ScreenGuideDismissalEvent[]>();
   private timer?: NodeJS.Timeout;
   private destroyed = false;
 
@@ -393,7 +638,18 @@ export class ScreenGuideService {
     };
 
     const displays = this.deps.displays();
-    const expiresAtMs = nowMs + parsed.ttlMs;
+    const persistent = parsed.persistent;
+    const expiresAtMs = persistent ? Number.POSITIVE_INFINITY : nowMs + parsed.ttlMs;
+    const batchGroupId = parsed.groupId || `group-${randomUUID().slice(0, 8)}`;
+    const anchorWindow: ScreenGuideWindowAnchor | undefined = anchor.kind === 'app'
+      ? {
+          windowId: anchor.snapshot.windowId,
+          bundleId: anchor.snapshot.app.bundleId,
+          pid: anchor.snapshot.app.pid,
+          appName: anchor.snapshot.app.name,
+          bounds: { ...anchor.snapshot.bounds },
+        }
+      : undefined;
 
     if (parsed.mode === 'replace') {
       for (let i = this.annotations.length - 1; i >= 0; i--) {
@@ -406,35 +662,46 @@ export class ScreenGuideService {
 
     for (const item of parsed.annotations) {
       const id = item.id || `guide-${randomUUID().slice(0, 8)}`;
+      const itemGroupId = item.groupId || batchGroupId;
       const origin = mapPoint(item.x, item.y);
       let width: number | undefined;
       let height: number | undefined;
       let toX: number | undefined;
       let toY: number | undefined;
+      let points: ScreenGuidePoint[] | undefined;
+      let radius = item.radius;
 
-      if (item.shape === 'rect') {
+      if (item.shape === 'rect' || item.shape === 'platter') {
         const size = mapExtent(item.x, item.y, item.width!, item.height!);
         width = size.width;
         height = size.height;
-      } else if (item.shape === 'circle') {
+        if (item.shape === 'platter' && radius === undefined) radius = DEFAULT_PLATTER_RADIUS;
+      } else if (item.shape === 'circle' || item.shape === 'arc') {
         if (item.width !== undefined || item.height !== undefined) {
           const pw = item.width ?? item.height!;
           const ph = item.height ?? item.width!;
           const size = mapExtent(item.x, item.y, pw, ph);
           width = Math.max(16, size.width);
           height = Math.max(16, size.height);
+        } else if (item.shape === 'arc') {
+          const d = Math.max(16, (radius ?? DEFAULT_ARC_RADIUS) * 2);
+          width = d;
+          height = d;
         } else {
           width = DEFAULT_CIRCLE_DIAMETER;
           height = DEFAULT_CIRCLE_DIAMETER;
         }
-      } else if (item.shape === 'arrow') {
+      } else if (item.shape === 'arrow' || item.shape === 'line') {
         const dest = mapPoint(item.toX!, item.toY!);
         toX = dest.x;
         toY = dest.y;
+      } else if (item.shape === 'polyline' && item.points) {
+        points = item.points.map(pt => mapPoint(pt.x, pt.y));
       }
 
       const mapped: ScreenGuideAnnotation = clampAnnotationToDisplays({
         id,
+        groupId: itemGroupId,
         sessionId,
         shape: item.shape,
         x: origin.x,
@@ -443,24 +710,29 @@ export class ScreenGuideService {
         ...(height !== undefined ? { height } : {}),
         ...(toX !== undefined ? { toX } : {}),
         ...(toY !== undefined ? { toY } : {}),
+        ...(points ? { points } : {}),
+        ...(item.shape === 'arc' ? { startAngle: item.startAngle ?? 0, endAngle: item.endAngle ?? 270 } : {}),
+        ...(radius !== undefined ? { radius } : {}),
+        ...(item.tint !== undefined ? { tint: item.tint } : {}),
         ...(item.label !== undefined ? { label: item.label } : {}),
         ...(item.step !== undefined ? { step: item.step } : {}),
         color: item.color,
         createdAtMs: nowMs,
         expiresAtMs,
+        persistent,
         clipped: false,
+        ...(anchorWindow ? { anchorWindow } : {}),
+        obscured: false,
       }, displays);
 
       if (mapped.clipped) anyClipped = true;
 
-      // Replace an existing annotation with the same id in this session.
       const existingIndex = this.annotations.findIndex(entry => entry.sessionId === sessionId && entry.id === id);
       if (existingIndex >= 0) this.annotations.splice(existingIndex, 1);
       this.annotations.push(mapped);
       createdIds.push(id);
     }
 
-    // Enforce per-session cap by keeping the newest annotations.
     const sessionEntries = this.annotations.filter(entry => entry.sessionId === sessionId);
     if (sessionEntries.length > SCREEN_GUIDE_MAX_PER_SESSION) {
       const overflow = sessionEntries.length - SCREEN_GUIDE_MAX_PER_SESSION;
@@ -470,7 +742,6 @@ export class ScreenGuideService {
       }
     }
 
-    // Enforce global cap across sessions.
     if (this.annotations.length > SCREEN_GUIDE_MAX_GLOBAL) {
       this.annotations.splice(0, this.annotations.length - SCREEN_GUIDE_MAX_GLOBAL);
     }
@@ -480,11 +751,16 @@ export class ScreenGuideService {
 
     const activeIds = this.annotations.filter(entry => entry.sessionId === sessionId).map(entry => entry.id);
     const clipNote = anyClipped ? ' Some coordinates were clamped to the visible display bounds.' : '';
-    const text = `Displayed ${activeIds.length} screen guide annotation(s) (ids: ${activeIds.join(', ')}, expires_at: ${new Date(expiresAtMs).toISOString()}).${clipNote} No mouse or keyboard input was sent.`;
+    const lifetimeText = persistent
+      ? 'persistent (retained per display until cleared or dismissed)'
+      : `expires_at: ${new Date(expiresAtMs).toISOString()}`;
+    const text = `Displayed ${activeIds.length} screen guide annotation(s) (group: ${batchGroupId}, ids: ${activeIds.join(', ')}, ${lifetimeText}).${clipNote} No mouse or keyboard input was sent.`;
     return {
       ids: createdIds.filter(id => activeIds.includes(id)),
+      groupId: batchGroupId,
       count: activeIds.length,
-      expiresAtMs,
+      expiresAtMs: persistent ? null : expiresAtMs,
+      persistent,
       clipped: anyClipped,
       text,
     };
@@ -506,6 +782,14 @@ export class ScreenGuideService {
           clearedCount++;
         }
       }
+    } else if (parsed.groupId !== undefined) {
+      for (let i = this.annotations.length - 1; i >= 0; i--) {
+        const entry = this.annotations[i]!;
+        if (entry.sessionId === sessionId && entry.groupId === parsed.groupId) {
+          this.annotations.splice(i, 1);
+          clearedCount++;
+        }
+      }
     } else if (parsed.all) {
       for (let i = this.annotations.length - 1; i >= 0; i--) {
         if (this.annotations[i]!.sessionId === sessionId) {
@@ -523,16 +807,193 @@ export class ScreenGuideService {
       ? (clearedCount > 0
         ? `Cleared screen guide annotation ${parsed.id}. ${remainingCount} annotation(s) remain.`
         : `No active screen guide annotation matched id ${parsed.id}. ${remainingCount} annotation(s) remain.`)
-      : `Cleared ${clearedCount} screen guide annotation(s).`;
+      : parsed.groupId !== undefined
+        ? `Cleared ${clearedCount} screen guide annotation(s) in group ${parsed.groupId}. ${remainingCount} annotation(s) remain.`
+        : `Cleared ${clearedCount} screen guide annotation(s).`;
     return { clearedCount, remainingCount, text };
   }
 
-  clearSession(sessionId: string): number {
+  /**
+   * User-initiated dismissal of one annotation group from the overlay hover/click
+   * close control. Queues a real-time dismissal notice for the owning session so
+   * the model learns that the user closed that guide group.
+   */
+  dismissGroup(groupId: string): { sessionId?: string; dismissedIds: string[]; remainingCount: number } {
+    if (this.destroyed || !groupId) return { dismissedIds: [], remainingCount: this.annotations.length };
+    const nowMs = this.now();
+    this.pruneExpired(nowMs, false);
+    const dismissedIds: string[] = [];
+    let sessionId: string | undefined;
+    for (let i = this.annotations.length - 1; i >= 0; i--) {
+      const entry = this.annotations[i]!;
+      if (entry.groupId === groupId) {
+        sessionId = sessionId ?? entry.sessionId;
+        dismissedIds.unshift(entry.id);
+        this.annotations.splice(i, 1);
+      }
+    }
+    if (dismissedIds.length > 0 && sessionId) {
+      const event: ScreenGuideDismissalEvent = {
+        sessionId,
+        groupId,
+        ids: dismissedIds,
+        dismissedAtMs: nowMs,
+      };
+      const queue = this.pendingDismissals.get(sessionId) ?? [];
+      queue.push(event);
+      if (queue.length > 8) queue.splice(0, queue.length - 8);
+      this.pendingDismissals.set(sessionId, queue);
+      this.scheduleNext(nowMs);
+      this.notify(nowMs);
+      this.deps.onDismissed?.(event);
+    }
+    return { sessionId, dismissedIds, remainingCount: this.annotations.length };
+  }
+
+  /** Consume queued user-dismissal notices for injection into the next model tool response. */
+  consumeDismissalNotice(sessionId: string): string | undefined {
+    const events = this.pendingDismissals.get(sessionId);
+    if (!events || events.length === 0) return undefined;
+    this.pendingDismissals.delete(sessionId);
+    const parts = events.map(ev => `group "${ev.groupId}" (${ev.ids.join(', ')})`);
+    return `User manually dismissed screen guide ${parts.join('; ')}. Check a fresh picture before assuming dismissed annotations are still visible.`;
+  }
+
+  /**
+   * Update occlusion state for window-anchored annotations when the foreground
+   * window changes or another window covers the anchored target window.
+   */
+  updateWindowOcclusion(foreground: ScreenGuideForegroundWindow | null): boolean {
+    if (this.destroyed) return false;
+    const nowMs = this.now();
+    this.pruneExpired(nowMs, false);
+    let changed = false;
+    const obscuredSet = foreground?.obscuredWindowIds ? new Set(foreground.obscuredWindowIds) : undefined;
+
+    const normalizedFgBounds = foreground?.bounds
+      ? normalizeForegroundBoundsToLogical(
+        foreground.bounds,
+        this.deps.displays(),
+        foreground.coordinateSpace ?? 'logical',
+      )
+      : undefined;
+
+    for (const entry of this.annotations) {
+      const anchor = entry.anchorWindow;
+      if (!anchor) continue;
+      let nextObscured = false;
+      if (foreground) {
+        if (anchor.windowId !== undefined && obscuredSet?.has(anchor.windowId)) {
+          nextObscured = true;
+        } else {
+          const samePid = anchor.pid !== undefined && foreground.pid !== undefined && anchor.pid === foreground.pid;
+          const sameBundle = Boolean(anchor.bundleId && foreground.bundleId && anchor.bundleId === foreground.bundleId);
+          const sameWindow = anchor.windowId !== undefined && foreground.windowId !== undefined && anchor.windowId === foreground.windowId;
+          const isTargetForeground = sameWindow || samePid || sameBundle;
+          if (!isTargetForeground) {
+            if (normalizedFgBounds) {
+              nextObscured = rectIntersects(annotationVisualBounds(entry), normalizedFgBounds);
+            } else {
+              nextObscured = true;
+            }
+          }
+        }
+      }
+      if (Boolean(entry.obscured) !== nextObscured) {
+        entry.obscured = nextObscured;
+        changed = true;
+      }
+    }
+    if (changed) this.notify(nowMs);
+    return changed;
+  }
+
+  /**
+   * Reconcile existing annotations after display plug/unplug or resolution/layout changes.
+   * Unchanged displays keep their annotations verbatim; resized/moved displays re-anchor
+   * proportionally; persistent annotations on a removed display re-anchor cleanly onto
+   * the surviving display without going out of bounds.
+   */
+  reconcileDisplays(nextDisplays: readonly ScreenGuideDisplay[]): { preserved: number; reanchored: number; removed: number } {
+    if (this.destroyed) return { preserved: 0, reanchored: 0, removed: 0 };
+    const nowMs = this.now();
+    this.pruneExpired(nowMs, false);
+    if (this.annotations.length === 0) return { preserved: 0, reanchored: 0, removed: 0 };
+    if (nextDisplays.length === 0) {
+      const removed = this.clearAll();
+      return { preserved: 0, reanchored: 0, removed };
+    }
+
+    const byId = new Map(nextDisplays.map(d => [d.id, d]));
+    let preserved = 0;
+    let reanchored = 0;
+    let removed = 0;
+    let changed = false;
+
+    for (let i = this.annotations.length - 1; i >= 0; i--) {
+      const entry = this.annotations[i]!;
+      const matched = entry.displayId !== undefined ? byId.get(entry.displayId) : undefined;
+      if (matched && sameBounds(entry.displayBounds, matched.bounds)) {
+        preserved++;
+        continue;
+      }
+      const targetDisplay = matched ?? (entry.persistent ? nextDisplays[0]! : undefined);
+      if (!targetDisplay) {
+        this.annotations.splice(i, 1);
+        removed++;
+        changed = true;
+        continue;
+      }
+
+      const rel = entry.displayRelative;
+      const b = targetDisplay.bounds;
+      let nextAnnotation: ScreenGuideAnnotation;
+      if (rel) {
+        nextAnnotation = clampAnnotationToDisplays({
+          ...entry,
+          x: b.x + clamp(rel.x, 0.01, 0.99) * b.width,
+          y: b.y + clamp(rel.y, 0.01, 0.99) * b.height,
+          ...(rel.width !== undefined ? { width: Math.max(1, rel.width * b.width) } : {}),
+          ...(rel.height !== undefined ? { height: Math.max(1, rel.height * b.height) } : {}),
+          ...(rel.toX !== undefined ? { toX: b.x + clamp(rel.toX, 0.01, 0.99) * b.width } : {}),
+          ...(rel.toY !== undefined ? { toY: b.y + clamp(rel.toY, 0.01, 0.99) * b.height } : {}),
+          ...(rel.points
+            ? { points: rel.points.map(pt => ({ x: b.x + clamp(pt.x, 0.01, 0.99) * b.width, y: b.y + clamp(pt.y, 0.01, 0.99) * b.height })) }
+            : {}),
+          clipped: false,
+        }, [targetDisplay]);
+      } else {
+        nextAnnotation = clampAnnotationToDisplays({ ...entry, clipped: false }, [targetDisplay]);
+      }
+      this.annotations[i] = nextAnnotation;
+      reanchored++;
+      changed = true;
+    }
+
+    if (changed) {
+      this.scheduleNext(nowMs);
+      this.notify(nowMs);
+    }
+    return { preserved, reanchored, removed };
+  }
+
+  /** Returns true while any live annotation carries a window occlusion anchor. */
+  hasWindowAnchoredAnnotations(): boolean {
+    if (this.destroyed) return false;
+    return this.annotations.some(entry => Boolean(entry.anchorWindow));
+  }
+
+  clearSession(sessionId: string, options?: { preservePersistent?: boolean }): number {
     if (this.destroyed) return 0;
     const nowMs = this.now();
+    const preservePersistent = options?.preservePersistent === true;
+    if (!preservePersistent) {
+      this.pendingDismissals.delete(sessionId);
+    }
     let removed = 0;
     for (let i = this.annotations.length - 1; i >= 0; i--) {
-      if (this.annotations[i]!.sessionId === sessionId) {
+      const entry = this.annotations[i]!;
+      if (entry.sessionId === sessionId && (!preservePersistent || !entry.persistent)) {
         this.annotations.splice(i, 1);
         removed++;
       }
@@ -547,6 +1008,7 @@ export class ScreenGuideService {
   clearAll(): number {
     if (this.destroyed) return 0;
     const nowMs = this.now();
+    this.pendingDismissals.clear();
     const removed = this.annotations.length;
     if (removed > 0) {
       this.annotations.length = 0;
@@ -572,6 +1034,7 @@ export class ScreenGuideService {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.pendingDismissals.clear();
     if (this.annotations.length > 0) {
       this.annotations.length = 0;
       this.deps.onChange?.([], this.now());
@@ -581,7 +1044,8 @@ export class ScreenGuideService {
   private pruneExpired(nowMs: number, notifyIfChanged: boolean): void {
     let removed = 0;
     for (let i = this.annotations.length - 1; i >= 0; i--) {
-      if (this.annotations[i]!.expiresAtMs <= nowMs) {
+      const item = this.annotations[i]!;
+      if (!item.persistent && Number.isFinite(item.expiresAtMs) && item.expiresAtMs <= nowMs) {
         this.annotations.splice(i, 1);
         removed++;
       }
@@ -600,8 +1064,11 @@ export class ScreenGuideService {
     if (this.destroyed || this.annotations.length === 0) return;
     let earliest = Infinity;
     for (const entry of this.annotations) {
-      if (entry.expiresAtMs < earliest) earliest = entry.expiresAtMs;
+      if (!entry.persistent && Number.isFinite(entry.expiresAtMs) && entry.expiresAtMs < earliest) {
+        earliest = entry.expiresAtMs;
+      }
     }
+    if (!Number.isFinite(earliest)) return;
     const delay = Math.max(0, earliest - nowMs);
     this.timer = setTimeout(() => {
       this.timer = undefined;

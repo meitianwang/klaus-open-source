@@ -537,6 +537,51 @@ h.test('sub-agent lifecycle states follow committed vectors and malformed rows c
   f.forwarder.close();
 });
 
+h.test('clearCompanionSessions removes persisted companion rollouts while protecting active sessions, and sessionContextPercent reads real contextSnapshot', async () => {
+  const f = fixture();
+  const deletedIds: string[] = [];
+  let listOptionsSeen: Record<string, unknown> | undefined;
+  const oldId = '11111111-1111-4111-8111-111111111111';
+  const liveId = '22222222-2222-4222-8222-222222222222';
+  f.client.respond = (method, params): Json => {
+    if (method === 'engine/listSessions') {
+      listOptionsSeen = object(object(params).options);
+      return {
+        sessions: {
+          items: [
+            { id: oldId, role: 'companion' },
+            { id: liveId, role: 'companion' },
+          ],
+          nextCursor: null,
+        },
+      };
+    }
+    if (method === 'session/deleteSession') {
+      const tid = String(object(params).threadId ?? '');
+      deletedIds.push(tid);
+      return { deleted: { threadId: tid, deleted: true } };
+    }
+    if (method === 'session/contextSnapshot') {
+      return { totalTokens: 78000, contextWindow: 100000, outputReserveTokens: 0 };
+    }
+    return { ok: true };
+  };
+  await f.service.client();
+  // Verify real contextSnapshot percentage computation (78%).
+  const pct = await f.service.sessionContextPercent('renderer-id');
+  assertEqual(pct, 78, 'sessionContextPercent reads real percentage from session/contextSnapshot');
+
+  // Even when in-memory companion set is empty (simulating app restart), persisted companion sessions are discovered and deleted while active ones are preserved.
+  const removed = await f.service.clearCompanionSessions(new Set([liveId]));
+  assertEqual(listOptionsSeen?.role, 'companion', 'queries engine with role=companion');
+  assertEqual(listOptionsSeen?.includeArchived, true, 'includes archived companion rollouts');
+  assertEqual(removed, 1, 'removes only non-protected persisted companion sessions');
+  assertDeepEqual(deletedIds, [oldId], 'skips protected active companion session');
+
+  await f.service.shutdown();
+  f.forwarder.close();
+});
+
 h.test('internal memory maintenance never becomes a user-visible sub-agent', async () => {
   const f = fixture();
   const memory = {

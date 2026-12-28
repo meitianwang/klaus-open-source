@@ -73,6 +73,7 @@ export const SETTINGS_TAB_IDS = [
   'mobile',
   'browser',
   'computerUse',
+  'screenCompanion',
   'computerHistory',
   'voiceInput',
   'storage',
@@ -190,6 +191,7 @@ export function loadSettingsTab(tab: string): void {
     case 'mobile': w().loadMobileBridgeSettingsTab(content); break
     case 'browser': w().loadBrowserSettingsTab(content); break
     case 'computerUse': w().loadComputerUseSettingsTab(content); break
+    case 'screenCompanion': w().loadScreenCompanionSettingsTab(content); break
     case 'computerHistory': w().loadComputerHistorySettingsTab(content); break
     case 'voiceInput': w().loadVoiceInputSettingsTab(content); break
     case 'storage': w().loadStorageSettingsTab(content); break

@@ -10,7 +10,13 @@ import {
   type ComputerUseLedgerInput,
 } from './action-ledger';
 import { actionLabel, stateText } from './format';
-import type { AccessibilityScreeningResult, ComputerUseFastTrack } from './fast-track';
+import type {
+  AccessibilityScreeningResult,
+  ComputerUseFastTrack,
+  SameSourceCatalogModel,
+  VisualScreeningResult,
+} from './fast-track';
+import { evaluatePrivacyProtection } from './privacy-guard';
 import {
   buildFrameFingerprint,
   evaluateFrameGate,
@@ -19,18 +25,28 @@ import {
 } from './frame-gate';
 import { COMPUTER_USE_TOOLS } from './tools';
 import type { CapturedAudio } from './audio';
-import { normalizeKeyChord } from './keys';
+import { isSymbolicHotkeyChord, normalizeKeyChord } from './keys';
 import {
   mapAppScreenshotPoint,
   mapDesktopScreenshotPoint,
   type ScreenGuideAnchor,
   type ScreenGuideClearResult,
   type ScreenGuideCoordinateSpace,
+  type ScreenGuideForegroundWindow,
   type ScreenGuideShowResult,
 } from './screen-guide';
+import {
+  classifyHighRiskAction,
+  optionalConfirmReason,
+  type InPlaceConfirmRequest,
+  type InPlaceConfirmResult,
+} from './in-place-confirm';
+import type { ComputerUseTaskNotes } from './task-notes';
+import type { ComputerUseSessionArchive } from './session-archive';
+import type { ComputerUseDiagnosticsCollector } from './diagnostics-trace';
 import { appIdentity, deadline, number, object, sameApp, string, type AppIdentity, type AppSnapshot, type Bounds,
   type ComputerUseBackend, type ComputerUseContext, type ComputerUseImageDetail, type ComputerUseResult, type CropRegion,
-  type DesktopSnapshot, type Element, type NativeRequest, type Row } from './types';
+  type DesktopDisplayInfo, type DesktopSnapshot, type Element, type NativeRequest, type Row } from './types';
 export { COMPUTER_USE_TOOLS } from './tools';
 
 interface Owner {
@@ -49,11 +65,31 @@ interface Owner {
   lastFocusedAppSelector?: string;
   /** In-flight drag release cleanup promise, awaited on close or test verification. */
   dragRelease?: Promise<void>;
+  /** Turn id whose active batch_actions call was preempted by live user steering. */
+  steerPreemptedTurnId?: string;
+  /** Abort controller woken immediately when live user steering preempts an active batch wait. */
+  batchSteerAbort?: AbortController;
   /** A newer capture supersedes an unanswered prompt, even within the same turn. */
   desktopApproval?: AbortController;
   /** Single-slot cache of the latest full-desktop observation geometry and identity. */
-  desktop?: { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number };
-    virtualBounds: Bounds; source: { width: number; height: number } };
+  desktop?: { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number; bounds?: Bounds };
+    virtualBounds: Bounds; source: { width: number; height: number }; secureInputActive?: boolean;
+    activeDisplayId?: number; pointerDisplayId?: number };
+  /** Lightweight parallel first-frame observation captured right before a companion turn starts. */
+  pendingPreFrame?: {
+    capturedAtMs: number;
+    desktop: {
+      app: AppIdentity | null;
+      screenshot: { width: number; height: number; bounds?: Bounds };
+      virtualBounds: Bounds;
+      source: { width: number; height: number };
+      secureInputActive?: boolean;
+      activeDisplayId?: number;
+      pointerDisplayId?: number;
+    };
+  };
+  /** Last observed pointer display id across multi-display captures for cross-display focus notices. */
+  lastPointerDisplayId?: number;
   /** Most recently captured app key and capture kind for anchoring read-only screen guides. */
   lastAppKey?: string;
   lastCaptureKind?: 'app' | 'desktop';
@@ -71,6 +107,8 @@ interface Owner {
   appFrameGates: Map<string, FrameGateState>;
   /** Full-desktop frame gate baseline within a turn. */
   desktopFrameGate?: FrameGateState;
+  /** Whether shared task notes have been injected once for this session. */
+  taskNotesSent?: boolean;
 }
 export type UserYieldPauseSource = 'mouse' | 'keyboard' | 'wheel' | 'command';
 export interface ActiveControlSummary {
@@ -85,6 +123,15 @@ export interface ScreenGuideConnectorBridge {
   show(sessionId: string, args: Row, anchor: ScreenGuideAnchor): ScreenGuideShowResult;
   clear(sessionId: string, args: Row): ScreenGuideClearResult;
   clearSession(sessionId: string): void;
+  consumeDismissalNotice?(sessionId: string): string | undefined;
+  updateWindowOcclusion?(foreground: ScreenGuideForegroundWindow | null): boolean;
+}
+export interface ComputerUsePointerActivity {
+  kind: 'move' | 'click' | 'drag';
+  point: { x: number; y: number };
+  to?: { x: number; y: number };
+  button?: 'left' | 'right' | 'middle';
+  space: ScreenGuideCoordinateSpace;
 }
 export interface ComputerUseDependencies {
   policy: ComputerUsePolicyService; backend: ComputerUseBackend;
@@ -120,15 +167,35 @@ export interface ComputerUseDependencies {
    * fallback notice so non-vision models never fail on image payloads.
    */
   currentModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
+  /** Read-only same-source model catalog lookup used by visual fast-track routing. */
+  availableModelsForSource?(source: string): Promise<readonly SameSourceCatalogModel[]> | readonly SameSourceCatalogModel[];
   /** Privacy-minimized local action ledger sink. */
   onLedgerEntry?(entry: ComputerUseLedgerInput): void;
   /** Optional fast-track text/AX screening helper (`feature_models.computer_use_fast`). */
-  fastTrack?: Pick<ComputerUseFastTrack, 'configuredTarget' | 'screenAccessibilityTargets'>;
+  fastTrack?: Pick<ComputerUseFastTrack, 'configuredTarget' | 'screenAccessibilityTargets'>
+    & Partial<Pick<ComputerUseFastTrack, 'hasMultimodalTrack' | 'screenVisualTargets'>>;
+  /** Optional in-place coordinate confirmation gate for high-risk actions (delete/send/pay/overwrite). */
+  requestInPlaceConfirm?(request: InPlaceConfirmRequest): Promise<InPlaceConfirmResult>;
+  /** Optional soft-yield silence barrier: waits until brief physical user input finishes before sending OS input. */
+  waitIfSoftYielding?(sessionId: string, signal: AbortSignal): Promise<void>;
+  /** Optional recent soft-yield auto-resume metadata to align Windows native presence floor after pointer quiet periods. */
+  recentSoftYieldResume?(sessionId: string): { category: 'pointer' | 'keyboard' | 'click'; resumedAtMs: number } | undefined;
+  /** Optional signal indicating companion live steering just delivered guidance and target focus may be restored if Klaus is still frontmost. */
+  shouldRestoreTargetFocus?(sessionId: string): boolean;
+  /** Optional visual AI cursor observer notified on pointer moves, clicks, and drags. */
+  onPointerActivity?(event: ComputerUsePointerActivity): void;
+  /** Optional per-task shared notes store (`write_task_note` / `read_task_notes`). */
+  taskNotes?: ComputerUseTaskNotes;
+  /** Optional opt-in privacy-filtered session review archive. */
+  sessionArchive?: ComputerUseSessionArchive;
+  /** Optional live diagnostics & drawing trace collector. */
+  diagnostics?: ComputerUseDiagnosticsCollector;
 }
 const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'select_text', 'scroll', 'drag', 'press_key', 'type_text', 'paste']);
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
   'desktop_type_text', 'desktop_press_key', 'desktop_paste']);
 const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
+const noteTools = new Set(['write_task_note', 'read_task_notes']);
 export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 1000;
 const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait']);
@@ -141,10 +208,33 @@ type BatchStopReason =
   | 'focus_changed'
   | 'risky_boundary'
   | 'yield_paused'
+  | 'steer_preempted'
   | 'esc_stopped'
   | 'refusal'
   | 'cancelled'
   | 'error';
+
+const LOCALIZED_APP_ALIASES: Readonly<Record<string, string>> = {
+  '微信': 'WeChat',
+  '企业微信': 'WeCom',
+  '钉钉': 'DingTalk',
+  '飞书': 'Lark',
+  '访达': 'Finder',
+  '备忘录': 'Notes',
+  '日历': 'Calendar',
+  '提醒事项': 'Reminders',
+  '计算器': 'Calculator',
+  '系统设置': 'System Settings',
+  '系统偏好设置': 'System Settings',
+  '邮件': 'Mail',
+  '信息': 'Messages',
+  '音乐': 'Music',
+  '照片': 'Photos',
+  '预览': 'Preview',
+  '地图': 'Maps',
+  '天气': 'Weather',
+  '浏览器': 'Safari',
+};
 
 interface ValidatedBatchStep {
   index: number;
@@ -249,8 +339,28 @@ function summarizeBatchStepPayload(
   }
   return { summary: action, redactedInput: false };
 }
-const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on Windows';
+const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on macOS and Windows';
+const SECURE_INPUT_BLOCK_ERROR = 'macOS Secure Input is currently active (for example in a password field); keyboard input is blocked until Secure Input ends.';
+const SECURE_DESKTOP_BLOCK_ERROR = 'Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.';
 const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn before sending input';
+const COMPANION_PREFRAME_TTL_MS = 15_000;
+const PURE_APP_LAUNCH_ZH_RE = /^(?:帮我|请|麻烦)?(?:打开|启动|切到|切换到|切回|打开一下|开一下)[\s\u3000]*[\u4e00-\u9fffA-Za-z0-9 ._-]{1,28}[。！!]?$/;
+const PURE_APP_LAUNCH_EN_RE = /^(?:please\s+)?(?:open|launch|switch\s+to|focus)\s+[A-Za-z0-9 ._-]{1,32}[.!]?$/i;
+const COMPOUND_ACTION_RE = /(?:并|并且|然后|再去|再帮|给他|给她|给|发送|发消息|点击|点一下|输入|搜索|查找|看看|帮我看|回复|删除|关闭|截图|\band\b|\bthen\b|\bclick\b|\bsend\b|\bsearch\b|\btype\b|\breply\b)/i;
+
+/**
+ * Decide whether a Screen Companion request benefits from a parallel lightweight
+ * first-frame desktop screenshot. Skips pure single-app launch commands so
+ * `open_app` stays single-step with zero screenshot overhead.
+ */
+export function shouldCaptureCompanionFirstFrame(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (!COMPOUND_ACTION_RE.test(trimmed) && (PURE_APP_LAUNCH_ZH_RE.test(trimmed) || PURE_APP_LAUNCH_EN_RE.test(trimmed))) {
+    return false;
+  }
+  return true;
+}
 const DESKTOP_IDENTITY_REQUIRED = 'Desktop input needs a foreground application; focus one and call get_desktop_screenshot again';
 const DESKTOP_CLOSED = 'The desktop input session is closed after a failed cleanup; stop and report the error';
 /** Model-readable physical-stop wording per platform; pinned by contract vectors. */
@@ -338,10 +448,17 @@ export function snapshot(value: unknown, expected: AppIdentity): AppSnapshot {
     || imageBounds.x + imageBounds.width > windowBounds.x + windowBounds.width
     || imageBounds.y + imageBounds.height > windowBounds.y + windowBounds.height)) throw new Error('Computer Use screenshot bounds extend outside the approved window');
   const lumaGrid = typeof screenshot.lumaGrid === 'string' && parseLumaGrid(screenshot.lumaGrid) ? screenshot.lumaGrid : undefined;
-  return { app, elements, windowId: number(row.windowId, 'window identifier', 1, Number.MAX_SAFE_INTEGER, true), bounds: windowBounds,
+  const windowTitle = typeof row.windowTitle === 'string' && row.windowTitle.trim()
+    ? row.windowTitle.slice(0, 1024)
+    : app.windowTitle;
+  const normalizedApp = windowTitle && !app.windowTitle ? { ...app, windowTitle } : app;
+  return { app: normalizedApp, elements, windowId: number(row.windowId, 'window identifier', 1, Number.MAX_SAFE_INTEGER, true), bounds: windowBounds,
     ...(typeof row.treeTruncated === 'boolean' ? { treeTruncated: row.treeTruncated } : {}),
     ...(typeof row.loading === 'boolean' ? { loading: row.loading } : {}),
     ...(typeof row.observationChanged === 'boolean' ? { observationChanged: row.observationChanged } : {}),
+    ...(windowTitle ? { windowTitle } : {}),
+    ...(typeof row.secureInputActive === 'boolean' ? { secureInputActive: row.secureInputActive } : {}),
+    ...(typeof row.secureInputPid === 'number' && Number.isSafeInteger(row.secureInputPid) && row.secureInputPid > 0 ? { secureInputPid: row.secureInputPid } : {}),
     screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) } };
 }
 function enumValue(value: unknown, label: string, values: string[], fallback: string): string {
@@ -356,6 +473,8 @@ export function validateAction(name: string, args: Row): Row {
     const button = typeof args.mouse_button === 'string' ? args.mouse_button.trim().toLowerCase() : args.mouse_button;
     result.mouse_button = enumValue(typeof button === 'string' ? ({ l: 'left', r: 'right', m: 'middle' } as Record<string, string>)[button] ?? button : button, 'mouse_button', ['left', 'right', 'middle'], 'left');
     if (args.key !== undefined) result.key = normalizeKeyChord(string(args.key, 'click key', 128));
+    const confirmReason = optionalConfirmReason(args);
+    if (confirmReason) result.confirm_reason = confirmReason;
     if (!result.element_index) { result.x = number(args.x, 'x', 0, 4096); result.y = number(args.y, 'y', 0, 4096); }
   }
   if (name === 'drag') for (const key of ['from_x', 'from_y', 'to_x', 'to_y']) result[key] = number(args[key], key, 0, 4096);
@@ -376,6 +495,8 @@ export function validateAction(name: string, args: Row): Row {
   }
   if (name === 'press_key') {
     result.key = normalizeKeyChord(string(args.key, 'key', 128));
+    const confirmReason = optionalConfirmReason(args);
+    if (confirmReason) result.confirm_reason = confirmReason;
   }
   if (name === 'paste') {
     result.text = string(args.text, 'text', 50_000, true);
@@ -454,22 +575,49 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
   const sourceWidth = number(row.sourceWidth, 'source width', 1, 100_000, true), sourceHeight = number(row.sourceHeight, 'source height', 1, 100_000, true);
   if (sourceWidth * sourceHeight > 32_000_000) throw new Error('Computer Use desktop geometry exceeds its limit');
   if (!Array.isArray(row.displays) || !row.displays.length || row.displays.length > 16) throw new Error('Computer Use desktop display list is invalid');
-  const displays = row.displays.map((item): { bounds: Bounds; width: number; height: number } => {
+  const displays = row.displays.map((item, idx): DesktopDisplayInfo => {
     const display = object(item, 'display');
-    return { bounds: bounds(display.bounds), width: number(display.width, 'display width', 1, 100_000, true), height: number(display.height, 'display height', 1, 100_000, true) };
+    return {
+      ...(typeof display.id === 'number' && Number.isSafeInteger(display.id) ? { id: display.id } : {}),
+      ...(typeof display.index === 'number' && Number.isSafeInteger(display.index) ? { index: display.index } : { index: idx }),
+      bounds: bounds(display.bounds),
+      width: number(display.width, 'display width', 1, 100_000, true),
+      height: number(display.height, 'display height', 1, 100_000, true),
+      ...(typeof display.scaleFactor === 'number' && Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? { scaleFactor: display.scaleFactor } : {}),
+      ...(typeof display.isPrimary === 'boolean' ? { isPrimary: display.isPrimary } : {}),
+      ...(typeof display.isPointerDisplay === 'boolean' ? { isPointerDisplay: display.isPointerDisplay } : {}),
+    };
   });
   const lumaGrid = typeof screenshot.lumaGrid === 'string' && parseLumaGrid(screenshot.lumaGrid) ? screenshot.lumaGrid : undefined;
+  const windowTitle = typeof row.windowTitle === 'string' && row.windowTitle.trim()
+    ? row.windowTitle.slice(0, 1024)
+    : app?.windowTitle;
+  const normalizedApp = app && windowTitle && !app.windowTitle ? { ...app, windowTitle } : app;
+  const foregroundWindowBounds = row.foregroundWindowBounds && typeof row.foregroundWindowBounds === 'object'
+    ? bounds(row.foregroundWindowBounds)
+    : undefined;
   return {
-    app,
+    app: normalizedApp,
     screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) },
     virtualBounds,
     displays,
+    ...(typeof row.activeDisplayId === 'number' && Number.isSafeInteger(row.activeDisplayId) ? { activeDisplayId: row.activeDisplayId } : {}),
+    ...(typeof row.pointerDisplayId === 'number' && Number.isSafeInteger(row.pointerDisplayId) ? { pointerDisplayId: row.pointerDisplayId } : {}),
+    ...(typeof row.pointerDisplayIndex === 'number' && Number.isSafeInteger(row.pointerDisplayIndex) ? { pointerDisplayIndex: row.pointerDisplayIndex } : {}),
     sourceWidth,
     sourceHeight,
+    ...(windowTitle ? { windowTitle } : {}),
+    ...(typeof row.foregroundWindowId === 'number' && Number.isSafeInteger(row.foregroundWindowId) && row.foregroundWindowId > 0 ? { foregroundWindowId: row.foregroundWindowId } : {}),
+    ...(foregroundWindowBounds ? { foregroundWindowBounds } : {}),
+    ...(typeof row.secureInputActive === 'boolean' ? { secureInputActive: row.secureInputActive } : {}),
+    ...(typeof row.secureInputPid === 'number' && Number.isSafeInteger(row.secureInputPid) && row.secureInputPid > 0 ? { secureInputPid: row.secureInputPid } : {}),
+    ...(typeof row.secureDesktopActive === 'boolean' ? { secureDesktopActive: row.secureDesktopActive } : {}),
+    ...(typeof row.redactedWindowCount === 'number' && Number.isSafeInteger(row.redactedWindowCount) && row.redactedWindowCount >= 0 ? { redactedWindowCount: row.redactedWindowCount } : {}),
   };
 }
 type DesktopCache = { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number; bounds?: Bounds };
-  virtualBounds: Bounds; source: { width: number; height: number } };
+  virtualBounds: Bounds; source: { width: number; height: number }; secureInputActive?: boolean;
+  activeDisplayId?: number; pointerDisplayId?: number };
 export function validateDesktopAction(name: string, args: Row): Row {
   const point = (source: Row, labelX = 'x', labelY = 'y') => ({ x: number(source.x, labelX, 0, 4096), y: number(source.y, labelY, 0, 4096) });
   switch (name) {
@@ -478,6 +626,9 @@ export function validateDesktopAction(name: string, args: Row): Row {
       result.click_count = args.click_count === undefined ? 1 : number(args.click_count, 'click_count', 1, 3, true);
       const button = typeof args.mouse_button === 'string' ? args.mouse_button.trim().toLowerCase() : args.mouse_button;
       result.mouse_button = enumValue(typeof button === 'string' ? ({ l: 'left', r: 'right', m: 'middle' } as Record<string, string>)[button] ?? button : button, 'mouse_button', ['left', 'right', 'middle'], 'left');
+      if (args.duration !== undefined) result.duration = number(args.duration, 'duration', 0, 30);
+      const confirmReason = optionalConfirmReason(args);
+      if (confirmReason) result.confirm_reason = confirmReason;
       return result;
     }
     case 'desktop_move': return point(args);
@@ -492,6 +643,8 @@ export function validateDesktopAction(name: string, args: Row): Row {
     case 'desktop_press_key': {
       const result: Row = { key: normalizeKeyChord(string(args.key, 'key', 128)) };
       if (args.duration !== undefined) result.duration = number(args.duration, 'duration', 0, 30);
+      const confirmReason = optionalConfirmReason(args);
+      if (confirmReason) result.confirm_reason = confirmReason;
       return result;
     }
     case 'desktop_paste': return { text: string(args.text, 'text', 50_000, true), format: enumValue(args.format, 'format', ['text', 'md', 'html'], 'text') };
@@ -519,7 +672,8 @@ function desktopActionValues(name: string, action: Row, cached: DesktopCache): R
   };
   const point = () => map(action.x, action.y);
   switch (name) {
-    case 'desktop_click': return { name: 'click', app, ...point(), click_count: action.click_count, mouse_button: action.mouse_button };
+    case 'desktop_click': return { name: 'click', app, ...point(), click_count: action.click_count, mouse_button: action.mouse_button,
+      ...(action.duration === undefined ? {} : { duration: action.duration }) };
     case 'desktop_move': return { name: 'move', app, ...point() };
     case 'desktop_scroll': return { name: 'scroll', app, ...point(),
       ...(action.delta_x === undefined ? {} : { delta_x: action.delta_x }), ...(action.delta_y === undefined ? {} : { delta_y: action.delta_y }) };
@@ -545,6 +699,7 @@ export class ComputerUseConnector {
   private tail: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private closing = false;
+  private lastCapturedForegroundSelector?: string;
   constructor(private readonly deps: ComputerUseDependencies) {}
   attachSession(sessionId: string): void {
     string(sessionId, 'sessionId');
@@ -638,7 +793,7 @@ export class ComputerUseConnector {
         actionKind: classified.actionKind,
         ...(ledgerMeta.appSelector ? { appSelector: ledgerMeta.appSelector } : {}),
         ...(targetSummary ? { targetSummary } : {}),
-        ...(redactedInput ? { redactedInput: true } : {}),
+        ...(redactedInput || ledgerMeta.sensitiveElement === true ? { redactedInput: true } : {}),
         ...(modelCaps?.source ? { modelSource: modelCaps.source } : {}),
         ...(modelCaps?.modelId ? { modelId: modelCaps.modelId } : {}),
         track: 'strong',
@@ -648,12 +803,27 @@ export class ComputerUseConnector {
         undoHint: classified.undoHint,
         ...(hasPreviousFocus && ledgerMeta.previousFocusApp ? { previousFocusApp: ledgerMeta.previousFocusApp } : {}),
       });
+      this.deps.sessionArchive?.recordEvent({
+        sessionId: context.sessionId,
+        turnId: typeof context.turnId === 'string' ? context.turnId : '',
+        toolName: name,
+        actionSummary: targetSummary ?? name,
+        status: status === 'completed' ? 'ok' : status === 'paused' ? 'paused' : status === 'cancelled' ? 'refused' : 'error',
+        redactedInput: redactedInput || ledgerMeta.sensitiveElement === true,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
     };
     const customRulesPrefixForOwner = (): string => {
       const rules = this.deps.policy.customRulesSnapshot();
       if (owner.customRulesRevisionSent === rules.revision) return '';
       owner.customRulesRevisionSent = rules.revision;
       return userRulesPrefix(rules.text);
+    };
+    const taskNotesPrefixForOwner = (): string => {
+      if (owner.taskNotesSent || !this.deps.taskNotes) return '';
+      owner.taskNotesSent = true;
+      const summary = this.deps.taskNotes.formatPromptSummary(context.sessionId);
+      return summary ? `${summary}\n` : '';
     };
     const task = Promise.resolve().then(async () => {
       current();
@@ -665,13 +835,43 @@ export class ComputerUseConnector {
         throw new Error(owner.yieldPaused.message);
       }
       if (restricted) this.deps.policy.guardSession(context.sessionId);
+      if (noteTools.has(name)) {
+        const store = this.deps.taskNotes;
+        if (!store) throw new Error('Task shared notes are unavailable');
+        if (name === 'read_task_notes') {
+          const notes = store.list(context.sessionId);
+          const text = notes.length === 0
+            ? 'No shared working notes recorded for this task.'
+            : notes.map((note, idx) => `${idx + 1}. [${note.title}] (${note.wordCount} words): ${note.content}`).join('\n');
+          return { content: [{ type: 'text', text }], structuredContent: { notes } };
+        }
+        const title = string(args.title, 'title', 120);
+        const contentText = string(args.content, 'content', 8000);
+        const saved = store.upsert({ sessionId: context.sessionId, title, content: contentText, author: 'model' });
+        owner.taskNotesSent = true;
+        return {
+          content: [{
+            type: 'text',
+            text: `Saved shared task note "${saved.note.title}" (${saved.note.wordCount} words${saved.truncated ? ', clamped to word limit' : ''}).`,
+          }],
+          structuredContent: { note: saved.note, clamped: saved.truncated },
+        };
+      }
       if (guideTools.has(name)) {
         const guide = this.deps.screenGuide;
         if (!guide) throw new Error('Screen guide overlay is unavailable on this computer');
         const settings = this.deps.policy.sessionSettings(context.sessionId);
-        if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
+        if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) {
+          throw new Error('Screen Companion is unavailable or disabled');
+        }
         if (name === 'clear_screen_guide') {
           const cleared = guide.clear(context.sessionId, args);
+          this.deps.diagnostics?.recordDrawingTrace({
+            sessionId: context.sessionId,
+            kind: 'clear',
+            count: cleared.clearedCount,
+            summary: `clear remaining=${cleared.remainingCount}`,
+          });
           return {
             content: [{ type: 'text', text: cleared.text }],
             structuredContent: { clearedCount: cleared.clearedCount, remainingCount: cleared.remainingCount },
@@ -703,7 +903,7 @@ export class ComputerUseConnector {
           }
           return turnEntries[turnEntries.length - 1]![1].snapshot;
         };
-        const currentDesktop = owner.desktop && owner.desktop.turnId === turnId ? owner.desktop : undefined;
+        const currentDesktop = this.resolveTurnDesktop(owner, turnId);
         const currentApp = findAppSnapshot();
         const chosenSource: 'app' | 'desktop' = sourceArg
           ?? (appArg ? 'app'
@@ -713,7 +913,7 @@ export class ComputerUseConnector {
           if (!this.deps.desktopAvailable) throw new Error(DESKTOP_PLATFORM_ERROR);
           if (restricted) throw new Error('Friend tasks cannot show guides on the full desktop');
           if (!currentDesktop) throw new Error('Call get_desktop_screenshot in this assistant turn before showing a desktop screen guide');
-          anchor = { kind: 'desktop', desktop: currentDesktop, coordinateSpace: 'physical' };
+          anchor = { kind: 'desktop', desktop: currentDesktop, coordinateSpace: this.deps.screenGuideCoordinateSpace ?? 'physical' };
         } else {
           if (!currentApp) {
             throw new Error(appArg
@@ -729,6 +929,12 @@ export class ComputerUseConnector {
           };
         }
         const shown = guide.show(context.sessionId, args, anchor);
+        this.deps.diagnostics?.recordDrawingTrace({
+          sessionId: context.sessionId,
+          kind: 'show',
+          count: shown.count,
+          summary: `show source=${chosenSource} items=${shown.count}`,
+        });
         return {
           content: [{ type: 'text', text: shown.text }],
           structuredContent: { ids: shown.ids, count: shown.count, expiresAtMs: shown.expiresAtMs, clipped: shown.clipped },
@@ -789,13 +995,23 @@ export class ComputerUseConnector {
         if (restricted) throw new Error('Friend tasks cannot control the full desktop');
         if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
         const settings = this.deps.policy.sessionSettings(context.sessionId);
-        if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
+        const allowReadOnlyCompanion = name === 'get_desktop_screenshot' && settings.companionEnabled;
+        if ((!settings.enabled && !allowReadOnlyCompanion) || !settings.availableOnThisPlatform) {
+          throw new Error('Computer Use is unavailable or disabled');
+        }
         if (name === 'get_desktop_screenshot') {
           if (args.force_screenshot !== undefined && typeof args.force_screenshot !== 'boolean') {
             throw new Error('Invalid Computer Use force_screenshot');
           }
+          if (args.screen_targets !== undefined && typeof args.screen_targets !== 'boolean') {
+            throw new Error('Invalid Computer Use screen_targets');
+          }
           const imageDetail = parseImageDetail(args.image_detail);
           const cropRegion = parseCropRegion(args.crop_region);
+          const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0x7fffffff, true);
+          const viewMode = args.view_mode === undefined
+            ? undefined
+            : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays'], 'all_displays');
           let cropFraction: { x: number; y: number; width: number; height: number } | undefined;
           if (cropRegion) {
             if (!owner.desktop) throw new Error('crop_region requires a previous desktop screenshot in this session');
@@ -804,6 +1020,8 @@ export class ComputerUseConnector {
           const desktopArgs: Row = {
             ...(imageDetail !== 'standard' ? { imageDetail } : {}),
             ...(cropFraction ? { cropFraction } : {}),
+            ...(displayId !== undefined ? { displayId } : {}),
+            ...(viewMode ? { viewMode } : {}),
           };
           // Only the native capture needs exclusive access. Approval concerns the
           // identity in this exact frame and must not hold up other sessions.
@@ -811,7 +1029,7 @@ export class ComputerUseConnector {
             current();
             await this.deps.guardInteraction?.(context.sessionId, controller.signal); current();
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
-            this.deps.policy.guardSession(context.sessionId);
+            this.deps.policy.guardCompanionSession(context.sessionId);
             const state = desktopSnapshot(await invoke('desktopState', desktopArgs));
             current();
             owner.desktopApproval?.abort(new Error(DESKTOP_TURN_GATE));
@@ -824,11 +1042,27 @@ export class ComputerUseConnector {
           let lease: ComputerUseOperation | undefined;
           try {
             current();
-            if (state.app) {
-              lease = await this.deps.policy.approve(state.app, { ...context, toolName: name, signal: controller.signal });
-              current();
-              this.deps.policy.assertCurrent(lease);
-            } else this.deps.policy.guardSession(context.sessionId);
+            if (state.secureDesktopActive) {
+              this.deps.diagnostics?.recordForeground({
+                secureDesktopActive: true,
+                secureInputActive: state.secureInputActive === true,
+                secureInputPid: state.secureInputPid,
+              });
+              throw new Error(SECURE_DESKTOP_BLOCK_ERROR);
+            }
+            const desktopPrivacy = evaluatePrivacyProtection({ ...(state.app ?? {}), windowTitle: state.windowTitle ?? state.app?.windowTitle });
+            if (desktopPrivacy) throw new Error(desktopPrivacy.reason);
+            if (settings.enabled) {
+              if (state.app) {
+                lease = await this.deps.policy.approve(state.app, { ...context, toolName: name, signal: controller.signal });
+                current();
+                this.deps.policy.assertCurrent(lease);
+              } else this.deps.policy.guardSession(context.sessionId);
+            } else {
+              // Companion-only read-only screen observation: skip active-control app
+              // approval while still enforcing companion session & privacy guards.
+              this.deps.policy.guardCompanionSession(context.sessionId);
+            }
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
             const image = state.screenshot.bounds ?? state.virtualBounds;
             const cropOffset = state.screenshot.bounds
@@ -862,8 +1096,56 @@ export class ComputerUseConnector {
               },
               virtualBounds: state.virtualBounds,
               source: { width: state.sourceWidth, height: state.sourceHeight },
+              ...(state.secureInputActive !== undefined ? { secureInputActive: state.secureInputActive } : {}),
+              ...(state.activeDisplayId !== undefined ? { activeDisplayId: state.activeDisplayId } : {}),
+              ...(state.pointerDisplayId !== undefined ? { pointerDisplayId: state.pointerDisplayId } : {}),
             };
             owner.lastCaptureKind = 'desktop';
+            this.deps.screenGuide?.updateWindowOcclusion?.(
+              state.app
+                ? {
+                    ...(state.foregroundWindowId !== undefined ? { windowId: state.foregroundWindowId } : {}),
+                    bundleId: state.app.bundleId,
+                    pid: state.app.pid,
+                    ...(state.foregroundWindowBounds ? { bounds: state.foregroundWindowBounds } : {}),
+                    coordinateSpace: this.deps.screenGuideCoordinateSpace ?? 'logical',
+                  }
+                : null,
+            );
+            this.deps.diagnostics?.recordForeground({
+              appName: state.app?.name,
+              bundleId: state.app?.bundleId,
+              windowTitle: state.windowTitle ?? state.app?.windowTitle,
+              pid: state.app?.pid,
+              windowId: state.foregroundWindowId,
+              bounds: state.foregroundWindowBounds,
+              secureInputActive: state.secureInputActive === true,
+              secureInputPid: state.secureInputPid,
+              secureDesktopActive: false,
+            });
+            const prevPointerDisplayId = owner.lastPointerDisplayId;
+            if (state.pointerDisplayId !== undefined) {
+              owner.lastPointerDisplayId = state.pointerDisplayId;
+            }
+            const displaySwitchNotice = state.displays.length > 1
+              && prevPointerDisplayId !== undefined
+              && state.pointerDisplayId !== undefined
+              && prevPointerDisplayId !== state.pointerDisplayId
+              ? `\n[display_focus_changed] Pointer moved from display ${prevPointerDisplayId} to display ${state.pointerDisplayId}; use view_mode="active_display" or display_id=${state.pointerDisplayId} to inspect that monitor at full resolution.`
+              : '';
+            const multiDisplaySummary = state.displays.length > 1
+              ? `\n[displays] ${state.displays.map((d, idx) => {
+                  const idLabel = d.id !== undefined ? `id=${d.id}` : `index=${d.index ?? idx}`;
+                  const flags = [
+                    d.isPrimary ? 'primary' : '',
+                    d.isPointerDisplay ? 'pointer' : '',
+                    state.activeDisplayId !== undefined && d.id === state.activeDisplayId ? 'anchored' : '',
+                  ].filter(Boolean).join(',');
+                  return `${idLabel} (${Math.round(d.bounds.x)},${Math.round(d.bounds.y)} ${d.width}x${d.height}${d.scaleFactor ? ` @${d.scaleFactor}x` : ''}${flags ? ` ${flags}` : ''})`;
+                }).join(' | ')}`
+              : '';
+            const guideDismissalRaw = this.deps.screenGuide?.consumeDismissalNotice?.(context.sessionId);
+            const guideDismissalPrefix = guideDismissalRaw ? `[screen_guide_dismissed] ${guideDismissalRaw}\n` : '';
             const fingerprint = buildFrameFingerprint({
               jpegBase64: state.screenshot.data,
               width: state.screenshot.width,
@@ -878,6 +1160,21 @@ export class ComputerUseConnector {
               forceScreenshot: args.force_screenshot === true || Boolean(cropRegion) || imageDetail === 'original',
             });
             owner.desktopFrameGate = gate.nextState;
+            this.deps.diagnostics?.recordFrameGate(gate.skipImage);
+            this.deps.sessionArchive?.recordFrame({
+              sessionId: context.sessionId,
+              turnId,
+              source: 'desktop',
+              imageBase64: state.screenshot.data,
+              mimeType: state.screenshot.mimeType,
+              width: state.screenshot.width,
+              height: state.screenshot.height,
+              appName: state.app?.name,
+              bundleId: state.app?.bundleId,
+              windowTitle: state.app?.windowTitle,
+              sensitive: state.secureInputActive === true,
+              redactedWindowCount: state.redactedWindowCount,
+            });
             const visionFallback = modelCaps?.supportsVision === false;
             const omitImage = gate.skipImage || visionFallback;
             ledgerMeta.frameSkipped = gate.skipImage;
@@ -894,10 +1191,61 @@ export class ComputerUseConnector {
               ? '\nThe visible desktop matches the previous screenshot in this turn, so the duplicate image was omitted to save context. Call get_desktop_screenshot with force_screenshot: true to inspect the full image.'
               : '';
             const rulesPrefix = customRulesPrefixForOwner();
+            const notesPrefix = taskNotesPrefixForOwner();
             const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
+            const secureInputNotice = state.secureInputActive
+              ? '\n[security_notice] macOS Secure Input is active; keyboard input is blocked until Secure Input ends.'
+              : '';
+            const redactedNotice = state.redactedWindowCount && state.redactedWindowCount > 0
+              ? `\n[privacy_redaction] ${state.redactedWindowCount} protected window(s) were masked in this desktop screenshot.`
+              : '';
+            let visualFastTrackResult: VisualScreeningResult | undefined;
+            let visualFastTrackPrefix = '';
+            if (
+              args.screen_targets === true
+              && !visionFallback
+              && modelCaps?.source
+              && modelCaps?.modelId
+              && this.deps.fastTrack?.hasMultimodalTrack?.()
+              && this.deps.fastTrack.screenVisualTargets
+              && !owner.closing
+              && !controller.signal.aborted
+            ) {
+              const availableModels = await this.deps.availableModelsForSource?.(modelCaps.source);
+              visualFastTrackResult = await this.deps.fastTrack.screenVisualTargets({
+                appName: state.app?.name ?? 'Desktop',
+                instruction: `Identify the primary actionable visual UI targets in this ${state.screenshot.width}x${state.screenshot.height} desktop screenshot.`,
+                images: [{ mimeType: state.screenshot.mimeType, base64: state.screenshot.data, detail: 'low' }],
+                activeSource: modelCaps.source,
+                activeModelId: modelCaps.modelId,
+                ...(availableModels ? { availableModels } : {}),
+                signal: controller.signal,
+              });
+              if (visualFastTrackResult.usedFastTrack && ((visualFastTrackResult.targets?.length ?? 0) > 0 || visualFastTrackResult.guidanceText)) {
+                const parts: string[] = [];
+                if (visualFastTrackResult.targets?.length) {
+                  parts.push(`targets=${visualFastTrackResult.targets.map(c => `${c.label ?? 'target'}@(${c.x},${c.y})`).join('; ')}`);
+                }
+                if (visualFastTrackResult.guidanceText) parts.push(`guidance=${visualFastTrackResult.guidanceText}`);
+                visualFastTrackPrefix = `[fast_track_visual ${parts.join(' ')}]\n`;
+              }
+            }
+            const visualFastTrackMeta = visualFastTrackResult
+              ? {
+                  used: visualFastTrackResult.usedFastTrack,
+                  reason: visualFastTrackResult.reason,
+                  durationMs: visualFastTrackResult.durationMs,
+                  ...(visualFastTrackResult.source ? { source: visualFastTrackResult.source } : {}),
+                  ...(visualFastTrackResult.modelId ? { modelId: visualFastTrackResult.modelId } : {}),
+                  ...(visualFastTrackResult.targets ? { targets: visualFastTrackResult.targets } : {}),
+                }
+              : undefined;
+            const sourceUnits = (this.deps.screenGuideCoordinateSpace ?? 'physical') === 'logical'
+              ? 'logical points'
+              : 'physical pixels';
             const content: Array<Row> = [{
               type: 'text',
-              text: `${rulesPrefix}${visionPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} physical pixels, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${omittedNote}`,
+              text: `${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
@@ -911,6 +1259,9 @@ export class ComputerUseConnector {
                 ...(omitImage ? { imageOmitted: true } : {}),
                 ...(visionFallback ? { visionFallback: true } : {}),
                 ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
+                ...(state.secureInputActive ? { secureInputActive: true } : {}),
+                ...(state.redactedWindowCount ? { redactedWindowCount: state.redactedWindowCount } : {}),
+                ...(visualFastTrackMeta ? { fastTrack: visualFastTrackMeta } : {}),
               },
               _meta: {
                 klaus: {
@@ -918,9 +1269,14 @@ export class ComputerUseConnector {
                     app: state.app,
                     screenshotMode: 'desktop',
                     displayCount: state.displays.length,
+                    ...(state.activeDisplayId !== undefined ? { activeDisplayId: state.activeDisplayId } : {}),
+                    ...(state.pointerDisplayId !== undefined ? { pointerDisplayId: state.pointerDisplayId } : {}),
                     mapping,
                     observation,
                     ...(visionFallback ? { visionFallback: true } : {}),
+                    ...(state.secureInputActive ? { secureInputActive: true } : {}),
+                    ...(state.redactedWindowCount ? { redactedWindowCount: state.redactedWindowCount } : {}),
+                    ...(visualFastTrackMeta ? { fastTrack: visualFastTrackMeta } : {}),
                     frameGate: {
                       skipped: gate.skipImage,
                       reason: gate.reason,
@@ -937,7 +1293,7 @@ export class ComputerUseConnector {
           }
         }
         const action = validateDesktopAction(name, args);
-        const pinned = owner.desktop;
+        const pinned = this.resolveTurnDesktop(owner, turnId);
         if (!pinned || pinned.turnId !== turnId) throw new Error(DESKTOP_TURN_GATE);
         if (!pinned.app) throw new Error(DESKTOP_IDENTITY_REQUIRED);
         const app = pinned.app;
@@ -950,13 +1306,86 @@ export class ComputerUseConnector {
           const operation = previous.catch(() => {}).then(async () => {
             check();
             await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+            await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal); check();
             // A screenshot queued earlier in this turn may have replaced the cache;
             // input only proceeds against the exact pinned observation.
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
             if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
             const values = desktopActionValues(name, action, pinned);
+            const desktopRisk = classifyHighRiskAction({
+              action: name,
+              key: typeof action.key === 'string' ? action.key : undefined,
+              confirmReason: typeof action.confirm_reason === 'string' ? action.confirm_reason : undefined,
+            });
+            const pointerSpace = this.deps.screenGuideCoordinateSpace ?? 'physical';
+            if (desktopRisk.highRisk && this.deps.requestInPlaceConfirm) {
+              const targetPoint = typeof values.x === 'number' && typeof values.y === 'number'
+                ? { x: values.x, y: values.y, space: pointerSpace }
+                : { x: pinned.virtualBounds.x + pinned.virtualBounds.width / 2, y: pinned.virtualBounds.y + pinned.virtualBounds.height / 2, space: pointerSpace };
+              const decision = await this.deps.requestInPlaceConfirm({
+                sessionId: context.sessionId,
+                turnId,
+                actionLabel: desktopRisk.actionLabel,
+                reason: desktopRisk.reason,
+                riskCategory: desktopRisk.category,
+                targetPoint,
+                signal: lease.signal,
+              });
+              if (decision.decision !== 'allow') {
+                throw new Error(`In-place confirmation denied (${decision.method}): ${desktopRisk.reason}. No input was sent.`);
+              }
+              check();
+              await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+              if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+              if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+              values.confirmedByUser = true;
+              values.confirmedAtMs = Date.now();
+              values.restoreTargetFocus = true;
+            }
+            if (values.confirmedByUser !== true && this.deps.shouldRestoreTargetFocus?.(context.sessionId)) {
+              values.restoreTargetFocus = true;
+              values.steerAtMs = Date.now();
+            }
+            if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
+              values.presenceIdleFloorSec = 0.8;
+            }
+            if (name === 'desktop_click' && typeof values.x === 'number' && typeof values.y === 'number') {
+              this.deps.onPointerActivity?.({
+                kind: 'click',
+                point: { x: values.x, y: values.y },
+                button: (values.mouse_button as 'left' | 'right' | 'middle' | undefined) ?? 'left',
+                space: pointerSpace,
+              });
+            } else if (name === 'desktop_move' && typeof values.x === 'number' && typeof values.y === 'number') {
+              this.deps.onPointerActivity?.({ kind: 'move', point: { x: values.x, y: values.y }, space: pointerSpace });
+            } else if (name === 'desktop_drag' && Array.isArray(values.path) && values.path.length >= 2) {
+              const pts = values.path as Array<{ x: number; y: number }>;
+              this.deps.onPointerActivity?.({ kind: 'drag', point: pts[0]!, to: pts[pts.length - 1]!, space: pointerSpace });
+            }
             if (name === 'desktop_click' || name === 'desktop_move' || name === 'desktop_drag') {
               values.pointerSpeed = this.deps.policy.pointerSpeed();
+            }
+            if (name === 'desktop_type_text' || name === 'desktop_press_key' || name === 'desktop_paste') {
+              if (pinned.secureInputActive) {
+                ledgerMeta.sensitiveElement = true;
+                throw new Error(SECURE_INPUT_BLOCK_ERROR);
+              }
+            }
+            if (name === 'desktop_type_text') {
+              values.textEventDelayMs = this.deps.policy.textEventDelayMs();
+              values.preventDoubleSpacePeriod = true;
+            }
+            if (name === 'desktop_press_key') {
+              const symbolic = isSymbolicHotkeyChord(String(action.key));
+              if (symbolic.symbolic) {
+                if (!this.deps.policy.symbolicHotkeysEnabled()) {
+                  throw new Error(`System symbolic hotkey '${String(action.key)}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                }
+                if (owner.desktopDrag?.dragging) {
+                  throw new Error(`Cannot trigger system symbolic hotkey '${String(action.key)}' while a mouse button is held down; release the drag first.`);
+                }
+                values.allowSymbolicHotkeys = true;
+              }
             }
             if (name === 'desktop_drag_handle') {
               const drag = owner.desktopDrag, dragging = drag?.dragging === true;
@@ -1057,6 +1486,9 @@ export class ComputerUseConnector {
           if (owner.escStopped === turnId) {
             return { stopReason: 'esc_stopped', notice: owner.stopMessage ?? this.escapeStopMessage() };
           }
+          if (owner.steerPreemptedTurnId === turnId) {
+            return { stopReason: 'steer_preempted', notice: 'Batch actions interrupted by live user guidance. Follow the user\'s latest instruction.' };
+          }
           if (owner.yieldPaused?.turnId === turnId) {
             return { stopReason: 'yield_paused', notice: owner.yieldPaused.message };
           }
@@ -1069,12 +1501,19 @@ export class ComputerUseConnector {
           }
           return undefined;
         };
+        const batchSteerAbort = new AbortController();
+        owner.batchSteerAbort = batchSteerAbort;
+        const batchWaitSignal = AbortSignal.any([controller.signal, batchSteerAbort.signal]);
+        const clearBatchSteerAbort = (): void => {
+          if (owner.batchSteerAbort === batchSteerAbort) owner.batchSteerAbort = undefined;
+          if (owner.steerPreemptedTurnId === turnId) owner.steerPreemptedTurnId = undefined;
+        };
 
         if (mode === 'desktop') {
           if (args.app !== undefined) throw new Error('batch_actions in desktop mode does not accept app');
           if (!this.deps.desktopAvailable) throw new Error(DESKTOP_PLATFORM_ERROR);
           if (restricted) throw new Error('Friend tasks cannot operate on the full desktop');
-          const pinned = owner.desktop;
+          const pinned = this.resolveTurnDesktop(owner, turnId);
           if (!pinned || pinned.turnId !== turnId) throw new Error(DESKTOP_TURN_GATE);
           if (!pinned.app) throw new Error(DESKTOP_IDENTITY_REQUIRED);
           const targetApp = pinned.app;
@@ -1093,6 +1532,46 @@ export class ComputerUseConnector {
               await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
               if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
               if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+
+              const pointerSpace = this.deps.screenGuideCoordinateSpace ?? 'physical';
+              let batchConfirmedAtMs: number | undefined;
+              if (this.deps.requestInPlaceConfirm) {
+                // Pre-flight check every batch step before any step sends OS input,
+                // so denying a later high-risk step rejects the whole batch cleanly.
+                for (let idx = 0; idx < steps.length; idx++) {
+                  const candidate = steps[idx]!;
+                  if (candidate.action === 'wait' || !candidate.validated) continue;
+                  const stepRisk = classifyHighRiskAction({
+                    action: candidate.action,
+                    key: typeof candidate.validated.key === 'string' ? candidate.validated.key : undefined,
+                    confirmReason: typeof candidate.validated.confirm_reason === 'string' ? candidate.validated.confirm_reason : undefined,
+                  });
+                  if (!stepRisk.highRisk) continue;
+                  const candidateValues = desktopActionValues(candidate.action, candidate.validated, pinned);
+                  const targetPoint = typeof candidateValues.x === 'number' && typeof candidateValues.y === 'number'
+                    ? { x: candidateValues.x, y: candidateValues.y, space: pointerSpace }
+                    : { x: pinned.virtualBounds.x + pinned.virtualBounds.width / 2, y: pinned.virtualBounds.y + pinned.virtualBounds.height / 2, space: pointerSpace };
+                  const decision = await this.deps.requestInPlaceConfirm({
+                    sessionId: context.sessionId,
+                    turnId,
+                    actionLabel: stepRisk.actionLabel,
+                    reason: stepRisk.reason,
+                    riskCategory: stepRisk.category,
+                    targetPoint,
+                    signal: lease.signal,
+                  });
+                  if (decision.decision !== 'allow') {
+                    throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
+                  }
+                  batchConfirmedAtMs = Date.now();
+                }
+                if (batchConfirmedAtMs !== undefined) {
+                  check();
+                  await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+                  if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
+                  if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+                }
+              }
 
               for (let i = 0; i < steps.length; i++) {
                 const step = steps[i]!;
@@ -1119,7 +1598,7 @@ export class ComputerUseConnector {
                 const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
                 if (step.action === 'wait') {
                   try {
-                    await abortableSleep(step.waitMs!, lease.signal);
+                    await abortableSleep(step.waitMs!, AbortSignal.any([lease.signal, batchWaitSignal]));
                   } catch {
                     const afterInterrupt = checkMidBatchInterrupt();
                     stopReason = afterInterrupt?.stopReason ?? 'cancelled';
@@ -1145,8 +1624,56 @@ export class ComputerUseConnector {
                 }
 
                 const values = desktopActionValues(step.action, step.validated!, pinned);
+                await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+                if (batchConfirmedAtMs !== undefined) {
+                  values.confirmedByUser = true;
+                  values.confirmedAtMs = batchConfirmedAtMs;
+                  values.restoreTargetFocus = true;
+                } else if (this.deps.shouldRestoreTargetFocus?.(context.sessionId)) {
+                  values.restoreTargetFocus = true;
+                  values.steerAtMs = Date.now();
+                }
+                if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
+                  values.presenceIdleFloorSec = 0.8;
+                }
+                if (step.action === 'desktop_click' && typeof values.x === 'number' && typeof values.y === 'number') {
+                  this.deps.onPointerActivity?.({
+                    kind: 'click',
+                    point: { x: values.x, y: values.y },
+                    button: (values.mouse_button as 'left' | 'right' | 'middle' | undefined) ?? 'left',
+                    space: pointerSpace,
+                  });
+                } else if (step.action === 'desktop_move' && typeof values.x === 'number' && typeof values.y === 'number') {
+                  this.deps.onPointerActivity?.({
+                    kind: 'move',
+                    point: { x: values.x, y: values.y },
+                    space: pointerSpace,
+                  });
+                }
                 if (step.action === 'desktop_click' || step.action === 'desktop_move') {
                   values.pointerSpeed = this.deps.policy.pointerSpeed();
+                }
+                if (step.action === 'desktop_type_text' || step.action === 'desktop_press_key' || step.action === 'desktop_paste') {
+                  if (pinned.secureInputActive) {
+                    ledgerMeta.sensitiveElement = true;
+                    throw new Error(SECURE_INPUT_BLOCK_ERROR);
+                  }
+                }
+                if (step.action === 'desktop_type_text') {
+                  values.textEventDelayMs = this.deps.policy.textEventDelayMs();
+                  values.preventDoubleSpacePeriod = true;
+                }
+                if (step.action === 'desktop_press_key') {
+                  const symbolic = isSymbolicHotkeyChord(String(step.validated!.key));
+                  if (symbolic.symbolic) {
+                    if (!this.deps.policy.symbolicHotkeysEnabled()) {
+                      throw new Error(`System symbolic hotkey '${String(step.validated!.key)}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                    }
+                    if (owner.desktopDrag?.dragging) {
+                      throw new Error(`Cannot trigger system symbolic hotkey '${String(step.validated!.key)}' while a mouse button is held down; release the drag first.`);
+                    }
+                    values.allowSymbolicHotkeys = true;
+                  }
                 }
                 enteredAny = true;
                 try {
@@ -1326,6 +1853,7 @@ export class ComputerUseConnector {
             this.tail = operation.catch(() => {});
             return await operation;
           } finally {
+            clearBatchSteerAbort();
             this.deps.policy.release(lease);
           }
         }
@@ -1355,10 +1883,57 @@ export class ComputerUseConnector {
             if (!cached || cached.turnId !== turnId) {
               throw new Error(`Call get_app_state for ${input} in this assistant turn before sending input`);
             }
+            const axSpace = this.deps.screenGuideCoordinateSpace ?? 'logical';
+            let axBatchConfirmedAtMs: number | undefined;
+            if (this.deps.requestInPlaceConfirm) {
+              // Pre-flight every batch step before activating or sending any input,
+              // ensuring a denied high-risk step blocks the entire batch cleanly.
+              for (let idx = 0; idx < steps.length; idx++) {
+                const candidate = steps[idx]!;
+                if (candidate.action === 'wait' || !candidate.validated) continue;
+                const candAction = candidate.validated;
+                const candElement = candAction.element_index
+                  ? cached.snapshot.elements.find(el => el.index === candAction.element_index)
+                  : undefined;
+                const stepRisk = classifyHighRiskAction({
+                  action: candidate.action,
+                  element: candElement,
+                  key: typeof candAction.key === 'string' ? candAction.key : undefined,
+                  confirmReason: typeof candAction.confirm_reason === 'string' ? candAction.confirm_reason : undefined,
+                });
+                if (!stepRisk.highRisk) continue;
+                const targetPoint = candElement?.bounds
+                  ? { x: candElement.bounds.x + candElement.bounds.width / 2, y: candElement.bounds.y + candElement.bounds.height / 2, space: axSpace }
+                  : typeof candAction.x === 'number' && typeof candAction.y === 'number'
+                    ? { ...coordinates(cached.snapshot, candAction.x, candAction.y), space: axSpace }
+                    : { x: cached.snapshot.bounds.x + cached.snapshot.bounds.width / 2, y: cached.snapshot.bounds.y + cached.snapshot.bounds.height / 2, space: axSpace };
+                const decision = await this.deps.requestInPlaceConfirm({
+                  sessionId: context.sessionId,
+                  turnId,
+                  actionLabel: stepRisk.actionLabel,
+                  reason: stepRisk.reason,
+                  riskCategory: stepRisk.category,
+                  targetPoint,
+                  ...(candElement?.bounds ? { targetBounds: candElement.bounds } : {}),
+                  signal: lease.signal,
+                });
+                if (decision.decision !== 'allow') {
+                  throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
+                }
+                axBatchConfirmedAtMs = Date.now();
+              }
+              if (axBatchConfirmedAtMs !== undefined) {
+                check();
+                await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+              }
+            }
+            const pointerGraceFloor = this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer' ? 0.8 : undefined;
             const activateResult = await native('activate', {
               app: resolved,
               inputAction: true,
               windowId: cached.snapshot.windowId,
+              ...(axBatchConfirmedAtMs !== undefined ? { confirmedByUser: true, confirmedAtMs: axBatchConfirmedAtMs } : {}),
+              ...(pointerGraceFloor !== undefined ? { presenceIdleFloorSec: pointerGraceFloor } : {}),
             });
             if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
             const active = appIdentity(activateResult);
@@ -1390,7 +1965,7 @@ export class ComputerUseConnector {
               if (step.action === 'wait') {
                 const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
                 try {
-                  await abortableSleep(step.waitMs!, lease.signal);
+                  await abortableSleep(step.waitMs!, AbortSignal.any([lease.signal, batchWaitSignal]));
                 } catch {
                   const afterInterrupt = checkMidBatchInterrupt();
                   stopReason = afterInterrupt?.stopReason ?? 'cancelled';
@@ -1449,8 +2024,47 @@ export class ComputerUseConnector {
                 const focused = cached.snapshot.elements.find(el => el.focused);
                 values.focusedElement = focused;
                 if (isSensitiveTargetElement(focused)) sensitive = true;
+                if (cached.snapshot.secureInputActive) {
+                  sensitive = true;
+                  throw new Error(SECURE_INPUT_BLOCK_ERROR);
+                }
+              }
+              if (step.action === 'type_text') {
+                values.textEventDelayMs = this.deps.policy.textEventDelayMs();
+                values.preventDoubleSpacePeriod = true;
+              }
+              if (step.action === 'press_key') {
+                const symbolic = isSymbolicHotkeyChord(String(stepAction.key));
+                if (symbolic.symbolic) {
+                  if (!this.deps.policy.symbolicHotkeysEnabled()) {
+                    throw new Error(`System symbolic hotkey '${String(stepAction.key)}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                  }
+                  values.allowSymbolicHotkeys = true;
+                }
               }
               const summarized = summarizeBatchStepPayload(step.action, step.raw, sensitive, elementLabel);
+              await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+              if (axBatchConfirmedAtMs !== undefined) {
+                values.confirmedByUser = true;
+                values.confirmedAtMs = axBatchConfirmedAtMs;
+                values.restoreTargetFocus = true;
+              }
+              if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
+                values.presenceIdleFloorSec = 0.8;
+              }
+              if (step.action === 'click') {
+                const pt = clickedElement?.bounds
+                  ? { x: clickedElement.bounds.x + clickedElement.bounds.width / 2, y: clickedElement.bounds.y + clickedElement.bounds.height / 2 }
+                  : (values.point as { x: number; y: number } | undefined);
+                if (pt) {
+                  this.deps.onPointerActivity?.({
+                    kind: 'click',
+                    point: pt,
+                    button: (values.mouse_button as 'left' | 'right' | 'middle' | undefined) ?? 'left',
+                    space: axSpace,
+                  });
+                }
+              }
               enteredAny = true;
               try {
                 const actionResult = await invoke('action', values, lease.signal);
@@ -1635,6 +2249,7 @@ export class ComputerUseConnector {
           this.tail = operation.catch(() => {});
           return await operation;
         } finally {
+          clearBatchSteerAbort();
           this.deps.policy.release(lease);
         }
       }
@@ -1654,14 +2269,75 @@ export class ComputerUseConnector {
         if (!settings.enabled || !settings.availableOnThisPlatform) throw new Error('Computer Use is unavailable or disabled');
         const result = object(await invoke('listApps', {}));
         if (!Array.isArray(result.apps) || result.apps.length > 80) throw new Error('Computer Use app list is invalid');
-        // System UI and authentication surfaces are never offered as targets.
+        // System UI, authentication surfaces, password managers, and terminals are never offered as targets.
         const visible = result.apps.filter(item => {
           const row = object(item);
-          return !(typeof row.bundleId === 'string' && computerUseSafetyForbidden({ input: row.bundleId, bundleId: row.bundleId }));
+          const bundleId = typeof row.bundleId === 'string' ? row.bundleId : undefined;
+          const nameValue = typeof row.name === 'string' ? row.name : undefined;
+          const pathValue = typeof row.path === 'string' ? row.path : undefined;
+          if (bundleId && computerUseSafetyForbidden({ input: bundleId, bundleId })) return false;
+          if (evaluatePrivacyProtection({
+            input: bundleId ?? nameValue ?? pathValue ?? '',
+            name: nameValue,
+            bundleId,
+            path: pathValue,
+          })) return false;
+          return true;
         });
-        return text(visible.map(item => {
+          return text(visible.map(item => {
           const app = object(item); return `${string(app.name, 'app name')} (${string(app.path, 'app path')})${app.running === true ? ' [running]' : ''}${typeof app.bundleId === 'string' && app.bundleId ? `, bundle ID ${string(app.bundleId, 'bundle identifier')}` : ''}${typeof app.pid === 'number' ? `, pid ${number(app.pid, 'pid', 1, 0x7fffffff, true)}` : ''}${typeof app.lastUsed === 'string' ? `, last used ${string(app.lastUsed, 'last used', 128)}` : ''}${typeof app.useCount === 'number' ? `, uses ${number(app.useCount, 'use count', 0, Number.MAX_SAFE_INTEGER, true)}` : ''}`;
         }).join('\n') || 'No applications are available.');
+      }
+      if (name === 'open_app') {
+        const input = string(args.app, 'app').trim();
+        if (!input) throw new Error('An application name, bundle ID, or path is required');
+        this.deps.policy.guardInput(context.sessionId, input);
+        const epoch = this.deps.beginOperation?.(context.sessionId);
+        let resolved: AppIdentity;
+        try {
+          resolved = appIdentity(await invoke('resolve', { input }));
+        } catch (primaryError) {
+          const alias = LOCALIZED_APP_ALIASES[input] ?? LOCALIZED_APP_ALIASES[input.replace(/[。！!.,]+$/u, '').trim()];
+          if (!alias || alias.toLowerCase() === input.toLowerCase()) throw primaryError;
+          this.deps.policy.guardInput(context.sessionId, alias);
+          resolved = appIdentity(await invoke('resolve', { input: alias }));
+        }
+        const lease = await this.deps.policy.approve(resolved, { ...context, toolName: name, signal: controller.signal });
+        try {
+          const check = () => { current(); this.deps.policy.assertCurrent(lease); };
+          const previous = this.tail;
+          const operation = previous.catch(() => {}).then(async () => {
+            check();
+            await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+            const prevForeground = await this.captureForegroundContext();
+            const previousCandidate = prevForeground
+              ? (prevForeground.bundleId ? `bundle:${prevForeground.bundleId}` : prevForeground.appName)
+              : (owner.lastFocusedAppSelector ?? this.lastCapturedForegroundSelector);
+            const activateResult = await invoke('activate', { app: resolved, inputAction: false }, lease.signal);
+            check();
+            if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
+            const active = appIdentity(activateResult);
+            if (!sameApp(resolved, active)) throw new Error('Computer Use activated application identity changed');
+            const nextSelector = active.bundleId ? `bundle:${active.bundleId}` : active.name;
+            if (previousCandidate && previousCandidate !== nextSelector) {
+              ledgerMeta.previousFocusApp = previousCandidate;
+            }
+            owner.lastFocusedAppSelector = nextSelector;
+            owner.lastAppKey = keyOf(active);
+            ledgerMeta.appSelector = nextSelector;
+            ledgerMeta.targetSummary = `open ${active.name.slice(0, 80)}`;
+            this.deps.diagnostics?.recordForeground({
+              appName: active.name,
+              ...(active.bundleId ? { bundleId: active.bundleId } : {}),
+            });
+            return text(`Opened and focused ${active.name}${active.bundleId ? ` (${active.bundleId})` : ''}.`);
+          });
+          this.tail = operation.catch(() => {});
+          return await operation;
+        } finally {
+          this.deps.policy.release(lease);
+          void epoch;
+        }
       }
       if (args.disable_diff !== undefined && typeof args.disable_diff !== 'boolean') throw new Error('Invalid Computer Use disable_diff');
       if (args.force_screenshot !== undefined && typeof args.force_screenshot !== 'boolean') throw new Error('Invalid Computer Use force_screenshot');
@@ -1684,10 +2360,15 @@ export class ComputerUseConnector {
             entry => entry.turnId === turnId && sameApp(entry.snapshot.app, resolved),
           );
           if (action && (!cached || cached.turnId !== turnId)) throw new Error(`Call get_app_state for ${input} in this assistant turn before sending input`);
+          if (action) {
+            await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal); check();
+          }
+          const pointerGraceFloor = action && this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer' ? 0.8 : undefined;
           const activateResult = await native('activate', {
             app: resolved,
             inputAction: !!action,
             ...(action && cached ? { windowId: cached.snapshot.windowId } : {}),
+            ...(pointerGraceFloor !== undefined ? { presenceIdleFloorSec: pointerGraceFloor } : {}),
           });
           if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
           const active = appIdentity(activateResult);
@@ -1711,6 +2392,80 @@ export class ComputerUseConnector {
               const focused = cached.snapshot.elements.find(element => element.focused);
               values.focusedElement = focused;
               if (isSensitiveTargetElement(focused)) ledgerMeta.sensitiveElement = true;
+              if (cached.snapshot.secureInputActive) {
+                ledgerMeta.sensitiveElement = true;
+                throw new Error(SECURE_INPUT_BLOCK_ERROR);
+              }
+            }
+            if (name === 'type_text') {
+              values.textEventDelayMs = this.deps.policy.textEventDelayMs();
+              values.preventDoubleSpacePeriod = true;
+            }
+            if (name === 'press_key') {
+              const symbolic = isSymbolicHotkeyChord(String(action.key));
+              if (symbolic.symbolic) {
+                if (!this.deps.policy.symbolicHotkeysEnabled()) {
+                  throw new Error(`System symbolic hotkey '${String(action.key)}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                }
+                values.allowSymbolicHotkeys = true;
+              }
+            }
+            await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal); check();
+            const targetElement = values.element as Element | undefined;
+            const axRisk = classifyHighRiskAction({
+              action: name,
+              element: targetElement,
+              key: typeof action.key === 'string' ? action.key : undefined,
+              confirmReason: typeof action.confirm_reason === 'string' ? action.confirm_reason : undefined,
+            });
+            const axSpace = this.deps.screenGuideCoordinateSpace ?? 'logical';
+            if (axRisk.highRisk && this.deps.requestInPlaceConfirm) {
+              const targetPoint = targetElement?.bounds
+                ? { x: targetElement.bounds.x + targetElement.bounds.width / 2, y: targetElement.bounds.y + targetElement.bounds.height / 2, space: axSpace }
+                : values.point && typeof (values.point as { x?: number }).x === 'number'
+                  ? { ...(values.point as { x: number; y: number }), space: axSpace }
+                  : { x: cached.snapshot.bounds.x + cached.snapshot.bounds.width / 2, y: cached.snapshot.bounds.y + cached.snapshot.bounds.height / 2, space: axSpace };
+              const decision = await this.deps.requestInPlaceConfirm({
+                sessionId: context.sessionId,
+                turnId,
+                actionLabel: axRisk.actionLabel,
+                reason: axRisk.reason,
+                riskCategory: axRisk.category,
+                targetPoint,
+                ...(targetElement?.bounds ? { targetBounds: targetElement.bounds } : {}),
+                signal: lease.signal,
+              });
+              if (decision.decision !== 'allow') {
+                throw new Error(`In-place confirmation denied (${decision.method}): ${axRisk.reason}. No input was sent.`);
+              }
+              check();
+              await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+              values.confirmedByUser = true;
+              values.confirmedAtMs = Date.now();
+              values.restoreTargetFocus = true;
+            }
+            if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
+              values.presenceIdleFloorSec = 0.8;
+            }
+            if (name === 'click') {
+              const pt = targetElement?.bounds
+                ? { x: targetElement.bounds.x + targetElement.bounds.width / 2, y: targetElement.bounds.y + targetElement.bounds.height / 2 }
+                : (values.point as { x: number; y: number } | undefined);
+              if (pt) {
+                this.deps.onPointerActivity?.({
+                  kind: 'click',
+                  point: pt,
+                  button: (values.mouse_button as 'left' | 'right' | 'middle' | undefined) ?? 'left',
+                  space: axSpace,
+                });
+              }
+            } else if (name === 'drag' && values.from && values.to) {
+              this.deps.onPointerActivity?.({
+                kind: 'drag',
+                point: values.from as { x: number; y: number },
+                to: values.to as { x: number; y: number },
+                space: axSpace,
+              });
             }
             enteredAction = true;
             const actionResult = await native('action', values);
@@ -1734,6 +2489,8 @@ export class ComputerUseConnector {
             ...(cropFraction ? { cropFraction } : {}),
           };
           const state = snapshot(await native('state', stateArgs), active);
+          const statePrivacy = evaluatePrivacyProtection({ ...state.app, windowTitle: state.windowTitle ?? state.app.windowTitle });
+          if (statePrivacy) throw new Error(statePrivacy.reason);
           const image = state.screenshot.bounds ?? state.bounds;
           const cropOffset = cropRegion
             ? { x: image.x - state.bounds.x, y: image.y - state.bounds.y }
@@ -1799,15 +2556,53 @@ export class ComputerUseConnector {
           }
           owner.lastFocusedAppSelector = nextSelector;
           ledgerMeta.appSelector = nextSelector;
+          this.deps.screenGuide?.updateWindowOcclusion?.({
+            windowId: state.windowId,
+            bundleId: state.app.bundleId,
+            pid: state.app.pid,
+            bounds: state.bounds,
+            coordinateSpace: this.deps.screenGuideCoordinateSpace ?? 'logical',
+          });
+          this.deps.diagnostics?.recordFrameGate(gate.skipImage);
+          this.deps.diagnostics?.recordForeground({
+            appName: state.app.name,
+            bundleId: state.app.bundleId,
+            windowTitle: state.windowTitle ?? state.app.windowTitle,
+            pid: state.app.pid,
+            windowId: state.windowId,
+            bounds: state.bounds,
+            secureInputActive: state.secureInputActive === true,
+            secureInputPid: state.secureInputPid,
+          });
+          this.deps.sessionArchive?.recordFrame({
+            sessionId: context.sessionId,
+            turnId,
+            source: 'app',
+            imageBase64: state.screenshot.data,
+            mimeType: state.screenshot.mimeType,
+            width: state.screenshot.width,
+            height: state.screenshot.height,
+            appName: state.app.name,
+            bundleId: state.app.bundleId,
+            windowTitle: state.app.windowTitle,
+            sensitive: state.secureInputActive === true,
+          });
+          const guideDismissalRaw = this.deps.screenGuide?.consumeDismissalNotice?.(context.sessionId);
+          const guideDismissalPrefix = guideDismissalRaw ? `[screen_guide_dismissed] ${guideDismissalRaw}\n` : '';
           const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: omitImage })}`;
           // First-visit app guidance rides along with the observation text, once
           // per app per session, so the know-how arrives with the first look.
           const guidance = state.app.bundleId !== undefined && !owner.guidesSent.has(state.app.bundleId) ? appGuidanceFor(state.app) : undefined;
           if (guidance !== undefined) owner.guidesSent.add(state.app.bundleId!);
           const rulesPrefix = customRulesPrefixForOwner();
+          const notesPrefix = taskNotesPrefixForOwner();
           const guidancePrefix = guidance === undefined ? '' : appGuidancePrefix(guidance);
           const visionPrefix = visionFallback ? VISION_UNAVAILABLE_FALLBACK_NOTICE : '';
+          const secureInputPrefix = state.secureInputActive
+            ? '[security_notice] macOS Secure Input is active; keyboard input is blocked until Secure Input ends.\n'
+            : '';
           let fastTrackResult: AccessibilityScreeningResult | undefined;
+          let visualFastTrackResult: VisualScreeningResult | undefined;
           let fastTrackPrefix = '';
           // Vision-capable main models inspect the screenshot directly without
           // synchronously blocking on fastTrack text screening; keep screening
@@ -1842,10 +2637,40 @@ export class ComputerUseConnector {
               }
               fastTrackPrefix = `[fast_track_screening ${parts.join(' ')}]\n`;
             }
+          } else if (
+            name === 'get_app_state'
+            && args.screen_targets === true
+            && !visionFallback
+            && modelCaps?.source
+            && modelCaps?.modelId
+            && state.elements.length === 0
+            && this.deps.fastTrack?.hasMultimodalTrack?.()
+            && this.deps.fastTrack.screenVisualTargets
+            && !owner.closing
+            && !lease.signal.aborted
+          ) {
+            const availableModels = await this.deps.availableModelsForSource?.(modelCaps.source);
+            visualFastTrackResult = await this.deps.fastTrack.screenVisualTargets({
+              appName: state.app.name,
+              instruction: `Identify the primary actionable visual UI targets in this ${state.screenshot.width}x${state.screenshot.height} window screenshot.`,
+              images: [{ mimeType: state.screenshot.mimeType, base64: state.screenshot.data, detail: 'low' }],
+              activeSource: modelCaps.source,
+              activeModelId: modelCaps.modelId,
+              ...(availableModels ? { availableModels } : {}),
+              signal: lease.signal,
+            });
+            if (visualFastTrackResult.usedFastTrack && ((visualFastTrackResult.targets?.length ?? 0) > 0 || visualFastTrackResult.guidanceText)) {
+              const parts: string[] = [];
+              if (visualFastTrackResult.targets?.length) {
+                parts.push(`targets=${visualFastTrackResult.targets.map(c => `${c.label ?? 'target'}@(${c.x},${c.y})`).join('; ')}`);
+              }
+              if (visualFastTrackResult.guidanceText) parts.push(`guidance=${visualFastTrackResult.guidanceText}`);
+              fastTrackPrefix = `[fast_track_visual ${parts.join(' ')}]\n`;
+            }
           }
           const content: Array<Row> = [{
             type: 'text',
-            text: `${rulesPrefix}${guidancePrefix}${visionPrefix}${fastTrackPrefix}${observationText}`,
+            text: `${rulesPrefix}${notesPrefix}${guidancePrefix}${visionPrefix}${guideDismissalPrefix}${secureInputPrefix}${fastTrackPrefix}${observationText}`,
           }];
           if (!omitImage) {
             content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
@@ -1859,6 +2684,15 @@ export class ComputerUseConnector {
                 ...(fastTrackResult.modelId ? { modelId: fastTrackResult.modelId } : {}),
                 ...(fastTrackResult.candidateIndices ? { candidateIndices: fastTrackResult.candidateIndices } : {}),
               }
+            : visualFastTrackResult
+              ? {
+                  used: visualFastTrackResult.usedFastTrack,
+                  reason: visualFastTrackResult.reason,
+                  durationMs: visualFastTrackResult.durationMs,
+                  ...(visualFastTrackResult.source ? { source: visualFastTrackResult.source } : {}),
+                  ...(visualFastTrackResult.modelId ? { modelId: visualFastTrackResult.modelId } : {}),
+                  ...(visualFastTrackResult.targets ? { targets: visualFastTrackResult.targets } : {}),
+                }
             : undefined;
           return {
             content,
@@ -1869,6 +2703,7 @@ export class ComputerUseConnector {
               ...(omitImage ? { imageOmitted: true } : {}),
               ...(visionFallback ? { visionFallback: true } : {}),
               ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
+              ...(state.secureInputActive ? { secureInputActive: true } : {}),
               ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
             },
             _meta: {
@@ -1881,6 +2716,7 @@ export class ComputerUseConnector {
                   mapping,
                   observation,
                   ...(visionFallback ? { visionFallback: true } : {}),
+                  ...(state.secureInputActive ? { secureInputActive: true } : {}),
                   ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
                   frameGate: {
                     skipped: gate.skipImage,
@@ -2001,6 +2837,149 @@ export class ComputerUseConnector {
   /** True when a physical Escape stop already refused this session's current turn. */
   turnStopped(sessionId: string, turnId: string): boolean {
     return this.owners.get(sessionId)?.escStopped === turnId;
+  }
+  /**
+   * Immediately preempt an in-flight `batch_actions` loop when live user steering
+   * arrives so the model receives the user's new guidance without waiting for
+   * remaining steps or sleep delays.
+   */
+  preemptBatch(sessionId: string, turnId?: string): boolean {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing) return false;
+    const activeTurnId = turnId ?? owner.desktop?.turnId ?? [...owner.states.values()].pop()?.turnId;
+    if (!activeTurnId && !owner.batchSteerAbort) return false;
+    if (activeTurnId) owner.steerPreemptedTurnId = activeTurnId;
+    if (owner.batchSteerAbort && !owner.batchSteerAbort.signal.aborted) {
+      owner.batchSteerAbort.abort(new Error('Preempted by live user guidance'));
+      return true;
+    }
+    return Boolean(activeTurnId);
+  }
+  private resolveTurnDesktop(owner: Owner, turnId: string): Owner['desktop'] {
+    if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
+    const pre = owner.pendingPreFrame;
+    if (pre && Date.now() - pre.capturedAtMs <= COMPANION_PREFRAME_TTL_MS) {
+      owner.pendingPreFrame = undefined;
+      owner.desktop = { ...pre.desktop, turnId };
+      owner.lastCaptureKind = 'desktop';
+      return owner.desktop;
+    }
+    return undefined;
+  }
+  /**
+   * Capture a lightweight (low-detail, <= 1024px JPEG) desktop pre-frame in parallel
+   * with a companion submission and seed `owner.pendingPreFrame` so the first visual
+   * action turn can click or guide immediately without an extra screenshot round-trip.
+   * Respects Secure Desktop and privacy redaction guards strictly.
+   */
+  async captureFastCompanionFirstFrame(sessionId: string): Promise<{
+    path: string;
+    mimeType: string;
+    base64: string;
+    width: number;
+    height: number;
+    summary: string;
+    appName?: string;
+    bundleId?: string;
+    windowTitle?: string;
+  } | undefined> {
+    if (this.closing || !this.deps.desktopAvailable || !sessionId) return undefined;
+    const settings = this.deps.policy.sessionSettings(sessionId);
+    if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) return undefined;
+    try {
+      const result = desktopSnapshot(await this.deps.backend.request({
+        resourceId: `cu-pre-${randomUUID()}`,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: 'desktopState',
+        args: { imageDetail: 'fast', maxDimension: 1024, jpegQuality: 0.65, viewMode: 'active_display' },
+      }, AbortSignal.timeout(1200)));
+      if (result.secureDesktopActive) return undefined;
+      const privacy = evaluatePrivacyProtection({
+        ...(result.app ?? {}),
+        windowTitle: result.windowTitle ?? result.app?.windowTitle,
+      });
+      if (privacy) return undefined;
+      const savedPath = this.deps.saveScreenshot(result.screenshot.data, result.screenshot.mimeType);
+      const image = result.screenshot.bounds ?? result.virtualBounds;
+      let owner = this.owners.get(sessionId);
+      if (!owner) {
+        this.attachSession(sessionId);
+        owner = this.owners.get(sessionId);
+      }
+      if (owner && !owner.closing) {
+        owner.pendingPreFrame = {
+          capturedAtMs: Date.now(),
+          desktop: {
+            app: result.app,
+            screenshot: {
+              width: result.screenshot.width,
+              height: result.screenshot.height,
+              ...(result.screenshot.bounds ? { bounds: result.screenshot.bounds } : {}),
+            },
+            virtualBounds: result.virtualBounds,
+            source: { width: result.sourceWidth, height: result.sourceHeight },
+            ...(result.secureInputActive !== undefined ? { secureInputActive: result.secureInputActive } : {}),
+            ...(result.activeDisplayId !== undefined ? { activeDisplayId: result.activeDisplayId } : {}),
+            ...(result.pointerDisplayId !== undefined ? { pointerDisplayId: result.pointerDisplayId } : {}),
+          },
+        };
+      }
+      const focusSummary = result.app ? `foreground=${result.app.name}` : 'no_foreground_app';
+      const summary = `Pre-captured active display frame (${result.screenshot.width}x${result.screenshot.height} JPEG, mapped to ${Math.round(image.width)}x${Math.round(image.height)} at (${Math.round(image.x)},${Math.round(image.y)}), ${focusSummary}). Desktop observation is already primed for this turn.`;
+      return {
+        path: savedPath,
+        mimeType: result.screenshot.mimeType,
+        base64: result.screenshot.data,
+        width: result.screenshot.width,
+        height: result.screenshot.height,
+        summary,
+        ...(result.app?.name ? { appName: result.app.name } : {}),
+        ...(result.app?.bundleId ? { bundleId: result.app.bundleId } : {}),
+        ...((result.windowTitle ?? result.app?.windowTitle) ? { windowTitle: (result.windowTitle ?? result.app?.windowTitle)!.slice(0, 160) } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  /**
+   * Best-effort lightweight foreground app & window capture for Screen Companion
+   * summon context. Strictly returns undefined for privacy-protected apps,
+   * private browsing windows, or active Secure Input.
+   */
+  async captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string } | undefined> {
+    if (this.closing) return undefined;
+    try {
+      const result = object(await this.deps.backend.request({
+        resourceId: `cu-ctx-${randomUUID()}`,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: 'foregroundWindow',
+        args: {},
+      }, AbortSignal.timeout(800)));
+      if (result.secureInputActive === true) return undefined;
+      const appName = typeof result.appName === 'string' ? result.appName.trim() : '';
+      const bundleId = typeof result.bundleId === 'string' && result.bundleId.trim() ? result.bundleId.trim() : undefined;
+      const windowTitle = typeof result.windowTitle === 'string' && result.windowTitle.trim() ? result.windowTitle.trim() : undefined;
+      if (!appName && !bundleId) return undefined;
+      if (bundleId && computerUseSafetyForbidden({ input: bundleId, bundleId })) return undefined;
+      if (evaluatePrivacyProtection({
+        input: bundleId ?? appName,
+        name: appName || undefined,
+        bundleId,
+        windowTitle,
+      })) return undefined;
+      this.lastCapturedForegroundSelector = bundleId ? `bundle:${bundleId}` : appName;
+      return {
+        appName: appName || bundleId!,
+        ...(bundleId ? { bundleId } : {}),
+        ...(windowTitle ? { windowTitle: windowTitle.slice(0, 160) } : {}),
+      };
+    } catch {
+      return undefined;
+    }
   }
   /**
    * Soft-pause collaborative screen control when the user touches mouse/keyboard,

@@ -8,6 +8,7 @@ export type PetRealtimeAvailability = Pick<PetRealtimeOptions, 'available' | 're
 export interface PreparedPetRealtime {
   sessionId: string; engineId: string; modelProviderId?: string; authMode?: string;
   protocol?: PetRealtimeProtocol; transcriptSource?: PetTranscriptSource; voice?: string;
+  instructions?: string;
 }
 export interface PetRealtimeDependencies {
   owns(ownerId: number): boolean;
@@ -18,6 +19,9 @@ export interface PetRealtimeDependencies {
   prepare(ownerId: number, targetSessionId: string | undefined, signal: AbortSignal, availability: PetRealtimeAvailability): Promise<PreparedPetRealtime>;
   request(method: string, params: Record<string, Json>, signal?: AbortSignal): Promise<Json>;
   emit(ownerId: number, event: PetVoiceEvent): void;
+  onEngineEvent?(event: { kind: string; sessionId?: string; turnId?: string; handoffId?: string; text?: string }): void;
+  onInterrupt?(sessionId?: string): void;
+  onPhaseChange?(phase: PetLiveVoiceState['phase']): void;
   log?(message: string): void;
 }
 interface Call {
@@ -25,9 +29,17 @@ interface Call {
   offerSignature: string;
   finalTranscriptIds: Set<string>;
   tasks: Map<string, { turnId: string; owned: boolean }>;
+  speechInterruptEligibleUntil?: number;
   sessionId?: string; engineId?: string; ready: boolean; engineReady: boolean; websocket: boolean; starting?: Promise<PetRealtimeAnswer>;
 }
 const channels = ['desktop-pet:realtime-state', 'desktop-pet:negotiate-realtime', 'desktop-pet:end-realtime', 'desktop-pet:realtime-control', 'desktop-pet:realtime-audio'] as const;
+const companionChannels = [
+  'screen-companion:realtime-state',
+  'screen-companion:negotiate-realtime',
+  'screen-companion:end-realtime',
+  'screen-companion:realtime-control',
+  'screen-companion:realtime-audio',
+] as const;
 function object(value: unknown): Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
 function failure(value: unknown): string { return value instanceof Error ? value.message : String(value); }
@@ -40,6 +52,7 @@ export class DesktopPetRealtime {
   private stopping: Promise<void> | undefined;
   private availabilityRevision = 0;
   private closed = false;
+  private lastPublishedPhase: PetLiveVoiceState['phase'] = 'inactive';
   constructor(private readonly deps: PetRealtimeDependencies) {}
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
   reserved(): boolean { return this.value.phase !== 'inactive'; }
@@ -51,6 +64,10 @@ export class DesktopPetRealtime {
     if (this.call !== call || call.abort.signal.aborted) throw new IpcHandlerError('VOICE_EXPIRED', 'The realtime call changed');
   }
   private publish(): void {
+    if (this.value.phase !== this.lastPublishedPhase) {
+      this.lastPublishedPhase = this.value.phase;
+      try { this.deps.onPhaseChange?.(this.value.phase); } catch { /* ignore observer failures */ }
+    }
     if (this.lastOwner !== undefined && this.deps.owns(this.lastOwner)) this.deps.emit(this.lastOwner, { type: 'state', generation: this.value.generation, state: this.snapshot() });
   }
   private applyAvailability(value: PetRealtimeAvailability): void {
@@ -99,7 +116,7 @@ export class DesktopPetRealtime {
       const websocket = availability.protocol === 'qoder';
       call.websocket = websocket; this.value.transport = websocket ? 'websocket' : 'webrtc';
       if (!websocket && !offer.offerSdp) throw new IpcHandlerError('BAD_REQUEST', 'The selected realtime source requires a WebRTC offer');
-      const result = object(await this.deps.request('session/realtimeStart', { sessionId: call.engineId, requestId: call.requestId, ...(websocket ? {} : { offerSdp: offer.offerSdp! }), flushTranscriptTailOnSessionEnd: true, ...(prepared.modelProviderId ? { modelProviderId: prepared.modelProviderId } : {}), ...(prepared.authMode ? { authMode: prepared.authMode } : {}), ...(prepared.protocol ? { protocol: prepared.protocol } : {}), ...(prepared.voice ? { voice: prepared.voice } : {}) }, call.abort.signal));
+      const result = object(await this.deps.request('session/realtimeStart', { sessionId: call.engineId, requestId: call.requestId, ...(websocket ? {} : { offerSdp: offer.offerSdp! }), flushTranscriptTailOnSessionEnd: true, ...(prepared.modelProviderId ? { modelProviderId: prepared.modelProviderId } : {}), ...(prepared.authMode ? { authMode: prepared.authMode } : {}), ...(prepared.protocol ? { protocol: prepared.protocol } : {}), ...(prepared.voice ? { voice: prepared.voice } : {}), ...(prepared.instructions ? { instructions: prepared.instructions } : {}) }, call.abort.signal));
       if (this.call !== call || call.abort.signal.aborted) {
         await this.deps.request('session/realtimeStop', { sessionId: call.engineId, requestId: call.requestId }).catch(error => this.deps.log?.(failure(error)));
         throw new IpcHandlerError('VOICE_EXPIRED', 'The realtime call was cancelled during negotiation');
@@ -139,8 +156,18 @@ export class DesktopPetRealtime {
       if (value.action === 'microphone') { this.value.microphoneMuted = value.muted; this.value.activity = call.tasks.size ? 'thinking' : value.muted ? 'muted' : 'listening'; }
       else this.value.speakerMuted = value.muted;
     } else if (value.action === 'interrupt') {
-      if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && ![...call.tasks.values()].some(task => task.owned)) throw new IpcHandlerError('VOICE_TASK_UNAVAILABLE', 'No task owned by this voice call is available to stop');
+      this.deps.onInterrupt?.(call.sessionId);
+      const hasOwnedTask = [...call.tasks.values()].some(task => task.owned);
+      const recentlySpeaking = call.speechInterruptEligibleUntil !== undefined && Date.now() <= call.speechInterruptEligibleUntil;
+      const canInterruptSpeech = (this.value.activity === 'speaking' || recentlySpeaking) && call.tasks.size === 0;
+      if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && !hasOwnedTask && !canInterruptSpeech) {
+        throw new IpcHandlerError('VOICE_TASK_UNAVAILABLE', 'No task owned by this voice call is available to stop');
+      }
+      call.speechInterruptEligibleUntil = undefined;
       await this.deps.request('session/realtimeInterrupt', { sessionId: call.engineId!, requestId: call.requestId }); this.current(call);
+      if (canInterruptSpeech) {
+        this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening';
+      }
     } else throw new IpcHandlerError('BAD_REQUEST', 'Unknown realtime control');
     this.publish(); return this.snapshot();
   }
@@ -171,12 +198,30 @@ export class DesktopPetRealtime {
     if (envelope.sessionId !== call.engineId || envelope.requestId !== call.requestId) return;
     const data = object(envelope.event), kind = text(data.type), item = object(data.item), previousActivity = this.value.activity, previousCanInterrupt = this.value.canInterrupt;
     if (kind === 'started') { call.engineReady = true; return; }
+    if (kind) {
+      const eventText = text(data.transcript) || text(data.text) || undefined;
+      try {
+        this.deps.onEngineEvent?.({
+          kind,
+          sessionId: call.sessionId,
+          turnId: text(data.turnId) || undefined,
+          handoffId: text(data.handoffId) || undefined,
+          ...(eventText ? { text: eventText } : {}),
+        });
+      } catch { /* ignore observer failures */ }
+    }
     let changed = false;
-    if (kind === 'input_audio_buffer.speech_started') this.value.activity = 'listening';
+    if (kind === 'input_audio_buffer.speech_started') {
+      if (previousActivity === 'speaking' && call.tasks.size === 0) {
+        call.speechInterruptEligibleUntil = Date.now() + 2500;
+      }
+      this.value.activity = 'listening';
+      this.deps.emit(call.ownerId, { type: 'speech_started', generation: call.generation });
+    }
     else if (kind === 'input_audio_buffer.speech_stopped') this.value.activity = 'recognizing';
-    else if (kind === 'response.created') this.value.activity = 'thinking';
-    else if (['response.audio.delta', 'response.output_audio.delta', 'conversation.output_audio.delta', 'output_audio.delta'].includes(kind)) this.value.activity = 'speaking';
-    else if (kind === 'response.done') this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening';
+    else if (kind === 'response.created') { call.speechInterruptEligibleUntil = undefined; this.value.activity = 'thinking'; }
+    else if (['response.audio.delta', 'response.output_audio.delta', 'conversation.output_audio.delta', 'output_audio.delta'].includes(kind)) { call.speechInterruptEligibleUntil = undefined; this.value.activity = 'speaking'; }
+    else if (kind === 'response.done') { call.speechInterruptEligibleUntil = undefined; this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening'; }
     if (call.websocket && kind === 'response.audio.delta') {
       const audio = text(data.delta);
       if (audio) this.deps.emit(call.ownerId, { type: 'audio', generation: call.generation, audio, ...(text(data.response_id) ? { responseId: text(data.response_id) } : {}) });
@@ -203,6 +248,10 @@ export class DesktopPetRealtime {
     const assistantFinal = ['response.audio_transcript.done', 'response.output_audio_transcript.done', 'response.text.done', 'response.output_text.done'].includes(kind);
     const userDelta = kind === 'conversation.item.input_audio_transcription.delta';
     const assistantDelta = ['response.audio_transcript.delta', 'response.output_audio_transcript.delta', 'response.text.delta', 'response.output_text.delta'].includes(kind);
+    if (assistantDelta && !call.tasks.size) {
+      call.speechInterruptEligibleUntil = undefined;
+      this.value.activity = 'speaking';
+    }
     if (this.value.transcriptSource === 'engine' && (userDelta || assistantDelta)) {
       const id = text(data.item_id) || text(item.id), delta = text(data.delta);
       const previous = this.value.transcript.find(entry => entry.id === id);
@@ -241,13 +290,54 @@ export class DesktopPetRealtime {
         if (call.engineId) await this.deps.request('session/realtimeStop', { sessionId: call.engineId, requestId: call.requestId });
         if (this.call === call) { call.abort.abort(); this.call = undefined; this.value.phase = 'inactive'; this.value.generation = Math.max(this.value.generation, call.generation + 1); this.publish(); }
       } catch (error) {
-        if (this.call === call) { if (resumable) { this.value.phase = previousPhase; this.value.activity = previousActivity; } this.value.error = 'The realtime call did not finish closing: ' + failure(error); this.publish(); }
+        if (this.call === call) {
+          if (resumable) {
+            this.value.phase = previousPhase;
+            this.value.activity = previousActivity;
+          } else if (!allowResume) {
+            // Forced teardown (window close, owner unregister, engine crash)
+            // must always release the audio lease so future calls never hit VOICE_BUSY.
+            call.abort.abort();
+            this.call = undefined;
+            this.value.phase = 'inactive';
+            this.value.activity = 'inactive';
+            this.value.generation = Math.max(this.value.generation, call.generation + 1);
+          }
+          this.value.error = 'The realtime call did not finish closing: ' + failure(error);
+          this.publish();
+        }
         throw error;
       }
     })().finally(() => { if (this.stopping === stopping) this.stopping = undefined; });
     this.stopping = stopping; return stopping;
   }
+  /** Append live context (or an optional pre-captured screen frame) to the active realtime call. */
+  async appendContext(
+    content: string,
+    options?: { role?: 'system' | 'user' | 'assistant'; imageBase64?: string; imageMimeType?: string },
+  ): Promise<boolean> {
+    const call = this.call;
+    if (!call || !call.engineId || this.value.phase !== 'active' || call.abort.signal.aborted) return false;
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    try {
+      await this.deps.request('session/realtimeAppendText', {
+        sessionId: call.engineId,
+        requestId: call.requestId,
+        role: options?.role ?? 'system',
+        text: trimmed.slice(0, 4000),
+        ...(options?.imageBase64 && options?.imageMimeType
+          ? { imageBase64: options.imageBase64, imageMimeType: options.imageMimeType }
+          : {}),
+      });
+      return true;
+    } catch (error) {
+      this.deps.log?.(`append-context: ${failure(error)}`);
+      return false;
+    }
+  }
   async release(ownerId: number): Promise<void> { const call = this.call; if (call?.ownerId === ownerId) await this.stopInternal(call); else await this.stopping; }
+  async releaseActive(): Promise<void> { const call = this.call; if (call) await this.stopInternal(call); else await this.stopping; }
   async releaseSession(sessionId: string): Promise<void> { const call = this.call; if (call?.sessionId === sessionId) await this.stopInternal(call); }
   async close(): Promise<void> { if (this.closed) return; const call = this.call; if (call) await this.stopInternal(call); else await this.stopping; this.closed = true; }
 }
@@ -263,4 +353,17 @@ export function registerPetRealtimeHandlers(registry: ChannelRegistry, realtime:
       case 'desktop-pet:realtime-audio': return await realtime.audio(context.senderId, value as unknown as PetRealtimeAudioFrame) as unknown as Json;
     }
   }, 'desktop-pet-realtime');
+}
+
+export function registerCompanionRealtimeHandlers(registry: ChannelRegistry, realtime: DesktopPetRealtime): void {
+  for (const channel of companionChannels) registry.register(channel, async context => {
+    const value = object(context.args[0]);
+    switch (channel) {
+      case 'screen-companion:realtime-state': return await realtime.state(context.senderId) as unknown as Json;
+      case 'screen-companion:negotiate-realtime': return await realtime.negotiate(context.senderId, value as unknown as PetRealtimeOffer) as unknown as Json;
+      case 'screen-companion:end-realtime': return await realtime.end(context.senderId, value as unknown as { requestId: string; generation?: number }) as unknown as Json;
+      case 'screen-companion:realtime-control': return await realtime.control(context.senderId, value as unknown as PetRealtimeControl) as unknown as Json;
+      case 'screen-companion:realtime-audio': return await realtime.audio(context.senderId, value as unknown as PetRealtimeAudioFrame) as unknown as Json;
+    }
+  }, 'screen-companion-realtime');
 }

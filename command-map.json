@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 899,
-    "pushDeclared": 103
+    "invokeDeclared": 922,
+    "pushDeclared": 106
   },
   "rows": [
     {
@@ -817,11 +817,31 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:archive:list",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:archive:pick-dir",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:control-state",
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:diagnostics:get",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:diagnostics:open-dir",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:fast-command",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:history:clear-completed",
       "kind": "invoke"
     },
     {
@@ -834,6 +854,10 @@
     },
     {
       "channel": "computer-use:ledger:undo",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:open-companion",
       "kind": "invoke"
     },
     {
@@ -857,7 +881,31 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:set-pointer-speed",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:shortcuts:apply-safe",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:shortcuts:conflicts",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:stop-turn",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:task-notes:list",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:task-notes:remove",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:task-notes:upsert",
       "kind": "invoke"
     },
     {
@@ -2253,6 +2301,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "quick-input:set-form",
+      "kind": "invoke"
+    },
+    {
       "channel": "quick-input:submit",
       "kind": "invoke"
     },
@@ -2330,6 +2382,30 @@
     },
     {
       "channel": "runtime:extensions",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:end-realtime",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:negotiate-realtime",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:realtime-audio",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:realtime-availability",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:realtime-control",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:realtime-state",
       "kind": "invoke"
     },
     {
@@ -2853,6 +2929,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "settings:computer-use:set-workspace-options",
+      "kind": "invoke"
+    },
+    {
       "channel": "settings:computer-use:set-yield-on-input",
       "kind": "invoke"
     },
@@ -3237,11 +3317,23 @@
       "kind": "invoke"
     },
     {
+      "channel": "system:permissions:close-companion",
+      "kind": "invoke"
+    },
+    {
       "channel": "system:permissions:open",
       "kind": "invoke"
     },
     {
       "channel": "system:permissions:request",
+      "kind": "invoke"
+    },
+    {
+      "channel": "system:permissions:restart-app",
+      "kind": "invoke"
+    },
+    {
+      "channel": "system:permissions:show-companion",
       "kind": "invoke"
     },
     {
@@ -3681,11 +3773,19 @@
       "kind": "push"
     },
     {
+      "channel": "computer-use:control-state-changed",
+      "kind": "push"
+    },
+    {
       "channel": "computer-use:quota-guard:event",
       "kind": "push"
     },
     {
       "channel": "computer-use:record:ended",
+      "kind": "push"
+    },
+    {
+      "channel": "computer-use:tcc-recovered",
       "kind": "push"
     },
     {
@@ -3926,6 +4026,10 @@
     },
     {
       "channel": "run-preview:changed",
+      "kind": "push"
+    },
+    {
+      "channel": "screen-companion:realtime-event",
       "kind": "push"
     },
     {

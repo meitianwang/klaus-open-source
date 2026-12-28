@@ -120,10 +120,19 @@ if preferOnDevice && recognizer.supportsOnDeviceRecognition { request.requiresOn
 recognitionTask = recognizer.recognitionTask(with: request) { result, error in
     if let result {
         let transcript = String(result.bestTranscription.formattedString.prefix(12000))
-        if result.isFinal { finish(["type": "final", "text": transcript], code: 0) }
-        else {
+        let hasContent = !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if result.isFinal {
             stateLock.lock()
-            if !finished { lastPartial = transcript; emitLocked(["type": "partial", "text": transcript]) }
+            let fallback = lastPartial
+            stateLock.unlock()
+            let effective = hasContent ? transcript : fallback
+            finish(["type": "final", "text": effective], code: 0)
+        } else {
+            stateLock.lock()
+            if !finished {
+                if hasContent { lastPartial = transcript }
+                emitLocked(["type": "partial", "text": transcript])
+            }
             stateLock.unlock()
         }
     } else if error != nil {

@@ -57,4 +57,7 @@ export interface PetRealtimeControl {
 }
 /** One base64 PCM16 microphone frame for an engine-mediated websocket call. */
 export interface PetRealtimeAudioFrame { requestId: string; generation: number; audio: string }
-export type PetVoiceEvent = { type: 'state'; generation: number; state: PetLiveVoiceState } | { type: 'audio'; generation: number; audio: string; responseId?: string };
+export type PetVoiceEvent =
+  | { type: 'state'; generation: number; state: PetLiveVoiceState }
+  | { type: 'audio'; generation: number; audio: string; responseId?: string }
+  | { type: 'speech_started'; generation: number };

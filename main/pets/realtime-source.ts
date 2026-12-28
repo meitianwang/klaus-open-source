@@ -1,5 +1,19 @@
 import { CODEX_REALTIME_SOURCE_ID, type PetRealtimeOptions } from '../../contracts/desktop-pet-voice';
 
+/** Map an active logged-in source to its own same-source realtime capability without cross-source switching. */
+export function resolveSameSourceRealtimeProvider(
+  configuredProvider?: string | null,
+  activeAuthSource?: string | null,
+): string | undefined {
+  const explicit = typeof configuredProvider === 'string' ? configuredProvider.trim() : '';
+  if (explicit) return explicit;
+  const active = typeof activeAuthSource === 'string' ? activeAuthSource.trim().toLowerCase() : '';
+  if (active === 'codex') return CODEX_REALTIME_SOURCE_ID;
+  if (active === 'zhipu') return 'subscription:zhipu';
+  if (active === 'qoder') return 'subscription:qoder';
+  return undefined;
+}
+
 /** An idle companion follows its own selection, then the visible main conversation. */
 export function petVoiceTarget(explicit?: string, companion?: string | null, main?: string | null): string | undefined {
   return explicit ?? companion ?? main ?? undefined;

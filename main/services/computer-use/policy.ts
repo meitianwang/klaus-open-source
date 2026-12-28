@@ -11,6 +11,7 @@ import { qualifiedModelReference } from '../model-features';
 import { MANAGED_COMPUTER_USE_UNREADABLE, type ManagedPolicySnapshot } from './managed-policy';
 import { COMPUTER_USE_TELEMETRY_EVENTS, type ComputerUseTelemetrySink } from './telemetry';
 import type { QuotaGuardPolicySnapshot } from './quota-guard';
+import { evaluatePrivacyProtection } from './privacy-guard';
 
 const ENABLED = 'computer_use.enabled';
 const ALLOWED = 'computer_use.allowed_apps';
@@ -26,6 +27,32 @@ const QUOTA_PAUSE_PERCENT = 'computer_use.quota_pause_percent';
 const SESSION_BUDGET_MINUTES = 'computer_use.session_budget_minutes';
 const CUSTOM_RULES = 'computer_use.custom_rules';
 const CUSTOM_RULES_REVISION = 'computer_use.custom_rules_revision';
+const SYMBOLIC_HOTKEYS = 'computer_use.symbolic_hotkeys_enabled';
+const TEXT_EVENT_DELAY_MS = 'computer_use.text_event_delay_ms';
+const COMPANION_ENABLED = 'computer_use.companion_enabled';
+const KEEP_ACTIVE_ON_HIDE = 'computer_use.keep_active_on_hide';
+const REVIEW_RECORDING_ENABLED = 'computer_use.review_recording_enabled';
+const REVIEW_RECORDING_DIR = 'computer_use.review_recording_dir';
+const REVIEW_RECORDING_RETENTION_MIN = 'computer_use.review_recording_retention_min';
+const REVIEW_RECORDING_MAX_MB = 'computer_use.review_recording_max_mb';
+const DIAGNOSTICS_HUD_ENABLED = 'computer_use.diagnostics_hud_enabled';
+const DRAWING_TRACE_ENABLED = 'computer_use.drawing_trace_enabled';
+const COMPANION_MODEL_SPEED = 'computer_use.companion_model_speed';
+const COMPANION_DEFAULT_INPUT = 'computer_use.companion_default_input';
+const COMPANION_AUTO_VOICE = 'computer_use.companion_auto_voice';
+const COMPANION_SOUND_CUE = 'computer_use.companion_sound_cue';
+const COMPANION_TTS_SUMMARY = 'computer_use.companion_tts_summary';
+const COMPANION_FOCUS_LOCK = 'computer_use.companion_focus_lock';
+
+export type CompanionModelSpeed = 'fast' | 'balanced' | 'deliberate';
+export const DEFAULT_COMPANION_MODEL_SPEED: CompanionModelSpeed = 'fast';
+export type CompanionDefaultInput = 'voice' | 'text';
+export const DEFAULT_COMPANION_DEFAULT_INPUT: CompanionDefaultInput = 'voice';
+const COMPANION_MODEL_SPEEDS = new Set<CompanionModelSpeed>(['fast', 'balanced', 'deliberate']);
+const COMPANION_DEFAULT_INPUTS = new Set<CompanionDefaultInput>(['voice', 'text']);
+
+export const DEFAULT_COMPUTER_USE_TEXT_EVENT_DELAY_MS = 0.25;
+export const MAX_COMPUTER_USE_TEXT_EVENT_DELAY_MS = 50;
 
 export const DEFAULT_COMPUTER_USE_ALLOWED_APP = 'app:self';
 export type ComputerUsePointerSpeed = 'slow' | 'medium' | 'fast';
@@ -68,6 +95,34 @@ export interface ComputerUseSettings {
   customRulesBytes: number;
   /** Monotonic revision incremented on every custom rules update or reset. */
   customRulesRevision: number;
+  /** Independent Screen Companion toggle (floating companion bar & read-only screen guide). */
+  companionEnabled: boolean;
+  /** Keep active Computer Use turns running when the floating Quick Input bar hides (default true). */
+  keepActiveOnHide: boolean;
+  /** Opt-in session review recording archive (default false). */
+  reviewRecordingEnabled: boolean;
+  /** Optional custom directory for session review archives (empty uses default under configRoot). */
+  reviewRecordingDir: string;
+  /** Rolling age retention in minutes for completed review archives (10..1440). */
+  reviewRecordingRetentionMinutes: number;
+  /** Rolling disk budget in MiB for review archives (25..2048). */
+  reviewRecordingMaxMb: number;
+  /** Developer toggle for the click-through floating diagnostics HUD (default false). */
+  diagnosticsHudEnabled: boolean;
+  /** Developer toggle for persisting screen guide drawing traces to disk (default false). */
+  drawingTraceEnabled: boolean;
+  /** Dedicated Screen Companion model reasoning speed tier within the current source (default fast). */
+  companionModelSpeed: CompanionModelSpeed;
+  /** Default Screen Companion input mode when summoned (default voice). */
+  companionDefaultInput: CompanionDefaultInput;
+  /** Auto-start microphone listening when Screen Companion opens in voice mode (default true). */
+  companionAutoVoice: boolean;
+  /** Play subtle audio cue tones for listening/completion states (default true). */
+  companionSoundCue: boolean;
+  /** Speak a brief completion summary aloud after Screen Companion finishes (default false). */
+  companionTtsSummary: boolean;
+  /** Keep foreground target app focused during passive island background updates (default true). */
+  companionFocusLock: boolean;
 }
 export interface ComputerUseApp {
   input: string;
@@ -75,6 +130,7 @@ export interface ComputerUseApp {
   bundleId?: string;
   path?: string;
   pid?: number;
+  windowTitle?: string;
 }
 export interface ComputerUseApprovalContext {
   /** The host authenticates this identity before invoking a connector tool. */
@@ -254,6 +310,18 @@ function readPointerSpeed(db: DatabaseSync): ComputerUsePointerSpeed {
   try { return parseComputerUsePointerSpeed(read(db, POINTER_SPEED)); }
   catch { return DEFAULT_COMPUTER_USE_POINTER_SPEED; }
 }
+function readCompanionModelSpeed(db: DatabaseSync): CompanionModelSpeed {
+  try {
+    const raw = (read(db, COMPANION_MODEL_SPEED) ?? '').trim().toLowerCase() as CompanionModelSpeed;
+    return COMPANION_MODEL_SPEEDS.has(raw) ? raw : DEFAULT_COMPANION_MODEL_SPEED;
+  } catch { return DEFAULT_COMPANION_MODEL_SPEED; }
+}
+function readCompanionDefaultInput(db: DatabaseSync): CompanionDefaultInput {
+  try {
+    const raw = (read(db, COMPANION_DEFAULT_INPUT) ?? '').trim().toLowerCase() as CompanionDefaultInput;
+    return COMPANION_DEFAULT_INPUTS.has(raw) ? raw : DEFAULT_COMPANION_DEFAULT_INPUT;
+  } catch { return DEFAULT_COMPANION_DEFAULT_INPUT; }
+}
 function readYieldOnInput(db: DatabaseSync): boolean {
   try { return read(db, YIELD_ON_INPUT) !== '0'; }
   catch { return true; }
@@ -328,6 +396,24 @@ function readCustomRulesRevision(db: DatabaseSync): number {
     return 0;
   }
 }
+function readBoolFlag(db: DatabaseSync, key: string, defaultValue: boolean): boolean {
+  try {
+    const raw = read(db, key);
+    if (raw === '1' || raw === 'true') return true;
+    if (raw === '0' || raw === 'false') return false;
+    return defaultValue;
+  } catch {
+    return defaultValue;
+  }
+}
+function readClampedInt(db: DatabaseSync, key: string, fallback: number, min: number, max: number): number {
+  try {
+    const parsed = Number(read(db, key));
+    return Number.isFinite(parsed) ? Math.max(min, Math.min(max, Math.round(parsed))) : fallback;
+  } catch {
+    return fallback;
+  }
+}
 function validateFallbackQueue(value: unknown): string[] {
   if (!Array.isArray(value)) throw new Error('fallbackQueue must be an array of source:model references');
   if (value.length > COMPUTER_USE_FALLBACK_QUEUE_MAX) {
@@ -363,6 +449,9 @@ function identity(app: ComputerUseApp): string {
 function validatedApp(input: ComputerUseApp): ComputerUseApp {
   const app: ComputerUseApp = { input: appString(input.input, 'app') };
   for (const key of ['name', 'bundleId', 'path'] as const) if (input[key] !== undefined) app[key] = appString(input[key], key);
+  if (typeof input.windowTitle === 'string' && input.windowTitle.trim()) {
+    app.windowTitle = input.windowTitle.slice(0, 1024);
+  }
   if (input.pid !== undefined) {
     if (!Number.isSafeInteger(input.pid) || input.pid <= 0 || input.pid > 0x7fffffff) throw new Error('Invalid Computer Use process identity');
     app.pid = input.pid;
@@ -373,6 +462,7 @@ function validatedApp(input: ComputerUseApp): ComputerUseApp {
 /** Standing policy and approval ownership only; this module never activates or inspects an app. */
 export class ComputerUsePolicyService {
   private readonly owners = new Map<string, Owner>();
+  private readonly companionSessions = new Set<string>();
   private readonly leases = new WeakMap<ComputerUseOperation, LeaseState>();
   private readonly mutations = new Set<Promise<unknown>>();
   private readonly mutationControllers = new Set<AbortController>();
@@ -382,6 +472,15 @@ export class ComputerUsePolicyService {
   private passwordRevision = 0;
   private closed = false;
   constructor(private readonly deps: ComputerUsePolicyDependencies) {}
+  markCompanionSession(sessionId: string): void {
+    if (sessionId) this.companionSessions.add(sessionId);
+  }
+  unmarkCompanionSession(sessionId: string): void {
+    this.companionSessions.delete(sessionId);
+  }
+  isCompanionSession(sessionId: string): boolean {
+    return this.companionSessions.has(sessionId);
+  }
 
   private managed(): ManagedPolicySnapshot {
     try { return this.deps.managedPolicy?.() ?? { status: 'absent' }; }
@@ -403,8 +502,18 @@ export class ComputerUsePolicyService {
     const managed = this.managed();
     const managedDisabled = this.managedBlocksEverything(managed);
     const customRules = readCustomRules(db);
+    const cuEnabled = enabled !== '0' && !managedDisabled;
+    const rawCompanion = read(db, COMPANION_ENABLED);
+    // When Screen Companion has not been toggled explicitly, default it to follow
+    // the Computer Use toggle so legacy profiles and existing disable semantics
+    // stay intact; once written explicitly it is fully independent.
+    const companionEnabled = managedDisabled
+      ? false
+      : rawCompanion === undefined
+        ? cuEnabled
+        : (rawCompanion === '1' || rawCompanion === 'true');
     return {
-      enabled: enabled !== '0' && !managedDisabled,
+      enabled: cuEnabled,
       availableOnThisPlatform: this.deps.availability().available,
       allowedApps,
       deniedApps: readList(db, DENIED),
@@ -420,6 +529,20 @@ export class ComputerUsePolicyService {
       customRules,
       customRulesBytes: Buffer.byteLength(customRules, 'utf8'),
       customRulesRevision: readCustomRulesRevision(db),
+      companionEnabled,
+      keepActiveOnHide: readBoolFlag(db, KEEP_ACTIVE_ON_HIDE, true),
+      reviewRecordingEnabled: readBoolFlag(db, REVIEW_RECORDING_ENABLED, false),
+      reviewRecordingDir: (read(db, REVIEW_RECORDING_DIR) ?? '').trim(),
+      reviewRecordingRetentionMinutes: readClampedInt(db, REVIEW_RECORDING_RETENTION_MIN, 60, 10, 1440),
+      reviewRecordingMaxMb: readClampedInt(db, REVIEW_RECORDING_MAX_MB, 250, 25, 2048),
+      diagnosticsHudEnabled: readBoolFlag(db, DIAGNOSTICS_HUD_ENABLED, false),
+      drawingTraceEnabled: readBoolFlag(db, DRAWING_TRACE_ENABLED, false),
+      companionModelSpeed: readCompanionModelSpeed(db),
+      companionDefaultInput: readCompanionDefaultInput(db),
+      companionAutoVoice: readBoolFlag(db, COMPANION_AUTO_VOICE, true),
+      companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
+      companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
+      companionFocusLock: readBoolFlag(db, COMPANION_FOCUS_LOCK, true),
     };
   }
   get(): ComputerUseSettings { return withSettingsDb(this.deps.configRoot, db => this.settings(db)); }
@@ -504,10 +627,40 @@ export class ComputerUsePolicyService {
         customRules,
         customRulesBytes: Buffer.byteLength(customRules, 'utf8'),
         customRulesRevision: readCustomRulesRevision(db),
+        companionEnabled: false,
+        keepActiveOnHide: readBoolFlag(db, KEEP_ACTIVE_ON_HIDE, true),
+        reviewRecordingEnabled: readBoolFlag(db, REVIEW_RECORDING_ENABLED, false),
+        reviewRecordingDir: (read(db, REVIEW_RECORDING_DIR) ?? '').trim(),
+        reviewRecordingRetentionMinutes: readClampedInt(db, REVIEW_RECORDING_RETENTION_MIN, 60, 10, 1440),
+        reviewRecordingMaxMb: readClampedInt(db, REVIEW_RECORDING_MAX_MB, 250, 25, 2048),
+        diagnosticsHudEnabled: readBoolFlag(db, DIAGNOSTICS_HUD_ENABLED, false),
+        drawingTraceEnabled: readBoolFlag(db, DRAWING_TRACE_ENABLED, false),
+        companionModelSpeed: readCompanionModelSpeed(db),
+        companionDefaultInput: readCompanionDefaultInput(db),
+        companionAutoVoice: readBoolFlag(db, COMPANION_AUTO_VOICE, true),
+        companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
+        companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
+        companionFocusLock: readBoolFlag(db, COMPANION_FOCUS_LOCK, true),
       };
     });
   }
   guardSession(sessionId: string): ComputerUseSettings { this.owner(sessionId); return this.availableSettings(sessionId); }
+  /**
+   * Read-only Screen Companion session guard: allows desktop observation and
+   * screen guides when either Computer Use or Screen Companion is enabled, while
+   * still enforcing organization kill switches and platform availability.
+   */
+  guardCompanionSession(sessionId: string): ComputerUseSettings {
+    this.owner(sessionId);
+    const settings = this.sessionSettings(sessionId);
+    const refusal = this.managedRefusal(this.managed());
+    if (refusal) throw new Error(refusal);
+    if (!settings.enabled && !settings.companionEnabled) {
+      throw new Error(this.taskScope(sessionId) ? 'Computer Use task authorization is inactive or has no approved applications' : 'Screen Companion and Computer Use are disabled');
+    }
+    if (!settings.availableOnThisPlatform) throw new Error(this.deps.availability().error ?? 'Computer Use is unavailable on this platform');
+    return settings;
+  }
   assertTaskScopeCurrent(sessionId: string, expected: string): void {
     const owner = this.owner(sessionId);
     if (this.taskScopeIdentity(sessionId) !== expected) {
@@ -525,6 +678,58 @@ export class ComputerUsePolicyService {
     return `Task-authorized applications: ${scope.apps.join(', ')}\nAccess is limited to this task. Lock-screen auto-unlock: disabled.`;
   }
   autoUnlockEnabled(): boolean { return !this.closed && withSettingsDb(this.deps.configRoot, db => read(db, AUTO_UNLOCK) === '1'); }
+  symbolicHotkeysEnabled(): boolean {
+    if (this.closed) return false;
+    return withSettingsDb(this.deps.configRoot, db => read(db, SYMBOLIC_HOTKEYS) === '1');
+  }
+  setSymbolicHotkeysEnabled(payload: unknown): Promise<{ ok: true; enabled: boolean }> {
+    const enabled = record(payload).enabled;
+    if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean');
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        write(db, SYMBOLIC_HOTKEYS, enabled ? '1' : '0');
+      }));
+      return { ok: true as const, enabled };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
+  textEventDelayMs(): number {
+    if (this.closed) return DEFAULT_COMPUTER_USE_TEXT_EVENT_DELAY_MS;
+    return withSettingsDb(this.deps.configRoot, db => {
+      const raw = read(db, TEXT_EVENT_DELAY_MS);
+      if (raw === undefined) return DEFAULT_COMPUTER_USE_TEXT_EVENT_DELAY_MS;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > MAX_COMPUTER_USE_TEXT_EVENT_DELAY_MS) {
+        return DEFAULT_COMPUTER_USE_TEXT_EVENT_DELAY_MS;
+      }
+      return parsed;
+    });
+  }
+  setTextEventDelayMs(payload: unknown): Promise<{ ok: true; textEventDelayMs: number }> {
+    const value = record(payload).textEventDelayMs;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_COMPUTER_USE_TEXT_EVENT_DELAY_MS) {
+      throw new Error(`textEventDelayMs must be a finite number between 0 and ${MAX_COMPUTER_USE_TEXT_EVENT_DELAY_MS}`);
+    }
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        write(db, TEXT_EVENT_DELAY_MS, String(value));
+      }));
+      return { ok: true as const, textEventDelayMs: value };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
   setEnabled(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings; error?: string }> {
     const enabled = record(payload).enabled;
     if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean');
@@ -719,10 +924,50 @@ export class ComputerUsePolicyService {
     void task.finally(() => this.mutations.delete(task)).catch(() => {});
     return task;
   }
+  setWorkspaceOptions(payload: unknown): Promise<{ ok: boolean; settings: ComputerUseSettings }> {
+    const value = record(payload);
+    if (this.closed) throw new Error('Computer Use policy service is closed');
+    if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
+    const task = this.mutationQueue.then(() => {
+      if (this.closed) throw new Error('Computer Use policy service is closed');
+      const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
+        if (typeof value.companionEnabled === 'boolean') write(db, COMPANION_ENABLED, value.companionEnabled ? '1' : '0');
+        if (typeof value.keepActiveOnHide === 'boolean') write(db, KEEP_ACTIVE_ON_HIDE, value.keepActiveOnHide ? '1' : '0');
+        if (typeof value.reviewRecordingEnabled === 'boolean') write(db, REVIEW_RECORDING_ENABLED, value.reviewRecordingEnabled ? '1' : '0');
+        if (typeof value.reviewRecordingDir === 'string') write(db, REVIEW_RECORDING_DIR, value.reviewRecordingDir.trim().slice(0, 1024));
+        if (typeof value.reviewRecordingRetentionMinutes === 'number' && Number.isFinite(value.reviewRecordingRetentionMinutes)) {
+          write(db, REVIEW_RECORDING_RETENTION_MIN, String(Math.max(10, Math.min(1440, Math.round(value.reviewRecordingRetentionMinutes)))));
+        }
+        if (typeof value.reviewRecordingMaxMb === 'number' && Number.isFinite(value.reviewRecordingMaxMb)) {
+          write(db, REVIEW_RECORDING_MAX_MB, String(Math.max(25, Math.min(2048, Math.round(value.reviewRecordingMaxMb)))));
+        }
+        if (typeof value.diagnosticsHudEnabled === 'boolean') write(db, DIAGNOSTICS_HUD_ENABLED, value.diagnosticsHudEnabled ? '1' : '0');
+        if (typeof value.drawingTraceEnabled === 'boolean') write(db, DRAWING_TRACE_ENABLED, value.drawingTraceEnabled ? '1' : '0');
+        if (typeof value.companionModelSpeed === 'string' && COMPANION_MODEL_SPEEDS.has(value.companionModelSpeed as CompanionModelSpeed)) {
+          write(db, COMPANION_MODEL_SPEED, value.companionModelSpeed);
+        }
+        if (typeof value.companionDefaultInput === 'string' && COMPANION_DEFAULT_INPUTS.has(value.companionDefaultInput as CompanionDefaultInput)) {
+          write(db, COMPANION_DEFAULT_INPUT, value.companionDefaultInput);
+        }
+        if (typeof value.companionAutoVoice === 'boolean') write(db, COMPANION_AUTO_VOICE, value.companionAutoVoice ? '1' : '0');
+        if (typeof value.companionSoundCue === 'boolean') write(db, COMPANION_SOUND_CUE, value.companionSoundCue ? '1' : '0');
+        if (typeof value.companionTtsSummary === 'boolean') write(db, COMPANION_TTS_SUMMARY, value.companionTtsSummary ? '1' : '0');
+        if (typeof value.companionFocusLock === 'boolean') write(db, COMPANION_FOCUS_LOCK, value.companionFocusLock ? '1' : '0');
+        return this.settings(db);
+      }));
+      return { ok: true, settings };
+    });
+    this.mutationQueue = task.catch(() => {});
+    this.mutations.add(task);
+    void task.finally(() => this.mutations.delete(task)).catch(() => {});
+    return task;
+  }
   addAllowedApp(payload: unknown): { ok: true; settings: ComputerUseSettings } {
     if (this.closed) throw new Error('Computer Use policy service is closed');
     const app = appString(record(payload).app, 'app');
     if (computerUseSafetyForbidden({ input: app })) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.safetyForbiddenApp(app));
+    const privacy = evaluatePrivacyProtection({ input: app });
+    if (privacy) throw new Error(privacy.reason);
     const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
       const current = this.settings(db);
       if (!current.allowedApps.includes(app)) current.allowedApps.push(app);
@@ -755,7 +1000,13 @@ export class ComputerUsePolicyService {
     // Accept the old wire member for in-flight sessions; saved entries now waive approval.
     const rawAllowed = value.always_allowed_apps ?? value.restricted_to_apps;
     const allowed = rawAllowed == null ? undefined : list(rawAllowed, 'always_allowed_apps');
-    if (allowed !== undefined) for (const entry of allowed) if (computerUseSafetyForbidden({ input: entry })) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.safetyForbiddenApp(entry));
+    if (allowed !== undefined) {
+      for (const entry of allowed) {
+        if (computerUseSafetyForbidden({ input: entry })) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.safetyForbiddenApp(entry));
+        const privacy = evaluatePrivacyProtection({ input: entry });
+        if (privacy) throw new Error(privacy.reason);
+      }
+    }
     signal.throwIfAborted();
     if (this.mutations.size >= 32) throw new Error('Computer Use settings update queue is full');
     const revision = unlock === undefined ? undefined : ++this.passwordRevision;
@@ -859,6 +1110,8 @@ export class ComputerUsePolicyService {
     if (managed.status === 'active' && computerUseAppMatches(app, managed.policy.blockedApps)) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.organizationBlockedApp(app.input));
     if (this.taskScope(sessionId) && isHostProductApp(app)) throw new Error('Friend tasks cannot operate Klaus or the host process');
     if (computerUseAppMatches(app, settings.deniedApps)) throw new Error(`Computer Use is blocked for app: ${app.input}`);
+    const privacy = evaluatePrivacyProtection(app);
+    if (privacy) throw new Error(privacy.reason);
   }
   private owner(sessionId: string): Owner {
     const owner = this.owners.get(sessionId);
@@ -879,6 +1132,8 @@ export class ComputerUsePolicyService {
     const managed = this.managed();
     if (managed.status === 'active' && computerUseAppMatches(app, managed.policy.blockedApps)) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.organizationBlockedApp(label));
     if (computerUseAppMatches(app, settings.deniedApps)) throw new Error(`Computer Use is blocked for app: ${label}`);
+    const privacy = evaluatePrivacyProtection(app);
+    if (privacy) throw new Error(privacy.reason);
     const scoped = this.taskScope(sessionId) !== undefined;
     if (scoped && isHostProductApp(app)) throw new Error('Friend tasks cannot operate Klaus or the host process');
     if (scoped && !computerUseTaskAppMatches(app, settings.allowedApps)) throw new Error(`Computer Use is only allowed for configured apps. Blocked app: ${label}`);
@@ -904,7 +1159,8 @@ export class ComputerUsePolicyService {
       };
       let settings = check();
       const key = identity(app);
-      if (!owner.taskRestricted && !owner.approvals.has(key) && !computerUseAppMatches(app, settings.allowedApps)) {
+      const isCompanion = this.companionSessions.has(context.sessionId);
+      if (!owner.taskRestricted && !isCompanion && !owner.approvals.has(key) && !computerUseAppMatches(app, settings.allowedApps)) {
         const approval = { app: app.input, ...(app.bundleId ? { bundleIdentifier: app.bundleId } : {}),
           ...(context.toolName ? { toolName: context.toolName } : {}), sessionId: context.sessionId };
         this.deps.telemetry?.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.appApprovalRequested, ...approval });

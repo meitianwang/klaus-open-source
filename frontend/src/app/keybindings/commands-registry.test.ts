@@ -309,6 +309,7 @@ describe('every command can actually run', () => {
     workspaceCloseUnsaved: 'workspace panel', composerToggleVoice: 'voice', startVoiceChat: 'voice chat',
     // Host-owned: the main process registers these with Electron globalShortcut.
     summonMainWindow: 'host', openQuickInput: 'host', toggleDesktopPet: 'host', toggleVoiceChat: 'host',
+    toggleScreenCompanion: 'host', stopScreenCompanion: 'host',
   };
 
   test('the handled list covers every registry command, with no typo either way', () => {

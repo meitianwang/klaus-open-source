@@ -32,7 +32,7 @@ const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 20_000;
 const PARTIAL_FAST_COMMAND_VAD_MS = 300;
 interface SegmentReceipt { text: string; source: string; preference: string; durationMs: number }
 interface Owner { id: number; generation: number; attached: boolean; tasks: Set<Task>; session?: Recognition; segments: Map<string, SegmentReceipt> }
-interface Recognition { chatSessionId?: string; sourcePreference: string; source: string; realtime: boolean; recovering?: boolean; audioBytes: number; id: string; owner: Owner; helper: SpeechBackend; abort: AbortController; seq: number; final: boolean; started: number; timer: NodeJS.Timeout; stopTimer?: NodeJS.Timeout; partialPauseTimer?: NodeJS.Timeout; stopRequestedAt?: number; refinement?: RefinementRace; done: Promise<void>; events: Promise<void>; calls: Set<Promise<unknown>>; failure?: Promise<void>; stop?: Promise<Row> }
+interface Recognition { chatSessionId?: string; sourcePreference: string; source: string; realtime: boolean; recovering?: boolean; audioBytes: number; id: string; owner: Owner; helper: SpeechBackend; abort: AbortController; seq: number; final: boolean; started: number; timer: NodeJS.Timeout; stopTimer?: NodeJS.Timeout; partialPauseTimer?: NodeJS.Timeout; stopRequestedAt?: number; lastPartial?: string; refinement?: RefinementRace; done: Promise<void>; events: Promise<void>; calls: Set<Promise<unknown>>; failure?: Promise<void>; stop?: Promise<Row> }
 function failure(error: unknown): Row { return { ok: false, error: error instanceof Error ? error.message : 'voice-failed' }; }
 function audioBytes(value: Json | undefined, maximum: number): Uint8Array | undefined {
   const raw = typeof value === 'string' ? value : object(value).__klausBinary;
@@ -239,8 +239,10 @@ export class VoiceService {
     }
     if (event.type === 'partial') {
       const partialText = truncate(text(event.text), 12000);
+      const trimmedPartial = partialText.trim();
+      if (trimmedPartial) session.lastPartial = trimmedPartial;
       if (session.partialPauseTimer) { clearTimeout(session.partialPauseTimer); session.partialPauseTimer = undefined; }
-      if (this.options.onPartialTranscript && partialText.trim()) {
+      if (this.options.onPartialTranscript && trimmedPartial) {
         const utteranceId = session.id;
         const chatSessionId = session.chatSessionId;
         session.partialPauseTimer = setTimeout(() => {
@@ -285,7 +287,7 @@ export class VoiceService {
     session.final = true; session.refinement?.cancel(); clearTimeout(session.timer); if (session.stopTimer) clearTimeout(session.stopTimer); if (session.partialPauseTimer) { clearTimeout(session.partialPauseTimer); session.partialPauseTimer = undefined; }
     try {
       if (event.type === 'error') { await this.deliver(session, { type: 'error', code: text(event.code) || 'speech-failed', message: truncate(text(event.message), 500) }); return; }
-      const rawText = truncate((text(event.rawText) || text(event.text)).trim(), 12000);
+      const rawText = truncate((text(event.rawText) || text(event.text) || session.lastPartial || '').trim(), 12000);
       if (!rawText) { await this.deliver(session, { type: 'error', code: 'empty-transcript' }); return; }
       this.diagnostic(session, 'recognition-complete');
       const refinementStarted = Date.now();

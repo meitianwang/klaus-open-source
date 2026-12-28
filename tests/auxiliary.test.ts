@@ -60,8 +60,8 @@ h.test('macOS checks are non-prompting and settings opening is restricted to kno
   const service = new SystemPermissions({ platform: 'darwin', fullDiskAccess: async () => 'denied',
     preferences: { isTrustedAccessibilityClient: prompt => { calls.push(prompt); return true; }, getMediaAccessStatus: kind => { calls.push(kind); return 'not-determined'; } },
     openExternal: async url => { opened.push(url); } });
-  assert.deepEqual(await service.check(), { platform: 'macos', supported: true, permissions: { fullDiskAccess: 'denied', accessibility: 'granted', screenRecording: 'unknown', automation: 'unknown', photosLibrary: 'unknown', location: 'unknown', notification: 'unknown' } });
-  assert.deepEqual(calls, [false, 'screen']); assert.deepEqual(opened, []);
+  assert.deepEqual(await service.check(), { platform: 'macos', supported: true, permissions: { fullDiskAccess: 'denied', accessibility: 'granted', screenRecording: 'unknown', microphone: 'unknown', automation: 'unknown', photosLibrary: 'unknown', location: 'unknown', notification: 'unknown' } });
+  assert.deepEqual(calls, [false, 'screen', 'microphone']); assert.deepEqual(opened, []);
   assert.deepEqual(await service.open('__proto__'), { ok: false, error: 'unknown permission type' });
   assert.deepEqual(await service.open('accessibility'), { ok: true, nativeStatus: 'authorized' });
   assert.deepEqual(opened, ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility']); assert.equal(calls.at(-1), false);
@@ -308,7 +308,7 @@ function quick(overrides: Partial<QuickInputDependencies> = {}, autoLoad = true)
 h.test('quick input waits for load, registers one owner, positions in the display work area and rejects foreign callers', async () => {
   const f = quick(), shown = f.runtime.show(); assert.equal(f.runtime.show(), shown); assert.deepEqual(await shown, { ok: true });
   const window = f.windows[0]!; assert.equal(f.windows.length, 1); assert.equal(f.registered.size, 1);
-  assert.deepEqual(window.bounds, { x: 360, y: 196, width: 680, height: 104 }); assert.equal(f.runtime.language(window.webContents.id), 'zh');
+  assert.deepEqual(window.bounds, { x: 360, y: 196, width: 680, height: 112 }); assert.equal(f.runtime.language(window.webContents.id), 'zh');
   assert.throws(() => f.runtime.submit(window.webContents.id + 1, 'spoofed'), /not active/);
   assert.deepEqual(await f.runtime.hide(), { ok: true, complete: true }); assert.equal(f.attached.size, 0);
   assert.throws(() => f.runtime.submit(window.webContents.id, 'hidden'), /not active/);
@@ -416,7 +416,7 @@ h.test('auxiliary registry owns native file and text clipboard channels with com
     textClipboard: { readText: () => clipboardText, writeText: value => { clipboardText = value; } },
     permissions,
   });
-  assert.deepEqual(registry.channels(), ['clipboard:read-file-paths', 'clipboard:read-text', 'clipboard:write-text', 'quick-input:hide', 'quick-input:language', 'quick-input:submit', 'system:permissions:check', 'system:permissions:open', 'system:permissions:request']);
+  assert.deepEqual(registry.channels(), ['clipboard:read-file-paths', 'clipboard:read-text', 'clipboard:write-text', 'quick-input:hide', 'quick-input:language', 'quick-input:submit', 'system:permissions:check', 'system:permissions:close-companion', 'system:permissions:open', 'system:permissions:request', 'system:permissions:restart-app', 'system:permissions:show-companion']);
   const vectors = JSON.parse(readFileSync(vectorPath('clipboard-text-vectors.json'), 'utf8')) as { roundTrips: Array<{ name: string; text: string }> };
   const invoke = (channel: string, value?: unknown) => registry.lookup(channel)!({ role: 'main', senderId: 1, channel, args: value === undefined ? [] : [value] as never[] });
   for (const scenario of vectors.roundTrips) {
@@ -527,7 +527,7 @@ h.test('quick input companion mode routes fast commands without main submission 
   assert.equal(win.focused, false, 'inactive show does not steal focus from controlled app');
   assert.equal(focusPayloads.at(-1)?.companion?.mode, 'control-companion');
   assert.equal((win.bounds as { width: number; height: number; y: number }).width, 680);
-  assert.equal((win.bounds as { width: number; height: number; y: number }).y, 900 - 144 - 28);
+  assert.equal((win.bounds as { width: number; height: number; y: number }).y, 900 - 156 - 28);
 
   const fastRes = await runtime.submit(win.webContents.id, '清标注');
   assert.equal(fastRes.ok, true);

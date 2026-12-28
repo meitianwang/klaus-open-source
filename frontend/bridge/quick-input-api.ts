@@ -11,11 +11,76 @@ import { call, subscribe, expose } from './ipc.js'
 expose('klausQuickInput', {
   submit: (text: string) => call('quick-input:submit', { text }),
   hide: (activationId?: string) => call('quick-input:hide', { activationId }),
+  setForm: (payload: { form?: 'orb' | 'collapsed' | 'expanded'; hasNotice?: boolean; hasReceipt?: boolean }) => call('quick-input:set-form', payload),
   getLanguage: () => call('quick-input:language'),
   fastCommand: (text: string, sessionId?: string) => call('computer-use:fast-command', { text, ...(sessionId ? { sessionId } : {}) }),
   resumeTurn: (sessionId?: string) => call('computer-use:resume-turn', sessionId ? { sessionId } : {}),
   stopTurn: (sessionId?: string) => call('computer-use:stop-turn', sessionId ? { sessionId } : {}),
   controlState: (sessionId?: string) => call('computer-use:control-state', sessionId ? { sessionId } : {}),
+  setPointerSpeed: (pointerSpeed: 'slow' | 'medium' | 'fast') => call('computer-use:set-pointer-speed', { pointerSpeed }),
+  onState: (cb: (state: {
+    mode: 'new-conversation' | 'control-companion';
+    sessionId?: string;
+    status?: 'controlling' | 'guiding' | 'paused';
+    guideCount: number;
+    appName?: string;
+    activeStepLabel?: string;
+    pointerSpeed?: 'slow' | 'medium' | 'fast';
+    keepActiveOnHide?: boolean;
+    companionEnabled?: boolean;
+    companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+    companionDefaultInput?: 'voice' | 'text';
+    companionAutoVoice?: boolean;
+    companionSoundCue?: boolean;
+    companionTtsSummary?: boolean;
+    companionFocusLock?: boolean;
+    summonShortcut?: string;
+    stopShortcut?: string;
+    preferredForm?: 'orb' | 'collapsed' | 'expanded';
+    notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
+    lastReceipt?: {
+      sessionId: string;
+      completedAt: string;
+      stepCount: number;
+      totalDurationMs: number;
+      appName?: string;
+      summaryText?: string;
+      canUndo?: boolean;
+      steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
+    };
+  }) => void) => {
+    subscribe('quick-input:state', (state: {
+      mode: 'new-conversation' | 'control-companion';
+      sessionId?: string;
+      status?: 'controlling' | 'guiding' | 'paused';
+      guideCount: number;
+      appName?: string;
+      activeStepLabel?: string;
+      pointerSpeed?: 'slow' | 'medium' | 'fast';
+      keepActiveOnHide?: boolean;
+      companionEnabled?: boolean;
+      companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+      companionDefaultInput?: 'voice' | 'text';
+      companionAutoVoice?: boolean;
+      companionSoundCue?: boolean;
+      companionTtsSummary?: boolean;
+      companionFocusLock?: boolean;
+      summonShortcut?: string;
+      stopShortcut?: string;
+      preferredForm?: 'orb' | 'collapsed' | 'expanded';
+      notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
+      lastReceipt?: {
+        sessionId: string;
+        completedAt: string;
+        stepCount: number;
+        totalDurationMs: number;
+        appName?: string;
+        summaryText?: string;
+        canUndo?: boolean;
+        steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
+      };
+    }) => cb(state))
+  },
   onFocus: (cb: (payload: {
     language: 'zh' | 'en';
     activationId?: string;
@@ -26,6 +91,30 @@ expose('klausQuickInput', {
       status?: 'controlling' | 'guiding' | 'paused';
       guideCount: number;
       appName?: string;
+      activeStepLabel?: string;
+      pointerSpeed?: 'slow' | 'medium' | 'fast';
+      keepActiveOnHide?: boolean;
+      companionEnabled?: boolean;
+      companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+      companionDefaultInput?: 'voice' | 'text';
+      companionAutoVoice?: boolean;
+      companionSoundCue?: boolean;
+      companionTtsSummary?: boolean;
+      companionFocusLock?: boolean;
+      summonShortcut?: string;
+      stopShortcut?: string;
+      preferredForm?: 'orb' | 'collapsed' | 'expanded';
+      notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
+      lastReceipt?: {
+        sessionId: string;
+        completedAt: string;
+        stepCount: number;
+        totalDurationMs: number;
+        appName?: string;
+        summaryText?: string;
+        canUndo?: boolean;
+        steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
+      };
     };
   }) => void) => {
     subscribe('quick-input:focus', (payload: {
@@ -38,6 +127,30 @@ expose('klausQuickInput', {
         status?: 'controlling' | 'guiding' | 'paused';
         guideCount: number;
         appName?: string;
+        activeStepLabel?: string;
+        pointerSpeed?: 'slow' | 'medium' | 'fast';
+        keepActiveOnHide?: boolean;
+        companionEnabled?: boolean;
+        companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+        companionDefaultInput?: 'voice' | 'text';
+        companionAutoVoice?: boolean;
+        companionSoundCue?: boolean;
+        companionTtsSummary?: boolean;
+        companionFocusLock?: boolean;
+        summonShortcut?: string;
+        stopShortcut?: string;
+        preferredForm?: 'orb' | 'collapsed' | 'expanded';
+        notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
+        lastReceipt?: {
+          sessionId: string;
+          completedAt: string;
+          stepCount: number;
+          totalDurationMs: number;
+          appName?: string;
+          summaryText?: string;
+          canUndo?: boolean;
+          steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
+        };
       };
     }) => cb(payload))
   },
@@ -51,4 +164,16 @@ expose('klausQuickInput', {
   sessionStop: (sessionId: string) => call('voice:session:stop', { sessionId }),
   sessionCancel: (sessionId: string) => call('voice:session:cancel', { sessionId }),
   onSessionEvent: (cb: (event: unknown) => void) => subscribe('voice:session:event', cb),
+  // Full-duplex realtime voice channels for continuous Screen Companion voice sessions.
+  realtimeAvailability: () => call('screen-companion:realtime-availability'),
+  realtimeState: () => call('screen-companion:realtime-state'),
+  negotiateRealtime: (payload: { requestId: string; offerSdp?: string; targetSessionId?: string; microphoneMuted: boolean; speakerMuted: boolean }) =>
+    call('screen-companion:negotiate-realtime', payload),
+  endRealtime: (payload: { requestId: string; generation?: number }) =>
+    call('screen-companion:end-realtime', payload),
+  realtimeControl: (payload: { requestId: string; generation: number; action: 'connected' | 'microphone' | 'speaker' | 'interrupt'; muted?: boolean }) =>
+    call('screen-companion:realtime-control', payload),
+  realtimeAudio: (payload: { requestId: string; generation: number; audio: string }) =>
+    call('screen-companion:realtime-audio', payload),
+  onRealtimeEvent: (cb: (event: unknown) => void) => subscribe('screen-companion:realtime-event', cb),
 })

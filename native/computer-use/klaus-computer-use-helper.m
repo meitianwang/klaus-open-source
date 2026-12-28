@@ -23,6 +23,7 @@ static double StartedAt = 0;
 static double OperationDeadline = 118;
 static double CooldownUntil = 0;
 static BOOL ActionStarted = NO;
+static BOOL LastUnicodeEndedWithSpace = NO;
 static CGEventSourceRef InputSource = NULL;
 static void Stop(int value) { (void)value; Cancelled = 1; }
 static void Fail(NSString *message) { @throw [NSException exceptionWithName:@"ComputerUse" reason:message userInfo:nil]; }
@@ -99,6 +100,308 @@ static NSString *CanonicalPath(NSString *path) {
     char *resolved = realpath(path.fileSystemRepresentation, NULL);
     if (!resolved) return path.stringByStandardizingPath;
     NSString *value = [NSString stringWithUTF8String:resolved]; free(resolved); return value ?: @"";
+}
+static NSDictionary *SecureInputStatus(void) {
+    BOOL active = IsSecureEventInputEnabled() ? YES : NO;
+    pid_t ownerPid = 0;
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (session) {
+        id rawPid = ((__bridge NSDictionary *)session)[@"kCGSSessionSecureInputPID"];
+        if ([rawPid isKindOfClass:NSNumber.class]) {
+            ownerPid = (pid_t)[rawPid intValue];
+            if (ownerPid > 0) active = YES;
+        }
+        CFRelease(session);
+    }
+    NSMutableDictionary *out = [@{@"active": @(active)} mutableCopy];
+    if (ownerPid > 0) out[@"pid"] = @(ownerPid);
+    return out;
+}
+static void GuardSecureInputForKeyboard(void) {
+    NSDictionary *status = SecureInputStatus();
+    if ([status[@"active"] boolValue]) {
+        Fail(@"macOS Secure Input is currently active (for example in a password field); keyboard input is blocked until Secure Input ends.");
+    }
+}
+static BOOL IsPrivacyProtectedBundleId(NSString *bundleId) {
+    if (!bundleId.length) return NO;
+    static NSSet<NSString *> *protectedBundles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        protectedBundles = [NSSet setWithArray:@[
+            @"com.apple.keychainaccess",
+            @"com.apple.passwords",
+            @"com.1password.1password",
+            @"com.1password.safari",
+            @"com.bitwarden.desktop",
+            @"com.dashlane.dashlanephonefinal",
+            @"com.lastpass.lastpass",
+            @"com.nordsec.nordpass",
+            @"me.proton.pass.electron",
+            @"me.proton.pass.catalyst",
+            @"com.apple.screencontinuity",
+            @"com.apple.terminal",
+            @"com.googlecode.iterm2",
+            @"dev.warp.warp-stable",
+            @"net.kovidgoyal.kitty",
+            @"com.github.wez.wezterm",
+            @"com.mitchellh.ghostty",
+            @"com.raphaelamorim.rio",
+            @"dev.commandline.waveterm",
+            @"com.duckduckgo.macos.browser",
+        ]];
+    });
+    return [protectedBundles containsObject:bundleId.lowercaseString];
+}
+static BOOL IsKnownBrowserBundleId(NSString *bundleId) {
+    if (!bundleId.length) return NO;
+    static NSSet<NSString *> *browserBundles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        browserBundles = [NSSet setWithArray:@[
+            @"com.apple.safari",
+            @"com.apple.safaritechnologypreview",
+            @"com.google.chrome",
+            @"com.google.chrome.canary",
+            @"com.google.chrome.beta",
+            @"com.google.chrome.dev",
+            @"org.chromium.chromium",
+            @"com.microsoft.edgemac",
+            @"com.microsoft.edgemac.beta",
+            @"com.microsoft.edgemac.dev",
+            @"com.microsoft.edgemac.canary",
+            @"org.mozilla.firefox",
+            @"org.mozilla.firefoxdeveloperedition",
+            @"org.mozilla.nightly",
+            @"com.brave.browser",
+            @"com.brave.browser.beta",
+            @"com.brave.browser.nightly",
+            @"company.thebrowser.browser",
+            @"com.operasoftware.opera",
+            @"com.vivaldi.vivaldi",
+            @"com.kagi.kagimacos",
+            @"app.zen-browser.zen",
+            @"com.duckduckgo.macos.browser",
+        ]];
+    });
+    return [browserBundles containsObject:bundleId.lowercaseString];
+}
+static BOOL IsPrivateBrowsingTitleForBundle(NSString *title, NSString *bundleId) {
+    if (!title.length) return NO;
+    NSString *lower = title.lowercaseString;
+    static NSArray<NSString *> *unambiguous = nil;
+    static NSArray<NSString *> *browserScoped = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        unambiguous = @[
+            @"private browsing", @"inprivate", @"incognito", @"private window",
+            @"navigation priv\u00e9e", @"privates surfen", @"inkognito",
+            @"navegaci\u00f3n privada", @"navigazione anonima", @"navigazione in incognito",
+            @"navega\u00e7\u00e3o privada", @"priv\u00e9navigatie", @"tryb prywatny",
+            @"\u0440\u0435\u0436\u0438\u043c \u0438\u043d\u043a\u043e\u0433\u043d\u0438\u0442\u043e",
+            @"\u043f\u0440\u0438\u0432\u0430\u0442\u043d\u044b\u0439 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440",
+            @"privatno pregledavanje",
+            @"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30d6\u30e9\u30a6\u30ba",
+            @"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8", @"\u30b7\u30fc\u30af\u30ec\u30c3\u30c8",
+            @"\uc2dc\ud06c\ub9bf", @"\uc0ac\uc0dd\ud65c \ubcf4\ud638",
+            @"\u65e0\u75d5\u6d4f\u89c8", @"\u7121\u75d5\u700f\u89bd",
+            @"\u65e0\u75d5\u6a21\u5f0f", @"\u7121\u75d5\u6a21\u5f0f",
+            @"\u65e0\u75d5\u7a97\u53e3", @"\u7121\u75d5\u8996\u7a97",
+            @"\u9690\u79c1\u6d4f\u89c8", @"\u96b1\u79c1\u700f\u89bd",
+            @"\u9690\u79c1\u7a97\u53e3", @"\u96b1\u79c1\u8996\u7a97",
+            @"\u79c1\u5bc6\u6d4f\u89c8", @"\u79c1\u5bc6\u700f\u89bd",
+            @"\u79c1\u4eba\u6d4f\u89c8", @"\u79c1\u4eba\u700f\u89bd",
+        ];
+        browserScoped = @[
+            @"(private)", @"[private]", @"- private", @"\u2014 private", @"\u2013 private",
+            @"\u65e0\u75d5", @"\u7121\u75d5", @"gizli",
+        ];
+    });
+    for (NSString *marker in unambiguous) {
+        if ([lower containsString:marker]) return YES;
+    }
+    if (IsKnownBrowserBundleId(bundleId)) {
+        for (NSString *marker in browserScoped) {
+            if ([lower containsString:marker]) return YES;
+        }
+    }
+    return NO;
+}
+static BOOL IsSymbolicHotkeySpec(NSString *spec) {
+    NSArray<NSString *> *parts = [spec.lowercaseString componentsSeparatedByString:@"+"];
+    if (parts.count < 2) return NO;
+    NSString *mainKey = [parts.lastObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if ([mainKey isEqualToString:@"esc"]) mainKey = @"escape";
+    NSMutableSet<NSString *> *mods = [NSMutableSet set];
+    for (NSUInteger i = 0; i + 1 < parts.count; i++) {
+        NSString *p = [parts[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([p isEqualToString:@"super"] || [p isEqualToString:@"meta"] || [p isEqualToString:@"cmd"]
+            || [p isEqualToString:@"command"] || [p isEqualToString:@"controlormeta"]
+            || [p isEqualToString:@"super_l"] || [p isEqualToString:@"super_r"]
+            || [p isEqualToString:@"meta_l"] || [p isEqualToString:@"meta_r"]) {
+            [mods addObject:@"super"];
+        } else if ([p isEqualToString:@"ctrl"] || [p isEqualToString:@"control"]
+            || [p isEqualToString:@"control_l"] || [p isEqualToString:@"control_r"]) {
+            [mods addObject:@"ctrl"];
+        } else if ([p isEqualToString:@"alt"] || [p isEqualToString:@"option"]
+            || [p isEqualToString:@"alt_l"] || [p isEqualToString:@"alt_r"]) {
+            [mods addObject:@"alt"];
+        } else if ([p isEqualToString:@"shift"] || [p isEqualToString:@"shift_l"] || [p isEqualToString:@"shift_r"]) {
+            [mods addObject:@"shift"];
+        } else {
+            return NO;
+        }
+    }
+    NSArray<NSString *> *sorted = [[mods allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    NSString *canonical = [[sorted arrayByAddingObject:mainKey] componentsJoinedByString:@"+"];
+    static NSSet<NSString *> *symbolic = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        symbolic = [NSSet setWithArray:@[
+            @"super+space", @"alt+super+space", @"ctrl+space", @"alt+ctrl+space",
+            @"super+tab", @"shift+super+tab", @"ctrl+super+q", @"alt+super+escape",
+            @"ctrl+up", @"ctrl+down", @"ctrl+left", @"ctrl+right",
+            @"shift+super+3", @"shift+super+4", @"shift+super+5",
+            @"ctrl+shift+super+3", @"ctrl+shift+super+4",
+        ]];
+    });
+    return [symbolic containsObject:canonical];
+}
+static void GuardSymbolicHotkeyInvocation(NSString *spec, NSDictionary *args) {
+    if (!IsSymbolicHotkeySpec(spec)) return;
+    if (![args[@"allowSymbolicHotkeys"] boolValue]) {
+        Fail([NSString stringWithFormat:@"System symbolic hotkey '%@' is blocked by default for safety.", spec]);
+    }
+    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonRight)
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonCenter)) {
+        Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a mouse button is held down.", spec]);
+    }
+    CGEventFlags heldFlags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    CGEventFlags modifierMask = kCGEventFlagMaskCommand | kCGEventFlagMaskControl
+        | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift | kCGEventFlagMaskSecondaryFn;
+    if ((heldFlags & modifierMask) != 0) {
+        Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a physical keyboard modifier is held down.", spec]);
+    }
+    for (CGKeyCode kc = 0; kc < 128; kc++) {
+        if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kc)) {
+            Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a physical keyboard key is held down.", spec]);
+        }
+    }
+}
+static void GuardNoMouseHeld(void) {
+    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonRight)
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonCenter)) {
+        Fail(@"A mouse button is already held; leave physical input untouched");
+    }
+}
+static CGRect DesktopVirtualBounds(void) {
+    CGDirectDisplayID displayIds[16];
+    uint32_t displayCount = 0;
+    if (CGGetActiveDisplayList(16, displayIds, &displayCount) != kCGErrorSuccess || displayCount == 0) {
+        Fail(@"No active displays are available");
+    }
+    CGRect bounds = CGRectNull;
+    for (uint32_t i = 0; i < displayCount; i++) {
+        CGRect rect = CGDisplayBounds(displayIds[i]);
+        if (CGRectIsEmpty(rect)) continue;
+        bounds = CGRectIsNull(bounds) ? rect : CGRectUnion(bounds, rect);
+    }
+    if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds)) {
+        Fail(@"No active displays are available");
+    }
+    return bounds;
+}
+static CGPoint DesktopValidatedPoint(NSDictionary *coordDict, CGRect virtualBounds) {
+    double x = Numeric(coordDict[@"x"], -100000, 100000);
+    double y = Numeric(coordDict[@"y"], -100000, 100000);
+    double minX = virtualBounds.origin.x - 1.0;
+    double maxX = virtualBounds.origin.x + virtualBounds.size.width + 1.0;
+    double minY = virtualBounds.origin.y - 1.0;
+    double maxY = virtualBounds.origin.y + virtualBounds.size.height + 1.0;
+    if (x < minX || x > maxX || y < minY || y > maxY) {
+        Fail(@"Desktop coordinate is outside the current virtual display bounds; take a fresh desktop screenshot");
+    }
+    return CGPointMake(x, y);
+}
+static NSString *FrontmostWindowTitleForApp(NSRunningApplication *app) {
+    if (!app) return @"";
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != app.processIdentifier) continue;
+        if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] < 0) continue;
+        NSString *name = info[(__bridge NSString *)kCGWindowName];
+        if ([name isKindOfClass:NSString.class] && name.length > 0) return name;
+    }
+    return @"";
+}
+static void GuardDesktopIdentity(NSDictionary *args, NSRunningApplication *front) {
+    id expectedRaw = args[@"app"];
+    if (!expectedRaw || expectedRaw == (id)kCFNull) return;
+    if (![expectedRaw isKindOfClass:NSDictionary.class]) {
+        Fail(@"Desktop action app identity must be an object");
+    }
+    NSDictionary *expected = (NSDictionary *)expectedRaw;
+    if (!front) {
+        Fail(@"The foreground desktop application is unavailable; take a new desktop screenshot before sending input");
+    }
+    if (expected[@"pid"]) {
+        pid_t expectedPid = (pid_t)Numeric(expected[@"pid"], 1, INT32_MAX);
+        if (front.processIdentifier != expectedPid) {
+            Fail(@"The foreground desktop application changed; take a new desktop screenshot before sending input");
+        }
+    }
+    NSString *expectedBundle = [expected[@"bundleId"] isKindOfClass:NSString.class] ? expected[@"bundleId"] : @"";
+    if (expectedBundle.length > 0 && front.bundleIdentifier.length > 0
+        && ![front.bundleIdentifier.lowercaseString isEqualToString:expectedBundle.lowercaseString]) {
+        Fail(@"The foreground desktop application changed; take a new desktop screenshot before sending input");
+    }
+    NSString *expectedPath = [expected[@"path"] isKindOfClass:NSString.class] ? expected[@"path"] : @"";
+    if (expectedPath.length > 0) {
+        NSString *actualPath = CanonicalPath(front.bundleURL.path ?: front.executableURL.path ?: @"");
+        if (actualPath.length > 0 && ![actualPath isEqualToString:CanonicalPath(expectedPath)]) {
+            Fail(@"The foreground desktop application changed; take a new desktop screenshot before sending input");
+        }
+    }
+}
+static BOOL IsHostOverlayTitle(NSString *title) {
+    return [title isEqualToString:@"Klaus Computer Use"]
+        || [title isEqualToString:@"Klaus Computer Use Cursor"]
+        || [title isEqualToString:@"Klaus Computer Use Confirm"]
+        || [title isEqualToString:@"Klaus Computer Use Diagnostics"]
+        || [title isEqualToString:@"Klaus Permission Guide"]
+        || [title isEqualToString:@"Klaus Screen Guide"];
+}
+static NSData *ComputeLumaGridRawBGRA(const uint8_t *base, size_t width, size_t height, size_t bytesPerRow) {
+    if (!base || width == 0 || height == 0 || bytesPerRow < width * 4) return nil;
+    uint8_t grid[32 * 18];
+    for (size_t gy = 0; gy < 18; gy++) {
+        size_t y0 = (gy * height) / 18;
+        size_t y1 = ((gy + 1) * height) / 18;
+        if (y1 <= y0) y1 = y0 + 1 <= height ? y0 + 1 : height;
+        size_t stepY = (y1 - y0) > 8 ? (y1 - y0) / 8 : 1;
+        for (size_t gx = 0; gx < 32; gx++) {
+            size_t x0 = (gx * width) / 32;
+            size_t x1 = ((gx + 1) * width) / 32;
+            if (x1 <= x0) x1 = x0 + 1 <= width ? x0 + 1 : width;
+            size_t stepX = (x1 - x0) > 8 ? (x1 - x0) / 8 : 1;
+            uint64_t sum = 0;
+            uint64_t count = 0;
+            for (size_t y = y0; y < y1; y += stepY) {
+                const uint8_t *row = base + y * bytesPerRow;
+                for (size_t x = x0; x < x1; x += stepX) {
+                    const uint8_t *px = row + x * 4;
+                    sum += (uint64_t)((77u * px[2] + 150u * px[1] + 29u * px[0]) >> 8);
+                    count++;
+                }
+            }
+            grid[gy * 32 + gx] = count > 0 ? (uint8_t)(sum / count) : 0;
+        }
+    }
+    return [NSData dataWithBytes:grid length:sizeof(grid)];
 }
 static NSDictionary *Identity(NSRunningApplication *app, NSString *input) {
     NSMutableDictionary *result = [@{@"input": input, @"name": app.localizedName ?: @"Application", @"path": CanonicalPath(app.bundleURL.path ?: app.executableURL.path ?: @""),
@@ -329,15 +632,63 @@ static double SecondsSinceDiscretePhysicalInput(void) {
     for (NSUInteger i = 0; i < sizeof(types) / sizeof(types[0]); i++) idle = fmin(idle, CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, types[i]));
     return isfinite(idle) ? idle : CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
 }
+static BOOL IsConfirmedActionGrace(NSDictionary *args) {
+    if (![args[@"confirmedByUser"] boolValue]) return NO;
+    if (![args[@"confirmedAtMs"] isKindOfClass:NSNumber.class]) return NO;
+    double at = [args[@"confirmedAtMs"] doubleValue];
+    return isfinite(at) && fabs(NowMs() - at) <= 3000.0;
+}
+static BOOL IsSteerFocusRestoreGrace(NSDictionary *args) {
+    if (![args[@"restoreTargetFocus"] boolValue]) return NO;
+    if (IsConfirmedActionGrace(args)) return YES;
+    if (![args[@"steerAtMs"] isKindOfClass:NSNumber.class]) return NO;
+    double at = [args[@"steerAtMs"] doubleValue];
+    return isfinite(at) && fabs(NowMs() - at) <= 3000.0;
+}
+static void RestoreVerifiedAppFocus(NSRunningApplication *target) {
+    if (!target || target.terminated) return;
+    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == target.processIdentifier) return;
+    [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    WaitUntil(^BOOL {
+        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == target.processIdentifier;
+    }, 0.5);
+}
+static NSDictionary *ForegroundWindowInfo(void) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || front.processIdentifier <= 0) return @{};
+    NSMutableDictionary *result = [@{@"pid": @(front.processIdentifier)} mutableCopy];
+    if (front.bundleIdentifier.length) result[@"bundleId"] = front.bundleIdentifier;
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != front.processIdentifier) continue;
+        if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] != 0) continue;
+        NSString *title = [info[(__bridge NSString *)kCGWindowName] isKindOfClass:NSString.class]
+            ? info[(__bridge NSString *)kCGWindowName] : @"";
+        if ((front.processIdentifier == Parent || front.processIdentifier == getpid()) && IsHostOverlayTitle(title)) continue;
+        CGRect frame = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+        if (frame.size.width < 20 || frame.size.height < 20) continue;
+        CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (wid != kCGNullWindowID) result[@"windowId"] = @(wid);
+        result[@"bounds"] = Rectangle(frame);
+        break;
+    }
+    return result;
+}
 static BOOL GuardInteraction(NSDictionary *args) {
     BOOL unlocked = KlausEnsureUnlocked(KlausSystemLockScreenPlatform(), [args[@"autoUnlock"] boolValue], ^{ return KlausSystemAncestryTrusted(); }, ^{ Check(); }, ^(double seconds) { Pause(seconds); }, ^{ PostedAt = NowMs(); });
     NSDictionary *app = Dict(args[@"app"]); NSString *name = Text(app[@"name"]).length ? Text(app[@"name"]) : Text(app[@"input"]);
-    if (NowMs() < [args[@"cooldownUntil"] doubleValue]) Fail(KlausInteractionWaitMessage(name));
-    double idle = SecondsSinceDiscretePhysicalInput();
-    if (!isfinite(idle) || idle < 0) Fail(@"User input presence could not be determined");
-    double own = [args[@"lastOwnInputAt"] doubleValue], sinceOwn = own > 0 ? (NowMs() - own) / 1000 : INFINITY;
-    if (PostedAt > own) sinceOwn = (NowMs() - PostedAt) / 1000;
-    if (KlausUserIsInteracting(idle, sinceOwn)) { CooldownUntil = NowMs() + 2000; Fail(KlausInteractionWaitMessage(name)); }
+    BOOL confirmedGrace = IsConfirmedActionGrace(args);
+    if (!confirmedGrace) {
+        if (NowMs() < [args[@"cooldownUntil"] doubleValue]) Fail(KlausInteractionWaitMessage(name));
+        double idle = SecondsSinceDiscretePhysicalInput();
+        if (!isfinite(idle) || idle < 0) Fail(@"User input presence could not be determined");
+        double own = [args[@"lastOwnInputAt"] doubleValue], sinceOwn = own > 0 ? (NowMs() - own) / 1000 : INFINITY;
+        if (PostedAt > own) sinceOwn = (NowMs() - PostedAt) / 1000;
+        if (KlausUserIsInteracting(idle, sinceOwn)) { CooldownUntil = NowMs() + 2000; Fail(KlausInteractionWaitMessage(name)); }
+    }
     if (!CGPreflightPostEventAccess()) Fail(@"Input injection permission is unavailable");
     return unlocked;
 }
@@ -1422,8 +1773,24 @@ static NSDictionary *State(NSDictionary *args) {
                 if (IsElement(confirmedMenu)) Walk((__bridge AXUIElementRef)confirmedMenu, @"menubar", 0, confirmed, &confirmedBudget, &confirmedTruncated);
                 BOOL changed = ![nodes isEqualToArray:confirmed] || truncated != confirmedTruncated;
                 if (changed && CFAbsoluteTimeGetCurrent() < retryUntil) { Pause(0.1); continue; }
-                return @{@"app": Identity(running, Text(args[@"app"][@"input"])), @"windowId": window[@"windowId"], @"bounds": window[@"bounds"], @"screenshot": image,
-                    @"treeTruncated": @(truncated || confirmedTruncated), @"loading": @(busy), @"observationChanged": @(changed), @"elements": confirmed};
+                NSString *windowTitle = Attribute((__bridge AXUIElementRef)after, kAXTitleAttribute);
+                if (!windowTitle.length) {
+                    NSArray *infos = (__bridge_transfer NSArray *)CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+                    NSDictionary *winInfo = WindowInfoById(infos, [window[@"windowId"] unsignedIntValue]);
+                    windowTitle = Clean(winInfo[(id)kCGWindowName]);
+                }
+                if (IsPrivacyProtectedBundleId(running.bundleIdentifier) || IsPrivateBrowsingTitleForBundle(windowTitle, running.bundleIdentifier)) {
+                    Fail([NSString stringWithFormat:@"Computer Use is blocked from observing protected window in '%@' for privacy reasons.", running.localizedName ?: Text(args[@"app"][@"input"])]);
+                }
+                NSDictionary *secure = SecureInputStatus();
+                NSMutableDictionary *appDict = [Identity(running, Text(args[@"app"][@"input"])) mutableCopy];
+                if (windowTitle.length) appDict[@"windowTitle"] = windowTitle;
+                NSMutableDictionary *stateOut = [@{@"app": appDict, @"windowId": window[@"windowId"], @"bounds": window[@"bounds"], @"screenshot": image,
+                    @"treeTruncated": @(truncated || confirmedTruncated), @"loading": @(busy), @"observationChanged": @(changed), @"elements": confirmed,
+                    @"secureInputActive": secure[@"active"]} mutableCopy];
+                if (windowTitle.length) stateOut[@"windowTitle"] = windowTitle;
+                if (secure[@"pid"]) stateOut[@"secureInputPid"] = secure[@"pid"];
+                return stateOut;
             } @catch (NSException *error) {
                 NSArray *transient = @[@"Approved window moved during capture; request fresh state", @"Approved capture window changed",
                     @"Approved app state changed during capture; request fresh state",
@@ -1434,6 +1801,296 @@ static NSDictionary *State(NSDictionary *args) {
             }
         }
     } @finally { CFRelease(app); }
+}
+
+@interface DisplayFrameCapture : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic) SCStream *stream;
+@property(nonatomic) CGImageRef image;
+@property(nonatomic) NSError *error;
+@property(nonatomic) BOOL done;
+@property(nonatomic) BOOL stopped;
+@end
+@implementation DisplayFrameCapture
+- (void)dealloc {
+    if (_image) { CGImageRelease(_image); _image = NULL; }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error { (void)stream; self.error = error; self.done = YES; }
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || self.done || !CMSampleBufferIsValid(buffer)) return;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer);
+    if (!pixels) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
+    if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+    CIImage *ci = [CIImage imageWithCVPixelBuffer:pixels];
+    CGImageRef cg = [SharedCIContext() createCGImage:ci fromRect:ci.extent];
+    if (!cg) return;
+    _image = cg;
+    self.done = YES;
+}
+@end
+
+static CGImageRef CaptureDisplayCGImage(SCDisplay *display, NSArray<SCWindow *> *excludedWindows, double targetWidth, double targetHeight) {
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excludedWindows];
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = (NSUInteger)fmax(1.0, round(targetWidth));
+    config.height = (NSUInteger)fmax(1.0, round(targetHeight));
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = NO;
+    config.queueDepth = 3;
+    config.minimumFrameInterval = CMTimeMake(1, 30);
+    config.capturesAudio = NO;
+    DisplayFrameCapture *capture = [DisplayFrameCapture new];
+    capture.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:capture];
+    NSError *outputError = nil;
+    if (![capture.stream addStreamOutput:capture type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_main_queue() error:&outputError]) {
+        Fail(@"ScreenCaptureKit desktop display output could not be attached");
+    }
+    [capture.stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) dispatch_async(dispatch_get_main_queue(), ^{ capture.error = error; capture.done = YES; });
+    }];
+    @try { WaitUntil(^BOOL { return capture.done; }, 5); }
+    @finally {
+        [capture.stream stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; dispatch_async(dispatch_get_main_queue(), ^{ capture.stopped = YES; }); }];
+        double limit = CFAbsoluteTimeGetCurrent() + 0.35;
+        while (!capture.stopped && CFAbsoluteTimeGetCurrent() < limit) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+    }
+    if (capture.error || !capture.image) Fail(@"ScreenCaptureKit desktop display capture failed");
+    return CGImageRetain(capture.image);
+}
+
+static NSDictionary *DesktopState(NSDictionary *args) {
+    Permissions(YES);
+    CaptureOptions options = CaptureOptionsFromArgs(args, YES);
+    __block BOOL found = NO;
+    __block SCShareableContent *content = nil;
+    __block NSError *failure = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
+    }];
+    WaitUntil(^BOOL { return found; }, 4);
+    if (failure || !content || !content.displays.count) Fail(@"ScreenCaptureKit could not enumerate visible displays");
+
+    CGPoint pointerLoc = CGPointZero;
+    BOOL hasPointerLoc = NO;
+    CGEventRef pointerProbe = CGEventCreate(NULL);
+    if (pointerProbe) {
+        pointerLoc = CGEventGetLocation(pointerProbe);
+        hasPointerLoc = YES;
+        CFRelease(pointerProbe);
+    }
+    CGDirectDisplayID mainDisplayId = CGMainDisplayID();
+    NSMutableDictionary<NSNumber *, NSNumber *> *scaleByDisplayId = [NSMutableDictionary dictionary];
+    for (NSScreen *scr in NSScreen.screens) {
+        NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+        if ([num isKindOfClass:NSNumber.class]) {
+            scaleByDisplayId[num] = @(scr.backingScaleFactor > 0 ? scr.backingScaleFactor : 1.0);
+        }
+    }
+
+    NSMutableArray<SCDisplay *> *activeDisplays = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *displayList = [NSMutableArray array];
+    CGRect virtualBounds = CGRectNull;
+    NSNumber *pointerDisplayId = nil;
+    NSNumber *pointerDisplayIndex = nil;
+    SCDisplay *pointerDisplay = nil;
+    SCDisplay *primaryDisplay = nil;
+    for (SCDisplay *display in content.displays) {
+        if (activeDisplays.count >= 16) break;
+        CGRect frame = display.frame;
+        if (CGRectIsEmpty(frame) || frame.size.width < 1 || frame.size.height < 1) continue;
+        NSUInteger idx = activeDisplays.count;
+        [activeDisplays addObject:display];
+        virtualBounds = CGRectIsNull(virtualBounds) ? frame : CGRectUnion(virtualBounds, frame);
+        BOOL isPrimary = (display.displayID == mainDisplayId);
+        if (isPrimary && !primaryDisplay) primaryDisplay = display;
+        BOOL isPointer = hasPointerLoc && CGRectContainsPoint(frame, pointerLoc);
+        if (isPointer && !pointerDisplay) {
+            pointerDisplay = display;
+            pointerDisplayId = @(display.displayID);
+            pointerDisplayIndex = @(idx);
+        }
+        NSNumber *scaleFactor = scaleByDisplayId[@(display.displayID)] ?: @1.0;
+        [displayList addObject:@{
+            @"id": @(display.displayID),
+            @"index": @(idx),
+            @"bounds": Rectangle(frame),
+            @"width": @((NSInteger)llround(frame.size.width)),
+            @"height": @((NSInteger)llround(frame.size.height)),
+            @"scaleFactor": scaleFactor,
+            @"isPrimary": @(isPrimary),
+            @"isPointerDisplay": @(isPointer),
+        }];
+    }
+    if (!activeDisplays.count || CGRectIsNull(virtualBounds)) Fail(@"No active displays are available");
+    if (!pointerDisplay) {
+        pointerDisplay = primaryDisplay ?: activeDisplays.firstObject;
+        if (pointerDisplay) {
+            pointerDisplayId = @(pointerDisplay.displayID);
+            pointerDisplayIndex = @([activeDisplays indexOfObject:pointerDisplay]);
+        }
+    }
+    NSInteger sourceWidth = (NSInteger)fmax(1.0, llround(virtualBounds.size.width));
+    NSInteger sourceHeight = (NSInteger)fmax(1.0, llround(virtualBounds.size.height));
+    if ((double)sourceWidth * (double)sourceHeight > 32000000.0) Fail(@"Desktop virtual geometry exceeds its limit");
+
+    SCDisplay *anchoredDisplay = nil;
+    if ([args[@"displayId"] isKindOfClass:NSNumber.class]) {
+        uint32_t requestedId = [args[@"displayId"] unsignedIntValue];
+        for (SCDisplay *d in activeDisplays) {
+            if (d.displayID == requestedId) { anchoredDisplay = d; break; }
+        }
+    } else if ([args[@"viewMode"] isKindOfClass:NSString.class]
+        && [((NSString *)args[@"viewMode"]) isEqualToString:@"active_display"]) {
+        anchoredDisplay = pointerDisplay ?: primaryDisplay ?: activeDisplays.firstObject;
+    }
+
+    pid_t selfPid = getpid();
+    NSMutableArray<SCWindow *> *excludedOverlays = [NSMutableArray array];
+    NSMutableArray<NSValue *> *redactionRects = [NSMutableArray array];
+    for (SCWindow *win in content.windows) {
+        pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
+        NSString *title = win.title ?: @"";
+        NSString *bundleId = win.owningApplication.bundleIdentifier ?: @"";
+        if ((ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
+            [excludedOverlays addObject:win];
+            continue;
+        }
+        if (win.windowLayer >= 0 && !CGRectIsEmpty(win.frame)
+            && win.frame.size.width >= 20 && win.frame.size.height >= 20
+            && (IsPrivacyProtectedBundleId(bundleId) || IsPrivateBrowsingTitleForBundle(title, bundleId))) {
+            [redactionRects addObject:[NSValue valueWithRect:NSRectFromCGRect(win.frame)]];
+        }
+    }
+
+    CGRect cropRect = anchoredDisplay ? anchoredDisplay.frame : virtualBounds;
+    BOOL hasSubBounds = (anchoredDisplay != nil);
+    if (options.hasCrop) {
+        double cx = virtualBounds.origin.x + options.cropFraction.origin.x * virtualBounds.size.width;
+        double cy = virtualBounds.origin.y + options.cropFraction.origin.y * virtualBounds.size.height;
+        double cw = fmax(1.0, options.cropFraction.size.width * virtualBounds.size.width);
+        double ch = fmax(1.0, options.cropFraction.size.height * virtualBounds.size.height);
+        cropRect = CGRectIntersection(virtualBounds, CGRectMake(cx, cy, cw, ch));
+        if (CGRectIsEmpty(cropRect)) cropRect = anchoredDisplay ? anchoredDisplay.frame : virtualBounds;
+        hasSubBounds = YES;
+    }
+    double outputLimit = options.hasCrop
+        ? fmin(options.maxDimension, DefaultObservationMaxDimension)
+        : options.maxDimension;
+    double longEdge = fmax(cropRect.size.width, cropRect.size.height);
+    double scale = longEdge > outputLimit ? (outputLimit / longEdge) : 1.0;
+    size_t dstW = (size_t)fmax(1.0, floor(cropRect.size.width * scale));
+    size_t dstH = (size_t)fmax(1.0, floor(cropRect.size.height * scale));
+    double scaleX = (double)dstW / cropRect.size.width;
+    double scaleY = (double)dstH / cropRect.size.height;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, dstW, dstH, 8, dstW * 4, cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) Fail(@"Desktop screenshot context allocation failed");
+    NSData *encoded = nil;
+    NSData *lumaGrid = nil;
+    NSUInteger redactedCount = 0;
+    @try {
+        CGContextSetRGBFillColor(ctx, 0.05, 0.06, 0.08, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH));
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        for (SCDisplay *display in activeDisplays) {
+            Check();
+            if (!CGRectIntersectsRect(display.frame, cropRect)) continue;
+            double capW = fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX * 1.5));
+            double capH = fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY * 1.5));
+            CGImageRef dispImage = CaptureDisplayCGImage(display, excludedOverlays, capW, capH);
+            @try {
+                CGFloat drawX = (CGFloat)((display.frame.origin.x - cropRect.origin.x) * scaleX);
+                CGFloat drawW = (CGFloat)(display.frame.size.width * scaleX);
+                CGFloat drawH = (CGFloat)(display.frame.size.height * scaleY);
+                CGFloat drawY = (CGFloat)dstH - (CGFloat)(((display.frame.origin.y + display.frame.size.height) - cropRect.origin.y) * scaleY);
+                CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), dispImage);
+            } @finally {
+                CGImageRelease(dispImage);
+            }
+        }
+        for (NSValue *val in redactionRects) {
+            CGRect r = NSRectToCGRect(val.rectValue);
+            CGRect hit = CGRectIntersection(r, cropRect);
+            if (CGRectIsEmpty(hit)) continue;
+            CGFloat rx = (CGFloat)((hit.origin.x - cropRect.origin.x) * scaleX);
+            CGFloat rw = (CGFloat)(hit.size.width * scaleX);
+            CGFloat rh = (CGFloat)(hit.size.height * scaleY);
+            CGFloat ry = (CGFloat)dstH - (CGFloat)(((hit.origin.y + hit.size.height) - cropRect.origin.y) * scaleY);
+            CGContextSetRGBFillColor(ctx, 0.07, 0.08, 0.10, 1.0);
+            CGContextFillRect(ctx, CGRectMake(rx, ry, rw, rh));
+            redactedCount++;
+        }
+        lumaGrid = ComputeLumaGridRawBGRA((const uint8_t *)CGBitmapContextGetData(ctx), dstW, dstH, CGBitmapContextGetBytesPerRow(ctx));
+        CGImageRef composed = CGBitmapContextCreateImage(ctx);
+        if (!composed) Fail(@"Desktop screenshot composition failed");
+        @try {
+            NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:composed];
+            double quality = options.jpegQuality > 0 ? options.jpegQuality : ObservationJpegQuality;
+            encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
+        } @finally {
+            CGImageRelease(composed);
+        }
+    } @finally {
+        CGContextRelease(ctx);
+    }
+    if (!encoded.length || encoded.length > 15 * 1024 * 1024) Fail(@"Desktop screenshot encoding failed");
+
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSString *frontTitle = @"";
+    CGWindowID frontWindowId = kCGNullWindowID;
+    CGRect frontWindowBounds = CGRectNull;
+    if (front) {
+        for (SCWindow *win in content.windows) {
+            if (win.owningApplication.processID == front.processIdentifier && win.windowLayer == 0) {
+                if (!frontTitle.length && win.title.length) frontTitle = Clean(win.title);
+                if (CGRectIsNull(frontWindowBounds) && !CGRectIsEmpty(win.frame) && win.frame.size.width >= 20 && win.frame.size.height >= 20) {
+                    frontWindowId = win.windowID;
+                    frontWindowBounds = win.frame;
+                }
+                if (frontTitle.length && !CGRectIsNull(frontWindowBounds)) break;
+            }
+        }
+    }
+    id appPayload = NSNull.null;
+    if (front && front.processIdentifier > 0 && front.localizedName.length) {
+        NSMutableDictionary *frontDict = [Identity(front, front.localizedName) mutableCopy];
+        if (frontTitle.length) frontDict[@"windowTitle"] = frontTitle;
+        appPayload = frontDict;
+    }
+    NSDictionary *secure = SecureInputStatus();
+    NSMutableDictionary *shot = [@{
+        @"data": [encoded base64EncodedStringWithOptions:0],
+        @"mimeType": @"image/jpeg",
+        @"width": @(dstW),
+        @"height": @(dstH),
+    } mutableCopy];
+    if (hasSubBounds) shot[@"bounds"] = Rectangle(cropRect);
+    if (lumaGrid.length == 32 * 18) shot[@"lumaGrid"] = [lumaGrid base64EncodedStringWithOptions:0];
+
+    NSMutableDictionary *result = [@{
+        @"app": appPayload,
+        @"screenshot": shot,
+        @"virtualBounds": Rectangle(virtualBounds),
+        @"displays": displayList,
+        @"sourceWidth": @(sourceWidth),
+        @"sourceHeight": @(sourceHeight),
+        @"secureInputActive": secure[@"active"],
+        @"redactedWindowCount": @(redactedCount),
+    } mutableCopy];
+    if (anchoredDisplay) result[@"activeDisplayId"] = @(anchoredDisplay.displayID);
+    if (pointerDisplayId) result[@"pointerDisplayId"] = pointerDisplayId;
+    if (pointerDisplayIndex) result[@"pointerDisplayIndex"] = pointerDisplayIndex;
+    if (frontTitle.length) result[@"windowTitle"] = frontTitle;
+    if (frontWindowId != kCGNullWindowID) result[@"foregroundWindowId"] = @(frontWindowId);
+    if (!CGRectIsNull(frontWindowBounds)) result[@"foregroundWindowBounds"] = Rectangle(frontWindowBounds);
+    if (secure[@"pid"]) result[@"secureInputPid"] = secure[@"pid"];
+    return result;
 }
 static id ResolveElement(AXUIElementRef app, id windowRoot, NSDictionary *expected, NSString *windowPath, BOOL checkValue) {
     NSString *path = Text(expected[@"path"]); NSArray *parts = [path componentsSeparatedByString:@"."];
@@ -1593,11 +2250,15 @@ static void MovePointerSmooth(NSRunningApplication *app, CGPoint target, KlausPo
     double dx = target.x - start.x, dy = target.y - start.y;
     double dist = hypot(dx, dy);
     if (dist <= 1.0) return;
-    NSUInteger steps = dist < 40.0 ? pacing.moveShortSteps : pacing.moveSteps;
+    NSUInteger logSteps = (NSUInteger)llround(4.0 + log2(1.0 + dist / 40.0) * 3.5);
+    NSUInteger maxSteps = dist < 40.0 ? pacing.moveShortSteps : pacing.moveSteps;
+    NSUInteger steps = logSteps < 2 ? 2 : (logSteps > maxSteps ? maxSteps : logSteps);
     for (NSUInteger step = 1; step < steps; step++) {
         Check();
-        double fraction = (double)step / (double)steps;
-        CGPoint point = CGPointMake(start.x + dx * fraction, start.y + dy * fraction);
+        double t = (double)step / (double)steps;
+        double inv = 1.0 - t;
+        double eased = 1.0 - inv * inv * inv;
+        CGPoint point = CGPointMake(start.x + dx * eased, start.y + dy * eased);
         Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, kCGMouseButtonLeft), app);
         Pause(pacing.moveStepDelay);
     }
@@ -1730,23 +2391,66 @@ static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerCho
     }
 }
 static void Keyboard(NSRunningApplication *app, NSString *spec, double duration) { HoldChord(app, spec, NO, ^(CGEventFlags flags) { (void)flags; Pause(duration); }); }
-static void Unicode(NSRunningApplication *app, NSString *value) {
+static void UnicodeWithOptions(NSRunningApplication *app, NSString *value, double delayMs, BOOL preventDoubleSpacePeriod, BOOL globalTap) {
     // Unicode events avoid altering the user's clipboard and preserve input focus.
+    double clampedDelayMs = fmax(0.0, fmin(50.0, delayMs));
+    if (preventDoubleSpacePeriod && LastUnicodeEndedWithSpace && value.length > 0 && [value characterAtIndex:0] == ' ') {
+        // Separate back-to-back space calls so macOS automatic period substitution does not trigger.
+        Pause(0.65);
+    }
     for (NSUInteger offset = 0; offset < value.length;) {
         UniChar first = [value characterAtIndex:offset];
         if (first == '\r' || first == '\n') {
-            Keyboard(app, @"return", 0); offset++;
+            if (globalTap) HoldChord(app, @"return", YES, ^(CGEventFlags flags) { (void)flags; });
+            else Keyboard(app, @"return", 0);
+            LastUnicodeEndedWithSpace = NO;
+            offset++;
             if (first == '\r' && offset < value.length && [value characterAtIndex:offset] == '\n') offset++;
             continue;
         }
+        if (preventDoubleSpacePeriod && LastUnicodeEndedWithSpace && first == ' ' && offset > 0) {
+            // Separate consecutive space chunks cleanly past macOS's double-space auto-period window.
+            Pause(0.65);
+        }
         NSUInteger count = MIN((NSUInteger)20, value.length - offset);
         for (NSUInteger i = 0; i < count; i++) if ([value characterAtIndex:offset + i] == '\r' || [value characterAtIndex:offset + i] == '\n') { count = i; break; }
-        if (offset + count < value.length && CFStringIsSurrogateHighCharacter([value characterAtIndex:offset + count - 1])) count--;
+        if (count > 1 && offset + count < value.length && CFStringIsSurrogateHighCharacter([value characterAtIndex:offset + count - 1])) count--;
+        if (preventDoubleSpacePeriod && count > 1 && offset + count < value.length) {
+            // Keep consecutive spaces together by splitting before the trailing space run.
+            // When the entire chunk consists of spaces (> 20 consecutive spaces), keep the full
+            // chunk intact rather than degenerating to single-space events.
+            if ([value characterAtIndex:offset + count - 1] == ' ' && [value characterAtIndex:offset + count] == ' ') {
+                NSUInteger back = count;
+                while (back > 0 && [value characterAtIndex:offset + back - 1] == ' ') {
+                    back--;
+                }
+                if (back > 0) {
+                    count = back;
+                }
+            }
+        }
         UniChar chars[20]; [value getCharacters:chars range:NSMakeRange(offset, count)];
-        CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), 0, true); CGEventKeyboardSetUnicodeString(down, count, chars); Post(down, app);
-        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), 0, false); if (up) { CGEventKeyboardSetUnicodeString(up, count, chars); StampOwnEvent(up); CGEventPostToPid(app.processIdentifier, up); CFRelease(up); PostedAt = NowMs(); }
+        CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), 0, true); CGEventKeyboardSetUnicodeString(down, count, chars); PostEvent(down, app, globalTap);
+        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), 0, false);
+        if (up) {
+            CGEventKeyboardSetUnicodeString(up, count, chars);
+            StampOwnEvent(up);
+            if (globalTap || !app) CGEventPost(kCGHIDEventTap, up);
+            else CGEventPostToPid(app.processIdentifier, up);
+            CFRelease(up);
+            PostedAt = NowMs();
+        }
+        LastUnicodeEndedWithSpace = (count > 0 && chars[count - 1] == ' ');
         offset += count;
+        if (clampedDelayMs > 0 && offset < value.length) {
+            usleep((useconds_t)llround(clampedDelayMs * 1000.0));
+        }
     }
+}
+static void Unicode(NSRunningApplication *app, NSString *value, NSDictionary *args, BOOL globalTap) {
+    double delayMs = args[@"textEventDelayMs"] ? Numeric(args[@"textEventDelayMs"], 0, 50) : 0.25;
+    BOOL preventDoubleSpace = args[@"preventDoubleSpacePeriod"] ? [args[@"preventDoubleSpacePeriod"] boolValue] : YES;
+    UnicodeWithOptions(app, value, delayMs, preventDoubleSpace, globalTap);
 }
 static void Paste(NSRunningApplication *app, NSString *value, NSString *format) {
     NSPasteboard *board = NSPasteboard.generalPasteboard;
@@ -1779,7 +2483,9 @@ static void Paste(NSRunningApplication *app, NSString *value, NSString *format) 
     }
 }
 static NSDictionary *Action(NSDictionary *args) {
-    Permissions(NO); BOOL unlocked = GuardInteraction(args); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"])); Foreground(running);
+    Permissions(NO); BOOL unlocked = GuardInteraction(args); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"]));
+    if (IsConfirmedActionGrace(args)) RestoreVerifiedAppFocus(running);
+    Foreground(running);
     AXUIElementRef app = AXUIElementCreateApplication(running.processIdentifier);
     @try {
         CGWindowID expectedWindowId = (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX);
@@ -1888,9 +2594,16 @@ static NSDictionary *Action(NSDictionary *args) {
                 }
             }
             @finally { CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft); if (up) { CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, up); CFRelease(up); PostedAt = NowMs(); } }
-        } else if ([name isEqualToString:@"press_key"]) Keyboard(running, Text(args[@"key"]), args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0);
-        else if ([name isEqualToString:@"type_text"]) Unicode(running, Text(args[@"text"]));
-        else if ([name isEqualToString:@"paste"]) Paste(running, Text(args[@"text"]), Text(args[@"format"]));
+        } else if ([name isEqualToString:@"press_key"]) {
+            GuardSecureInputForKeyboard();
+            NSString *spec = Text(args[@"key"]);
+            GuardSymbolicHotkeyInvocation(spec, args);
+            BOOL isSymbolic = IsSymbolicHotkeySpec(spec);
+            double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
+            HoldChord(running, spec, isSymbolic, ^(CGEventFlags flags) { (void)flags; Pause(duration); });
+        }
+        else if ([name isEqualToString:@"type_text"]) { GuardSecureInputForKeyboard(); Unicode(running, Text(args[@"text"]), args, NO); }
+        else if ([name isEqualToString:@"paste"]) { GuardSecureInputForKeyboard(); Paste(running, Text(args[@"text"]), Text(args[@"format"])); }
         else Fail(@"Unknown native input operation");
         if (RunningSessionLoop && pacing.settleDelay <= 0.12) {
             // Minimum 30ms delivery buffer, then early-return as soon as the resident frame changes.
@@ -1914,6 +2627,194 @@ static NSDictionary *Action(NSDictionary *args) {
         if (focusChanged) res[@"focusChanged"] = @YES;
         return res;
     } @finally { CFRelease(app); }
+}
+
+static void PostGlobalMouseEvent(CGEventType type, CGPoint point, CGMouseButton button, int64_t clickState) {
+    Check();
+    CGEventRef ev = CGEventCreateMouseEvent(EventSource(), type, point, button);
+    if (!ev) Fail(@"Could not create desktop mouse event");
+    if (clickState > 0) CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
+    StampOwnEvent(ev);
+    ActionStarted = YES;
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+    PostedAt = NowMs();
+}
+
+static void MoveGlobalPointerSmooth(CGPoint target, KlausPointerPacing pacing) {
+    CGEventRef currentEvent = CGEventCreate(NULL);
+    CGPoint start = currentEvent ? CGEventGetLocation(currentEvent) : target;
+    if (currentEvent) CFRelease(currentEvent);
+    double dist = hypot(target.x - start.x, target.y - start.y);
+    if (dist < 4.0 || pacing.moveSteps <= 1) {
+        PostGlobalMouseEvent(kCGEventMouseMoved, target, kCGMouseButtonLeft, 0);
+        return;
+    }
+    NSUInteger steps = pacing.moveSteps;
+    for (NSUInteger i = 1; i <= steps; i++) {
+        double t = (double)i / (double)steps;
+        CGPoint pt = CGPointMake(start.x + (target.x - start.x) * t, start.y + (target.y - start.y) * t);
+        PostGlobalMouseEvent(kCGEventMouseMoved, pt, kCGMouseButtonLeft, 0);
+        if (i < steps && pacing.moveStepDelay > 0) Pause(pacing.moveStepDelay);
+    }
+}
+
+static NSDictionary *DesktopAction(NSDictionary *args) {
+    Permissions(NO);
+    NSString *name = Text(args[@"name"]);
+    BOOL isRelease = [name isEqualToString:@"mouse_up"];
+    BOOL isMoveOnly = [name isEqualToString:@"mouse_move"];
+    BOOL unlocked = isRelease ? NO : GuardInteraction(args);
+    KlausPointerPacing pacing = PointerPacingForSpeed(args[@"pointerSpeed"]);
+    NSRunningApplication *frontBefore = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!isRelease) {
+        if (!isMoveOnly && [args[@"app"] isKindOfClass:NSDictionary.class]) {
+            BOOL confirmedRestore = IsConfirmedActionGrace(args);
+            BOOL companionRestore = frontBefore && frontBefore.processIdentifier == Parent && IsSteerFocusRestoreGrace(args);
+            if (confirmedRestore || companionRestore) {
+                NSDictionary *expected = (NSDictionary *)args[@"app"];
+                if (expected[@"pid"]) {
+                    pid_t expectedPid = (pid_t)Numeric(expected[@"pid"], 1, INT32_MAX);
+                    if (!frontBefore || frontBefore.processIdentifier != expectedPid) {
+                        NSRunningApplication *targetApp = [NSRunningApplication runningApplicationWithProcessIdentifier:expectedPid];
+                        if (targetApp && !targetApp.terminated) {
+                            RestoreVerifiedAppFocus(targetApp);
+                            frontBefore = NSWorkspace.sharedWorkspace.frontmostApplication;
+                        }
+                    }
+                }
+            }
+        }
+        if (frontBefore) {
+            NSString *fgTitle = FrontmostWindowTitleForApp(frontBefore);
+            if (IsPrivacyProtectedBundleId(frontBefore.bundleIdentifier)
+                || IsPrivateBrowsingTitleForBundle(fgTitle, frontBefore.bundleIdentifier)) {
+                Fail([NSString stringWithFormat:@"Computer Use is blocked from operating protected window in '%@' for privacy and security reasons.", frontBefore.localizedName ?: frontBefore.bundleIdentifier]);
+            }
+        }
+        if (!isMoveOnly) {
+            GuardDesktopIdentity(args, frontBefore);
+        }
+    }
+    CGRect virtualBounds = DesktopVirtualBounds();
+
+    if ([name isEqualToString:@"click"]) {
+        GuardNoMouseHeld();
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
+        double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
+        NSString *buttonName = Text(args[@"mouse_button"]);
+        CGMouseButton btn = [buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
+            : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
+        CGEventType downType = btn == kCGMouseButtonRight ? kCGEventRightMouseDown
+            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
+        CGEventType upType = btn == kCGMouseButtonRight ? kCGEventRightMouseUp
+            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+        MoveGlobalPointerSmooth(point, pacing);
+        for (NSUInteger i = 1; i <= count; i++) {
+            PostGlobalMouseEvent(downType, point, btn, (int64_t)i);
+            @try {
+                if (duration > 0) Pause(duration);
+            } @finally {
+                CGEventRef up = CGEventCreateMouseEvent(EventSource(), upType, point, btn);
+                if (up) {
+                    CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)i);
+                    StampOwnEvent(up);
+                    CGEventPost(kCGHIDEventTap, up);
+                    CFRelease(up);
+                    PostedAt = NowMs();
+                }
+            }
+            if (i < count) Pause(0.05);
+        }
+    } else if ([name isEqualToString:@"move"]) {
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        MoveGlobalPointerSmooth(point, pacing);
+    } else if ([name isEqualToString:@"scroll"]) {
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        int32_t dx = args[@"delta_x"] ? -(int32_t)llround(Numeric(args[@"delta_x"], -12000, 12000)) : 0;
+        int32_t dy = args[@"delta_y"] ? -(int32_t)llround(Numeric(args[@"delta_y"], -12000, 12000)) : 0;
+        if (!dx && !dy) Fail(@"Desktop scroll requires a non-zero delta_x or delta_y");
+        PostGlobalMouseEvent(kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
+        Pause(0.02);
+        CGEventRef ev = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx);
+        if (!ev) Fail(@"Could not create desktop scroll event");
+        CGEventSetLocation(ev, point);
+        CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+        StampOwnEvent(ev);
+        ActionStarted = YES;
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+        PostedAt = NowMs();
+    } else if ([name isEqualToString:@"drag"]) {
+        GuardNoMouseHeld();
+        NSArray *path = [args[@"path"] isKindOfClass:NSArray.class] ? args[@"path"] : @[];
+        if (path.count < 2 || path.count > 16) Fail(@"Desktop drag path requires between 2 and 16 points");
+        NSDictionary *first = Dict(path[0]);
+        CGPoint start = DesktopValidatedPoint(first, virtualBounds);
+        MoveGlobalPointerSmooth(start, pacing);
+        CGPoint current = start;
+        PostGlobalMouseEvent(kCGEventLeftMouseDown, start, kCGMouseButtonLeft, 1);
+        @try {
+            for (NSUInteger seg = 1; seg < path.count; seg++) {
+                NSDictionary *nextDict = Dict(path[seg]);
+                CGPoint target = DesktopValidatedPoint(nextDict, virtualBounds);
+                NSUInteger steps = MAX((NSUInteger)2, pacing.dragSteps / MAX((NSUInteger)1, path.count - 1));
+                CGPoint segStart = current;
+                for (NSUInteger s = 1; s <= steps; s++) {
+                    double t = (double)s / (double)steps;
+                    current = CGPointMake(segStart.x + (target.x - segStart.x) * t, segStart.y + (target.y - segStart.y) * t);
+                    PostGlobalMouseEvent(kCGEventLeftMouseDragged, current, kCGMouseButtonLeft, 0);
+                    Pause(pacing.dragStepDelay);
+                }
+            }
+        } @finally {
+            CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft);
+            if (up) {
+                StampOwnEvent(up);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+                PostedAt = NowMs();
+            }
+        }
+    } else if ([name isEqualToString:@"mouse_down"]) {
+        GuardNoMouseHeld();
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        MoveGlobalPointerSmooth(point, pacing);
+        PostGlobalMouseEvent(kCGEventLeftMouseDown, point, kCGMouseButtonLeft, 1);
+    } else if ([name isEqualToString:@"mouse_move"]) {
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        PostGlobalMouseEvent(kCGEventLeftMouseDragged, point, kCGMouseButtonLeft, 0);
+    } else if ([name isEqualToString:@"mouse_up"]) {
+        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        PostGlobalMouseEvent(kCGEventLeftMouseUp, point, kCGMouseButtonLeft, 1);
+    } else if ([name isEqualToString:@"press_key"]) {
+        GuardSecureInputForKeyboard();
+        NSString *spec = Text(args[@"key"]);
+        GuardSymbolicHotkeyInvocation(spec, args);
+        double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
+        HoldChord(frontBefore, spec, YES, ^(CGEventFlags flags) { (void)flags; Pause(duration); });
+    } else if ([name isEqualToString:@"type_text"]) {
+        GuardSecureInputForKeyboard();
+        Unicode(frontBefore, Text(args[@"text"]), args, YES);
+    } else if ([name isEqualToString:@"paste"]) {
+        GuardSecureInputForKeyboard();
+        if (!frontBefore) Fail(@"Desktop paste requires a foreground application");
+        Paste(frontBefore, Text(args[@"text"]), Text(args[@"format"]));
+    } else {
+        Fail(@"Unknown desktop input operation");
+    }
+
+    Pause(pacing.settleDelay);
+    NSRunningApplication *frontAfter = NSWorkspace.sharedWorkspace.frontmostApplication;
+    BOOL focusChanged = frontBefore && frontAfter && frontBefore.processIdentifier != frontAfter.processIdentifier;
+    NSMutableDictionary *res = [@{@"applied": @YES} mutableCopy];
+    if (unlocked) res[@"autoUnlocked"] = @YES;
+    if (focusChanged) res[@"focusChanged"] = @YES;
+    if (frontAfter && frontAfter.processIdentifier > 0 && frontAfter.localizedName.length) {
+        res[@"app"] = Identity(frontAfter, frontAfter.localizedName);
+    }
+    return res;
 }
 static NSDictionary *Appshot(NSDictionary *args) {
     Permissions(YES); Check();
@@ -2363,6 +3264,8 @@ static void WatchLockedUse(NSData *leftover) {
 @property(nonatomic) double armedAt;
 @property(nonatomic) double graceSec;
 @property(nonatomic) double moveThresholdPx;
+@property(nonatomic) BOOL continuous;
+@property(nonatomic) double lastEmitAt;
 @property(nonatomic, copy) NSString *firedSource;
 @property(nonatomic) BOOL tapTimedOut;
 @property(nonatomic) BOOL accessLost;
@@ -2385,6 +3288,13 @@ static CGEventRef UserYieldTapCallback(CGEventTapProxy proxy, CGEventType type, 
     }
     if (watch.fired) return event;
     const double now = CFAbsoluteTimeGetCurrent();
+    if (watch.continuous && watch.lastEmitAt > 0.0 && (now - watch.lastEmitAt) < 0.15) {
+        if (type == kCGEventMouseMoved) {
+            watch.anchorPoint = CGEventGetLocation(event);
+            watch.hasAnchor = YES;
+        }
+        return event;
+    }
     // Automation's own events carry the helper stamp and must never trigger a yield.
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0x4b4c4155) {
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged
@@ -2414,7 +3324,7 @@ static CGEventRef UserYieldTapCallback(CGEventTapProxy proxy, CGEventType type, 
     }
     if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown
         || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged || type == kCGEventOtherMouseDragged) {
-        watch.firedSource = @"mouse";
+        watch.firedSource = @"click";
         watch.fired = YES;
         return event;
     }
@@ -2431,7 +3341,8 @@ static CGEventRef UserYieldTapCallback(CGEventTapProxy proxy, CGEventType type, 
         }
         double dist = hypot(loc.x - watch.anchorPoint.x, loc.y - watch.anchorPoint.y);
         if (dist >= watch.moveThresholdPx) {
-            watch.firedSource = @"mouse";
+            watch.anchorPoint = loc;
+            watch.firedSource = @"pointer";
             watch.fired = YES;
         }
     }
@@ -2455,6 +3366,8 @@ static void WatchUserYield(NSDictionary *args, NSData *leftover) {
     }
     watch.moveThresholdPx = threshold;
     watch.graceSec = graceMs / 1000.0;
+    watch.continuous = [args[@"continuous"] isKindOfClass:NSNumber.class] && [args[@"continuous"] boolValue];
+    watch.lastEmitAt = 0.0;
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown)
         | CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventOtherMouseDown)
         | CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventMouseMoved)
@@ -2496,8 +3409,14 @@ static void WatchUserYield(NSDictionary *args, NSData *leftover) {
             EmitWatchFrame(@{@"event": @"tapDisabled", @"reason": @"timeout"});
         }
         if (watch.fired && !watch.stopRequested) {
-            EmitWatchFrame(@{@"event": @"physicalInput", @"source": watch.firedSource ?: @"mouse"});
-            watch.stopRequested = YES;
+            EmitWatchFrame(@{@"event": @"physicalInput", @"source": watch.firedSource ?: @"pointer"});
+            watch.lastEmitAt = CFAbsoluteTimeGetCurrent();
+            if (watch.continuous) {
+                watch.fired = NO;
+                watch.firedSource = nil;
+            } else {
+                watch.stopRequested = YES;
+            }
         }
     }
     if (watch.accessLost) {
@@ -2800,7 +3719,7 @@ static void RunSessionLoop(NSData *leftover) {
                         if (!Text(request[@"resourceId"]).length || !Text(request[@"operationId"]).length) Fail(@"Native request identity is missing");
                         Numeric(request[@"generation"], 1, 9007199254740991);
                         Numeric(request[@"sequence"], 1, 9007199254740991);
-                        if ([method isEqualToString:@"action"] && args[@"duration"]) {
+                        if (([method isEqualToString:@"action"] || [method isEqualToString:@"desktopAction"]) && args[@"duration"]) {
                             OperationDeadline = fmax(OperationDeadline, 13 + Numeric(args[@"duration"], 0, 30) * ([Text(args[@"name"]) isEqualToString:@"click"] ? Numeric(args[@"click_count"], 1, 5) : 1));
                         }
                         Check();
@@ -2809,8 +3728,11 @@ static void RunSessionLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"listApps"]) result = ListApps();
                         else if ([method isEqualToString:@"activate"]) result = Activate(args);
                         else if ([method isEqualToString:@"state"]) result = State(args);
+                        else if ([method isEqualToString:@"desktopState"]) result = DesktopState(args);
                         else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
                         else if ([method isEqualToString:@"action"]) result = Action(args);
+                        else if ([method isEqualToString:@"desktopAction"]) result = DesktopAction(args);
+                        else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
                         else Fail(@"Unknown Computer Use native method");
                         Check();
                         response[@"ok"] = @YES;
@@ -2859,9 +3781,12 @@ int main(void) {
             Numeric(request[@"generation"], 1, 9007199254740991); Numeric(request[@"sequence"], 1, 9007199254740991);
             NSString *method = Text(request[@"method"]); NSDictionary *args = Dict(request[@"args"]); id result = nil;
             if ([method isEqualToString:@"promptLoginPassword"]) OperationDeadline = 180;
-            if ([method isEqualToString:@"action"] && args[@"duration"]) OperationDeadline = fmax(OperationDeadline, 13 + Numeric(args[@"duration"], 0, 30) * ([Text(args[@"name"]) isEqualToString:@"click"] ? Numeric(args[@"click_count"], 1, 5) : 1));
+            if (([method isEqualToString:@"action"] || [method isEqualToString:@"desktopAction"]) && args[@"duration"]) OperationDeadline = fmax(OperationDeadline, 13 + Numeric(args[@"duration"], 0, 30) * ([Text(args[@"name"]) isEqualToString:@"click"] ? Numeric(args[@"click_count"], 1, 5) : 1));
             Check();
-            if ([method isEqualToString:@"capabilities"]) result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"persistentSession": @YES, @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": @(CGPreflightScreenCaptureAccess()), @"input": @(CGPreflightPostEventAccess())}};
+            if ([method isEqualToString:@"capabilities"]) {
+                NSDictionary *secure = SecureInputStatus();
+                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": @(CGPreflightScreenCaptureAccess()), @"input": @(CGPreflightPostEventAccess())}};
+            }
             else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
             else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": @([KlausSystemLockScreenPlatform() hasPassword])};
             else if ([method isEqualToString:@"promptLoginPassword"]) result = KlausPromptLoginPassword(KlausSystemLockScreenPlatform(), Text(request[@"operationId"]), ^{ Check(); });
@@ -2874,8 +3799,11 @@ int main(void) {
             else if ([method isEqualToString:@"listApps"]) result = ListApps();
             else if ([method isEqualToString:@"activate"]) result = Activate(args);
             else if ([method isEqualToString:@"state"]) result = State(args);
+            else if ([method isEqualToString:@"desktopState"]) result = DesktopState(args);
             else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
             else if ([method isEqualToString:@"action"]) result = Action(args);
+            else if ([method isEqualToString:@"desktopAction"]) result = DesktopAction(args);
+            else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
             else if ([method isEqualToString:@"recordAudio"]) result = RecordAudio(args, leftover);
             else if ([method isEqualToString:@"watchEscape"]) { WatchEscape(leftover); return 0; }
             else if ([method isEqualToString:@"watchLockedUse"]) { WatchLockedUse(leftover); return 0; }

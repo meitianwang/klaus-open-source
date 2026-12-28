@@ -58,7 +58,7 @@ import type { SpawnOptions } from '../engine/spawn';
 import { inheritedEnv } from '../engine/spawn';
 import type { HostState, PendingReverse, SessionProviderIdentity } from '../services/host-state';
 import { cancelResponse, cancelledEvent } from '../services/host-state';
-import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirective, inlineVisualizationsEnabled, languageDirective, localScratchDir, remoteWorkspaceDirective, subagentTitleDirective, sessionDir, hostCapabilityDirectives, type SessionInitOptions } from '../services/session-init';
+import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirective, inlineVisualizationsEnabled, languageDirective, localScratchDir, remoteWorkspaceDirective, SCREEN_COMPANION_BASE_PROMPT, subagentTitleDirective, sessionDir, hostCapabilityDirectives, type SessionInitOptions } from '../services/session-init';
 import { ensureSessionVisualizationsDir } from '../services/visualizations';
 import { resolveModelTierTargets, type SessionProviderDeps } from '../services/session-provider';
 import { readModelTierMapping } from '../services/model-tier-settings';
@@ -225,6 +225,9 @@ interface NewSessionOptions {
   /** Host-owned work directory that must not register a standalone local project. */
   localWorkdir?: string;
   agentProfile?: SessionAgentProfile;
+  /** Lightweight isolated Screen Companion session: excluded from main Recent Tasks,
+   *  direct computer-use MCP tools only, zero skills/coding tools. */
+  screenCompanion?: boolean;
   /** Host-internal hook called once the new session's `rendererId` is allocated and before
    *  `buildInit` / `session/start` runs, so role-bearing callers (Bot coordinators, look-around,
    *  tidy-up, channel-bound Bot chats) can register the session identity before prompts, dynamic
@@ -490,7 +493,7 @@ export interface SessionServiceDeps {
   /** Fires only after `continueTurn` confirms that the engine admitted a resumed turn. */
   onTurnContinued?: (rendererId: string, turnAliases?: readonly string[]) => void;
   projectHistory?: (history: Json, rendererId: string, scope?: {kind:'page'|'items';cursor?:string;turns?:Json[];hasMore?:boolean;nextCursor?:string}) => Json;
-  hostCapabilities?: (rendererId: string, cwd: string, configValues?: Record<string, Json>) => Promise<Json>;
+  hostCapabilities?: (rendererId: string, cwd: string, configValues?: Record<string, Json>, options?: { screenCompanion?: boolean }) => Promise<Json>;
   hostCapabilitiesRevision?: () => number;
   /** Browser debugger leases follow the engine turn lifecycle. */
   browserTurnStarted?: (rendererId: string, turnId: string) => void;
@@ -614,6 +617,7 @@ export class SessionService {
     titleFor: (id, fallback) => this.mentionTitles.get(id) ?? fallback,
   });
   private readonly idleRetirementKeeps = new Set<string>();
+  private readonly companionSessions = new Set<string>();
   private readonly inactiveLiveSessions = new Map<string, { engineId: string; since: number }>();
   private cancelIdleRetirementTimer?: () => void;
   private idleRetirementNextCheck?: number;
@@ -765,7 +769,7 @@ export class SessionService {
   }
 
   private titleSession(id: string): boolean {
-    return !this.closing && !id.startsWith('__') && !this.deleted.has(id) && !this.isSideTask(id) && !this.deps.isPrivateThread?.(id);
+    return !this.closing && !id.startsWith('__') && !this.deleted.has(id) && !this.isSideTask(id) && !this.isScreenCompanion(id) && !this.deps.isPrivateThread?.(id);
   }
 
   /**
@@ -1997,7 +2001,7 @@ export class SessionService {
     if (result?.stopReason !== 'completed' || typeof result.finalText !== 'string' || !result.finalText.trim()) return;
     const binding = this.deps.state.bindings().find(row => row.engineId === params?.sessionId || row.rendererId === params?.sessionId);
     const id = binding?.rendererId;
-    if (!id || id.startsWith('__') || this.deleted.has(id) || this.isSideTask(id) || this.deps.isPrivateThread?.(id)) return;
+    if (!id || id.startsWith('__') || this.deleted.has(id) || this.isSideTask(id) || this.isScreenCompanion(id) || this.deps.isPrivateThread?.(id)) return;
     const turnId = typeof params?.turnId === 'string' ? params.turnId : typeof params?.submissionId === 'string' ? params.submissionId : '';
     const key = `${generation}\0${id}\0${turnId}`;
     if (turnId && this.completedRecency.has(key)) return;
@@ -2086,7 +2090,8 @@ export class SessionService {
   }
 
   private async buildInit(options: SessionInitOptions, sideTask = false) {
-    const scoped = friendSessionScope(this.configRoot, options.rendererId);
+    const isScreenCompanion = options.screenCompanion === true;
+    const scoped = isScreenCompanion ? undefined : friendSessionScope(this.configRoot, options.rendererId);
     const friendPolicyOverride = scoped ? friendPolicySeed(scoped, options.rendererId, this.configRoot) : undefined;
     const built = await this.buildProviderInit(options);
     let configValues: Record<string, Json> | undefined;
@@ -2099,18 +2104,35 @@ export class SessionService {
       if (!resolved) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned no effective session configuration');
       const config = object(built.init.config) ?? {};
       const requested = applyRuntimeSettings(built.init, resolved, options.rendererId, this.configRoot, scoped ? friendPolicyOverride : options.runtimePolicyOverride);
-      if (this.deps.runtimePolicyProjection?.applies(options.rendererId)) {
+      if (!isScreenCompanion && this.deps.runtimePolicyProjection?.applies(options.rendererId)) {
         const effective = await this.deps.runtimePolicyProjection.project(options.rendererId, requested.policy);
         applyEffectiveRuntimePolicy(built.init, effective, resolved);
       }
       const retries = config.maxRetries ?? resolved.maxRetries;
       config.maxRetries = normalizeSessionMaxRetries(retries);
-      Object.assign(config, await resolveSubagentModelPolicy(resolved, () => loadSubagentModelOptions({
-        configRoot: this.configRoot,
-        request: (method, params) => this.request(method, object(params) ?? {}) as Promise<Json>,
-        sourceStatus: this.deps.modelSourceStatus,
-      })));
+      if (isScreenCompanion) {
+        built.init.sessionRole = 'companion';
+        built.init.baseInstructions = SCREEN_COMPANION_BASE_PROMPT;
+        const existingAllow = Array.isArray(config.allow)
+          ? config.allow.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+        if (!existingAllow.includes('mcp__computer-use__*')) {
+          config.allow = [...existingAllow, 'mcp__computer-use__*'];
+        }
+        built.init.dynamicTools = [];
+      } else {
+        Object.assign(config, await resolveSubagentModelPolicy(resolved, () => loadSubagentModelOptions({
+          configRoot: this.configRoot,
+          request: (method, params) => this.request(method, object(params) ?? {}) as Promise<Json>,
+          sourceStatus: this.deps.modelSourceStatus,
+        })));
+      }
       built.init.config = config;
+    }
+    if (built.ok && isScreenCompanion) {
+      const directive = languageDirective(this.configRoot);
+      if (directive) built.init.developerInstructions = directive;
+      return { ...built, configValues, configRevision, hostWritableRoots };
     }
     if (built.ok && this.deps.productContextNote) {
       built.init.developerInstructions = this.deps.productContextNote(options.rendererId);
@@ -2238,8 +2260,8 @@ export class SessionService {
 
   private async refreshSkillsNow(rendererId: string, client: EngineClientLike, engineId: string): Promise<void> {
     const discovery = this.deps.extensions;
-    // Ephemeral tasks retain their captured parent catalog for their entire lifetime.
-    if (!discovery || this.sideTasks.get(rendererId)) return;
+    // Ephemeral tasks and isolated Screen Companion sessions never pull ordinary workspace skills.
+    if (!discovery || this.sideTasks.get(rendererId) || this.companionSessions.has(rendererId)) return;
     this.ensureCurrentClient(client);
     if (this.isSessionClosing(rendererId) || this.deps.state.liveSession(rendererId) !== engineId) return;
     const previous = this.deps.state.skillCatalog(rendererId);
@@ -3214,7 +3236,8 @@ export class SessionService {
       this.ensureCurrentClient(client);
       const revision = this.deps.hostCapabilitiesRevision?.();
       const cwd = this.deps.workspaces?.resolveSessionDirectory(rendererId) ?? sessionWorkdir(rendererId, this.configRoot) ?? this.resourceRoots(rendererId)[0]!;
-      const capabilities = await this.requestOwner.exit(() => this.deps.hostCapabilities!(rendererId, cwd));
+      const capabilities = await this.requestOwner.exit(() =>
+        this.deps.hostCapabilities!(rendererId, cwd, undefined, this.companionSessions.has(rendererId) ? { screenCompanion: true } : undefined));
       this.assertRequestOwner();
       const servers = object(capabilities)?.mcpServers;
       if (!Array.isArray(servers)) throw new IpcHandlerError('INVALID_HOST_CAPABILITY', 'The host returned invalid MCP declarations');
@@ -3417,7 +3440,10 @@ export class SessionService {
         built.init.developerInstructions = [built.init.developerInstructions, remoteWorkspaceDirective(remoteBinding)].filter(Boolean).join('\n\n');
       }
       const capabilitiesRevision = built.configValues ? built.configRevision : this.deps.hostCapabilitiesRevision?.();
-      if (this.deps.hostCapabilities) built.init.hostCapabilities = await this.requestOwner.exit(() => this.deps.hostCapabilities!(rendererId, cwd, built.configValues));
+      if (this.deps.hostCapabilities) {
+        built.init.hostCapabilities = await this.requestOwner.exit(() =>
+          this.deps.hostCapabilities!(rendererId, cwd, built.configValues, this.companionSessions.has(rendererId) ? { screenCompanion: true } : undefined));
+      }
       signal?.throwIfAborted();
       this.assertRequestOwner();
       const started = wire(await this.startWithClosingRetry(client, 'session/start',
@@ -3562,6 +3588,7 @@ export class SessionService {
     const beforeInitCleanup = options.beforeInit?.(rendererId);
     if (typeof beforeInitCleanup === 'function') rollbackBeforeInit = beforeInitCleanup;
 
+    const isScreenCompanion = options.screenCompanion === true;
     const built = await this.buildInit({
       rendererId,
       cwd,
@@ -3571,6 +3598,7 @@ export class SessionService {
       runtimePolicyOverride: options.runtimePolicyOverride,
       collaborationMode: isBotCoordinator ? 'default' : options.collaborationMode,
       ...(isBotCoordinator ? { forceDefaultWorkMode: true } : {}),
+      ...(isScreenCompanion ? { screenCompanion: true } : {}),
       configRoot: this.configRoot,
     }, source?.sideTask === true);
     if (!built.ok) {
@@ -3583,7 +3611,10 @@ export class SessionService {
     const client = await this.client();
     startupClient = client;
     const capabilitiesRevision = built.configValues ? built.configRevision : this.deps.hostCapabilitiesRevision?.();
-    if (this.deps.hostCapabilities && !source?.sideTask) built.init.hostCapabilities = await this.requestOwner.exit(() => this.deps.hostCapabilities!(rendererId, cwd, built.configValues));
+    if (this.deps.hostCapabilities && !source?.sideTask) {
+      built.init.hostCapabilities = await this.requestOwner.exit(() =>
+        this.deps.hostCapabilities!(rendererId, cwd, built.configValues, isScreenCompanion ? { screenCompanion: true } : undefined));
+    }
     this.assertRequestOwner();
     // `resume: null` — see the file header for why a new session must NOT pass its own id as
     // a resume target.
@@ -3644,21 +3675,25 @@ export class SessionService {
       sessionId: engineId, threadId: rendererId, title: truncateByGraphemes(options.title.trim(), 300),
     }, 'title');
 
+    if (isScreenCompanion) this.companionSessions.add(rendererId);
     const now = Date.now();
     this.noteArchivedState(rendererId, false);
     const row = {
       id: rendererId,
-      title: options.title ?? 'New Chat',
+      title: options.title ?? (isScreenCompanion ? 'Screen Companion' : 'New Chat'),
       createdAt: now,
       updatedAt: now,
       workdir: this.deps.workspaces?.customWorkdir(rendererId) ?? requested,
       ...(workspaceId ? { workspaceId } : {}),
       ...(options.friendConversationGroup ? { friendGroupId: options.friendConversationGroup.friendshipId } : {}),
+      ...(isScreenCompanion ? { role: 'companion' } : {}),
       isWorking: false,
     };
-    this.deps.onThreadRow?.(row);
-    if (!source?.sideTask) recordInitialSessionRecency(rendererId, now, this.configRoot);
-    this.scheduleGoalHydration(rendererId, client, engineId);
+    if (!isScreenCompanion) {
+      this.deps.onThreadRow?.(row);
+      if (!source?.sideTask) recordInitialSessionRecency(rendererId, now, this.configRoot);
+      this.scheduleGoalHydration(rendererId, client, engineId);
+    }
     return row;
     } catch (error) {
       const releaseAdmission = this.holdSessionClosing(rendererId);
@@ -4525,9 +4560,75 @@ export class SessionService {
     return Boolean(id) && !id.startsWith('__') && !this.deleted.has(id) && !this.deps.isPrivateThread?.(id);
   }
 
+  isScreenCompanion(id: string): boolean {
+    return this.companionSessions.has(id);
+  }
+
+  /** Clear both in-memory and persisted Screen Companion sessions, skipping any active/protected ids. */
+  async clearCompanionSessions(protectedSessions?: ReadonlySet<string>): Promise<number> {
+    const candidates = new Set<string>(this.companionSessions);
+    try {
+      const client = await this.client();
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      for (let page = 0; page < MAX_SESSION_PAGES; page += 1) {
+        const reply = wire(await client.requestWithTimeout('engine/listSessions', {
+          options: {
+            includeArchived: true,
+            role: 'companion',
+            limit: 200,
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+        }, READ_TIMEOUT_MS, { priority: 'background', source: 'thread_catalog' }));
+        const parsed = extractPage(reply);
+        for (const row of parsed.rows) {
+          const id = String(object(row)?.id ?? '').trim();
+          if (id) candidates.add(id);
+        }
+        if (!parsed.nextCursor || seen.has(parsed.nextCursor)) break;
+        seen.add(parsed.nextCursor);
+        cursor = parsed.nextCursor;
+      }
+    } catch {
+      /* Engine may be restarting or detached; still clean any tracked in-memory ids. */
+    }
+    let removed = 0;
+    for (const id of candidates) {
+      if (protectedSessions?.has(id)) continue;
+      this.companionSessions.delete(id);
+      try {
+        await this.deleteSession(id);
+        removed += 1;
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+    return removed;
+  }
+
+  /** Read the live context-window usage percentage (0-100) for a session via `session/contextSnapshot`. */
+  async sessionContextPercent(id: string): Promise<number | undefined> {
+    if (this.closing || !id) return undefined;
+    const owner = this.attached;
+    const engineId = this.deps.state.liveSession(id);
+    if (!owner || owner.client.isClosed() || !engineId) return undefined;
+    try {
+      const stats = contextStats(await owner.client.requestWithTimeout(
+        'session/contextSnapshot',
+        { sessionId: engineId },
+        READ_TIMEOUT_MS,
+        { priority: 'background', source: 'thread', conversationId: id },
+      ));
+      const pct = stats.percentage;
+      return typeof pct === 'number' && Number.isFinite(pct) ? pct : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Cached catalog entries recheck current ownership without reading settings.db. */
   isCatalogVisible(id: string): boolean {
-    return this.isRuntimeVisible(id) && !this.isSideTask(id);
+    return this.isRuntimeVisible(id) && !this.isSideTask(id) && !this.isScreenCompanion(id);
   }
 
   /** A targeted catalog refresh never opens a transcript or enumerates other tasks. */

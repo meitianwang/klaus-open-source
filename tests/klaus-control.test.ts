@@ -321,7 +321,10 @@ void (async () => {
       // 889 adds `settings:computer-use:set-yield-on-input`, `computer-use:control-state`, `computer-use:resume-turn`, `computer-use:stop-turn`, and `computer-use:fast-command` for collaborative screen control.
       // 897 adds `settings:computer-use:set-routing`, `settings:computer-use:set-quota-guard`, `settings:computer-use:set-custom-rules`, `settings:computer-use:reset-custom-rules`, `computer-use:quota-guard:respond`, `computer-use:ledger:list`, `computer-use:ledger:undo`, and `computer-use:ledger:clear` for Phase 3 routing, quota protection, custom rules, and action ledger.
       // 899 adds `session:search` and `session:cancel-search` for interactive cross-session full-text search in the command palette.
-      assert.equal(channels.size, 899);
+      // 915 adds the sixteen owner Screen Companion, task notes, review archive, diagnostics HUD, shortcut conflict, and macOS permission companion transports in CONTROL_EXCLUSIONS.
+      // 916 adds `quick-input:set-form`, the floating island's three-state window geometry transport in CONTROL_EXCLUSIONS.
+      // 922 adds the six owner Screen Companion realtime voice transports in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 922);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

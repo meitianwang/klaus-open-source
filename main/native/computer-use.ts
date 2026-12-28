@@ -292,7 +292,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     this.active = { child: session.child, cancel };
     const abort = () => cancel(new Error('Computer Use native operation was cancelled'));
     item.signal.addEventListener('abort', abort, { once: true });
-    const held = item.request.method === 'action' && typeof item.request.args.duration === 'number'
+    const held = (item.request.method === 'action' || item.request.method === 'desktopAction') && typeof item.request.args.duration === 'number'
       ? Math.max(0, Math.min(30, item.request.args.duration)) * 1000
         * (item.request.args.name === 'click' && typeof item.request.args.click_count === 'number' ? Math.max(1, Math.min(5, item.request.args.click_count)) : 1) : 0;
     const budget = Math.max(120_000, 15_000 + held);
@@ -319,7 +319,7 @@ export class NativeComputerUse implements ComputerUseBackend {
         if (broken) throw broken;
         if (response.ok !== true) {
           const error = new Error(typeof response.error === 'string' ? response.error.slice(0, 2048) : 'Computer Use native operation failed');
-          if (item.request.method === 'action' && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
+          if ((item.request.method === 'action' || item.request.method === 'desktopAction') && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
           throw error;
         }
         finish(() => item.resolve(response.result));
@@ -348,18 +348,22 @@ export class NativeComputerUse implements ComputerUseBackend {
     const input = item.request.method === 'action'
       || (item.request.method === 'desktopAction' && item.request.args.name !== 'mouse_up')
       || (item.request.method === 'activate' && item.request.args.inputAction === true);
-    if (input && Date.now() < this.cooldownUntil) {
+    const confirmedGrace = item.request.args.confirmedByUser === true
+      && typeof item.request.args.confirmedAtMs === 'number'
+      && Number.isFinite(item.request.args.confirmedAtMs)
+      && Math.abs(Date.now() - item.request.args.confirmedAtMs) <= 3_000;
+    if (input && !confirmedGrace && Date.now() < this.cooldownUntil) {
       const app = object(item.request.args.app), label = typeof app.name === 'string' ? app.name : typeof app.input === 'string' ? app.input : 'this app';
       item.reject(new Error(`The user is still interacting with ${label}. Wait 2 seconds and retry.`)); this.pump(); return;
     }
     let payload: string;
     try { payload = JSON.stringify({ ...item.request, args: { ...item.request.args, lastOwnInputAt: this.lastOwnInputAt,
-      cooldownUntil: this.cooldownUntil, autoUnlock: input && this.options.autoUnlockEnabled?.() === true } }); }
+      cooldownUntil: confirmedGrace ? 0 : this.cooldownUntil, autoUnlock: input && this.options.autoUnlockEnabled?.() === true } }); }
     catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use settings could not be read')); this.pump(); return; }
     if (Buffer.byteLength(payload) > 256 * 1024) { item.reject(new Error('Computer Use native input exceeds its byte limit')); this.pump(); return; }
     if (
       this.persistentSessionSupported
-      && ['resolve', 'listApps', 'activate', 'state', 'appshot', 'action'].includes(item.request.method)
+      && ['resolve', 'listApps', 'activate', 'state', 'appshot', 'action', 'desktopState', 'desktopAction', 'foregroundWindow'].includes(item.request.method)
     ) {
       this.runOnPersistent(item, payload, command);
       return;
@@ -416,7 +420,7 @@ export class NativeComputerUse implements ComputerUseBackend {
         if (broken) throw broken;
         if (response.ok !== true) {
           const error = new Error(typeof response.error === 'string' ? response.error.slice(0, 2048) : 'Computer Use native operation failed');
-          if (item.request.method === 'action' && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
+          if ((item.request.method === 'action' || item.request.method === 'desktopAction') && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
           throw error;
         }
         item.resolve(response.result);

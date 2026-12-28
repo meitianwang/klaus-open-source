@@ -44,6 +44,9 @@
 .speedOption:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 .speedOption:disabled { opacity: .5; cursor: default; }
 .prefDivider { border-top: 1px solid var(--border); }
+.voicePickerRow { display: grid; gap: 10px; padding: 14px 20px 16px; }
+.voicePickerLabel { font-size: var(--text-small, 12px); font-weight: var(--weight-medium, 500); color: var(--fg-secondary); }
+.voicePickerGroup { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-subtle, var(--bg-hover)); width: 100%; box-sizing: border-box; }
 .switch { position: relative; display: inline-flex; align-items: center; width: 42px; height: 24px; padding: 2px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-hover); cursor: pointer; flex: 0 0 auto; transition: background-color 0.16s ease, border-color 0.16s ease; }
 .switch[aria-checked="true"] { background: var(--fg); border-color: var(--fg); }
 .switch:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
@@ -71,4 +74,16 @@
 .ledgerMain { display: grid; gap: 3px; flex: 1; min-width: 0; }
 .ledgerTop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--text-body-sm, 13px); color: var(--fg); }
 .ledgerMeta { font-size: var(--text-small, 12px); color: var(--fg-secondary); overflow-wrap: anywhere; }
-@media (max-width: 480px) { .row, .message, .speedRow, .queueItem, .rulesBody, .ledgerRow { padding: 12px 16px; gap: 12px; } .appList { max-height: min(260px, 45dvh); } }
+.dialogBody { display: grid; gap: 12px; }
+.input { box-sizing: border-box; width: 100%; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--bg); color: var(--fg); font: inherit; font-size: var(--text-body-sm, 13px); }
+.input:focus-visible { outline: none; border-color: var(--fg-tertiary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fg) 10%, transparent); }
+.guardList { margin: 0; padding: 14px 20px 16px 36px; display: grid; gap: 6px; font-size: var(--text-small, 12px); line-height: 1.5; color: var(--fg-secondary); }
+.advancedDetails { border: 1px solid var(--border); border-radius: 16px; overflow: hidden; background: var(--bg); }
+.advancedSummary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; cursor: pointer; list-style: none; user-select: none; }
+.advancedSummary::-webkit-details-marker { display: none; }
+.advancedSummary:hover { background: var(--bg-hover); }
+.advancedSummary:focus-visible { outline: 2px solid var(--fg); outline-offset: -2px; }
+.advancedChevron { flex: 0 0 auto; font-size: 12px; color: var(--fg-secondary); transition: transform 0.16s ease; }
+.advancedDetails[open] .advancedChevron { transform: rotate(90deg); }
+.advancedBody { display: grid; gap: 16px; padding: 16px 20px 20px; border-top: 1px solid var(--border); }
+@media (max-width: 480px) { .row, .message, .speedRow, .queueItem, .rulesBody, .ledgerRow, .advancedSummary, .advancedBody { padding: 12px 16px; gap: 12px; } .appList { max-height: min(260px, 45dvh); } }

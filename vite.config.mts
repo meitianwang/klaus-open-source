@@ -28,25 +28,43 @@ const here = dirname(fileURLToPath(import.meta.url))
 const frontend = join(here, 'frontend')
 const DEV_PORT = 5180
 
-function bundleIife(entry: string): string {
-  const result = esbuild.buildSync({
+async function bundleIife(entry: string): Promise<string> {
+  const result = await esbuild.build({
     entryPoints: [join(frontend, entry)],
     bundle: true,
     write: false,
     format: 'iife',
     platform: 'browser',
     target: 'safari15',
+    loader: { '.webp': 'dataurl', '.glsl': 'text' },
+    plugins: [{
+      name: 'vite-raw-suffix',
+      setup(build) {
+        build.onResolve({ filter: /\?raw$/ }, args => ({
+          path: resolve(args.resolveDir, args.path.replace(/\?raw$/, '')),
+          namespace: 'raw-text',
+        }))
+        build.onLoad({ filter: /.*/, namespace: 'raw-text' }, args => ({
+          contents: readFileSync(args.path, 'utf8'),
+          loader: 'text',
+        }))
+      },
+    }],
   })
   return result.outputFiles[0].text
 }
 
-function injectQuickInput(html: string): string {
+async function injectQuickInput(html: string): Promise<string> {
   // 两段依序内联到 </body> 前：api 段先（window.klausQuickInput 就位），
   // 页面逻辑段后（迁自原 HTML 内联 <script>，现为 src/quick-input-main.ts）。
   const anchor = html.indexOf('</body>')
   if (anchor === -1) throw new Error('quick-input.html: no </body> anchor found')
-  const scripts = `  <script>\n${bundleIife('bridge/quick-input-api.ts')}\n  </script>\n`
-    + `  <script>\n${bundleIife('src/quick-input-main.ts')}\n  </script>\n`
+  const [apiJs, mainJs] = await Promise.all([
+    bundleIife('bridge/quick-input-api.ts'),
+    bundleIife('src/quick-input-main.ts'),
+  ])
+  const scripts = `  <script>\n${apiJs}\n  </script>\n`
+    + `  <script>\n${mainJs}\n  </script>\n`
   return html.slice(0, anchor) + scripts + html.slice(anchor)
 }
 
@@ -62,12 +80,12 @@ function quickInputInline(): Plugin {
         if (!req.url || !req.url.startsWith('/quick-input.html')) return next()
         const html = readFileSync(join(frontend, 'quick-input.html'), 'utf8')
         res.setHeader('Content-Type', 'text/html; charset=utf-8')
-        res.end(injectQuickInput(html))
+        void injectQuickInput(html).then(out => res.end(out), next)
       })
     },
-    closeBundle() {
+    async closeBundle() {
       const html = readFileSync(join(frontend, 'quick-input.html'), 'utf8')
-      writeFileSync(join(outDir, 'quick-input.html'), injectQuickInput(html))
+      writeFileSync(join(outDir, 'quick-input.html'), await injectQuickInput(html))
     },
   }
 }

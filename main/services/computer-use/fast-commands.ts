@@ -1,10 +1,12 @@
-export type FastCommandKind = 'stop' | 'pause' | 'clear_guides' | 'scroll_up' | 'scroll_down';
+export type FastCommandKind = 'stop' | 'pause' | 'clear_guides' | 'scroll_up' | 'scroll_down' | 'confirm_allow' | 'confirm_deny';
 
 export interface FastCommandContext {
   /** True while a Computer Use control turn is active or soft-paused. */
   controlActive: boolean;
   /** True while at least one read-only screen guide annotation is visible. */
   guidesVisible: boolean;
+  /** True while an in-place high-risk confirmation card is waiting for a decision. */
+  confirmPending?: boolean;
 }
 
 export interface FastCommandMatch {
@@ -33,6 +35,20 @@ const PRETRANSCRIPTION_EXACT: Readonly<Record<string, FastCommandMatch>> = {
   'scroll down': { kind: 'scroll_down', pages: 0.8, normalized: 'scroll down' },
 };
 
+const PRETRANSCRIPTION_CONFIRM_EXACT: Readonly<Record<string, FastCommandMatch>> = {
+  '确认': { kind: 'confirm_allow', normalized: '确认' },
+  '确认执行': { kind: 'confirm_allow', normalized: '确认执行' },
+  '允许': { kind: 'confirm_allow', normalized: '允许' },
+  '放行': { kind: 'confirm_allow', normalized: '放行' },
+  'confirm': { kind: 'confirm_allow', normalized: 'confirm' },
+  'allow': { kind: 'confirm_allow', normalized: 'allow' },
+  '取消': { kind: 'confirm_deny', normalized: '取消' },
+  '取消操作': { kind: 'confirm_deny', normalized: '取消操作' },
+  '拒绝': { kind: 'confirm_deny', normalized: '拒绝' },
+  'cancel': { kind: 'confirm_deny', normalized: 'cancel' },
+  'deny': { kind: 'confirm_deny', normalized: 'deny' },
+};
+
 /**
  * Narrow exact-match gate for pre-transcribed interim speech during VAD pauses.
  * Requires >= 300ms silence, active control/guide state, and an exact full-utterance
@@ -42,14 +58,18 @@ export function matchPretranscriptionFastCommand(
   rawText: string,
   context: FastCommandContext & { silenceMs?: number },
 ): FastCommandMatch | null {
-  if (!context.controlActive && !context.guidesVisible) return null;
+  if (!context.controlActive && !context.guidesVisible && !context.confirmPending) return null;
   const silenceMs = typeof context.silenceMs === 'number' && Number.isFinite(context.silenceMs) ? context.silenceMs : 0;
   if (silenceMs < PRETRANSCRIPTION_MIN_SILENCE_MS) return null;
   if (typeof rawText !== 'string') return null;
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > 20) return null;
-  if (QUESTION_PATTERN.test(trimmed) || NEGATION_PATTERN.test(trimmed)) return null;
+  if (QUESTION_PATTERN.test(trimmed)) return null;
   const normalized = stripPunctuation(trimmed.toLowerCase());
+  if (context.confirmPending && PRETRANSCRIPTION_CONFIRM_EXACT[normalized]) {
+    return PRETRANSCRIPTION_CONFIRM_EXACT[normalized]!;
+  }
+  if (NEGATION_PATTERN.test(trimmed)) return null;
   return PRETRANSCRIPTION_EXACT[normalized] ?? null;
 }
 
@@ -155,6 +175,16 @@ const SCROLL_UP_LARGE = new Set<string>([
   'scroll up more', 'scroll up a lot', 'scroll further up',
 ]);
 
+const CONFIRM_ALLOW_EXACT = new Set<string>([
+  '确认', '允许', '允许一次', '放行', '继续', '继续执行', '确认执行', '点吧', '可以', '好', '好的',
+  'confirm', 'allow', 'allow once', 'approve', 'approved', 'proceed', 'continue', 'yes', 'go ahead',
+]);
+
+const CONFIRM_DENY_EXACT = new Set<string>([
+  '取消', '取消操作', '拒绝', '别点', '不要点', '不许点', '不行', '算了', '撤销',
+  'cancel', 'deny', 'reject', 'decline', 'abort action', 'do not click', "don't click", 'no',
+]);
+
 const QUESTION_PATTERN = /[?？]|吗$|呢$|是不是|能不能|可以吗|为什么|怎么|\b(?:what|why|how|should|could|would|can you|do you|is it)\b/i;
 const NEGATION_PATTERN = /(?:不要|不用|先不|先别|别停|别清|别滚|不是|没有|没必要|\b(?:don't|dont|do not|never|not|no)\b)/i;
 
@@ -200,12 +230,17 @@ function normalizePhrase(raw: string): string {
  * outside active control/guide sessions always fall through to the model.
  */
 export function matchFastCommand(rawText: string, context: FastCommandContext): FastCommandMatch | null {
-  if (!context.controlActive && !context.guidesVisible) return null;
+  if (!context.controlActive && !context.guidesVisible && !context.confirmPending) return null;
   if (typeof rawText !== 'string') return null;
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > MAX_RAW_LENGTH) return null;
   if (QUESTION_PATTERN.test(trimmed)) return null;
   const compact = stripPunctuation(trimmed.toLowerCase());
+  if (context.confirmPending) {
+    if (CONFIRM_DENY_EXACT.has(compact)) return { kind: 'confirm_deny', normalized: compact };
+    if (CONFIRM_ALLOW_EXACT.has(compact)) return { kind: 'confirm_allow', normalized: compact };
+  }
+  if (!context.controlActive && !context.guidesVisible) return null;
   if (compact !== '别动' && compact !== '先别动' && NEGATION_PATTERN.test(trimmed)) return null;
 
   const normalized = normalizePhrase(trimmed);
@@ -224,6 +259,8 @@ export function fastCommandFeedback(kind: FastCommandKind, language: 'zh' | 'en'
       case 'clear_guides': return '已清除标注';
       case 'scroll_down': return '已向下滚动';
       case 'scroll_up': return '已向上滚动';
+      case 'confirm_allow': return '已语音放行操作';
+      case 'confirm_deny': return '已取消高危操作';
     }
   }
   switch (kind) {
@@ -232,5 +269,7 @@ export function fastCommandFeedback(kind: FastCommandKind, language: 'zh' | 'en'
     case 'clear_guides': return 'Screen guides cleared';
     case 'scroll_down': return 'Scrolled down';
     case 'scroll_up': return 'Scrolled up';
+    case 'confirm_allow': return 'Action confirmed by voice';
+    case 'confirm_deny': return 'Action cancelled by voice';
   }
 }

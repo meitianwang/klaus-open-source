@@ -21,6 +21,29 @@ export const COMPUTER_USE_TOOLS = [
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Launch or bring an application to the foreground directly by display name, localized name (e.g. WeChat / 微信), bundle identifier, or full app path. Prefer this single tool whenever the user asks to open, launch, or switch to an application without taking a screenshot first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "description": "App name, localized name, full app path, or bundle identifier to open or focus",
+          "type": "string"
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "type": "object"
+    },
+    "name": "open_app"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
       "readOnlyHint": true
     },
     "description": "Start an app use session if needed, then return its settled screenshot and accessibility tree. Call once per assistant turn before interacting. Input tools return updated state automatically; derive element indices from that latest state. Do not add manual delays before reading state. If accessibility omits content or remains unchanged, inspect the screenshot to judge the visible result. After an uncertain action or stale-state error, read fresh state before deciding whether to repeat input. If display-name resolution fails, use the exact application path or bundle ID from list_apps.",
@@ -109,7 +132,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "string"
         },
         "duration": {
-          "description": "Seconds to hold each mouse press before releasing it, from 0 to 30. Available on macOS.",
+          "description": "Seconds to hold each mouse press before releasing it, from 0 to 30. Available on macOS and Windows.",
           "type": "number"
         },
         "element_index": {
@@ -126,6 +149,10 @@ export const COMPUTER_USE_TOOLS = [
             "r",
             "m"
           ],
+          "type": "string"
+        },
+        "confirm_reason": {
+          "description": "Optional reason when triggering a sensitive action (delete, send, pay, overwrite) to show an in-place confirmation card near the target coordinates",
           "type": "string"
         },
         "x": {
@@ -369,6 +396,10 @@ export const COMPUTER_USE_TOOLS = [
         "duration": {
           "description": "Seconds to hold the key before releasing it, from 0 to 30. The key is released even if the operation is cancelled.",
           "type": "number"
+        },
+        "confirm_reason": {
+          "description": "Optional reason when pressing a high-risk key chord (delete, send, pay, overwrite) to show an in-place confirmation card",
+          "type": "string"
         }
       },
       "required": [
@@ -451,10 +482,26 @@ export const COMPUTER_USE_TOOLS = [
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Capture the entire desktop across all visible displays as one screenshot. Available only on Windows. Call once per assistant turn before sending desktop input; the desktop input tools use pixel coordinates from the latest desktop screenshot. Input goes to whichever application currently has focus, and no accessibility tree is provided.",
+    "description": "Capture the entire desktop across all visible displays as one screenshot. Available on macOS and Windows. Call once per assistant turn before sending desktop input; the desktop input tools use pixel coordinates from the latest desktop screenshot. Input goes to whichever application currently has focus, and no accessibility tree is provided.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "display_id": {
+          "description": "Optional display identifier to focus high-resolution capture on one monitor in a multi-display setup",
+          "type": "integer"
+        },
+        "view_mode": {
+          "description": "Display framing mode: active_display anchors on the pointer/selected display at high resolution; all_displays stitches every monitor",
+          "enum": [
+            "active_display",
+            "all_displays"
+          ],
+          "type": "string"
+        },
+        "screen_targets": {
+          "description": "Optional opt-in visual target screening via the configured fast model when multimodal fast-track is available",
+          "type": "boolean"
+        },
         "force_screenshot": {
           "description": "Always include the screenshot image even if the visible frame matches the previous desktop capture in this turn",
           "type": "boolean"
@@ -513,6 +560,10 @@ export const COMPUTER_USE_TOOLS = [
           "description": "Number of clicks, from 1 to 3. Defaults to 1",
           "type": "integer"
         },
+        "duration": {
+          "description": "Seconds to hold each mouse press before releasing it, from 0 to 30. Available on macOS and Windows.",
+          "type": "number"
+        },
         "mouse_button": {
           "description": "Mouse button to click. Defaults to left.",
           "enum": [
@@ -523,6 +574,10 @@ export const COMPUTER_USE_TOOLS = [
             "r",
             "m"
           ],
+          "type": "string"
+        },
+        "confirm_reason": {
+          "description": "Optional reason when triggering a sensitive action (delete, send, pay, overwrite) to show an in-place confirmation card near the target coordinates",
           "type": "string"
         },
         "x": {
@@ -723,6 +778,10 @@ export const COMPUTER_USE_TOOLS = [
         "key": {
           "description": "Key or key combination to press",
           "type": "string"
+        },
+        "confirm_reason": {
+          "description": "Optional reason when pressing a high-risk key chord (delete, send, pay, overwrite) to show an in-place confirmation card",
+          "type": "string"
         }
       },
       "required": [
@@ -855,7 +914,7 @@ export const COMPUTER_USE_TOOLS = [
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Show temporary click-through visual guide annotations (circles, boxes, arrows, step badges, or short labels) on screen without moving the mouse, pressing keys, or taking focus. Coordinates must come from the latest get_app_state (window mode) or get_desktop_screenshot (Windows full-desktop mode) in this assistant turn.",
+    "description": "Show click-through visual guide annotations (circles, boxes, arrows, lines, polylines, arcs, frosted platters, step badges, or short labels) on screen without moving the mouse, pressing keys, or taking focus. Supports temporary TTL or persistent per-display retention and manual per-group dismissal. Coordinates must come from the latest get_app_state (window mode) or get_desktop_screenshot (macOS and Windows full-desktop mode) in this assistant turn.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -866,12 +925,16 @@ export const COMPUTER_USE_TOOLS = [
             "properties": {
               "color": {
                 "default": "accent",
-                "enum": [
-                  "accent",
-                  "warning",
-                  "success",
-                  "danger"
-                ],
+                "description": "Semantic color (accent, warning, success, danger) or hex color (#RRGGBB / #RRGGBBAA)",
+                "type": "string"
+              },
+              "end_angle": {
+                "maximum": 720,
+                "minimum": -360,
+                "type": "number"
+              },
+              "group_id": {
+                "maxLength": 64,
                 "type": "string"
               },
               "height": {
@@ -887,19 +950,63 @@ export const COMPUTER_USE_TOOLS = [
                 "maxLength": 80,
                 "type": "string"
               },
+              "points": {
+                "description": "Ordered vertices for polyline annotations (2 to 64 points in screenshot coordinates)",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x": {
+                      "maximum": 4096,
+                      "minimum": 0,
+                      "type": "number"
+                    },
+                    "y": {
+                      "maximum": 4096,
+                      "minimum": 0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "minItems": 2,
+                "type": "array"
+              },
+              "radius": {
+                "maximum": 2048,
+                "minimum": 0,
+                "type": "number"
+              },
               "shape": {
                 "enum": [
                   "circle",
                   "rect",
                   "arrow",
-                  "label"
+                  "label",
+                  "line",
+                  "polyline",
+                  "arc",
+                  "platter"
                 ],
                 "type": "string"
+              },
+              "start_angle": {
+                "maximum": 720,
+                "minimum": -360,
+                "type": "number"
               },
               "step": {
                 "maximum": 99,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "tint": {
+                "description": "Optional frosted backdrop tint for platter annotations (semantic color or hex)",
+                "type": "string"
               },
               "to_x": {
                 "maximum": 4096,
@@ -942,6 +1049,11 @@ export const COMPUTER_USE_TOOLS = [
           "description": "Target app selector matching the latest get_app_state when source is app.",
           "type": "string"
         },
+        "group_id": {
+          "description": "Optional group identifier shared by this batch so the user or model can dismiss the group together.",
+          "maxLength": 64,
+          "type": "string"
+        },
         "mode": {
           "default": "replace",
           "description": "replace clears prior annotations for this session first; append keeps them up to the max limit.",
@@ -950,6 +1062,11 @@ export const COMPUTER_USE_TOOLS = [
             "append"
           ],
           "type": "string"
+        },
+        "persist": {
+          "default": false,
+          "description": "Retain these annotations per display until explicitly cleared or dismissed by the user instead of auto-expiring.",
+          "type": "boolean"
         },
         "source": {
           "description": "Which latest capture in this turn the coordinates refer to. Defaults to app on macOS and the latest capture on Windows.",
@@ -961,9 +1078,9 @@ export const COMPUTER_USE_TOOLS = [
         },
         "ttl_ms": {
           "default": 8000,
-          "description": "Auto-clear delay in milliseconds (1000 to 30000).",
+          "description": "Auto-clear delay in milliseconds (1000 to 30000), or 0 for persistent per-display retention.",
           "maximum": 30000,
-          "minimum": 1000,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -1039,6 +1156,10 @@ export const COMPUTER_USE_TOOLS = [
                 "maximum": 1000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "confirm_reason": {
+                "description": "Optional reason when a batch step performs a sensitive action (delete, send, pay, overwrite) to require in-place confirmation before the batch runs",
+                "type": "string"
               }
             },
             "required": [
@@ -1071,13 +1192,17 @@ export const COMPUTER_USE_TOOLS = [
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Clear one screen guide annotation by id, or clear all annotations for the current session.",
+    "description": "Clear one screen guide annotation by id, one group by group_id, or clear all annotations for the current session.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "all": {
           "default": true,
           "type": "boolean"
+        },
+        "group_id": {
+          "maxLength": 64,
+          "type": "string"
         },
         "id": {
           "maxLength": 64,
@@ -1087,5 +1212,50 @@ export const COMPUTER_USE_TOOLS = [
       "type": "object"
     },
     "name": "clear_screen_guide"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Save or update a structured shared working note for the current Computer Use task (visible and editable by the user; subject to per-task note and word limits).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "maxLength": 8000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "content"
+      ],
+      "type": "object"
+    },
+    "name": "write_task_note"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read all shared working notes recorded for the current Computer Use session.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    },
+    "name": "read_task_notes"
   }
 ] as const;

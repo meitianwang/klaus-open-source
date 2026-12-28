@@ -60,7 +60,8 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { threadToolsEnabled } from '../services/session-init';
+import { resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
 import { WORKSPACE_DEPENDENCIES_ENABLED_KEY } from '../../contracts/workspace-dependency-settings';
@@ -120,7 +121,11 @@ import {
   setSessionModel,
   storedSessionSource,
 } from '../services/session-store';
-import { resolveModelVisionCapability, type CustomModelCapabilityRow } from '../services/computer-use/fast-track';
+import {
+  resolveModelVisionCapability,
+  type CustomModelCapabilityRow,
+  type SameSourceCatalogModel,
+} from '../services/computer-use/fast-track';
 import { EngineSettings } from '../services/engine-settings';
 import { resolveExplicitModelSelectionWithThinking } from '../services/model-tier-catalog';
 import { registerTeamCollaborationHandlers } from '../ipc/handlers/team-collaboration';
@@ -190,10 +195,10 @@ import {
   type ReopenClosedActionResult,
 } from '../../contracts/window-restore';
 import { DesktopPetRuntime } from './desktop-pet';
-import { DesktopPetRealtime, registerPetRealtimeHandlers } from '../pets/realtime';
+import { DesktopPetRealtime, registerCompanionRealtimeHandlers, registerPetRealtimeHandlers } from '../pets/realtime';
 import { registerVoiceChatHandlers } from '../ipc/handlers/voice-chat';
 import { type PetRealtimeOptions } from '../../contracts/desktop-pet-voice';
-import { petVoiceTarget, petRealtimeSourceOptions } from '../pets/realtime-source';
+import { petVoiceTarget, petRealtimeSourceOptions, resolveSameSourceRealtimeProvider } from '../pets/realtime-source';
 import { PetVoiceOwners } from '../pets/voice-owners';
 import { DesktopPetActivity } from '../pets/activity';
 import { RUNNING_SUMMARY_TOOL_SPEC, runningSummaryAvailable, runningSummaryContextNote, runningSummaryResult, withRunningSummaryGate } from '../pets/tools';
@@ -202,11 +207,18 @@ import { beginNativePetWindowDrag, observeNativePetOutsideClicks, observePetOuts
 import { PetComposer, PetComposerPreparationError, registerPetComposerHandlers } from '../pets/composer';
 import { DesktopPetResponder } from '../pets/respond';
 import { BUILT_IN_PETS } from '../../contracts/desktop-pet-builtins';
-import { QuickInputRuntime } from './quick-input';
+import { QuickInputRuntime, type QuickInputPositionOffset } from './quick-input';
 import { QuickInputDelivery, type QuickInputSubmission } from './quick-input-delivery';
-import { DesktopShortcuts } from './shortcuts';
+import { DesktopShortcuts, type ShortcutState } from './shortcuts';
+import { PermissionCompanionOverlay } from './permission-companion-overlay';
 import { ClipboardFiles, type FileClipboardItem } from '../services/clipboard-files';
 import { SystemPermissions } from '../services/system-permissions';
+import {
+  buildTccRelaunchArgs,
+  consumeTccRestartState,
+  hasAfterTccRestartFlag,
+  saveTccRestartState,
+} from '../services/tcc-restart-recovery';
 import { nativeSystemPermissionProbes } from '../native/system-permissions';
 import { registerAuxiliaryHandlers } from '../ipc/handlers/auxiliary';
 import { DesktopLog, monitorHostResponsiveness } from './log';
@@ -512,6 +524,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let petComposer: PetComposer | undefined;
   let petRealtime: DesktopPetRealtime | undefined;
   let chatRealtime: DesktopPetRealtime | undefined;
+  let companionRealtime: DesktopPetRealtime | undefined;
   let voicePresentation: VoiceChatPresentationRuntime | undefined;
   let chatVoiceOwnerId: number | undefined;
   let chatVoiceRequestId: string | undefined;
@@ -567,8 +580,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return shouldSuppressBotRoutedSessionCompletion(false, dupPref);
   };
   const chat = new ChatEventForwarder(emit, events => {
+    const isCompanionEvent = (event: unknown): boolean => {
+      const sid = object(event)?.sessionId;
+      return typeof sid === 'string' && Boolean(sessions?.isScreenCompanion(sid));
+    };
+    const nonCompanionEvents = events.filter(event => !isCompanionEvent(event));
     for (const event of events) recordArtifactPathsFromChatEvent(artifactPaths, event);
-    for (const event of events) {
+    for (const event of nonCompanionEvents) {
       const value = object(event);
       const terminal = value?.type === 'done' || value?.type === 'interrupted' || value?.type === 'api_error' && value.terminal === true;
       if (terminal && typeof value?.sessionId === 'string' && typeof value.turnId === 'string') {
@@ -579,12 +597,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       }
     }
-    notifications?.observeChat(events);
-    petActivity?.observeChat(events);
-    petComposer?.observeChat(events);
-    cronRuntime?.observeChat(events);
-    dream?.observeChat(events);
-    bots?.observeChatEvents(events);
+    if (nonCompanionEvents.length > 0) {
+      notifications?.observeChat(nonCompanionEvents);
+      petActivity?.observeChat(nonCompanionEvents);
+      petComposer?.observeChat(nonCompanionEvents);
+      cronRuntime?.observeChat(nonCompanionEvents);
+      dream?.observeChat(nonCompanionEvents);
+      bots?.observeChatEvents(nonCompanionEvents);
+    }
     const selfArchivingDoneSessions = new Set<string>();
     if (pendingSelfArchives.size > 0) {
       for (const event of events) {
@@ -613,6 +633,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const failed = value.type === 'api_error';
       if (
         !cronRuntime?.suppressCompletion(value.sessionId, failed, turnId)
+        && !sessions?.isScreenCompanion(value.sessionId)
         && !bots?.isCatalogHiddenSession(value.sessionId)
         && !(bots
           ? bots.shouldStampEventSuppressNotification(value.sessionId, turnId, failed, rawBotDuplicateNotificationPref())
@@ -621,10 +642,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       ) return event;
       return { ...value, suppressNotification: true };
     });
-    if (mobile) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of projectedEvents) mobile.publishEngineEvent(object(event) ?? {}, owner); }
+    const nonCompanionProjected = projectedEvents.filter(event => !isCompanionEvent(event));
+    if (mobile && nonCompanionProjected.length > 0) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of nonCompanionProjected) mobile.publishEngineEvent(object(event) ?? {}, owner); }
     computerUse?.observe(projectedEvents);
-    try { pip?.observe(projectedEvents); } catch (error) { log.write('pip-events', String(error)); }
-    return projectedEvents;
+    try { if (nonCompanionProjected.length > 0) pip?.observe(nonCompanionProjected); } catch (error) { log.write('pip-events', String(error)); }
+    return nonCompanionProjected;
   });
   const push = (channel: string, value?: Json): void => {
     if (channel === 'chat:event' && value !== undefined) chat.enqueue([value]);
@@ -989,7 +1011,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           bots?.noteEngineTurnStarted(rendererId, aliases);
         }
       }
-      notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
+      notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); companionRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
     },
   });
   sessions = new SessionService({
@@ -1121,6 +1143,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
       if (event.type === 'streamClosed') {
         computerUse?.connectionLost();
+        void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-stream-closed', String(error)));
         void connectors?.connectionLost().catch(error => log.write('connector-disconnected', String(error)));
       }
       events.receive(event, generation);
@@ -1152,6 +1175,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onDisconnected: () => {
       predictionRunningSessions.clear();
       void composerPredictions?.invalidateAll();
+      void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-disconnected', String(error)));
       if (!closing) emit('engine:process-crashed', { detail: 'The engine connection closed unexpectedly. Retry to resume the conversation.' });
     },
     onInterrupted: (id, origin) => {
@@ -1186,7 +1210,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     pushChatEvents: list => chat.enqueue(list),
     hostCapabilitiesRevision: () => mcpRevision,
-    hostCapabilities: async (id, cwd, configValues) => {
+    hostCapabilities: async (id, cwd, configValues, options) => {
+      if (options?.screenCompanion || computerUse?.isCompanionSession(id)) {
+        return combineHostCapabilities([], [await computerUse!.hostCapabilities(id, { alwaysLoad: true })]);
+      }
       const values = configValues ?? await readHostConfiguration();
       const declarations = await mcp.resolvedServerSet(cwd, values, workspaces.extraRoots(id));
       await refreshDigramEnabled(values);
@@ -1213,6 +1240,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       workspaces.forgetAssistantCwds(id);
       await chatRealtime?.releaseSession(id);
       await petRealtime?.releaseSession(id);
+      await companionRealtime?.releaseSession(id);
       await composerPredictions?.invalidateSession(id);
       if (!options?.preserveFriendScope) { forgetFriendSession(configRoot, id); friends?.forgetConversation(id); }
       notifications?.forget(id); petActivity?.forget(id);
@@ -2703,7 +2731,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const value = kvGet(key, configRoot);
         petRealtimeProviderId = !isFailure(value) && typeof value === 'string' && value ? value : undefined;
       }
-      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model') await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability()]);
+      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model') await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability(), companionRealtime?.refreshAvailability()]);
       if (key === 'klaus.providerTrace') await mobileDiagnostics.refresh();
       emit('app:preferences-changed', { key });
       if (key === 'language') refreshMenus();
@@ -2767,6 +2795,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await configuration.composerChanged(change);
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error)));
       void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error)));
+      void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error)));
     },
   });
   composer = composerService;
@@ -2861,7 +2890,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       setImmediate(() => { if (!closing) void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error))); });
       if (!signedOut) setImmediate(() => { if (!closing) bots?.retryFailedWakeups('credential-changed'); });
       setImmediate(() => { if (!closing) void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error))); });
-      setImmediate(() => { if (!closing) { void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); } });
+      setImmediate(() => { if (!closing) { void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error))); } });
     },
     log: (kind, detail) => {
       log.write(kind, detail);
@@ -3562,8 +3591,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }).catch(() => {});
   };
   refreshCustomModelCache();
+  let syncCompanionRealtimeContext: (() => void) | undefined;
   computerUse = await createComputerUseRuntime(registry, { configRoot,
-    onControlStateChange: () => { quickInputRef?.refreshCompanionState(); },
+    onControlStateChange: () => {
+      quickInputRef?.refreshCompanionState();
+      if (computerUse) emit('computer-use:control-state-changed', computerUse.controlState() as unknown as Json);
+      syncCompanionRealtimeContext?.();
+    },
+    isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
     activeModelCapabilities: sessionId => {
       try {
         const pref = readSessionModel(sessionId, configRoot);
@@ -3574,6 +3609,38 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         return resolveModelVisionCapability(source, modelId, cachedCustomModels);
       } catch {
         return undefined;
+      }
+    },
+    availableModelsForSource: async source => {
+      try {
+        const rows = await composerService.options(source, false, 'cached');
+        const prefix = `${source}:`;
+        const result: SameSourceCatalogModel[] = [];
+        for (const raw of rows) {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+          const row = raw as Record<string, unknown>;
+          if (row.available === false) continue;
+          const value = typeof row.value === 'string' ? row.value.trim() : '';
+          const modelId = value.startsWith(prefix) ? value.slice(prefix.length) : value;
+          if (!modelId) continue;
+          const caps = row.capabilities && typeof row.capabilities === 'object'
+            ? row.capabilities as Record<string, unknown>
+            : undefined;
+          const explicitVision = typeof row.supportsVision === 'boolean'
+            ? row.supportsVision
+            : typeof caps?.vision === 'boolean'
+              ? caps.vision
+              : undefined;
+          const resolved = resolveModelVisionCapability(source, modelId, cachedCustomModels, explicitVision);
+          result.push({
+            source,
+            modelId,
+            supportsVision: resolved?.supportsVision ?? false,
+          });
+        }
+        return result;
+      } catch {
+        return [];
       }
     },
     queryUsage: (sessionId, options) => usage.query(sessionId, options),
@@ -3652,6 +3719,36 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         await client.requestWithTimeout('engine/cancelTextCompletion', { operationId }, 1500);
       } catch { /* best-effort cancel */ }
     },
+    completeMultimodal: async req => {
+      const client = await sessions.client();
+      const response = await client.requestWithTimeout(
+        'engine/completeMultimodal',
+        {
+          operationId: req.operationId,
+          source: req.source,
+          modelId: req.modelId,
+          system: req.system,
+          prompt: req.prompt,
+          images: req.images,
+          maxOutputTokens: req.maxOutputTokens,
+        } as unknown as Json,
+        req.timeoutMs,
+      );
+      const raw = response && typeof response === 'object' && !Array.isArray(response)
+        ? response as Record<string, unknown>
+        : {};
+      return {
+        source: typeof raw.source === 'string' ? raw.source : '',
+        modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
+        text: typeof raw.text === 'string' ? raw.text : '',
+      };
+    },
+    cancelMultimodalCompletion: async operationId => {
+      try {
+        const client = await sessions.client();
+        await client.requestWithTimeout('engine/cancelMultimodalCompletion', { operationId }, 1500);
+      } catch { /* best-effort cancel */ }
+    },
     // Only a phone-started turn is gated: a locally started session keeps working
     // the same way whether or not the screen happens to be locked.
     computerUseRefusal: sessionId => lockedScreenRefusal({
@@ -3683,6 +3780,46 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await subscriptions.wait(targetId, 'computer-use:record:ended');
       await delivery.deliver(targetId, 'computer-use:record:ended', { ...value });
     },
+    shortcutConflicts: () => {
+      const states: ShortcutState[] = [];
+      for (const slot of ['screenCompanion', 'screenCompanionStop', 'quickInput', 'main'] as const) {
+        const s = shortcuts?.state(slot);
+        if (s) states.push(s);
+      }
+      return states;
+    },
+    applySafeShortcut: async (slot, accelerator) => {
+      try {
+        if (slot === 'screenCompanion' || slot === 'screenCompanionStop') {
+          const commandId = slot === 'screenCompanion' ? 'toggleScreenCompanion' : 'stopScreenCompanion';
+          await keymap.update(commandId, { type: 'set', accelerator });
+          shortcuts?.apply(slot);
+          return { ok: true, ...(shortcuts ? { state: shortcuts.state(slot) } : {}) };
+        }
+        const commandId = slot === 'main' ? 'summonMainWindow' : 'openQuickInput';
+        await keymap.update(commandId, { type: 'set', accelerator });
+        shortcuts?.apply(slot);
+        return { ok: true, ...(shortcuts ? { state: shortcuts.state(slot) } : {}) };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    pickArchiveDirectory: async () => {
+      const picked = await dialog.showOpenDialog(focusedMainWindow(), {
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { ok: false, canceled: true };
+      return { ok: true, path: picked.filePaths[0] };
+    },
+    openCompanion: () => quickInputRef ? quickInputRef.show() : Promise.resolve({ ok: false, error: 'Quick input is unavailable' }),
+    interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
+    onClearCompletedHistory: protectedSessions => {
+      if (lastCompanionSessionId && !protectedSessions.has(lastCompanionSessionId)) {
+        lastCompanionSessionId = undefined;
+      }
+      return sessions.clearCompanionSessions(protectedSessions).catch(() => {});
+    },
+    getSessionContextPercent: sessionId => sessions.sessionContextPercent(sessionId),
     log: (kind, message) => log.write(kind, message),
   });
   early.add(async () => { if (!(await computerUse!.shutdown()).complete) throw new Error('Computer Use startup resources did not finish closing'); });
@@ -3714,6 +3851,76 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     if (!quickDeliveryTargets.has(value.submissionId)) quickDeliveryTargets.set(value.submissionId, focusedMainWindow().webContents.id);
     return quickDelivery.submit(value, signal).finally(() => quickDeliveryTargets.delete(value.submissionId));
   };
+  let lastCompanionSessionId: string | undefined;
+  let companionPrewarmFlight: Promise<string | undefined> | undefined;
+  let cachedCompanionForeground: { capturedAtMs: number; value: { appName: string; bundleId?: string; windowTitle?: string } | undefined } | undefined;
+  const ensureCompanionSession = async (): Promise<{ sessionId: string; created: boolean }> => {
+    const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    let sessionId = lastCompanionSessionId;
+    if (sessionId && computerUse?.consumeContextResetNeeded(sessionId)) {
+      sessionId = undefined;
+      lastCompanionSessionId = undefined;
+    }
+    if (sessionId) {
+      const existing = await sessions.threadRow(sessionId).catch(() => undefined);
+      if (!existing || existing.archived === true || !computerUse?.isCompanionSession(sessionId)) {
+        sessionId = undefined;
+        lastCompanionSessionId = undefined;
+      }
+    }
+    if (!sessionId && companionPrewarmFlight) {
+      const prewarmed = await companionPrewarmFlight.catch(() => undefined);
+      if (prewarmed && computerUse?.isCompanionSession(prewarmed)) {
+        sessionId = prewarmed;
+      }
+    }
+    if (sessionId) {
+      return { sessionId, created: false };
+    }
+    const companionSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
+    const thinkingOverride = companionSpeed === 'deliberate' ? 'high' : companionSpeed === 'balanced' ? 'medium' : 'low';
+    const row = object(await sessions.newSession({
+      screenCompanion: true,
+      thinkingOverride,
+      preserveThinkingDefault: true,
+      beforeInit: id => {
+        computerUse?.markCompanionSession(id);
+      },
+    }));
+    const createdId = typeof row?.id === 'string' ? row.id : '';
+    if (!createdId) throw new Error(lang === 'zh' ? '无法创建屏幕协作会话' : 'Could not create Screen Companion session');
+    lastCompanionSessionId = createdId;
+    return { sessionId: createdId, created: true };
+  };
+  const prewarmCompanionSession = (): void => {
+    if (closing || computerUse?.policy.get().companionEnabled === false) return;
+    void computerUse?.captureForegroundContext()
+      .then(value => { cachedCompanionForeground = { capturedAtMs: Date.now(), value }; })
+      .catch(() => {});
+    if (lastCompanionSessionId || companionPrewarmFlight) return;
+    const flight = (async () => {
+      try {
+        const companionSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
+        const thinkingOverride = companionSpeed === 'deliberate' ? 'high' : companionSpeed === 'balanced' ? 'medium' : 'low';
+        const row = object(await sessions.newSession({
+          screenCompanion: true,
+          thinkingOverride,
+          preserveThinkingDefault: true,
+          beforeInit: id => {
+            computerUse?.markCompanionSession(id);
+          },
+        }));
+        const createdId = typeof row?.id === 'string' ? row.id : '';
+        if (createdId) lastCompanionSessionId = createdId;
+        return createdId || undefined;
+      } catch {
+        return undefined;
+      }
+    })().finally(() => {
+      if (companionPrewarmFlight === flight) companionPrewarmFlight = undefined;
+    });
+    companionPrewarmFlight = flight;
+  };
   const quickInput = new QuickInputRuntime({
     createWindow: createQuickInputWindow, pageUrl: appUrl('quick-input.html'),
     workArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
@@ -3721,29 +3928,247 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     registerOwner: owner => {
       const id = owner.webContents.id; windows.register(id, 'quick-input'); broadcaster.addTarget({ id, role: 'quick-input' });
     },
-    unregisterOwner: id => { subscriptions.clearOwner(id); delivery.closeOwner(id); windows.unregister(id); broadcaster.removeTarget(id); },
+    unregisterOwner: id => {
+      subscriptions.clearOwner(id);
+      delivery.closeOwner(id);
+      windows.unregister(id);
+      broadcaster.removeTarget(id);
+      void companionRealtime?.release(id).catch(error => log.write('companion-realtime-unregister', String(error)));
+    },
     invalidateDelivery: id => { subscriptions.clearOwner(id); delivery.closeOwner(id, 'Quick input renderer changed'); },
     attachVoiceOwner: voice.attachOwner, detachVoiceOwner: voice.detachOwner,
     deliverFocus: async (id, value) => { await subscriptions.wait(id, 'quick-input:focus'); await delivery.deliver(id, 'quick-input:focus', value); },
-    companionState: () => computerUse?.controlState() ?? { mode: 'new-conversation', guideCount: 0 },
+    deliverState: async (id, value) => {
+      try {
+        await delivery.deliver(id, 'quick-input:state', value);
+      } catch {
+        // Ignore if the companion renderer has not subscribed yet or closed mid-transition.
+      }
+    },
+    companionState: () => {
+      const base = computerUse?.controlState() ?? { mode: 'new-conversation' as const, guideCount: 0 };
+      const summonShortcut = shortcuts?.state('screenCompanion')?.effective ?? keymap.globalSlotValue('toggleScreenCompanion') ?? 'Alt+Space';
+      const stopShortcut = shortcuts?.state('screenCompanionStop')?.effective ?? keymap.globalSlotValue('stopScreenCompanion') ?? 'CommandOrControl+Shift+.';
+      return { ...base, summonShortcut, stopShortcut };
+    },
     fastCommand: value => computerUse?.fastCommand(value) ?? Promise.resolve({ handled: false, reason: 'inactive' }),
+    steerActiveSession: async (value, signal) => {
+      signal.throwIfAborted();
+      const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
+      const payload = {
+        text: value.text,
+        displayMetadata: {
+          clientMessageId: value.submissionId,
+          steerMessageId: value.submissionId,
+          displayText: value.text,
+        },
+      } as unknown as Record<string, Json>;
+      if (state.isWorking(value.sessionId)) {
+        const runningTurnId = state.runningSubmissionId(value.sessionId) ?? undefined;
+        computerUse?.preemptPendingActions(value.sessionId, runningTurnId);
+        const steerPayload = {
+          ...payload,
+          expectedTurnId: runningTurnId ?? null,
+        };
+        const reply = object(await sessions.followUp(value.sessionId, steerPayload, { frame: true }));
+        if (reply?.ok === false) {
+          throw new Error(string(reply.error, 'Live guidance could not be delivered'));
+        }
+        return {
+          steered: true,
+          feedback: lang === 'zh' ? '已实时传达给正在控屏的会话' : 'Sent live guidance to active session',
+        };
+      }
+      const companion = computerUse?.controlState(value.sessionId);
+      if (companion?.mode === 'control-companion' && companion.sessionId === value.sessionId) {
+        await sessions.send(value.sessionId, payload, undefined, undefined, { frame: true });
+        return {
+          steered: true,
+          feedback: lang === 'zh' ? '已发送到当前引导会话' : 'Sent to active guided session',
+        };
+      }
+      return { steered: false };
+    },
+    submitCompanionBackground: async (value, signal) => {
+      signal.throwIfAborted();
+      const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
+      const { sessionId, created } = await ensureCompanionSession();
+      signal.throwIfAborted();
+      const wantPreFrame = shouldCaptureCompanionFirstFrame(value.text);
+      const freshFg = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
+        ? Promise.resolve(cachedCompanionForeground.value)
+        : computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined);
+      const [fgContext, preFrame] = await Promise.all([
+        freshFg,
+        wantPreFrame
+          ? (computerUse?.captureFastCompanionFirstFrame(sessionId).catch(() => undefined) ?? Promise.resolve(undefined))
+          : Promise.resolve(undefined),
+      ]);
+      signal.throwIfAborted();
+      const fgApp = preFrame?.appName ?? fgContext?.appName;
+      const fgBundle = preFrame?.bundleId ?? fgContext?.bundleId;
+      const fgTitle = preFrame?.windowTitle ?? fgContext?.windowTitle;
+      const contextPrefix = fgApp
+        ? `<screen_context foreground_app="${fgApp.replace(/"/g, "'")}"${fgBundle ? ` bundle_id="${fgBundle.replace(/"/g, "'")}"` : ''}${fgTitle ? ` window_title="${fgTitle.replace(/"/g, "'").slice(0, 120)}"` : ''} />\n`
+        : '';
+      const preFramePrefix = preFrame
+        ? `<screen_preframe>${preFrame.summary}</screen_preframe>\n`
+        : '';
+      const payload = {
+        text: `${contextPrefix}${preFramePrefix}${value.text}`,
+        ...(preFrame ? { media: [{ path: preFrame.path, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }] } : {}),
+        displayMetadata: {
+          clientMessageId: value.submissionId,
+          displayText: value.text,
+        },
+      } as unknown as Record<string, Json>;
+      try {
+        if (state.isWorking(sessionId)) {
+          const runningTurnId = state.runningSubmissionId(sessionId) ?? undefined;
+          computerUse?.preemptPendingActions(sessionId, runningTurnId);
+          const steerPayload = {
+            ...payload,
+            expectedTurnId: runningTurnId ?? null,
+          };
+          const reply = object(await sessions.followUp(sessionId, steerPayload, { frame: true }));
+          if (reply?.ok === false) {
+            throw new Error(string(reply.error, lang === 'zh' ? '无法传达屏幕协作指令' : 'Could not deliver Screen Companion guidance'));
+          }
+        } else {
+          await sessions.send(sessionId, payload, undefined, undefined, { frame: true });
+        }
+      } catch (error) {
+        if (created) {
+          lastCompanionSessionId = undefined;
+          void sessions.deleteSession(sessionId, false).catch(() => {});
+        }
+        throw error;
+      }
+      lastCompanionSessionId = sessionId;
+      computerUse?.registerCompanionSession(sessionId);
+      return {
+        sessionId,
+        feedback: lang === 'zh' ? '已在后台启动屏幕协作' : 'Started Screen Companion in background',
+      };
+    },
     submitToMain: submitQuickToMain,
+    onFocusChange: focused => { computerUse?.onCompanionFocusChanged(focused); },
+    onSteerDelivered: sessionId => { computerUse?.noteCompanionSteer(sessionId); },
+    readPositionOffset: mode => {
+      try {
+        const raw = kvGet(`quick_input.offset.${mode}`, configRoot);
+        if (!raw || typeof raw !== 'string') return undefined;
+        const parsed = JSON.parse(raw) as Partial<QuickInputPositionOffset>;
+        if (typeof parsed.xRatio === 'number' && typeof parsed.yRatio === 'number') {
+          const anchor = parsed.anchor === 'left' || parsed.anchor === 'center' || parsed.anchor === 'right' ? parsed.anchor : undefined;
+          return { xRatio: parsed.xRatio, yRatio: parsed.yRatio, ...(anchor ? { anchor } : {}) };
+        }
+      } catch { /* ignore malformed saved offset */ }
+      return undefined;
+    },
+    savePositionOffset: (mode, offset) => {
+      try {
+        kvSet(`quick_input.offset.${mode}`, JSON.stringify(offset), configRoot);
+      } catch { /* best-effort position persistence */ }
+    },
+    onHidePauseRequested: sessionId => {
+      computerUse?.pauseTurn(sessionId);
+    },
+    onShow: () => {
+      prewarmCompanionSession();
+    },
+    onHide: ownerId => {
+      void companionRealtime?.release(ownerId).catch(error => log.write('companion-realtime-hide', String(error)));
+    },
+    isVoiceActive: () => companionRealtime?.reserved() === true,
     log: message => log.write('quick-input', message),
   });
   quickInputRef = quickInput;
   early.add(async () => { if (!(await quickInput.shutdown()).complete) throw new Error('Quick input startup resources did not finish closing'); });
   const clipboardFiles = new ClipboardFiles({ read: options.readClipboardFiles ?? (() => clipboard.read()) });
   early.add(() => clipboardFiles.close());
+  let permissionCompanion: PermissionCompanionOverlay | undefined;
+  let lastPermissionRestartSessionId: string | undefined;
+  const readCorePermissions = async (): Promise<{
+    screenRecording: 'granted' | 'denied' | 'unknown';
+    accessibility: 'granted' | 'denied' | 'unknown';
+    microphone: 'granted' | 'denied' | 'unknown';
+  }> => {
+    const checked = object(await systemPermissions.check()) ?? {};
+    const perms = object(checked.permissions) ?? {};
+    const norm = (value: unknown): 'granted' | 'denied' | 'unknown' =>
+      value === 'granted' || value === 'denied' ? value : 'unknown';
+    return {
+      screenRecording: norm(perms.screenRecording),
+      accessibility: norm(perms.accessibility),
+      microphone: norm(perms.microphone),
+    };
+  };
+  const restartForPermissions = async (sessionId?: string): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const core = await readCorePermissions();
+      const pendingPermissions = [
+        ...(core.accessibility !== 'granted' ? ['accessibility'] : []),
+        ...(core.screenRecording !== 'granted' ? ['screenRecording'] : []),
+        ...(core.microphone !== 'granted' ? ['microphone'] : []),
+      ];
+      const effectiveSessionId = sessionId || lastPermissionRestartSessionId;
+      saveTccRestartState(configRoot, {
+        ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+        pendingPermissions,
+      });
+      permissionCompanion?.hide();
+      app.relaunch({ args: buildTccRelaunchArgs(process.argv, 'klaus') });
+      setTimeout(() => { app.exit(0); }, 120);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
   const systemPermissions = new SystemPermissions({
     preferences: systemPreferences,
     openExternal: url => shell.openExternal(url),
     language: () => setting('language') || edition.defaultLanguage || app.getLocale().split('-')[0],
+    showCompanionGuide: focusedKind => permissionCompanion ? permissionCompanion.show(focusedKind) : false,
+    closeCompanionGuide: () => { permissionCompanion?.hide(); },
     ...nativeSystemPermissionProbes(native.addon),
   });
+  permissionCompanion = new PermissionCompanionOverlay({
+    language: () => {
+      const lang = setting('language') || edition.defaultLanguage || app.getLocale();
+      return lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    },
+    checkPermissions: readCorePermissions,
+    onRestart: () => { void restartForPermissions(lastPermissionRestartSessionId); },
+    log: message => log.write('permission-companion', message),
+  });
+  early.add(() => permissionCompanion?.destroy());
   early.add(() => systemPermissions.close());
   registerAuxiliaryHandlers(registry, { quickInput, clipboard: clipboardFiles, textClipboard: clipboard,
-    permissions: systemPermissions,
+    permissions: systemPermissions, restartForPermissions: async sessionId => {
+      if (sessionId) lastPermissionRestartSessionId = sessionId;
+      return await restartForPermissions(sessionId);
+    },
   });
+  if (hasAfterTccRestartFlag(process.argv)) {
+    const recovered = consumeTccRestartState(configRoot);
+    if (recovered) {
+      void (async () => {
+        try {
+          if (recovered.sessionId) {
+            await deliverToFocusedMain('deep-link:open-session', { sessionId: recovered.sessionId }, notificationNavigation.signal);
+          }
+          emit('computer-use:tcc-recovered', {
+            ...(recovered.sessionId ? { sessionId: recovered.sessionId } : {}),
+            pendingPermissions: recovered.pendingPermissions,
+            permissions: await readCorePermissions(),
+          } as unknown as Json);
+        } catch (error) {
+          log.write('tcc-restart-recovery', String(error));
+        }
+      })();
+    }
+  }
   registerImageHandlers(registry, new ImageActions({
     media,
     remoteMedia: remoteDesktop ? {
@@ -3789,6 +4214,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onKeymapChanged: () => {
       shortcuts?.apply('main');
       shortcuts?.apply('quickInput');
+      shortcuts?.apply('screenCompanion');
+      shortcuts?.apply('screenCompanionStop');
       shortcuts?.apply('desktopPet');
       shortcuts?.apply('voiceChat');
       void desktopPet?.updateSettings({ shortcut: keymap.globalSlotValue('toggleDesktopPet') }).catch(error => log.write('desktop-pet', String(error)));
@@ -3800,7 +4227,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   // Carry a pre-existing custom system-hotkey choice from the legacy KV rows into
   // keybindings.json on first run, so upgrading does not silently reset it.
   void keymap.migrateLegacyGlobalShortcuts(key => setting(key) ?? null)
-    .then(migrated => { if (migrated) { shortcuts?.apply('main'); shortcuts?.apply('quickInput'); } })
+    .then(migrated => {
+      if (migrated) {
+        shortcuts?.apply('main');
+        shortcuts?.apply('quickInput');
+        shortcuts?.apply('screenCompanion');
+        shortcuts?.apply('desktopPet');
+      }
+    })
     .catch(error => log.write('keymap', String(error)));
   const keymapCaptures = registerKeymapHandlers(registry, {
     keymap,
@@ -3821,15 +4255,37 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   // The two os-global slots read their accelerator from the keymap now, so
   // keybindings.json — not the `SHORTCUTS` constant — is the single source.
-  const readShortcutSlot = (row: string): string | undefined =>
-    row === 'global_shortcut' ? keymap.globalSlotValue('summonMainWindow')
-      : row === 'quick_input_shortcut' ? keymap.globalSlotValue('openQuickInput')
-        : row === 'desktop_pet_shortcut' ? keymap.globalSlotValue('toggleDesktopPet')
-        : row === 'voice_chat_shortcut' ? keymap.globalSlotValue('toggleVoiceChat')
-        : setting(row);
+  const readShortcutSlot = (row: string): string | undefined => {
+    if (row === 'global_shortcut') return keymap.globalSlotValue('summonMainWindow');
+    if (row === 'quick_input_shortcut') return keymap.globalSlotValue('openQuickInput');
+    if (row === 'screen_companion_shortcut') {
+      if (computerUse?.policy.get().companionEnabled === false) return '';
+      return keymap.globalSlotValue('toggleScreenCompanion');
+    }
+    if (row === 'screen_companion_stop_shortcut') {
+      if (computerUse?.policy.get().companionEnabled === false) return '';
+      return keymap.globalSlotValue('stopScreenCompanion');
+    }
+    if (row === 'desktop_pet_shortcut') {
+      return keymap.globalSlotValue('toggleDesktopPet');
+    }
+    if (row === 'voice_chat_shortcut') return keymap.globalSlotValue('toggleVoiceChat');
+    return setting(row);
+  };
   shortcuts = new DesktopShortcuts({ shortcuts: globalShortcut, read: readShortcutSlot,
     toggleMain: () => { const owner = focusedMainWindow(); if (owner.isVisible() && owner.isFocused()) owner.hide(); else show(); },
     toggleQuickInput: async () => { const result = await quickInput.toggle(); if (!result.ok) throw new Error(result.error); },
+    toggleScreenCompanion: async () => {
+      if (computerUse?.policy.get().companionEnabled === false) return;
+      const result = await quickInput.toggle();
+      if (!result.ok) throw new Error(result.error);
+    },
+    stopScreenCompanion: async () => {
+      const stateSnapshot = computerUse?.controlState();
+      if (stateSnapshot?.mode === 'control-companion') {
+        await computerUse?.stopTurn(stateSnapshot.sessionId);
+      }
+    },
     toggleDesktopPet: async () => { await desktopPet?.toggleFromShortcut(); },
     toggleVoiceChat: async () => {
       if (powerMonitor.getSystemIdleState(1) === 'locked') return;
@@ -4148,7 +4604,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }, 'desktop-pet-realtime');
   petRealtime = new DesktopPetRealtime({
     owns: id => desktopPet!.ownsWebContents(id), visible: () => desktopPet!.snapshot().visible,
-    beforeStart: () => { if (chatVoiceRequestId !== undefined || chatRealtime?.reserved()) throw new IpcHandlerError('VOICE_BUSY', 'A voice chat is already active'); },
+    beforeStart: () => { if (chatVoiceRequestId !== undefined || chatRealtime?.reserved() || companionRealtime?.reserved()) throw new IpcHandlerError('VOICE_BUSY', 'A voice chat is already active'); },
     availability: async (ownerId, id) => {
       const targetSessionId = petVoiceTarget(id, petComposer?.conversationState(ownerId).sessionId, petMainConversations.get(focusedMainWindow().webContents.id));
       const options = await petRealtimeOptions(petRealtimeProviderId ?? '', targetSessionId);
@@ -4185,7 +4641,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     owns: ownsVoiceChat,
     visible: ownsVoiceChat,
     resumeOnStopFailure: true,
-    beforeStart: () => { if (petRealtime?.reserved()) throw new IpcHandlerError('VOICE_BUSY', 'Another voice conversation is already active'); },
+    beforeStart: () => { if (petRealtime?.reserved() || companionRealtime?.reserved()) throw new IpcHandlerError('VOICE_BUSY', 'Another voice conversation is already active'); },
     availability: async (ownerId, id) => {
       const targetSessionId = id ?? petMainConversations.get(ownerId);
       if (targetSessionId && !sessions.isCatalogVisible(targetSessionId)) throw new IpcHandlerError('BAD_REQUEST', 'The selected voice conversation is unavailable');
@@ -4212,7 +4668,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       signal?.throwIfAborted(); return value as Json;
     },
     emit: (id, event) => {
-      if (event.type === 'audio') { const owner = mainWindows.get(id); if (owner) sendToMainWindow(owner, 'voice:chat:event', event as unknown as Json); return; }
+      if (event.type !== 'state') { const owner = mainWindows.get(id); if (owner) sendToMainWindow(owner, 'voice:chat:event', event as unknown as Json); return; }
       if (chatVoiceRequestId && id === chatVoiceOwnerId && event.state.generation < chatVoiceReservedGeneration) return;
       const owner = mainWindows.get(id); if (owner) sendToMainWindow(owner, 'voice:chat:event', event as unknown as Json);
       if (id === chatVoiceOwnerId) voicePresentation?.update(id, event.state.phase === 'connecting' ? { ...event.state, sessionId: chatVoiceTargetSessionId } : event.state);
@@ -4265,7 +4721,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }
   registerVoiceChatHandlers(registry, chatRealtime, ownsVoiceChat, voicePresentation, {
     reserve: async (id, requestId, sessionId) => {
-      if (chatVoiceRequestId && (chatVoiceOwnerId !== id || chatVoiceRequestId !== requestId) || petRealtime?.reserved() || voice.service.busy()) throw new IpcHandlerError('VOICE_BUSY', 'Another voice operation is already active');
+      if (chatVoiceRequestId && (chatVoiceOwnerId !== id || chatVoiceRequestId !== requestId) || petRealtime?.reserved() || companionRealtime?.reserved() || voice.service.busy()) throw new IpcHandlerError('VOICE_BUSY', 'Another voice operation is already active');
       if (!sessionId || !sessions.isCatalogVisible(sessionId)) throw new IpcHandlerError('BAD_REQUEST', 'The voice conversation is unavailable');
       const owner = mainWindows.get(id)!;
       if (!chatVoiceRequestId) chatVoiceBackgroundThrottling = owner.webContents.getBackgroundThrottling();
@@ -4280,7 +4736,174 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   early.add(() => chatRealtime?.close());
   early.add(() => voicePresentation?.close());
-  const stopVoiceOnLock = (): void => { if (chatVoiceOwnerId !== undefined) { const owner = mainWindows.get(chatVoiceOwnerId); if (owner) sendToMainWindow(owner, 'voice:chat:toggle', { action: 'stop' }); void chatRealtime?.release(chatVoiceOwnerId).catch(error => log.write('voice-chat-lock', String(error))); } };
+  const activeCompanionAuthSource = (): string | undefined => {
+    const resolved = resolveSessionAuth(lastCompanionSessionId ?? '__companion_realtime_probe__', configRoot);
+    return resolved.kind === 'engineModel' ? resolved.source : undefined;
+  };
+  const companionRealtimeOptions = async (): Promise<PetRealtimeOptions & { voice?: string; resolvedFromActiveSource?: boolean }> => {
+    const explicit = petRealtimeProviderId;
+    const effectiveProvider = resolveSameSourceRealtimeProvider(explicit, activeCompanionAuthSource());
+    const options = await petRealtimeOptions(effectiveProvider ?? '', lastCompanionSessionId);
+    const voicePref = petRealtimeVoicePreference(options);
+    return {
+      ...options,
+      ...(voicePref ? { voice: voicePref } : {}),
+      resolvedFromActiveSource: !explicit && Boolean(effectiveProvider),
+    };
+  };
+  registry.register('screen-companion:realtime-availability', async () => {
+    return await companionRealtimeOptions() as unknown as Json;
+  }, 'screen-companion-realtime');
+  companionRealtime = new DesktopPetRealtime({
+    owns: id => quickInput.ownsWebContents(id),
+    visible: () => quickInput.isVisible(),
+    beforeStart: () => {
+      if (petRealtime?.reserved() || chatRealtime?.reserved() || chatVoiceRequestId !== undefined) {
+        throw new IpcHandlerError('VOICE_BUSY', 'Another voice conversation is already active');
+      }
+    },
+    availability: async () => await companionRealtimeOptions(),
+    prepare: async (_ownerId, _targetSessionId, signal, availability) => {
+      signal.throwIfAborted();
+      const { sessionId } = await ensureCompanionSession();
+      signal.throwIfAborted();
+      await sessions.followHistory(sessionId);
+      signal.throwIfAborted();
+      const engineId = state.liveSession(sessionId);
+      if (!engineId) throw new Error('The Screen Companion session is not active.');
+      const fgContext = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
+        ? cachedCompanionForeground.value
+        : await Promise.race([
+            computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 350)),
+          ]);
+      signal.throwIfAborted();
+      const instructions = fgContext
+        ? `Current foreground window: ${fgContext.appName}${fgContext.windowTitle ? ` — ${fgContext.windowTitle.slice(0, 120)}` : ''}.`
+        : undefined;
+      return {
+        sessionId,
+        engineId,
+        ...((availability.sourceId ?? '').startsWith('subscription:')
+          ? { authMode: (availability.sourceId ?? '').slice('subscription:'.length) }
+          : { modelProviderId: availability.sourceId }),
+        protocol: availability.protocol,
+        transcriptSource: availability.transcriptSource,
+        voice: availability.voice,
+        ...(instructions ? { instructions } : {}),
+      };
+    },
+    request: async (method, params, signal) => {
+      signal?.throwIfAborted(); const client = await sessions.client(); signal?.throwIfAborted();
+      const value = await client.requestWithTimeout(method, params, 45_000, signal ? { signal } : undefined);
+      signal?.throwIfAborted(); return value as Json;
+    },
+    emit: (id, event) => {
+      if (!quickInput.ownsWebContents(id)) return;
+      broadcaster.emit('screen-companion:realtime-event', event as unknown as Json);
+    },
+    onEngineEvent: event => {
+      if (!event.sessionId) return;
+      if (event.kind === 'input_audio_buffer.speech_started') {
+        if (computerUse?.isControlling(event.sessionId)) {
+          // Brief speech onset triggers a soft voice yield so ambient noise or a quick
+          // cough auto-resumes without destroying an in-flight batch.
+          computerUse.recordVoiceSoftYield(event.sessionId, event.turnId);
+        }
+      } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
+        const transcript = (event.text ?? '').trim();
+        if (transcript) {
+          if (computerUse?.isControlling(event.sessionId)) {
+            computerUse.preemptPendingActions(event.sessionId, event.turnId);
+          }
+          if (shouldCaptureCompanionFirstFrame(transcript)) {
+            primeRealtimePreFrame(event.sessionId);
+          }
+        }
+      } else if (event.kind === 'task.queued' || event.kind === 'task.started') {
+        lastCompanionSessionId = event.sessionId;
+        computerUse?.registerCompanionSession(event.sessionId);
+        if (event.kind === 'task.queued') {
+          if (computerUse?.isControlling(event.sessionId)) {
+            computerUse.preemptPendingActions(event.sessionId, event.turnId);
+          }
+        }
+      }
+    },
+    onPhaseChange: phase => {
+      const live = phase === 'connecting' || phase === 'active';
+      quickInput.setBackgroundThrottling(!live);
+      if (!live) {
+        lastSyncedRealtimeContextDigest = '';
+        if (realtimeContextSyncTimer) {
+          clearInterval(realtimeContextSyncTimer);
+          realtimeContextSyncTimer = undefined;
+        }
+      } else if (phase === 'active' && !realtimeContextSyncTimer) {
+        realtimeContextSyncTimer = setInterval(() => {
+          syncCompanionRealtimeContext?.();
+        }, 4000);
+        realtimeContextSyncTimer.unref?.();
+      }
+    },
+    onInterrupt: sessionId => {
+      if (sessionId) computerUse?.preemptPendingActions(sessionId);
+    },
+    log: message => log.write('companion-realtime', message),
+  });
+  let lastSyncedRealtimeContextDigest = '';
+  let realtimeContextSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let realtimeContextSyncInFlight = false;
+  const primeRealtimePreFrame = (sessionId: string): void => {
+    void computerUse?.captureFastCompanionFirstFrame(sessionId).then(frame => {
+      if (!frame || !companionRealtime?.reserved()) return;
+      void companionRealtime.appendContext(`<screen_preframe>${frame.summary}</screen_preframe>`, {
+        role: 'system',
+        imageBase64: frame.base64,
+        imageMimeType: frame.mimeType,
+      });
+    }).catch(() => {});
+  };
+  syncCompanionRealtimeContext = (): void => {
+    if (!companionRealtime?.reserved() || realtimeContextSyncInFlight || !computerUse) return;
+    realtimeContextSyncInFlight = true;
+    void (async () => {
+      try {
+        const fg = await computerUse!.captureForegroundContext().catch(() => undefined);
+        if (!companionRealtime?.reserved()) return;
+        const notes = computerUse!.taskNotes.list().slice(0, 4);
+        const fgPart = fg ? `${fg.appName}|${fg.windowTitle ?? ''}` : '';
+        const notesPart = notes.map(n => `${n.id}:${n.updatedAt}`).join(',');
+        const digest = `${fgPart}##${notesPart}`;
+        if (!digest || digest === '##' || digest === lastSyncedRealtimeContextDigest) return;
+        lastSyncedRealtimeContextDigest = digest;
+        const lines: string[] = [];
+        if (fg) {
+          lines.push(`Updated foreground window: ${fg.appName}${fg.windowTitle ? ` — ${fg.windowTitle.slice(0, 120)}` : ''}.`);
+        }
+        if (notes.length > 0) {
+          lines.push(`Shared task notes: ${notes.map(n => `${n.title}: ${n.content.slice(0, 120)}`).join(' | ')}`);
+        }
+        if (lines.length > 0) {
+          await companionRealtime.appendContext(lines.join('\n'), { role: 'system' });
+        }
+      } finally {
+        realtimeContextSyncInFlight = false;
+      }
+    })();
+  };
+  early.add(() => {
+    if (realtimeContextSyncTimer) {
+      clearInterval(realtimeContextSyncTimer);
+      realtimeContextSyncTimer = undefined;
+    }
+  });
+  registerCompanionRealtimeHandlers(registry, companionRealtime);
+  early.add(() => companionRealtime?.close());
+  const stopVoiceOnLock = (): void => {
+    if (chatVoiceOwnerId !== undefined) { const owner = mainWindows.get(chatVoiceOwnerId); if (owner) sendToMainWindow(owner, 'voice:chat:toggle', { action: 'stop' }); void chatRealtime?.release(chatVoiceOwnerId).catch(error => log.write('voice-chat-lock', String(error))); }
+    void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-lock', String(error)));
+  };
   const probeRemoteOnResume = (): void => { remoteDesktop?.onSystemResume(); bots?.onSystemResume(); };
   powerMonitor.on('lock-screen', stopVoiceOnLock);
   powerMonitor.on('resume', probeRemoteOnResume);
@@ -4350,7 +4973,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
     },
     quickInput: {
-      shortcuts: () => ['main', 'quickInput'].map(slot => ({ ...shortcuts!.state(slot as 'main' | 'quickInput') })),
+      shortcuts: () => ['main', 'quickInput'].map(slot => ({ ...shortcuts!.state(slot as 'main' | 'quickInput') })) as unknown as Json,
       card: () => quickInput.snapshot(),
       show: async context => { context.assertCurrent(); return await quickInput.show(); },
       hide: async context => { context.assertCurrent(); return await quickInput.hide(); },
@@ -4402,6 +5025,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       lastMainWindow = owner; browser.adoptWindow(owner); refreshMenus();
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-source', String(error)));
       void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error)));
+      void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error)));
     });
     owner.on('resize', () => { if (!owner.webContents.isDestroyed()) owner.webContents.send(HOST_CHANNELS.resized); });
     owner.on('close', event => {
@@ -4446,6 +5070,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       petMainConversations.delete(id);
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-source', String(error)));
       void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error)));
+      void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error)));
       feedback.releaseRenderer(id);
       for (const [sessionId, ownerId] of conversationOwners) if (ownerId === id) void memorySnapshots!.rendererUnavailable(sessionId).catch(error => log.write('memory-snapshot', String(error)));
       void sessions.detachQuestionOwner(id).catch(error => log.write('side-question-owner', String(error)));
@@ -4812,7 +5437,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const collaborationClosing = teamCollaboration!.close();
     const accountClosing = collaborationClosing.finally(() => usage.close()).finally(() => account.close());
     const quickClosing = quickInput.shutdown();
-    const voiceClosing = Promise.allSettled([quickClosing, petRealtime?.close(), chatRealtime?.close()]).then(async () => { await Promise.allSettled([...petVoiceReleases]); return voice.shutdown(); });
+    const voiceClosing = Promise.allSettled([quickClosing, petRealtime?.close(), chatRealtime?.close(), companionRealtime?.close()]).then(async () => { await Promise.allSettled([...petVoiceReleases]); return voice.shutdown(); });
     const questionsClosing = Promise.all([sessions.closeSideQuestions(), composerPredictions?.close()]);
     const mcpRuntimeClosing = mcpRuntime!.close();
     const cronClosing = cronRuntime!.close();

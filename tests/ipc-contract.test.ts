@@ -158,28 +158,30 @@ h.test('every role invoke channel is a registered invoke channel', async () => {
       assert(registered.has(channel), `${role.role}: invoke '${channel}' is registered`);
     }
     for (const channel of role.push) {
-      // quick-input:focus is the ONE targeted push, deliberately excluded from
-      // command-map's push rows (audit-command-map.mjs:69-72) because the main
-      // surface never subscribes it. It is the single allowed exception.
-      const allowed = pushRegistered.has(channel) || channel === 'quick-input:focus';
-      assert(allowed, `${role.role}: push '${channel}' is a registered push (or the targeted exception)`);
+      // quick-input:focus and quick-input:state are targeted pushes for the
+      // quick-input window alone, deliberately excluded from command-map's
+      // global push rows because the main surface never subscribes to them.
+      const allowed = pushRegistered.has(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state';
+      assert(allowed, `${role.role}: push '${channel}' is a registered push (or a targeted quick-input push)`);
     }
   }
 });
 
-h.test('the push surface contains the declared global channels and the targeted quick-input push', async () => {
-  // The union of role push lists is 37, not 36: the extra is quick-input:focus, the
-  // sole emit_to in the whole shell (quick_input.rs:393-399). This pins that exact
-  // relationship so a second targeted push, or a dropped one, is caught.
+h.test('the push surface contains the declared global channels and the targeted quick-input pushes', async () => {
+  // The union of role push lists carries two targeted quick-input pushes beyond
+  // the global registry: quick-input:focus (activation) and quick-input:state
+  // (live companion status and completion receipt updates without stealing focus).
   const contract = loadContract();
   const union = new Set<string>();
   for (const role of contract.roles) for (const channel of role.push) union.add(channel);
-  assertEqual(union.size, contract.pushChannels.length + 1, 'the union is the registry plus one targeted push');
-  const extra = [...union].filter((c) => !contract.pushChannels.includes(c));
-  assertDeepEqual(extra, ['quick-input:focus'], 'and the one extra is quick-input:focus');
-  // And it belongs to the quick-input role alone.
-  const focusRoles = contract.roles.filter((r) => r.push.includes('quick-input:focus')).map((r) => r.role);
-  assertDeepEqual(focusRoles, ['quick-input'], 'only the quick-input role may hear it');
+  assertEqual(union.size, contract.pushChannels.length + 2, 'the union is the registry plus two targeted quick-input pushes');
+  const extra = [...union].filter((c) => !contract.pushChannels.includes(c)).sort();
+  assertDeepEqual(extra, ['quick-input:focus', 'quick-input:state'], 'and the targeted extras are quick-input:focus and quick-input:state');
+  // And both belong to the quick-input role alone.
+  for (const targeted of ['quick-input:focus', 'quick-input:state']) {
+    const roles = contract.roles.filter((r) => r.push.includes(targeted)).map((r) => r.role);
+    assertDeepEqual(roles, ['quick-input'], `only the quick-input role may hear ${targeted}`);
+  }
 });
 
 // ---------------------------------------------------------------------------

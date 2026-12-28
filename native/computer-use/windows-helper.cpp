@@ -128,6 +128,87 @@ static std::wstring BaseName(const std::wstring& path) {
     auto offset = path.find_last_of(L"\\/"); auto name = offset == std::wstring::npos ? path : path.substr(offset + 1);
     if (Lower(name).ends_with(L".exe")) name.resize(name.size() - 4); return name;
 }
+static std::wstring WindowTitle(HWND window) {
+    if (!window) return {};
+    int len = GetWindowTextLengthW(window);
+    if (len <= 0) return {};
+    if (len > 1024) len = 1024;
+    std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+    int copied = GetWindowTextW(window, buf.data(), len + 1);
+    if (copied <= 0) return {};
+    buf.resize(static_cast<size_t>(copied));
+    return buf;
+}
+static bool IsPrivacyProtectedExe(const std::wstring& path) {
+    auto name = Lower(BaseName(path));
+    if (name.empty()) return false;
+    static const std::set<std::wstring> protectedNames{
+        L"1password", L"bitwarden", L"dashlane", L"lastpass", L"nordpass",
+        L"protonpass", L"proton pass", L"keepass", L"keepassxc",
+        L"windowsterminal", L"wt", L"cmd", L"powershell", L"pwsh", L"conhost",
+        L"alacritty", L"mintty", L"wezterm", L"wezterm-gui", L"kitty", L"warp",
+        L"ghostty", L"rio", L"waveterm",
+        L"duckduckgo",
+    };
+    return protectedNames.count(name) > 0;
+}
+static bool IsKnownBrowserExe(const std::wstring& path) {
+    auto name = Lower(BaseName(path));
+    static const std::set<std::wstring> browsers{
+        L"chrome", L"msedge", L"firefox", L"brave", L"opera", L"vivaldi",
+        L"chromium", L"arc", L"zen", L"waterfox", L"librewolf", L"floorp", L"duckduckgo",
+    };
+    return browsers.count(name) > 0;
+}
+static bool IsPrivateBrowserWindowTitle(const std::wstring& title, const std::wstring& path) {
+    if (title.empty()) return false;
+    auto lower = Lower(title);
+    static const std::vector<std::wstring> unambiguous{
+        L"private browsing", L"inprivate", L"incognito", L"private window",
+        L"navigation priv\u00e9e", L"privates surfen", L"inkognito",
+        L"navegaci\u00f3n privada", L"navigazione anonima", L"navigazione in incognito",
+        L"navega\u00e7\u00e3o privada", L"priv\u00e9navigatie", L"tryb prywatny",
+        L"\u0440\u0435\u0436\u0438\u043c \u0438\u043d\u043a\u043e\u0433\u043d\u0438\u0442\u043e",
+        L"\u043f\u0440\u0438\u0432\u0430\u0442\u043d\u044b\u0439 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440",
+        L"privatno pregledavanje",
+        L"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30d6\u30e9\u30a6\u30ba",
+        L"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8", L"\u30b7\u30fc\u30af\u30ec\u30c3\u30c8",
+        L"\uc2dc\ud06c\ub9bf", L"\uc0ac\uc0dd\ud65c \ubcf4\ud638",
+        L"\u65e0\u75d5\u6d4f\u89c8", L"\u7121\u75d5\u700f\u89bd",
+        L"\u65e0\u75d5\u6a21\u5f0f", L"\u7121\u75d5\u6a21\u5f0f",
+        L"\u65e0\u75d5\u7a97\u53e3", L"\u7121\u75d5\u8996\u7a97",
+        L"\u9690\u79c1\u6d4f\u89c8", L"\u96b1\u79c1\u700f\u89bd",
+        L"\u9690\u79c1\u7a97\u53e3", L"\u96b1\u79c1\u8996\u7a97",
+        L"\u79c1\u5bc6\u6d4f\u89c8", L"\u79c1\u5bc6\u700f\u89bd",
+        L"\u79c1\u4eba\u6d4f\u89c8", L"\u79c1\u4eba\u700f\u89bd",
+    };
+    for (const auto& marker : unambiguous) {
+        if (lower.find(marker) != std::wstring::npos) return true;
+    }
+    if (IsKnownBrowserExe(path)) {
+        static const std::vector<std::wstring> browserScoped{
+            L"(private)", L"[private]", L"- private", L"\u2014 private", L"\u2013 private",
+            L"\u65e0\u75d5", L"\u7121\u75d5", L"gizli",
+        };
+        for (const auto& marker : browserScoped) {
+            if (lower.find(marker) != std::wstring::npos) return true;
+        }
+    }
+    return false;
+}
+static bool IsSecureDesktopActive() {
+    HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop) {
+        DWORD err = GetLastError();
+        return err == ERROR_ACCESS_DENIED || err == ERROR_BUSY;
+    }
+    Cleanup release{[&] { CloseDesktop(desktop); }};
+    wchar_t name[256]{};
+    DWORD needed = 0;
+    if (!GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed)) return true;
+    auto lowerName = Lower(name);
+    return lowerName != L"default";
+}
 struct AppWindow { HWND hwnd; DWORD pid; std::wstring path, title; };
 static std::vector<AppWindow> AppWindows() {
     std::vector<AppWindow> result;
@@ -210,15 +291,54 @@ static void Desktop() {
     bool active = bytes >= sizeof(WTS_CONNECTSTATE_CLASS) && *reinterpret_cast<WTS_CONNECTSTATE_CLASS*>(data) == WTSActive; WTSFreeMemory(data);
     if (!active) Fail("The interactive session is disconnected; reconnect and unlock the desktop");
     HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (!desktop) Fail("The input desktop is unavailable; unlock the screen before using Computer Use");
+    if (!desktop) {
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_BUSY) {
+            Fail("Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.");
+        }
+        Fail("The input desktop is unavailable; unlock the screen before using Computer Use");
+    }
     Cleanup release{[&] { CloseDesktop(desktop); }}; wchar_t name[256]{}; DWORD needed = 0;
-    if (!GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) || Lower(name) != L"default") Fail("The desktop is locked or protected; automatic unlock is unavailable");
+    if (!GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed)) {
+        Fail("Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.");
+    }
+    auto deskName = Lower(name);
+    if (deskName == L"winlogon" || deskName == L"screen-saver") {
+        Fail("Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.");
+    }
+    if (deskName != L"default") Fail("The desktop is locked or protected; automatic unlock is unavailable");
+}
+static bool IsConfirmedActionGrace(const JsonObject& args) {
+    if (!args.GetNamedBoolean(L"confirmedByUser", false)) return false;
+    if (!args.HasKey(L"confirmedAtMs") || args.GetNamedValue(L"confirmedAtMs").ValueType() != JsonValueType::Number) return false;
+    const double at = args.GetNamedNumber(L"confirmedAtMs", 0.0);
+    return std::isfinite(at) && std::fabs(Now() - at) <= 3000.0;
+}
+static void RestoreConfirmedForeground(HWND window) {
+    if (!window || !IsWindow(window)) return;
+    if (GetAncestor(GetForegroundWindow(), GA_ROOT) == window) return;
+    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
+    auto end = Clock::now() + std::chrono::milliseconds(500);
+    while (GetAncestor(GetForegroundWindow(), GA_ROOT) != window && Clock::now() < end) Pause(10);
 }
 static void Presence(const JsonObject& args) {
-    Desktop(); LASTINPUTINFO info{sizeof(info),0}; if (!GetLastInputInfo(&info)) Fail("User input presence could not be determined");
+    Desktop();
+    if (IsConfirmedActionGrace(args)) return;
+    LASTINPUTINFO info{sizeof(info),0}; if (!GetLastInputInfo(&info)) Fail("User input presence could not be determined");
     double idle = static_cast<DWORD>(GetTickCount() - info.dwTime) / 1000.0;
     double own = std::max(postedAt, args.GetNamedNumber(L"lastOwnInputAt", 0));
-    if (idle < 1.5 && (own <= 0 || idle + 0.2 < (Now()-own)/1000)) Fail("The user is interacting with this computer. Wait two seconds and try again");
+    double idleFloor = 1.5;
+    if (args.HasKey(L"presenceIdleFloorSec") && args.GetNamedValue(L"presenceIdleFloorSec").ValueType() == JsonValueType::Number) {
+        const double requested = args.GetNamedNumber(L"presenceIdleFloorSec", 1.5);
+        if (std::isfinite(requested)) idleFloor = std::max(0.75, std::min(1.5, requested));
+    }
+    if (idleFloor < 1.5) {
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) || (GetAsyncKeyState(VK_MBUTTON) & 0x8000)) {
+            Fail("The user is interacting with this computer. Wait two seconds and try again");
+        }
+    }
+    if (idle < idleFloor && (own <= 0 || idle + 0.2 < (Now()-own)/1000)) Fail("The user is interacting with this computer. Wait two seconds and try again");
 }
 static void Foreground(HWND window, DWORD pid) {
     Check(); DWORD current = 0; HWND front = GetAncestor(GetForegroundWindow(), GA_ROOT); GetWindowThreadProcessId(front, &current);
@@ -494,11 +614,19 @@ static JsonObject Capture(HWND window,const RECT& bounds,const CaptureOptions& o
 }
 static JsonObject State(const JsonObject& args) {
     Desktop();auto identity=args.GetNamedObject(L"app");DWORD pid=VerifyApp(identity);HWND window=WindowFor(pid);RECT bounds=WindowBounds(window);
+    auto processPath = ProcessPath(pid);
+    auto title = WindowTitle(window);
+    if (IsPrivacyProtectedExe(processPath) || IsPrivateBrowserWindowTitle(title, processPath)) {
+        Fail("Computer Use is blocked from observing this protected window for privacy and security reasons.");
+    }
     auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);com_ptr<IUIAutomationElement> root;Require(automation->ElementFromHandle(window,root.put()),"Approved accessibility root is unavailable");
     com_ptr<IUIAutomationTreeWalker> walker;Require(automation->get_ControlViewWalker(walker.put()),"Accessibility walker is unavailable");
     JsonArray rows;size_t budget=0,visited=0;Walk(walker.get(),root.get(),L"w0",0,0,rows,budget,visited);auto image=Capture(window,bounds,CaptureOptionsFromArgs(args));
     VerifyApp(identity);if(window!=WindowFor(pid)||!SameBounds(bounds,WindowBounds(window)))Fail("Approved window moved during capture; request fresh state");
-    JsonObject value;value.Insert(L"app",Identity(ProcessPath(pid),Text(identity,L"input"),pid));value.Insert(L"windowId",N(static_cast<double>(reinterpret_cast<UINT_PTR>(window))));
+    auto appObj = Identity(processPath, Text(identity, L"input"), pid);
+    if (!title.empty()) appObj.Insert(L"windowTitle", S(title));
+    JsonObject value;value.Insert(L"app",appObj);value.Insert(L"windowId",N(static_cast<double>(reinterpret_cast<UINT_PTR>(window))));
+    if (!title.empty()) value.Insert(L"windowTitle", S(title));
     value.Insert(L"bounds",Rectangle(bounds));value.Insert(L"elements",rows);value.Insert(L"screenshot",image);return value;
 }
 
@@ -678,15 +806,37 @@ static void SettleAfterAction(const RECT* region, const std::vector<uint8_t>& be
     }
 }
 
-static void MouseClicks(const std::function<void()>& verify,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
+static void MouseClicks(const std::function<void()>& verify,POINT point,const std::wstring& button,int count,const PointerPacing& pacing,double durationSeconds=0.0) {
     DWORD down,up;MouseButtons(button,down,up);
     MovePointerSmooth(verify,point,pacing);
     int betweenClicksMs = (pacing.settleDelayMs <= 120 && count == 1) ? 15 : 50;
-    for(int i=0;i<count;i++){verify();UINT accepted=0;std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,down),Pointer(point,up)};
-        Cleanup cleanup{[&]{if(accepted==2){std::vector<INPUT> release{Pointer(point,up)};Send(release,true);}}};Send(events,false,&accepted);Pause(betweenClicksMs);}
+    int holdMs = durationSeconds > 0.0 ? static_cast<int>(std::llround(durationSeconds * 1000.0)) : 0;
+    for(int i=0;i<count;i++){
+        verify();
+        if (holdMs > 0) {
+            UINT accepted = 0;
+            bool released = false;
+            Cleanup cleanup{[&]{
+                if (!released && accepted >= 2) {
+                    std::vector<INPUT> release{Pointer(point, up)};
+                    Send(release, true);
+                }
+            }};
+            std::vector<INPUT> pressEvents{Pointer(point, MOUSEEVENTF_MOVE), Pointer(point, down)};
+            Send(pressEvents, false, &accepted);
+            Pause(holdMs);
+            std::vector<INPUT> releaseEvents{Pointer(point, up)};
+            Send(releaseEvents);
+            released = true;
+        } else {
+            UINT accepted=0;std::vector<INPUT> events{Pointer(point,MOUSEEVENTF_MOVE),Pointer(point,down),Pointer(point,up)};
+            Cleanup cleanup{[&]{if(accepted==2){std::vector<INPUT> release{Pointer(point,up)};Send(release,true);}}};Send(events,false,&accepted);
+        }
+        Pause(betweenClicksMs);
+    }
 }
-static void Mouse(HWND window,DWORD pid,POINT point,const std::wstring& button,int count,const PointerPacing& pacing) {
-    GuardNoMouseHeld();PointerTarget(window,pid,point);MouseClicks([&]{PointerTarget(window,pid,point);},point,button,count,pacing);
+static void Mouse(HWND window,DWORD pid,POINT point,const std::wstring& button,int count,const PointerPacing& pacing,double durationSeconds=0.0) {
+    GuardNoMouseHeld();PointerTarget(window,pid,point);MouseClicks([&]{PointerTarget(window,pid,point);},point,button,count,pacing,durationSeconds);
 }
 static bool Extended(WORD key) { return key==VK_LEFT||key==VK_RIGHT||key==VK_UP||key==VK_DOWN||key==VK_HOME||key==VK_END||key==VK_PRIOR||key==VK_NEXT||key==VK_DELETE||key==VK_LWIN; }
 static WORD KeyCode(const std::wstring& name) {
@@ -863,7 +1013,9 @@ static void Secondary(IUIAutomationElement* element,const std::wstring& action) 
     Fail("Element no longer exposes the requested secondary action");
 }
 static JsonObject Action(const JsonObject& args) {
-    Presence(args);auto identity=args.GetNamedObject(L"app");DWORD pid=VerifyApp(identity);HWND window=WindowFor(pid);Foreground(window,pid);RECT bounds=WindowBounds(window);
+    Presence(args);auto identity=args.GetNamedObject(L"app");DWORD pid=VerifyApp(identity);HWND window=WindowFor(pid);
+    if (IsConfirmedActionGrace(args)) RestoreConfirmedForeground(window);
+    Foreground(window,pid);RECT bounds=WindowBounds(window);
     auto expected=static_cast<UINT_PTR>(Number(args,L"windowId",1,9007199254740991));
     if(reinterpret_cast<UINT_PTR>(window)!=expected||!SameBounds(bounds,ReadBounds(args.GetNamedObject(L"windowBounds"))))Fail("Approved window changed; read fresh app state before sending input");
     auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);com_ptr<IUIAutomationElement> element;
@@ -873,12 +1025,13 @@ static JsonObject Action(const JsonObject& args) {
     auto beforeLuma = actionPacing.settleDelayMs <= 120 ? SampleFastLumaGrid(&bounds) : std::vector<uint8_t>{};
     if(args.HasKey(L"element"))element=Element(automation.get(),window,args.GetNamedObject(L"element"),name==L"set_value");
     if(name==L"click"){
-        if(args.HasKey(L"key")||args.HasKey(L"duration"))Fail("Computer Use click key and duration are unavailable on Windows");
+        if(args.HasKey(L"key"))Fail("Computer Use click key is unavailable on Windows");
+        double duration = args.HasKey(L"duration") ? Number(args, L"duration", 0, 30) : 0.0;
         auto button=Text(args,L"mouse_button");int count=static_cast<int>(Number(args,L"click_count",1,5));
         auto invoke=element?Pattern<IUIAutomationInvokePattern>(element.get(),UIA_InvokePatternId):com_ptr<IUIAutomationInvokePattern>{};
-        if(invoke&&count==1&&button==L"left"){Foreground(window,pid);Require(invoke->Invoke(),"Native Invoke failed; action was not retried");postedAt=Now();}
+        if(invoke&&count==1&&button==L"left"&&duration<=0.0){Foreground(window,pid);Require(invoke->Invoke(),"Native Invoke failed; action was not retried");postedAt=Now();}
         else{POINT point{};if(element){RECT r{};Require(element->get_CurrentBoundingRectangle(&r),"Element bounds are unavailable");point={(r.left+r.right)/2,(r.top+r.bottom)/2};if(!PtInRect(&bounds,point))Fail("Element is outside the approved window");}
-            else point=Point(args.GetNamedObject(L"point"),bounds);Mouse(window,pid,point,button,count,PointerPacingFromArgs(args));}
+            else point=Point(args.GetNamedObject(L"point"),bounds);Mouse(window,pid,point,button,count,PointerPacingFromArgs(args),duration);}
     }else if(name==L"perform_secondary_action"){if(!element)Fail("An accessibility element is required");Foreground(window,pid);Secondary(element.get(),Text(args,L"action",512));postedAt=Now();
     }else if(name==L"set_value"){
         if(!element)Fail("An accessibility element is required");auto pattern=Pattern<IUIAutomationValuePattern>(element.get(),UIA_ValuePatternId);BOOL readonly=TRUE;
@@ -962,13 +1115,17 @@ static constexpr UINT UserYieldEventMsg = WM_APP + 2;
 static constexpr WPARAM UserYieldSourceMouse = 1;
 static constexpr WPARAM UserYieldSourceKeyboard = 2;
 static constexpr WPARAM UserYieldSourceWheel = 3;
+static constexpr WPARAM UserYieldSourcePointer = 4;
+static constexpr WPARAM UserYieldSourceClick = 5;
 static std::atomic<DWORD> YieldPumpThread{0};
 static std::atomic<bool> YieldFired{false};
+static std::atomic<bool> YieldContinuous{false};
 static HHOOK YieldMouseHook = nullptr;
 static HHOOK YieldKeyboardHook = nullptr;
 static double YieldArmedAt = 0;
 static double YieldGraceMs = 300.0;
 static double YieldMoveThresholdSq = 24.0 * 24.0;
+static double YieldLastEmitAt = 0;
 static bool YieldHasAnchor = false;
 static POINT YieldAnchor{0, 0};
 static bool YieldHasOwnPoint = false;
@@ -976,6 +1133,13 @@ static POINT YieldLastOwnPoint{0, 0};
 static double YieldLastOwnAt = 0;
 
 static void SignalUserYield(WPARAM source) {
+    if (YieldContinuous.load(std::memory_order_relaxed)) {
+        const double now = Now();
+        if (YieldLastEmitAt > 0 && (now - YieldLastEmitAt) < 150.0) return;
+        YieldLastEmitAt = now;
+        PostThreadMessageW(YieldPumpThread.load(), UserYieldEventMsg, source, 0);
+        return;
+    }
     if (!YieldFired.exchange(true)) {
         PostThreadMessageW(YieldPumpThread.load(), UserYieldEventMsg, source, 0);
     }
@@ -1009,7 +1173,7 @@ static LRESULT CALLBACK UserYieldMouseProc(int code, WPARAM wParam, LPARAM lPara
             return CallNextHookEx(YieldMouseHook, code, wParam, lParam);
         }
         if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) {
-            SignalUserYield(UserYieldSourceMouse);
+            SignalUserYield(UserYieldSourceClick);
         } else if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
             SignalUserYield(UserYieldSourceWheel);
         } else if (wParam == WM_MOUSEMOVE) {
@@ -1029,7 +1193,8 @@ static LRESULT CALLBACK UserYieldMouseProc(int code, WPARAM wParam, LPARAM lPara
                     const double dx = static_cast<double>(mouse->pt.x - YieldAnchor.x);
                     const double dy = static_cast<double>(mouse->pt.y - YieldAnchor.y);
                     if (dx * dx + dy * dy >= YieldMoveThresholdSq) {
-                        SignalUserYield(UserYieldSourceMouse);
+                        YieldAnchor = mouse->pt;
+                        SignalUserYield(UserYieldSourcePointer);
                     }
                 }
             }
@@ -1049,6 +1214,11 @@ static void WatchUserYield(const JsonObject& args) {
     }
     YieldMoveThresholdSq = threshold * threshold;
     YieldGraceMs = graceMs;
+    YieldContinuous.store(
+        args.HasKey(L"continuous")
+        && args.GetNamedValue(L"continuous").ValueType() == JsonValueType::Boolean
+        && args.GetNamedBoolean(L"continuous"));
+    YieldLastEmitAt = 0;
     YieldFired.store(false);
     YieldHasAnchor = false;
     YieldHasOwnPoint = false;
@@ -1081,10 +1251,12 @@ static void WatchUserYield(const JsonObject& args) {
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (message.message == UserYieldEventMsg) {
             const char* source = message.wParam == UserYieldSourceKeyboard ? "keyboard"
-                : (message.wParam == UserYieldSourceWheel ? "wheel" : "mouse");
+                : (message.wParam == UserYieldSourceWheel ? "wheel"
+                    : (message.wParam == UserYieldSourceClick ? "click"
+                        : (message.wParam == UserYieldSourcePointer ? "pointer" : "mouse")));
             std::string payload = std::string("{\"event\":\"physicalInput\",\"source\":\"") + source + "\"}";
             EmitWatchFrame(payload.c_str());
-            break;
+            if (!YieldContinuous.load(std::memory_order_relaxed)) break;
         }
         TranslateMessage(&message);
         DispatchMessage(&message);
@@ -1203,15 +1375,66 @@ static std::vector<DesktopMonitor> VisibleMonitors() {
         return TRUE;},reinterpret_cast<LPARAM>(&monitors))||monitors.empty())Fail("Desktop display enumeration failed");
     Check();return monitors;
 }
+static double DisplayScaleFactor(HMONITOR monitor) {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn fn = []() -> GetDpiForMonitorFn {
+        HMODULE mod = LoadLibraryW(L"shcore.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(mod, "GetDpiForMonitor"));
+    }();
+    if (fn && monitor) {
+        UINT dpiX = 96, dpiY = 96;
+        if (SUCCEEDED(fn(monitor, 0, &dpiX, &dpiY)) && dpiX >= 48 && dpiX <= 960) {
+            (void)dpiY;
+            return static_cast<double>(dpiX) / 96.0;
+        }
+    }
+    return 1.0;
+}
+static JsonObject ForegroundWindowInfo() {
+    JsonObject result;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return result;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return result;
+    result.Insert(L"pid", N(pid));
+    result.Insert(L"windowId", N(static_cast<double>(reinterpret_cast<UINT_PTR>(fg))));
+    auto path = ProcessPath(pid);
+    if (!path.empty()) {
+        auto bundle = Lower(path.substr(path.find_last_of(L"\\/") + 1));
+        if (!bundle.empty()) result.Insert(L"bundleId", S(bundle));
+    }
+    RECT rect{};
+    if (GetWindowRect(fg, &rect) && rect.right > rect.left && rect.bottom > rect.top) {
+        result.Insert(L"bounds", Rectangle(rect));
+    }
+    return result;
+}
 static JsonObject DesktopState(const JsonObject& args) {
     Desktop();if(!GraphicsCaptureSession::IsSupported())Fail("Windows Graphics Capture is unavailable");
     auto options = CaptureOptionsFromArgs(args);
     auto monitors=VisibleMonitors();auto virtualBounds=VirtualScreenRect();
+    POINT cursorPt{0, 0};
+    const bool hasCursor = GetCursorPos(&cursorPt) != FALSE;
     UINT canvasWidth=static_cast<UINT>(virtualBounds.right-virtualBounds.left),canvasHeight=static_cast<UINT>(virtualBounds.bottom-virtualBounds.top);
     if(static_cast<int64_t>(canvasWidth)*canvasHeight>32000000)Fail("The desktop display geometry exceeds the capture limit");
     auto devices=MakeCaptureDevices();
     std::vector<BYTE> canvas(static_cast<size_t>(canvasWidth)*canvasHeight*4);JsonArray displays;
-    for(const auto& monitor:monitors){
+    int pointerDisplayId = -1;
+    int pointerDisplayIndex = -1;
+    int primaryDisplayIndex = 0;
+    for(size_t mIdx = 0; mIdx < monitors.size(); ++mIdx){
+        const auto& monitor = monitors[mIdx];
+        MONITORINFO mInfo{}; mInfo.cbSize = sizeof(mInfo);
+        const bool isPrimary = GetMonitorInfoW(monitor.handle, &mInfo) && ((mInfo.dwFlags & MONITORINFOF_PRIMARY) != 0);
+        if (isPrimary) primaryDisplayIndex = static_cast<int>(mIdx);
+        const bool isPointer = hasCursor && PtInRect(&monitor.bounds, cursorPt) != FALSE;
+        const int displayId = static_cast<int>(mIdx + 1);
+        if (isPointer && pointerDisplayId < 0) {
+            pointerDisplayId = displayId;
+            pointerDisplayIndex = static_cast<int>(mIdx);
+        }
         auto interop=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();GraphicsCaptureItem item{nullptr};
         Require(interop->CreateForMonitor(monitor.handle,guid_of<GraphicsCaptureItem>(),put_abi(item)),"Desktop display capture is unavailable");
         auto size=item.Size();
@@ -1228,13 +1451,97 @@ static JsonObject DesktopState(const JsonObject& args) {
             std::memcpy(canvas.data()+(static_cast<size_t>(y)*canvasWidth+static_cast<size_t>(first))*4,
                 pixels.pixels.data()+(static_cast<size_t>(row)*pixels.width+static_cast<size_t>(first-originX))*4,static_cast<size_t>(last-first)*4);
         }
-        JsonObject display;display.Insert(L"bounds",Rectangle(monitor.bounds));display.Insert(L"width",N(pixels.width));display.Insert(L"height",N(pixels.height));displays.Append(display);
+        JsonObject display;
+        display.Insert(L"id", N(displayId));
+        display.Insert(L"index", N(static_cast<int>(mIdx)));
+        display.Insert(L"bounds", Rectangle(monitor.bounds));
+        display.Insert(L"width", N(pixels.width));
+        display.Insert(L"height", N(pixels.height));
+        display.Insert(L"scaleFactor", N(DisplayScaleFactor(monitor.handle)));
+        display.Insert(L"isPrimary", JsonValue::CreateBooleanValue(isPrimary));
+        display.Insert(L"isPointerDisplay", JsonValue::CreateBooleanValue(isPointer));
+        displays.Append(display);
+    }
+    if (pointerDisplayId < 0 && !monitors.empty()) {
+        pointerDisplayIndex = primaryDisplayIndex;
+        pointerDisplayId = primaryDisplayIndex + 1;
+    }
+    int activeDisplayId = -1;
+    if (!options.hasCrop && !monitors.empty()) {
+        int selectedIdx = -1;
+        if (args.HasKey(L"displayId") && args.GetNamedValue(L"displayId").ValueType() == JsonValueType::Number) {
+            const int reqId = static_cast<int>(Number(args, L"displayId", 1, static_cast<double>(monitors.size())));
+            selectedIdx = reqId - 1;
+        } else if (args.HasKey(L"viewMode")
+            && args.GetNamedValue(L"viewMode").ValueType() == JsonValueType::String
+            && Text(args, L"viewMode") == L"active_display") {
+            selectedIdx = pointerDisplayIndex >= 0 ? pointerDisplayIndex : primaryDisplayIndex;
+        }
+        if (selectedIdx >= 0 && selectedIdx < static_cast<int>(monitors.size())) {
+            activeDisplayId = selectedIdx + 1;
+            const RECT& mb = monitors[static_cast<size_t>(selectedIdx)].bounds;
+            options.hasCrop = true;
+            options.cropX = static_cast<double>(mb.left - virtualBounds.left) / static_cast<double>(canvasWidth);
+            options.cropY = static_cast<double>(mb.top - virtualBounds.top) / static_cast<double>(canvasHeight);
+            options.cropW = static_cast<double>(mb.right - mb.left) / static_cast<double>(canvasWidth);
+            options.cropH = static_cast<double>(mb.bottom - mb.top) / static_cast<double>(canvasHeight);
+        }
     }
     FrameBytes stitched;stitched.pixels=std::move(canvas);stitched.width=canvasWidth;stitched.height=canvasHeight;
+    uint32_t redactedWindowCount = 0;
+    struct RedactContext {
+        std::vector<BYTE>* pixels;
+        UINT width;
+        UINT height;
+        RECT virtualBounds;
+        uint32_t* count;
+    } redactCtx{&stitched.pixels, canvasWidth, canvasHeight, virtualBounds, &redactedWindowCount};
+    EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hwnd, &wpid);
+        if (!wpid || wpid == GetCurrentProcessId()) return TRUE;
+        auto wpath = ProcessPath(wpid);
+        auto wtitle = WindowTitle(hwnd);
+        if (!IsPrivacyProtectedExe(wpath) && !IsPrivateBrowserWindowTitle(wtitle, wpath)) return TRUE;
+        RECT wr{};
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
+            if (!GetWindowRect(hwnd, &wr)) return TRUE;
+        }
+        auto* ctx = reinterpret_cast<RedactContext*>(lparam);
+        LONG x0 = std::max<LONG>(0, wr.left - ctx->virtualBounds.left);
+        LONG y0 = std::max<LONG>(0, wr.top - ctx->virtualBounds.top);
+        LONG x1 = std::min<LONG>(static_cast<LONG>(ctx->width), wr.right - ctx->virtualBounds.left);
+        LONG y1 = std::min<LONG>(static_cast<LONG>(ctx->height), wr.bottom - ctx->virtualBounds.top);
+        if (x1 <= x0 || y1 <= y0) return TRUE;
+        for (LONG y = y0; y < y1; ++y) {
+            BYTE* row = ctx->pixels->data() + (static_cast<size_t>(y) * ctx->width + static_cast<size_t>(x0)) * 4;
+            for (LONG x = x0; x < x1; ++x) {
+                row[0] = 26; row[1] = 20; row[2] = 18; row[3] = 255;
+                row += 4;
+            }
+        }
+        (*ctx->count)++;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&redactCtx));
     HWND foreground=GetForegroundWindow();DWORD pid=0;if(foreground)GetWindowThreadProcessId(foreground,&pid);
     JsonObject value;std::wstring path=pid&&pid!=GetCurrentProcessId()?ProcessPath(pid):std::wstring{};
-    if(!path.empty())value.Insert(L"app",Identity(path,BaseName(path),pid));
+    std::wstring fgTitle = foreground ? WindowTitle(foreground) : std::wstring{};
+    if(!path.empty()){
+        auto fgApp = Identity(path,BaseName(path),pid);
+        if (!fgTitle.empty()) fgApp.Insert(L"windowTitle", S(fgTitle));
+        value.Insert(L"app", fgApp);
+    }
     else value.Insert(L"app",JsonValue::CreateNullValue());
+    if (!fgTitle.empty()) value.Insert(L"windowTitle", S(fgTitle));
+    if (foreground && pid && pid != GetCurrentProcessId()) {
+        value.Insert(L"foregroundWindowId", N(static_cast<double>(reinterpret_cast<UINT_PTR>(foreground))));
+        RECT fgRect{};
+        if (GetWindowRect(foreground, &fgRect) && fgRect.right > fgRect.left && fgRect.bottom > fgRect.top) {
+            value.Insert(L"foregroundWindowBounds", Rectangle(fgRect));
+        }
+    }
+    value.Insert(L"redactedWindowCount", N(redactedWindowCount));
     RECT appliedCrop{};
     auto encoded = ScaleAndEncode(stitched, options, &appliedCrop);
     if (options.hasCrop) {
@@ -1247,22 +1554,42 @@ static JsonObject DesktopState(const JsonObject& args) {
     }
     value.Insert(L"screenshot", encoded);value.Insert(L"virtualBounds",Rectangle(virtualBounds));
     value.Insert(L"displays",displays);value.Insert(L"sourceWidth",N(canvasWidth));value.Insert(L"sourceHeight",N(canvasHeight));
+    if (activeDisplayId > 0) value.Insert(L"activeDisplayId", N(activeDisplayId));
+    if (pointerDisplayId > 0) value.Insert(L"pointerDisplayId", N(pointerDisplayId));
+    if (pointerDisplayIndex >= 0) value.Insert(L"pointerDisplayIndex", N(pointerDisplayIndex));
     return value;
 }
 static JsonObject DesktopAction(const JsonObject& args) {
     auto name=Text(args,L"name");
     if(name!=L"mouse_up")Presence(args);
+    if (name != L"mouse_up" && name != L"mouse_move" && IsConfirmedActionGrace(args) && args.HasKey(L"app")) {
+        auto expected = args.GetNamedObject(L"app");
+        if (expected.HasKey(L"pid")) {
+            DWORD expectedPid = static_cast<DWORD>(Number(expected, L"pid", 1, INT32_MAX));
+            HWND targetWin = nullptr;
+            try { targetWin = WindowFor(expectedPid); } catch (...) { targetWin = nullptr; }
+            if (targetWin) RestoreConfirmedForeground(targetWin);
+        }
+    }
     auto pacing=PointerPacingFromArgs(args);
     HWND beforeFg = GetForegroundWindow();
     DWORD beforeFgPid = 0;
     if (beforeFg) GetWindowThreadProcessId(beforeFg, &beforeFgPid);
+    if (name != L"mouse_up" && beforeFg && beforeFgPid && beforeFgPid != GetCurrentProcessId()) {
+        auto fgPath = ProcessPath(beforeFgPid);
+        auto fgTitle = WindowTitle(beforeFg);
+        if (IsPrivacyProtectedExe(fgPath) || IsPrivateBrowserWindowTitle(fgTitle, fgPath)) {
+            Fail("Computer Use is blocked from operating this protected window for privacy and security reasons.");
+        }
+    }
     auto beforeLuma = (pacing.settleDelayMs <= 120 && name != L"mouse_up" && name != L"mouse_move")
         ? SampleFastLumaGrid(nullptr)
         : std::vector<uint8_t>{};
     if(name==L"click"){
         DesktopIdentity(args);GuardNoMouseHeld();POINT point=DesktopPoint(args);
         auto button=args.HasKey(L"mouse_button")?Text(args,L"mouse_button"):std::wstring(L"left");
-        MouseClicks([&]{Presence(args);},point,button,static_cast<int>(Number(args,L"click_count",1,3)),pacing);
+        double duration = args.HasKey(L"duration") ? Number(args, L"duration", 0, 30) : 0.0;
+        MouseClicks([&]{Presence(args);},point,button,static_cast<int>(Number(args,L"click_count",1,3)),pacing,duration);
     }else if(name==L"move"){
         DesktopIdentity(args);POINT point=DesktopPoint(args);
         MovePointerSmooth([&]{Presence(args);},point,pacing);
@@ -1347,10 +1674,22 @@ int main() {
         // host keeps stdin open and waits for the actual process/stdio close.
         std::thread([]{try{Line(1024);}catch(...){}cancelled.store(true);}).detach();
         auto args=request.GetNamedObject(L"args");JsonObject result;
-        if((method==L"action"||method==L"desktopAction")&&Text(args,L"name")==L"press_key"&&args.HasKey(L"duration"))operationDeadline=std::max(operationDeadline,13+Number(args,L"duration",0,30));
-        if(method==L"capabilities"){InteractiveSession();auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);result.Insert(L"version",N(1));result.Insert(L"supported",B(automation&&GraphicsCaptureSession::IsSupported()));}
+        if((method==L"action"||method==L"desktopAction")&&args.HasKey(L"duration")){
+            auto opName = Text(args, L"name");
+            if (opName == L"press_key") operationDeadline = std::max(operationDeadline, 13 + Number(args, L"duration", 0, 30));
+            else if (opName == L"click") operationDeadline = std::max(operationDeadline, 13 + Number(args, L"duration", 0, 30) * (args.HasKey(L"click_count") ? Number(args, L"click_count", 1, 5) : 1.0));
+        }
+        if(method==L"capabilities"){
+            InteractiveSession();
+            auto automation=create_instance<IUIAutomation>(CLSID_CUIAutomation);
+            result.Insert(L"version",N(1));
+            result.Insert(L"supported",B(automation&&GraphicsCaptureSession::IsSupported()));
+            result.Insert(L"desktop",B(true));
+            result.Insert(L"clickDuration",B(true));
+            result.Insert(L"secureDesktopActive",B(IsSecureDesktopActive()));
+        }
         else if(method==L"resolve")result=Resolve(Text(args,L"input"));else if(method==L"activate")result=Activate(args);else if(method==L"state")result=State(args);
-        else if(method==L"action")result=Action(args);else if(method==L"desktopState")result=DesktopState(args);else if(method==L"desktopAction")result=DesktopAction(args);else if(method==L"listApps")result=ListApps();else Fail("Unknown Computer Use native method");
+        else if(method==L"action")result=Action(args);else if(method==L"desktopState")result=DesktopState(args);else if(method==L"desktopAction")result=DesktopAction(args);else if(method==L"foregroundWindow")result=ForegroundWindowInfo();else if(method==L"listApps")result=ListApps();else Fail("Unknown Computer Use native method");
         Check();response.Insert(L"ok",B(true));response.Insert(L"result",result);
     }catch(const std::exception& error){response.Insert(L"ok",B(false));response.Insert(L"error",S(to_hstring(error.what())));}
     catch(const hresult_error& error){response.Insert(L"ok",B(false));response.Insert(L"error",S(L"Computer Use OS call failed (HRESULT "+std::to_wstring(static_cast<uint32_t>(error.code().value))+L")"));}

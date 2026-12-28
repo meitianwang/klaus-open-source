@@ -611,6 +611,7 @@ export const LIBRARY: Record<string, string> = {
   'settings-nav-hooks': shell(webhooksLogoSvg),
   'settings-nav-instructions': shell(fileTextSvg),
   'settings-nav-computer-history': shell(clockCounterClockwiseSvg),
+  'settings-nav-screen-companion': shell(monitorPlaySvg),
   'settings-nav-mobile': shell(deviceMobileSvg),
   'settings-nav-models': shell(stackSvg),
   'settings-nav-model-tiers': shell(stairsSvg),
@@ -717,6 +718,7 @@ export const LIBRARY: Record<string, string> = {
   'user-menu-arrow': shell(caretRightSvg, { cls: 'menu-arrow' }),
   // 整圆表盘（lucide circle-gauge）：缺口圆环 + 圆头指针 + 轴心。
   'sidebar-user-update': shell(downloadSimpleSvg),
+  'sb-rail-screen-companion': shell(monitorPlaySvg),
   'sidebar-user-usage': lucideShell(circleGaugeSvg),
   'sidebar-user-gear': shell(gearSvg),
   // 主区 / composer

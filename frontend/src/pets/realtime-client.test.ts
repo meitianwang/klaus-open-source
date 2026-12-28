@@ -258,4 +258,81 @@ describe('engine-mediated websocket voice', () => {
     expect(row.calls.controls.some(control => (control as { action?: string }).action === 'interrupt')).toBe(true);
     await row.client.dispose();
   });
+  test('frameless speaking barge-in mutes WebRTC audio immediately and unmutes on next speaking turn', async () => {
+    let speechStartedCount = 0;
+    const row = fixture();
+    row.options.onSpeechStarted = () => { speechStartedCount += 1; };
+    row.setState(state({ protocol: 'frameless', transcriptSource: 'engine', sourceId: 'subscription:codex' }));
+    await row.client.start();
+    await row.connect();
+    row.client.applyState(state({ phase: 'active', activity: 'speaking', generation: 1, sessionId: 'voice-thread', protocol: 'frameless', transcriptSource: 'engine' }));
+    expect(row.audio.muted).toBe(false);
+    await row.client.interrupt();
+    expect(row.audio.muted).toBe(true);
+    expect(row.calls.controls.some(control => (control as { action?: string }).action === 'interrupt')).toBe(true);
+    row.client.speechStarted(1);
+    expect(speechStartedCount).toBe(1);
+    // Transitioning out of speaking and back into speaking releases bargeInMuted.
+    row.client.applyState(state({ phase: 'active', activity: 'listening', generation: 1, sessionId: 'voice-thread', protocol: 'frameless', transcriptSource: 'engine' }));
+    row.client.applyState(state({ phase: 'active', activity: 'speaking', generation: 1, sessionId: 'voice-thread', protocol: 'frameless', transcriptSource: 'engine' }));
+    expect(row.audio.muted).toBe(false);
+    await row.client.dispose();
+  });
+  test('full Frameless WebRTC sequence keeps audio audible on initial speech, preserves receipt on response.done, mutes on mid-speech barge-in, and unmutes on next turn', async () => {
+    let receiptVisible = false;
+    let speechStartedCount = 0;
+    const row = fixture();
+    row.options.onSpeechStarted = () => {
+      speechStartedCount += 1;
+      if (receiptVisible) receiptVisible = false;
+      if (row.client.snapshot().activity === 'speaking') {
+        void row.client.interrupt().catch(() => {});
+      }
+    };
+    const base = { phase: 'active' as const, generation: 1, sessionId: 'voice-thread', protocol: 'frameless' as const, transcriptSource: 'engine' as const, sourceId: 'subscription:codex' };
+    row.setState(state({ protocol: 'frameless', transcriptSource: 'engine', sourceId: 'subscription:codex' }));
+    await row.client.start();
+    await row.connect();
+
+    // 1. User speaks first while idle (listening): audio must NOT be muted.
+    row.client.applyState(state({ ...base, activity: 'listening' }));
+    row.client.speechStarted(1);
+    expect(row.audio.muted).toBe(false);
+    expect(speechStartedCount).toBe(1);
+    expect(row.calls.controls.filter(c => (c as { action?: string }).action === 'interrupt')).toHaveLength(0);
+
+    // 2. Model responds (thinking -> speaking via assistantDelta): audio stays unmuted.
+    row.client.applyState(state({ ...base, activity: 'thinking' }));
+    row.client.applyState(state({ ...base, activity: 'speaking' }));
+    expect(row.audio.muted).toBe(false);
+
+    // 3. Normal response.done (speaking -> listening) + completion receipt appears:
+    //    must NOT mute audio and must NOT trigger onSpeechStarted / dismiss the receipt.
+    receiptVisible = true;
+    row.client.applyState(state({ ...base, activity: 'listening' }));
+    expect(row.audio.muted).toBe(false);
+    expect(speechStartedCount).toBe(1);
+    expect(receiptVisible).toBe(true);
+
+    // 4. Next response speaks, and user interrupts mid-speech (speech_started while speaking):
+    //    must immediately mute WebRTC <audio>, dismiss receipt, and dispatch interrupt control.
+    row.client.applyState(state({ ...base, activity: 'speaking' }));
+    expect(row.audio.muted).toBe(false);
+    row.client.speechStarted(1);
+    expect(row.audio.muted).toBe(true);
+    expect(speechStartedCount).toBe(2);
+    expect(receiptVisible).toBe(false);
+    expect(row.calls.controls.filter(c => (c as { action?: string }).action === 'interrupt')).toHaveLength(1);
+    // Subsequent state publication transitioning to listening preserves barge-in mute.
+    row.client.applyState(state({ ...base, activity: 'listening' }));
+    expect(row.audio.muted).toBe(true);
+
+    // 5. Next assistant turn starts (thinking / speaking): WebRTC <audio> unmutes cleanly.
+    row.client.applyState(state({ ...base, activity: 'thinking' }));
+    expect(row.audio.muted).toBe(false);
+    row.client.applyState(state({ ...base, activity: 'speaking' }));
+    expect(row.audio.muted).toBe(false);
+
+    await row.client.dispose();
+  });
 });

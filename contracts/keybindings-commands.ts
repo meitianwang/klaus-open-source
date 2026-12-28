@@ -18,7 +18,7 @@ import type { KeybindingCommand } from './keybindings';
 
 /** Commands that live only in the main process (Electron globalShortcut). They
  *  fire from any application, not just when Klaus is focused. */
-export const HOST_COMMAND_IDS = ['summonMainWindow', 'openQuickInput', 'toggleDesktopPet', 'toggleVoiceChat'] as const;
+export const HOST_COMMAND_IDS = ['summonMainWindow', 'openQuickInput', 'toggleScreenCompanion', 'stopScreenCompanion', 'toggleDesktopPet', 'toggleVoiceChat'] as const;
 
 /** Native Find-next/previous keys remain reserved for the active content surface.
  * Opening content Find is a normal command with a configurable shortcut. */
@@ -414,12 +414,30 @@ export const KLAUS_COMMANDS: KeybindingCommand[] = [
     defaultKeybindings: [{ key: 'CmdOrCtrl+Shift+Space' }],
   },
   {
+    id: 'toggleScreenCompanion',
+    titleI18n: 'kb_cmd_toggle_screen_companion',
+    descriptionI18n: 'kb_cmd_toggle_screen_companion_desc',
+    kind: 'host-only',
+    group: 'app',
+    shortcutScope: 'os-global',
+    defaultKeybindings: [{ key: 'Alt+Space' }],
+  },
+  {
+    id: 'stopScreenCompanion',
+    titleI18n: 'kb_cmd_stop_screen_companion',
+    descriptionI18n: 'kb_cmd_stop_screen_companion_desc',
+    kind: 'host-only',
+    group: 'app',
+    shortcutScope: 'os-global',
+    defaultKeybindings: [{ key: 'CmdOrCtrl+Shift+.' }],
+  },
+  {
     id: 'toggleDesktopPet',
     titleI18n: 'kb_cmd_toggle_desktop_pet',
     descriptionI18n: 'kb_cmd_toggle_desktop_pet_desc',
     kind: 'host-only',
     group: 'app',
     shortcutScope: 'os-global',
-    platformDefaultKeybindings: { macOS: [{ key: 'Alt+Space' }], default: [{ key: 'Super+Alt+P' }] },
+    platformDefaultKeybindings: { macOS: [{ key: 'Alt+Shift+Space' }], default: [{ key: 'Super+Alt+P' }] },
   },
 ];

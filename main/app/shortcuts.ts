@@ -1,13 +1,113 @@
 export const SHORTCUTS = {
   main: { setting: 'global_shortcut', default: 'CommandOrControl+Shift+K', does: 'summon or hide the main Klaus window from any app' },
   quickInput: { setting: 'quick_input_shortcut', default: 'CommandOrControl+Shift+Space', does: 'open the Quick Input card and send a new conversation' },
-  desktopPet: { setting: 'desktop_pet_shortcut', default: process.platform === 'darwin' ? 'Alt+Space' : 'Super+Alt+P', does: 'show or hide the floating companion from any app' },
+  screenCompanion: { setting: 'screen_companion_shortcut', default: 'Alt+Space', does: 'show or hide the top-center Screen Companion island from any app' },
+  screenCompanionStop: { setting: 'screen_companion_stop_shortcut', default: 'CommandOrControl+Shift+.', does: 'emergency stop active Screen Companion control from any app' },
+  desktopPet: { setting: 'desktop_pet_shortcut', default: process.platform === 'darwin' ? 'Alt+Shift+Space' : 'Super+Alt+P', does: 'show or hide the floating companion from any app' },
   voiceChat: { setting: 'voice_chat_shortcut', default: '', does: 'start or end live voice from any app' },
 } as const;
 export type ShortcutSlot = keyof typeof SHORTCUTS;
+export type ShortcutConflictSource = 'spotlight' | 'input_source' | 'system_reserved' | 'internal_slot' | 'unknown';
+export interface ShortcutConflictInfo {
+  source: ShortcutConflictSource;
+  occupiedSlot?: ShortcutSlot;
+  reasonEn: string;
+  reasonZh: string;
+  suggestions: string[];
+}
 export interface ShortcutState {
   slot: ShortcutSlot; setting: string; default: string; does: string;
   stored: string | null; effective: string | null; active: string | null; error?: string;
+  conflict?: ShortcutConflictInfo;
+}
+
+function normalizeAcceleratorKey(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, '');
+}
+
+const SAFE_ALTERNATIVES_BY_SLOT: Record<ShortcutSlot, readonly string[]> = {
+  quickInput: ['CommandOrControl+Shift+Space', 'CommandOrControl+Alt+Space', 'CommandOrControl+Shift+J'],
+  screenCompanion: ['CommandOrControl+Alt+Space', 'CommandOrControl+Shift+L', 'Control+Shift+Space'],
+  screenCompanionStop: ['CommandOrControl+Shift+.', 'CommandOrControl+Alt+.', 'CommandOrControl+Shift+Escape'],
+  main: ['CommandOrControl+Shift+K', 'CommandOrControl+Alt+K', 'CommandOrControl+Shift+M'],
+  desktopPet: ['CommandOrControl+Shift+P', 'CommandOrControl+Alt+P', 'CommandOrControl+Shift+O'],
+  voiceChat: ['CommandOrControl+Shift+V', 'CommandOrControl+Alt+V', 'CommandOrControl+Shift+U'],
+};
+
+/**
+ * Identify the likely system or internal conflict source when registering a
+ * global hotkey fails, and propose non-conflicting fallback accelerators
+ * without modifying system preference files.
+ */
+export function diagnoseShortcutConflict(
+  accelerator: string,
+  slot: ShortcutSlot,
+  options?: { platform?: NodeJS.Platform; occupiedSlot?: ShortcutSlot; usedAccelerators?: readonly string[] },
+): ShortcutConflictInfo {
+  const platform = options?.platform ?? process.platform;
+  const norm = normalizeAcceleratorKey(accelerator);
+  const used = new Set((options?.usedAccelerators ?? []).map(normalizeAcceleratorKey));
+  used.add(norm);
+  const suggestions = SAFE_ALTERNATIVES_BY_SLOT[slot].filter(candidate => !used.has(normalizeAcceleratorKey(candidate)));
+
+  if (options?.occupiedSlot) {
+    return {
+      source: 'internal_slot',
+      occupiedSlot: options.occupiedSlot,
+      reasonEn: `Already assigned to another Klaus shortcut (${options.occupiedSlot}).`,
+      reasonZh: `已被另一个 Klaus 快捷键（${options.occupiedSlot}）占用。`,
+      suggestions,
+    };
+  }
+  if (platform === 'darwin') {
+    if (norm === 'command+space' || norm === 'commandorcontrol+space' || norm === 'super+space' || norm === 'meta+space') {
+      return {
+        source: 'spotlight',
+        reasonEn: 'Conflicts with macOS Spotlight Search (⌘Space). Choose a safe alternative below.',
+        reasonZh: '与 macOS 聚焦搜索（Spotlight，⌘Space）冲突，可一键切换下方安全组合。',
+        suggestions,
+      };
+    }
+    if (norm === 'control+space' || norm === 'ctrl+space' || norm === 'alt+space' || norm === 'option+space' || norm === 'control+alt+space') {
+      return {
+        source: 'input_source',
+        reasonEn: 'Conflicts with macOS input source switching (⌃Space / ⌥Space). Choose a safe alternative below.',
+        reasonZh: '与 macOS 输入法切换快捷键（⌃Space / ⌥Space）冲突，可一键切换下方安全组合。',
+        suggestions,
+      };
+    }
+    if (norm === 'command+tab' || norm === 'command+h' || norm === 'command+q' || norm === 'commandorcontrol+tab') {
+      return {
+        source: 'system_reserved',
+        reasonEn: 'Reserved by macOS window management. Choose a safe alternative below.',
+        reasonZh: '属于 macOS 系统保留快捷键，请切换下方安全组合。',
+        suggestions,
+      };
+    }
+  } else if (platform === 'win32') {
+    if (norm === 'super+space' || norm === 'alt+shift' || norm === 'control+shift') {
+      return {
+        source: 'input_source',
+        reasonEn: 'Conflicts with Windows input language switching. Choose a safe alternative below.',
+        reasonZh: '与 Windows 输入法切换快捷键冲突，可一键切换下方安全组合。',
+        suggestions,
+      };
+    }
+    if (norm === 'super+l' || norm === 'alt+tab' || norm === 'alt+f4') {
+      return {
+        source: 'system_reserved',
+        reasonEn: 'Reserved by Windows system shortcuts. Choose a safe alternative below.',
+        reasonZh: '属于 Windows 系统保留快捷键，请切换下方安全组合。',
+        suggestions,
+      };
+    }
+  }
+  return {
+    source: 'unknown',
+    reasonEn: 'This shortcut is currently claimed by another app or the OS. Choose a safe alternative below.',
+    reasonZh: '该快捷键已被系统或其他应用占用，可一键切换下方安全组合。',
+    suggestions,
+  };
 }
 
 /** A failed registration is reported separately from the user's configured accelerator. */
@@ -24,6 +124,8 @@ export class DesktopShortcuts {
     read(setting: string): string | undefined;
     toggleMain(): void | Promise<unknown>;
     toggleQuickInput(): void | Promise<unknown>;
+    toggleScreenCompanion?(): void | Promise<unknown>;
+    stopScreenCompanion?(): void | Promise<unknown>;
     toggleDesktopPet?(): void | Promise<unknown>;
     toggleVoiceChat?(): void | Promise<unknown>;
     log(message: string): void;
@@ -45,22 +147,50 @@ export class DesktopShortcuts {
         return { ...state };
       }
       try {
-        const occupied = [...this.states].some(([other, item]) => other !== slot && item.active?.toLowerCase() === effective.toLowerCase());
+        const occupiedEntry = [...this.states].find(([other, item]) => other !== slot && item.active?.toLowerCase() === effective.toLowerCase());
+        const occupied = Boolean(occupiedEntry);
         const accepted = !occupied && this.deps.shortcuts.register(effective, () => {
           if (this.closing) return;
           if (slot === 'desktopPet') this.deps.log('desktopPet: triggered');
-          try { void Promise.resolve(slot === 'main' ? this.deps.toggleMain() : slot === 'desktopPet' ? this.deps.toggleDesktopPet?.() : slot === 'voiceChat' ? this.deps.toggleVoiceChat?.() : this.deps.toggleQuickInput()).catch(error => this.deps.log(String(error))); }
+          const action = slot === 'main'
+            ? this.deps.toggleMain()
+            : slot === 'screenCompanion'
+              ? this.deps.toggleScreenCompanion?.()
+              : slot === 'screenCompanionStop'
+                ? this.deps.stopScreenCompanion?.()
+                : slot === 'desktopPet'
+                  ? this.deps.toggleDesktopPet?.()
+                  : slot === 'voiceChat'
+                    ? this.deps.toggleVoiceChat?.()
+                    : this.deps.toggleQuickInput();
+          try { void Promise.resolve(action).catch(error => this.deps.log(String(error))); }
           catch (error) { this.deps.log(String(error)); }
         });
         if (accepted) state.active = effective;
-        else state.error = 'shortcut-unavailable';
+        else {
+          state.error = 'shortcut-unavailable';
+          const used = [...this.states.values()].map(item => item.active).filter((item): item is string => Boolean(item));
+          state.conflict = diagnoseShortcutConflict(effective, slot, {
+            ...(occupiedEntry ? { occupiedSlot: occupiedEntry[0] } : {}),
+            usedAccelerators: used,
+          });
+        }
       } catch { state.error = 'shortcut-invalid'; }
     }
     this.states.set(slot, state);
     if (state.error) this.deps.log(`${slot}: ${state.error}`);
     return { ...state };
   }
-  start(): ShortcutState[] { return [this.apply('main'), this.apply('quickInput'), ...(this.deps.toggleDesktopPet ? [this.apply('desktopPet')] : []), ...(this.deps.toggleVoiceChat ? [this.apply('voiceChat')] : [])]; }
+  start(): ShortcutState[] {
+    return [
+      this.apply('main'),
+      this.apply('quickInput'),
+      ...(this.deps.toggleScreenCompanion ? [this.apply('screenCompanion')] : []),
+      ...(this.deps.stopScreenCompanion ? [this.apply('screenCompanionStop')] : []),
+      ...(this.deps.toggleDesktopPet ? [this.apply('desktopPet')] : []),
+      ...(this.deps.toggleVoiceChat ? [this.apply('voiceChat')] : []),
+    ];
+  }
   state(slot: ShortcutSlot): ShortcutState | undefined { const state = this.states.get(slot); return state && { ...state }; }
   /**
    * Temporarily release every registered global hotkey so a capture field can

@@ -96,7 +96,7 @@
     "windowEntryReachableFromMain": false,
     "unscopedWindowResets": false
   },
-  "shortcuts": { "macOS": "Alt+Space", "default": "Super+Alt+P" },
+  "shortcuts": { "macOS": "Alt+Shift+Space", "default": "Super+Alt+P" },
   "permissions": {
     "reason": "The companion owns its controls and only shares the exact owner-aware dictation transports; direct session and file access remain unavailable.",
     "role": "pet", "channelNamespace": "desktop-pet:", "mayReadSessionsDirectly": false, "mayReadFilesDirectly": false,

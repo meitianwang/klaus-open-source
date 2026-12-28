@@ -1412,6 +1412,40 @@ expose('klaus', {
         call('computer-use:ledger:undo', { entryId }),
       ledgerClear: () =>
         call('computer-use:ledger:clear'),
+      setWorkspaceOptions: (payload: {
+        companionEnabled?: boolean;
+        keepActiveOnHide?: boolean;
+        reviewRecordingEnabled?: boolean;
+        reviewRecordingDir?: string;
+        reviewRecordingRetentionMinutes?: number;
+        reviewRecordingMaxMb?: number;
+        diagnosticsHudEnabled?: boolean;
+        drawingTraceEnabled?: boolean;
+      }) => call('settings:computer-use:set-workspace-options', payload),
+      taskNotesList: (sessionId?: string) =>
+        call('computer-use:task-notes:list', sessionId ? { sessionId } : {}),
+      taskNotesUpsert: (payload: { sessionId: string; id?: string; title: string; content: string }) =>
+        call('computer-use:task-notes:upsert', payload),
+      taskNotesRemove: (noteId: string) =>
+        call('computer-use:task-notes:remove', { noteId }),
+      clearCompletedHistory: () =>
+        call('computer-use:history:clear-completed'),
+      diagnosticsGet: () =>
+        call('computer-use:diagnostics:get'),
+      diagnosticsOpenDir: () =>
+        call('computer-use:diagnostics:open-dir'),
+      archiveList: () =>
+        call('computer-use:archive:list'),
+      archivePickDir: () =>
+        call('computer-use:archive:pick-dir'),
+      shortcutConflicts: () =>
+        call('computer-use:shortcuts:conflicts'),
+      applySafeShortcut: (slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string) =>
+        call('computer-use:shortcuts:apply-safe', { slot, accelerator }),
+      openCompanion: () =>
+        call('computer-use:open-companion'),
+      companionRealtimeAvailability: () =>
+        call('screen-companion:realtime-availability'),
       // Saved app approvals are managed separately from the connector switch.
       addAllowedApp: (app: string) =>
         call('settings:computer-use:add-allowed-app', { app }),
@@ -1722,6 +1756,9 @@ expose('klaus', {
     check: () => call('system:permissions:check'),
     openSettings: (type: string) => call('system:permissions:open', { type }),
     request: (type: string) => call('system:permissions:request', { type }),
+    showCompanion: (focusedKind?: string) => call('system:permissions:show-companion', focusedKind ? { focusedKind } : {}),
+    closeCompanion: () => call('system:permissions:close-companion'),
+    restartForPermissions: (sessionId?: string) => call('system:permissions:restart-app', sessionId ? { sessionId } : {}),
     restartApp: () => call('system:restart-app'),
   },
 
@@ -2229,6 +2266,10 @@ expose('klaus', {
       subscribe('computer-use:record:ended', (payload: any) => cb(payload)),
     computerUseQuotaGuardEvent: (cb: (payload: any) => void | Promise<void>): Unsubscribe =>
       subscribe('computer-use:quota-guard:event', (payload: any) => cb(payload)),
+    computerUseControlStateChanged: (cb: (payload: any) => void | Promise<void>): Unsubscribe =>
+      subscribe('computer-use:control-state-changed', (payload: any) => cb(payload)),
+    computerUseTccRecovered: (cb: (payload: any) => void | Promise<void>): Unsubscribe =>
+      subscribe('computer-use:tcc-recovered', (payload: any) => cb(payload)),
     // 全局快速输入窗提交：主窗收到后新建会话并直接发送该段文本。
     quickInputSubmit: (cb: (payload: { text: string; submissionId?: string }) => void | Promise<void>): Unsubscribe =>
       subscribe('quick-input:submit', (payload: { text: string; submissionId?: string }) => cb(payload)),
