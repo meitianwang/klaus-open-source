@@ -535,10 +535,11 @@ export function screenGuideOverlayHtml(
   .guide-platter-body strong { font-weight: 700; color: #0b1220; }
   .guide-inline-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.9em; padding: 1px 6px; border-radius: 5px;
-    white-space: nowrap;
-    background: rgba(15, 23, 42, 0.1); color: #1d4ed8;
-    border: 1px solid rgba(29, 78, 216, 0.22);
+    font-size: 0.88em; padding: 2px 7px; border-radius: 6px;
+    display: inline-block; white-space: nowrap; vertical-align: baseline;
+    background: rgba(15, 23, 42, 0.88); color: #7dd3fc;
+    border: 1px solid rgba(125, 211, 252, 0.36);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
   .guide-tag .guide-inline-code {
     background: rgba(255, 255, 255, 0.16); color: #e0f2fe;

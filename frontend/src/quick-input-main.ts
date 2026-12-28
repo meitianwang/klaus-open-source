@@ -1917,7 +1917,12 @@ function blossomPhaseRgb(): [number, number, number] {
 
 function syncBlossomShaderState() {
   const active = companionState.mode === 'control-companion' || isRealtimeActive() || state === 'recording'
-  blossomTargetIntensity = active ? 0.88 : 0.28
+  blossomTargetIntensity = active ? 1.0 : 0.32
+  const cardEl = document.querySelector<HTMLElement>('.qi-card')
+  if (cardEl) {
+    cardEl.dataset.companionActive = active ? 'true' : 'false'
+    cardEl.dataset.companionPhase = companionState.status === 'paused' ? 'paused' : (active ? 'active' : 'idle')
+  }
 }
 
 function triggerSubmittedInkPulse() {
@@ -1939,11 +1944,12 @@ function initBlossomShader() {
       uniform vec3 uColor;
       void main() {
         vec2 p = vUv - vec2(0.5);
-        float wave = 0.5 + 0.5 * sin(p.x * 5.2 + uTime * 1.4) * cos(p.y * 4.4 - uTime * 1.1);
-        float edge = smoothstep(0.18, 0.72, length(p * vec2(1.15, 1.65)));
+        float wave = 0.5 + 0.5 * sin(p.x * 5.2 + uTime * 1.6) * cos(p.y * 4.4 - uTime * 1.2);
+        float sweep = 0.5 + 0.5 * sin((vUv.x * 4.2 - uTime * 2.4) + vUv.y * 1.8);
+        float edge = smoothstep(0.14, 0.68, length(p * vec2(1.12, 1.68)));
         float ripple = uSubmit * smoothstep(0.32, 0.0, abs(length(p) - (1.0 - uSubmit) * 0.85));
-        vec3 col = mix(uColor, vec3(0.45, 0.78, 1.0), wave * 0.35) + vec3(0.55, 0.85, 1.0) * ripple;
-        float alpha = (0.04 + edge * 0.14 * uIntensity + ripple * 0.26);
+        vec3 col = mix(uColor, vec3(0.38, 0.86, 1.0), wave * 0.38 + sweep * 0.18) + vec3(0.65, 0.92, 1.0) * ripple;
+        float alpha = (0.07 + edge * 0.34 * uIntensity + sweep * edge * 0.16 * uIntensity + ripple * 0.34);
         gl_FragColor = vec4(col * alpha, alpha);
       }`
     const compile = (type: number, src: string) => {

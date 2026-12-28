@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 92" width="520" height="92" role="img" aria-label="Shortcut Keycaps Diagram">
+  <defs>
+    <linearGradient id="kbg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="keycap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+  </defs>
+  <rect width="520" height="92" rx="12" fill="url(#kbg)"/>
+  <rect x="14" y="12" width="238" height="68" rx="10" fill="#ffffff" fill-opacity="0.05" stroke="#38bdf8" stroke-opacity="0.38"/>
+  <rect x="30" y="25" width="56" height="42" rx="8" fill="url(#keycap)" stroke="#94a3b8"/>
+  <text x="58" y="52" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="18" font-weight="700" fill="#0f172a">&#x2325;</text>
+  <text x="101" y="52" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="16" font-weight="600" fill="#94a3b8">+</text>
+  <rect x="116" y="25" width="118" height="42" rx="8" fill="url(#keycap)" stroke="#94a3b8"/>
+  <rect x="148" y="45" width="54" height="5" rx="2.5" fill="#475569"/>
+  <rect x="268" y="12" width="238" height="68" rx="10" fill="#ffffff" fill-opacity="0.05" stroke="#f87171" stroke-opacity="0.44"/>
+  <rect x="282" y="25" width="42" height="42" rx="8" fill="url(#keycap)" stroke="#94a3b8"/>
+  <text x="303" y="52" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="16" font-weight="700" fill="#0f172a">&#x2318;</text>
+  <rect x="332" y="25" width="42" height="42" rx="8" fill="url(#keycap)" stroke="#94a3b8"/>
+  <text x="353" y="52" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="16" font-weight="700" fill="#0f172a">&#x21E7;</text>
+  <rect x="382" y="25" width="38" height="42" rx="8" fill="url(#keycap)" stroke="#94a3b8"/>
+  <text x="401" y="51" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="18" font-weight="700" fill="#0f172a">.</text>
+  <rect x="430" y="25" width="62" height="42" rx="8" fill="#fee2e2" stroke="#f87171"/>
+  <text x="461" y="51" text-anchor="middle" font-family="-apple-system,sans-serif" font-size="13" font-weight="700" fill="#b91c1c">Esc &#xD7;2</text>
+</svg>

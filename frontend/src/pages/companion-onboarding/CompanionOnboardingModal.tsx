@@ -20,29 +20,29 @@ interface PracticeStepMeta {
 const PRACTICE_STEPS: readonly PracticeStepMeta[] = [
   {
     id: 1,
-    titleZh: '1. 报销单批量填表沙盒（expenseForm）',
-    titleEn: '1. Expense Form Batch Sandbox (expenseForm)',
+    titleZh: '1. 报销单批量填表沙盒',
+    titleEn: '1. Expense Form Batch Sandbox',
     subtitleZh: '体验单次批量连打填充商户、金额与分类，并在提交前暂停等待确认（双击 Esc 可随时急停）。',
     subtitleEn: 'Experience single-batch form fill (merchant, amount, category) pausing before submit (Double-Esc stops anytime).',
   },
   {
     id: 2,
-    titleZh: '2. 日历会议邀请与原位审阅（scheduleMeeting）',
-    titleEn: '2. Schedule Meeting & In-Place Review (scheduleMeeting)',
-    subtitleZh: '对外发送会议邀请触发原位倒计时审阅或风控确认卡，点击 / Tab 确认或语音放行。',
+    titleZh: '2. 日历会议邀请与原位审阅',
+    titleEn: '2. Schedule Meeting & In-Place Review',
+    subtitleZh: '对外发送会议邀请触发原位倒计时审阅或风控确认卡，点击、按 Tab 或语音即可放行。',
     subtitleEn: 'External invites trigger an in-place pacing ring or guardian card — click, press Tab, or say allow.',
   },
   {
     id: 3,
-    titleZh: '3. 播客音轨剪辑沙盒（podcastTrim）',
-    titleEn: '3. Podcast Timeline Trim Sandbox (podcastTrim)',
-    subtitleZh: '拖拽入点/出点裁剪静音片段，感受虚拟光标平滑轨迹与柔性让权（你一动鼠标 AI 自动暂停）。',
+    titleZh: '3. 播客音轨剪辑与柔性让权',
+    titleEn: '3. Podcast Timeline Trim & Soft-Yield',
+    subtitleZh: '拖拽入点/出点裁剪静音片段，感受虚拟光标平滑轨迹与柔性让权（你一动鼠标即自动暂停）。',
     subtitleEn: 'Trim intro/outro silence on an interactive timeline with smooth AI cursor trajectory and soft-yield.',
   },
   {
     id: 4,
-    titleZh: '4. 重复文件清理与折纸回执（removeDuplicates）',
-    titleEn: '4. Duplicate Cleanup & Origami Receipt (removeDuplicates)',
+    titleZh: '4. 重复文件清理与折纸回执',
+    titleEn: '4. Duplicate Cleanup & Origami Receipt',
     subtitleZh: '安全清理重复副本，核验完成回执卡片、操作明细与一键撤销入口。',
     subtitleEn: 'Safely remove duplicate copies and inspect the completion receipt with step details and undo.',
   },
@@ -132,9 +132,9 @@ export default function CompanionOnboardingModal({
           {PRACTICE_STEPS.map(item => {
             const active = item.id === step
             const done =
-              (item.id === 1 && step1Done)
-              || (item.id === 2 && step2Done)
-              || (item.id === 3 && inviteApproved)
+              (item.id === 1 && (step1Done || step2Done))
+              || (item.id === 2 && inviteApproved)
+              || (item.id === 3 && trimDone)
               || (item.id === 4 && step4Done)
             return (
               <button
@@ -161,6 +161,50 @@ export default function CompanionOnboardingModal({
               </button>
             )
           })}
+        </div>
+
+        <div
+          data-onboarding-media="true"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 10,
+            borderRadius: 12,
+            border: '1px solid rgba(148,163,184,0.22)',
+            background: 'rgba(15,23,42,0.04)',
+          }}
+        >
+          <img
+            src={
+              step === 1
+                ? 'companion-onboarding/welcome-island-demo.svg'
+                : step === 3
+                  ? 'companion-onboarding/soft-yield-timeline.svg'
+                  : 'companion-onboarding/emergency-stop-keys.svg'
+            }
+            alt={isZh ? currentMeta.titleZh : currentMeta.titleEn}
+            style={{ width: '100%', height: 'auto', display: 'block', borderRadius: 10 }}
+          />
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, opacity: 0.78, gap: 8 }}>
+            <span>
+              {step === 1
+                ? (isZh ? '顶部液态玻璃灵动岛 · 语音/文字双通道与独立虚拟光标' : 'Top Liquid-Glass Island · Voice/Text & Smooth AI Cursor')
+                : step === 3
+                  ? (isZh ? '柔性让权时序：用户接手 → 立即暂停 → 静默期满后刷新尾帧继续' : 'Soft-Yield Timeline: Human Input → Pause → Fresh Frame Resume')
+                  : (isZh ? '按住 ⌥+Space 对讲 / 双击展开 · ⌘⇧. 或双击 Esc 随时急停' : 'Hold ⌥+Space PTT / Double-Tap · ⌘⇧. or Esc ×2 Emergency Stop')}
+            </span>
+            <StorageButton
+              onClick={() => {
+                try {
+                  const api = (window as unknown as { klaus?: { quickInput?: { show?: () => Promise<unknown> } } }).klaus
+                  void api?.quickInput?.show?.()
+                } catch { /* sandbox preview */ }
+              }}
+            >
+              {isZh ? '唤出灵动岛试练' : 'Open Live Island'}
+            </StorageButton>
+          </div>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -200,7 +244,7 @@ export default function CompanionOnboardingModal({
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 4 }}>
               <span style={{ fontSize: 12, opacity: 0.78 }}>
                 {step2Done
-                  ? (isZh ? '✓ 1 次 batch_actions 填完 3 项（双击 Esc 演练：' + escCount + '/2）' : '✓ 3 fields filled in 1 batch (Double-Esc ' + escCount + '/2)')
+                  ? (isZh ? '✓ 单次批量填完 3 项（双击 Esc 演练：' + escCount + '/2）' : '✓ 3 fields filled in 1 batch (Double-Esc ' + escCount + '/2)')
                   : (isZh ? '点击演示单批填表，或按两次 Esc 演练急停' : 'Run single-batch fill or press Esc twice to drill stop')}
               </span>
               <StorageButton onClick={() => { handleSimulateBatchFill(); setStep1Done(true) }}>
@@ -257,7 +301,7 @@ export default function CompanionOnboardingModal({
             }}
           >
             <div style={{ fontSize: 13, fontWeight: 600 }}>
-              {isZh ? `播客音轨剪辑：00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')}（总长 60s）` : `Podcast Audio Track: 00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')} (60s)`}
+              {isZh ? `播客音轨剪辑：00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')}（总长 60 秒）` : `Podcast Audio Track: 00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')} (60s)`}
             </div>
             <div style={{ position: 'relative', height: 34, borderRadius: 8, background: 'rgba(15,23,42,0.12)', overflow: 'hidden', display: 'flex', alignItems: 'center', gap: 2, padding: '0 6px' }}>
               {Array.from({ length: 30 }).map((_, idx) => {

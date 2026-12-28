@@ -258,7 +258,8 @@ export function confirmCardHtml(
   }
   body { padding: 6px; display: flex; align-items: stretch; justify-content: stretch; }
   .card {
-    flex: 1; display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+    flex: 1; min-width: 0; max-width: 100%; overflow: hidden;
+    display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
     padding: 10px 12px; border-radius: 14px;
     background: var(--bg); color: var(--fg);
     border: 1px solid var(--border); box-shadow: var(--shadow);

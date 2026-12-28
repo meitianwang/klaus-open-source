@@ -661,7 +661,13 @@ export function ScreenCompanionSettingsTab() {
               aria-labelledby="screen-companion-enable-title"
               aria-checked={companionEnabled}
               disabled={!loaded || error || workspaceSaving || managedDisabled}
-              onClick={() => void updateWorkspaceOptions({ companionEnabled: !companionEnabled })}
+              onClick={() => {
+                const nextEnabled = !companionEnabled
+                void updateWorkspaceOptions({ companionEnabled: nextEnabled })
+                if (nextEnabled && !companionOnboardingCompleted) {
+                  setOnboardingOpen(true)
+                }
+              }}
             >
               <span className={styles.switchThumb} aria-hidden="true" />
             </button>
@@ -1099,7 +1105,7 @@ export function ScreenCompanionSettingsTab() {
             <strong>{isZh ? '用户操作让权静默期（3 档独立调节）' : 'Soft-Yield Quiet Periods (3 Independent Timers)'}</strong>
             <p className={styles.speedDesc}>
               {isZh
-                ? `移鼠标 ${(softYieldPointerMs / 1000).toFixed(1)}s · 键盘输入 ${(softYieldKeyboardMs / 1000).toFixed(1)}s · 点击 ${(softYieldClickMs / 1000).toFixed(1)}s`
+                ? `移鼠标 ${(softYieldPointerMs / 1000).toFixed(1)} 秒 · 键盘输入 ${(softYieldKeyboardMs / 1000).toFixed(1)} 秒 · 点击 ${(softYieldClickMs / 1000).toFixed(1)} 秒`
                 : `Pointer ${(softYieldPointerMs / 1000).toFixed(1)}s · Keyboard ${(softYieldKeyboardMs / 1000).toFixed(1)}s · Click ${(softYieldClickMs / 1000).toFixed(1)}s`}
             </p>
           </div>
@@ -1222,10 +1228,10 @@ export function ScreenCompanionSettingsTab() {
 
         <div className={`${styles.speedRow} ${styles.prefDivider}`}>
           <div className={styles.speedCopy}>
-            <strong>{isZh ? '采集帧率与动效时序（Blossom & 波形回落）' : 'Capture Frame Rate & Blossom Timing'}</strong>
+            <strong>{isZh ? '采集帧率与光晕动效时序' : 'Capture Frame Rate & Blossom Timing'}</strong>
             <p className={styles.speedDesc}>
               {isZh
-                ? `帧率 ${companionCaptureFps} fps · 点亮 ${companionBlossomBrightenMs}ms · 衰减 ${companionBlossomDimMs}ms · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
+                ? `帧率 ${companionCaptureFps} 帧/秒 · 点亮 ${companionBlossomBrightenMs} 毫秒 · 衰减 ${companionBlossomDimMs} 毫秒 · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
                 : `${companionCaptureFps} fps · Brighten ${companionBlossomBrightenMs}ms · Dim ${companionBlossomDimMs}ms · Fall ${companionWaveformFallSpeed.toFixed(2)}`}
             </p>
           </div>
@@ -1240,7 +1246,7 @@ export function ScreenCompanionSettingsTab() {
                   disabled={workspaceSaving}
                   onClick={() => void updateWorkspaceOptions({ companionCaptureFps: fpsOpt })}
                 >
-                  {fpsOpt}fps
+                  {isZh ? `${fpsOpt} 帧/秒` : `${fpsOpt} fps`}
                 </button>
               ))}
             </div>
@@ -1340,7 +1346,7 @@ export function ScreenCompanionSettingsTab() {
 
         <div className={`${styles.speedRow} ${styles.prefDivider}`}>
           <div className={styles.speedCopy}>
-            <strong>{isZh ? '允许模型看到 Companion 浮层（调试用）' : 'Allow Model to See Companion UI (Debug)'}</strong>
+            <strong>{isZh ? '允许模型看到屏幕协作浮层（调试用）' : 'Allow Model to See Companion UI (Debug)'}</strong>
             <p className={styles.speedDesc}>{isZh ? '默认关闭以防自截屏回声；仅排查界面问题时开启。' : 'Off by default to prevent self-capture loops; enable only for diagnostics.'}</p>
           </div>
           <button
@@ -1461,7 +1467,7 @@ export function ScreenCompanionSettingsTab() {
             <div className={`${styles.speedRow} ${styles.prefDivider}`}>
               <div className={styles.speedCopy}>
                 <strong>{t('computer_use_archive_dir')}</strong>
-                <p className={styles.speedDesc}>{reviewRecordingDir || 'default'}</p>
+                <p className={styles.speedDesc}>{reviewRecordingDir || (isZh ? '默认目录' : 'Default folder')}</p>
               </div>
               <StorageButton disabled={workspaceSaving} onClick={() => void pickArchiveDir()}>
                 {t('computer_use_archive_pick_dir')}
@@ -1470,7 +1476,11 @@ export function ScreenCompanionSettingsTab() {
             <div className={`${styles.speedRow} ${styles.prefDivider}`}>
               <div className={styles.speedCopy}>
                 <strong>{t('computer_use_archive_retention')} / {t('computer_use_archive_max_mb')}</strong>
-                <p className={styles.speedDesc}>{reviewRecordingRetentionMinutes} min · {reviewRecordingMaxMb} MB</p>
+                <p className={styles.speedDesc}>
+                  {isZh
+                    ? `${reviewRecordingRetentionMinutes} 分钟 · ${reviewRecordingMaxMb} MB`
+                    : `${reviewRecordingRetentionMinutes} min · ${reviewRecordingMaxMb} MB`}
+                </p>
               </div>
               <div className={styles.queueActions}>
                 {[30, 60, 240].map(mins => (
@@ -1482,7 +1492,7 @@ export function ScreenCompanionSettingsTab() {
                     disabled={workspaceSaving}
                     onClick={() => void updateWorkspaceOptions({ reviewRecordingRetentionMinutes: mins })}
                   >
-                    {mins}m
+                    {isZh ? `${mins} 分钟` : `${mins}m`}
                   </button>
                 ))}
                 {[100, 250, 500].map(mb => (
