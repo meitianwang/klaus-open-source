@@ -602,7 +602,7 @@ async function allDeviceSessions(channel: CatalogChannel): Promise<any[]> {
 }
 
 const REMOTE_READ_CHANNELS = new Set<string>([
-  'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:search',
+  'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:search', 'session:search-index-status',
   'session:get-workdir', 'session:get-resolved-workdir',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',

@@ -34,6 +34,7 @@ import { registerMobileModelConfigTests } from './mobile-model-config-tests';
 import { registerMobileNewChatTests } from './mobile-new-chat-tests';
 import { registerMobileFollowUpTests } from './mobile-follow-up-tests';
 import { registerMobileUnreadActivityTests } from './mobile-unread-activity-tests';
+import { registerMobileSessionSearchTests } from './mobile-session-search-tests';
 
 
 const h = new Harness(), deadline = setTimeout(() => { process.stderr.write('Mobile fixture exceeded 90 seconds\n'); process.exit(1); }, 90_000);
@@ -90,6 +91,7 @@ void (async () => {
   await registerMobileNewChatTests(h);
   await registerMobileModelConfigTests(h);
   await registerMobileUnreadActivityTests(h);
+  await registerMobileSessionSearchTests(h);
 
 
   await h.test('session action vectors keep work modes session scoped and return shareable exports', async () => {

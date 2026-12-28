@@ -20,7 +20,7 @@ export const MOBILE_FEATURES: JsonObject = {
   profileActivity: true, continueGeneration: true, unreadSync: true, composerPredictions: 1,
   desktopSessions: 1, desktopControlSafety: 1, bots: 1, botTaskSessionNotifications: true,
   botNotificationPolicy: 1, botStandingRules: 1, botFollowupChecks: 1, botAutomationRunNow: 1, botModelConfig: 1,
-  draftPolish: 1, goalControl: 1, sessionRecovery: 1,
+  draftPolish: 1, goalControl: 1, sessionRecovery: 1, sessionSearch: 1,
 };
 export const MOBILE_ATTACHMENT_LIMIT = 20 * 1024 * 1024;
 export const MOBILE_AUTH_MODES = [...MODEL_SOURCES];

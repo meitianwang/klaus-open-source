@@ -40,6 +40,15 @@ import { COMPOSER_PREDICTIONS_ACCEPTED_KEY, COMPOSER_PREDICTIONS_ENABLED_KEY, ty
 import type { DraftPolishInput, DraftPolishService, DraftPolishTokenHint } from '../draft-polish';
 import { NOTIFICATION_BOT_TASK_SESSION_DUPLICATE_KEY } from '../../../shared/notification-preferences';
 import { compactMobileEngineEvent, compactMobileEngineFrames, compactMobileHistory, LiveCreatedThreadReconciler } from './transcript-compact';
+import {
+  compactMobileSessionSearchResponse,
+  isSessionSearchUnsupportedError,
+  parseMobileHistoryPageOptions,
+  parseMobileSessionSearchCancelRequest,
+  parseMobileSessionSearchRequest,
+  translateMobileSearchError,
+  type ParsedMobileHistoryPageOptions,
+} from './session-search';
 
 export interface MobileThreadContext {
   accountId: string; localHostId: string; signal: AbortSignal; owner: MobileEngineOwner; assertCurrent(): void;
@@ -106,7 +115,7 @@ interface DesktopSubprocessQueue {
 }
 interface DesktopClient { customRetired: Map<string, { fingerprint: string }>; retired: DesktopRetiredSequences; touchedAt: number; subprocess: DesktopSubprocessQueue }
 interface DesktopRequest { clientId: string; policy: DesktopRemotePolicy; operationSeq?: number; controller?: AbortController; completedRead?: boolean; nativeSenderId?: number; fingerprint: string; owner: MobileEngineOwner; createdAt: number; settled: boolean; result: Promise<JsonObject>; bytes: number }
-interface Peer { admissions: Map<string, AbortController>; wireJobs: DesktopWireJob[]; wirePumping: boolean; desktopFeatures?: JsonObject; desktopNative?: DesktopNativePeer; desktopClientId?: string; desktopOnly?: boolean; desktopChunks: Map<string, { count: number; bytes: number; parts: Map<number, Buffer>; touchedAt: number }>; socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; activeForegroundHydrations: number; foregroundIdleWaiters: Array<() => void>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
+interface Peer { admissions: Map<string, AbortController>; wireJobs: DesktopWireJob[]; wirePumping: boolean; desktopFeatures?: JsonObject; desktopNative?: DesktopNativePeer; desktopClientId?: string; desktopOnly?: boolean; desktopChunks: Map<string, { count: number; bytes: number; parts: Map<number, Buffer>; touchedAt: number }>; socket: WebSocket; predictionOwnerId: number; subscriptions: Set<string>; follows: Map<string, TaskFollowState>; followRequests: Map<string, AbortController>; searchRequests: Map<string, AbortController>; activeForegroundHydrations: number; foregroundIdleWaiters: Array<() => void>; controller: AbortController; tail: Promise<void>; queuedBytes: number; queuedMessages: number; sendTail: Promise<void>; sendQueuedBytes: number; sendQueuedMessages: number; ready: boolean; outbound: JsonObject[]; outboundBytes: number; clientId?: string; delivery?: ReliableDelivery; /** Framing this peer advertised; absent means the level 2 shape. */ chunking: ChunkingProfile; lastActivityAt: number; /** Frames are admitted in call order even across a full queue. */ admissionTail: Promise<void>; admissionPending: number; capacityWaiters: Array<() => void>; catalogSync: boolean; catalogRequest?: AbortController; composerRefresh?: Promise<void>; composerRetry?: NodeJS.Timeout; composerAttempt: number; diagnostics: MobileLoadDiagnostics }
 interface DraftPromotion { createdAt: number; fingerprint: string; owner: MobileEngineOwner; task?: Promise<JsonObject>; settled: boolean; ownedSessionId?: string; ownedWorktreePath?: string; cleanupFailures?: JsonObject[] }
 interface RecentSend { createdAt: number; requestId: string; fingerprint: string; completion: Promise<JsonObject>; settled: boolean }
 interface PendingMobileMessage { sessionId: string; clientMessageId: string; clientSeq?: number }
@@ -595,6 +604,8 @@ export class MobileBridgeService {
           this.peerInterestChanged(peer);
           for (const request of peer.followRequests.values()) request.abort();
           peer.followRequests.clear();
+          for (const request of peer.searchRequests.values()) request.abort();
+          peer.searchRequests.clear();
           const followed = [...peer.follows.keys()]; peer.follows.clear();
           // A new engine owns a different stream epoch. Explicitly invalidate
           // every retained follower instead of leaving an apparently live but
@@ -775,6 +786,109 @@ export class MobileBridgeService {
     return { ...row, isWorking: this.working.has(id) };
   }
   private async knownSession(call: MobileCall, id: string): Promise<void> { await this.knownSessionSummary(call, id); }
+  private async knownSessionAllowArchived(call: MobileCall, id: string): Promise<void> {
+    try {
+      await this.knownSessionSummary(call, id);
+      return;
+    } catch (error) {
+      if (!(error instanceof MobileError) || error.code !== 'session_not_found') throw error;
+    }
+    const archivedRaw = await call('session:list-archived').catch(() => []);
+    const row = object(Array.isArray(archivedRaw) ? archivedRaw.find(value => object(value).id === id) : null);
+    if (
+      row.id !== id
+      || isBotInternalSessionRow(row, this.deps.configRoot)
+      || (this.deps.catalogVisible && !this.deps.catalogVisible(id))
+      || string(row.role).toLowerCase() === 'companion'
+      || string(row.sessionRole).toLowerCase() === 'companion'
+    ) {
+      throw new MobileError(404, 'session_not_found', 'Session is not available on desktop');
+    }
+  }
+
+  private async historyPageWithTurns(call: MobileCall, id: string, options: ParsedMobileHistoryPageOptions): Promise<JsonObject> {
+    const params: JsonObject = {
+      sessionId: id,
+      ...(options.cursor ? { cursor: options.cursor } : {}),
+      ...(options.aroundTurnId ? { aroundTurnId: options.aroundTurnId } : {}),
+      ...(options.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options.itemsView ? { itemsView: options.itemsView } : {}),
+      ...(options.sortDirection ? { sortDirection: options.sortDirection } : {}),
+    };
+    let pageRaw: Json;
+    try {
+      pageRaw = await call('session:history-page', params);
+    } catch (error) {
+      if (isSessionSearchUnsupportedError(error)) {
+        throw new MobileError(501, 'history_page_unavailable', 'Targeted history pagination is not supported on this desktop');
+      }
+      throw error;
+    }
+    const page = object(pageRaw);
+    if (!Array.isArray(page.messages)) throw new MobileError(500, 'invalid_history', 'Desktop returned an invalid conversation history');
+    const compacted = compactMobileHistory({ ...page, sessionId: id });
+    return {
+      ...compacted,
+      page: page.page ?? null,
+      turns: Array.isArray(page.turns) ? page.turns : [],
+      supportsItemAnchors: page.supportsItemAnchors === true,
+    };
+  }
+
+  private async executeSessionSearch(run: Run, call: MobileCall, owner: MobileEngineOwner, payload: JsonObject, signal: AbortSignal): Promise<JsonObject> {
+    const parsed = parseMobileSessionSearchRequest(payload);
+    const account = run.account;
+    let settled = false;
+    const cancelOnAbort = (): void => {
+      if (settled) return;
+      void this.call(run, owner)('session:cancel-search', { operationId: parsed.operationId }).catch(() => {});
+    };
+    signal.addEventListener('abort', cancelOnAbort, { once: true });
+    try {
+      const raw = object(await call('session:search', parsed.params));
+      settled = true;
+      this.assertReadCurrent(run, owner, signal, account);
+      return compactMobileSessionSearchResponse(raw, {
+        configRoot: this.deps.configRoot,
+        isCatalogVisible: this.deps.catalogVisible,
+        operationId: parsed.operationId,
+      });
+    } catch (error) {
+      settled = true;
+      translateMobileSearchError(error);
+    } finally {
+      settled = true;
+      signal.removeEventListener('abort', cancelOnAbort);
+    }
+  }
+
+  private async executeSessionSearchCancel(run: Run, call: MobileCall, payload: JsonObject): Promise<JsonObject> {
+    const operationId = parseMobileSessionSearchCancelRequest(payload);
+    for (const peer of run.peers) {
+      const active = peer.searchRequests.get(operationId);
+      if (active) {
+        active.abort();
+        peer.searchRequests.delete(operationId);
+      }
+    }
+    try {
+      const reply = object(await call('session:cancel-search', { operationId }));
+      return { ok: true, cancelled: reply.cancelled === true, operationId };
+    } catch (error) {
+      translateMobileSearchError(error);
+    }
+  }
+
+  private async executeSessionSearchStatus(run: Run, call: MobileCall, owner: MobileEngineOwner, signal: AbortSignal): Promise<JsonObject> {
+    const account = run.account;
+    try {
+      const status = object(await call('session:search-index-status', {}));
+      this.assertReadCurrent(run, owner, signal, account);
+      return { ok: true, status };
+    } catch (error) {
+      translateMobileSearchError(error);
+    }
+  }
 
   private async history(call: MobileCall, id: string): Promise<Json[]> {
     const result = object(await call('session:history', { sessionId: id }));
@@ -1082,6 +1196,15 @@ export class MobileBridgeService {
       }
       return result(202, answered);
     }
+    if (method === 'POST' && path === '/api/mobile/sessions/search') {
+      return result(200, await this.executeSessionSearch(run, call, owner, payload, signal));
+    }
+    if (method === 'POST' && path === '/api/mobile/sessions/search/cancel') {
+      return result(200, await this.executeSessionSearchCancel(run, call, payload));
+    }
+    if (method === 'GET' && path === '/api/mobile/sessions/search/status') {
+      return result(200, await this.executeSessionSearchStatus(run, call, owner, signal));
+    }
     if (method === 'POST' && path === '/api/mobile/sessions/read') {
       const markAll = payload.all === true;
       let ids: string[] = [];
@@ -1167,7 +1290,7 @@ export class MobileBridgeService {
       }
       throw new MobileError(404, 'not_found', 'Not found');
     }
-    const match = /^\/api\/mobile\/(sessions|permissions|elicitations)\/([^/]+)\/(history|summary|work-mode|goal|goal-set|goal-clear|messages|stop|continue|respond|rename|pin|archive|workdir|delete|export|fork|debug-report|media|file-preview|inline-visualization|background-processes|stop-background-process|prediction-source|prediction|prediction-cancel)$/u.exec(path);
+    const match = /^\/api\/mobile\/(sessions|permissions|elicitations)\/([^/]+)\/(history|history-page|summary|work-mode|goal|goal-set|goal-clear|messages|stop|continue|respond|rename|pin|archive|workdir|delete|export|fork|debug-report|media|file-preview|inline-visualization|background-processes|stop-background-process|prediction-source|prediction|prediction-cancel)$/u.exec(path);
     if (!match) throw new MobileError(404, 'not_found', 'Not found');
     const id = this.pathIdentity(match[2]!);
     const action = match[3]!;
@@ -1180,7 +1303,25 @@ export class MobileBridgeService {
       this.assertReadCurrent(run, owner, signal, account);
       return result(200, { session, sessionId: id });
     }
-    if (method === 'GET' && action === 'history') { await this.knownSession(call, id); return result(200, await this.historyWithTurns(call, id)); }
+    if (method === 'GET' && action === 'history') {
+      const options = parseMobileHistoryPageOptions(query);
+      if (options.includeArchived) await this.knownSessionAllowArchived(call, id);
+      else await this.knownSession(call, id);
+      if (options.aroundTurnId || options.cursor) {
+        try {
+          return result(200, await this.historyPageWithTurns(call, id, options));
+        } catch (error) {
+          if (!(error instanceof MobileError) || error.code !== 'history_page_unavailable') throw error;
+        }
+      }
+      return result(200, await this.historyWithTurns(call, id));
+    }
+    if (method === 'GET' && action === 'history-page') {
+      const options = parseMobileHistoryPageOptions(query);
+      if (options.includeArchived) await this.knownSessionAllowArchived(call, id);
+      else await this.knownSession(call, id);
+      return result(200, await this.historyPageWithTurns(call, id, options));
+    }
     if (method === 'GET' && action === 'work-mode') {
       const account = run.account;
       await this.knownSession(call, id);
@@ -1195,7 +1336,7 @@ export class MobileBridgeService {
       this.assertReadCurrent(run, owner, signal, account);
       return result(200, { sessionId: id, ...goalState });
     }
-    if (method !== 'POST' || action === 'history' || action === 'summary' || action === 'goal' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
+    if (method !== 'POST' || action === 'history' || action === 'history-page' || action === 'summary' || action === 'goal' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
     const allowHiddenGroupPreview = (action === 'media' || action === 'inline-visualization' || action === 'file-preview')
       && this.deps.isGroupMemberSession?.(id) === true;
     if (!allowHiddenGroupPreview) await this.knownSession(call, id);
@@ -1822,7 +1963,7 @@ export class MobileBridgeService {
     if (pending.sessionId) this.taskStreams.publish(pending.sessionId, frame);
   }
   private peer(run: Run, socket: WebSocket, catalogSync = false, desktopOnly = false): void {
-    const peer: Peer = { admissions: new Map(), wireJobs: [], wirePumping: false, desktopOnly, desktopChunks: new Map(), socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), activeForegroundHydrations: 0, foregroundIdleWaiters: [], controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: desktopOnly, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
+    const peer: Peer = { admissions: new Map(), wireJobs: [], wirePumping: false, desktopOnly, desktopChunks: new Map(), socket, predictionOwnerId: this.allocatePredictionOwnerId(), subscriptions: new Set(), follows: new Map(), followRequests: new Map(), searchRequests: new Map(), activeForegroundHydrations: 0, foregroundIdleWaiters: [], controller: new AbortController(), tail: Promise.resolve(), queuedBytes: 0, queuedMessages: 0, sendTail: Promise.resolve(), sendQueuedBytes: 0, sendQueuedMessages: 0, ready: desktopOnly, outbound: [], outboundBytes: 0, chunking: 'legacy', lastActivityAt: Date.now(), admissionTail: Promise.resolve(), admissionPending: 0, capacityWaiters: [], catalogSync, composerAttempt: 0,
       diagnostics: new MobileLoadDiagnostics(event => this.deps.log?.('load_diagnostic', event), undefined,
         { enabled: () => this.deps.diagnosticsEnabled?.() === true }) }; run.peers.add(peer);
     const signal = AbortSignal.any([run.controller.signal, peer.controller.signal]);
@@ -1920,6 +2061,8 @@ export class MobileBridgeService {
       this.peerInterestChanged(peer);
       const followed = [...peer.follows.keys()]; peer.follows.clear();
       for (const sessionId of followed) this.taskStreams.unfollow(sessionId);
+      for (const request of peer.searchRequests.values()) request.abort();
+      peer.searchRequests.clear();
       if (peer.composerRetry) clearTimeout(peer.composerRetry);
       peer.controller.abort(); run.peers.delete(peer);
       const native = peer.desktopNative;
@@ -2170,7 +2313,8 @@ export class MobileBridgeService {
       if (isForeground) peer.activeForegroundHydrations++;
       this.track(run, this.hydration.run(async () => {
         peer.diagnostics.record(diagnostic, 'hydration_started', { durationMs: hydrationQueuedAt === undefined ? undefined : performance.now() - hydrationQueuedAt });
-        await this.knownSession(read, id);
+        if (payload.includeArchived === true) await this.knownSessionAllowArchived(read, id);
+        else await this.knownSession(read, id);
         await this.followTask(peer, read, owner, id, cursor, transportRequestId ?? undefined, payload.historyRead === true, signal, priority, diagnostic);
         if (diagnostic) void peer.sendTail.then(() => peer.diagnostics.finish(diagnostic));
       }, signal, isForeground).catch(error => {
@@ -2380,6 +2524,88 @@ export class MobileBridgeService {
         ...(requestId ? { requestId } : {}),
         result: body,
       });
+      return;
+    }
+    if (type === 'session_search') {
+      const parsed = parseMobileSessionSearchRequest(payload);
+      const requestId = nonempty(payload.requestId);
+      peer.searchRequests.get(parsed.operationId)?.abort();
+      const controller = new AbortController();
+      peer.searchRequests.set(parsed.operationId, controller);
+      const signal = AbortSignal.any([controller.signal, peer.controller.signal, run.controller.signal]);
+      const searchCall = this.call(run, owner, signal, undefined, 'interactive');
+      this.track(run, (async () => {
+        const searchResult = await this.executeSessionSearch(run, searchCall, owner, { ...payload, operationId: parsed.operationId }, signal);
+        signal.throwIfAborted();
+        if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) {
+          throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
+        }
+        this.sendPeer(peer, {
+          type: 'action_result',
+          action: type,
+          ok: true,
+          operationId: parsed.operationId,
+          ...(requestId ? { requestId } : {}),
+          result: searchResult,
+        });
+      })().catch(error => {
+        if (!signal.aborted) this.socketError(peer, error, { ...payload, type });
+      }).finally(() => {
+        if (peer.searchRequests.get(parsed.operationId) === controller) peer.searchRequests.delete(parsed.operationId);
+      }));
+      return;
+    }
+    if (type === 'session_search_cancel') {
+      const requestId = nonempty(payload.requestId);
+      const cancelResult = await this.executeSessionSearchCancel(run, call, payload);
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: true,
+        operationId: string(cancelResult.operationId),
+        cancelled: cancelResult.cancelled === true,
+        ...(requestId ? { requestId } : {}),
+      });
+      return;
+    }
+    if (type === 'session_search_status') {
+      const requestId = nonempty(payload.requestId);
+      const signal = AbortSignal.any([peer.controller.signal, run.controller.signal]);
+      const statusResult = await this.executeSessionSearchStatus(run, call, owner, signal);
+      this.sendPeer(peer, {
+        type: 'action_result',
+        action: type,
+        ok: true,
+        ...(requestId ? { requestId } : {}),
+        status: statusResult.status ?? null,
+      });
+      return;
+    }
+    if (type === 'session_history_page') {
+      const id = required(payload.sessionId, 'sessionId');
+      const requestId = nonempty(payload.requestId);
+      const options = parseMobileHistoryPageOptions(payload);
+      const signal = AbortSignal.any([peer.controller.signal, run.controller.signal]);
+      const readCall = this.call(run, owner, signal, undefined, 'interactive');
+      this.track(run, (async () => {
+        if (options.includeArchived) await this.knownSessionAllowArchived(readCall, id);
+        else await this.knownSession(readCall, id);
+        const pageResult = await this.historyPageWithTurns(readCall, id, options);
+        signal.throwIfAborted();
+        if (this.run !== run || !sameOwner(owner, this.deps.engineOwner())) {
+          throw new MobileError(409, 'engine_replaced', 'Desktop engine changed; retry the request');
+        }
+        this.sendPeer(peer, {
+          type: 'action_result',
+          action: type,
+          ok: true,
+          sessionId: id,
+          ...(requestId ? { requestId } : {}),
+          result: pageResult,
+        });
+      })().catch(error => {
+        if (!signal.aborted) this.socketError(peer, error, { ...payload, type });
+      }));
       return;
     }
     if (type === 'goal_get' || type === 'goal_set' || type === 'goal_clear') {
