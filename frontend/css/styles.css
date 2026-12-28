@@ -12177,6 +12177,13 @@ body:not([data-rail-section="bots"]):not(:has(#sidebar[data-rail-section="bots"]
   user-select: text;
   cursor: text;
 }
+.md-media-figure.open-web-image {
+  color: var(--file-citation-fg);
+}
+.md-media-figure.open-web-image .kls-media-broken-name {
+  cursor: pointer;
+  user-select: none;
+}
 
 /* Local file references stay blue independently of the appearance accent. */
 .md-file-citation {
