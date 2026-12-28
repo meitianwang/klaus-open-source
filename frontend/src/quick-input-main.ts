@@ -9,9 +9,11 @@ import { CompanionOrbController } from './companion-orb'
 import {
   DoubleEscapeTracker,
   QuickInputHistory,
+  RealtimeReconnectController,
   TIER2_CONTINUOUS_SILENCE_MS,
   VoiceEndpointDetector,
   computeWaveformBars,
+  extract12BandLogSpectrum,
   formatPillWaveformLevels,
   formatQuickInputSubmitError,
   formatShortcutBadge,
@@ -371,12 +373,14 @@ function updateLiveWaveforms(): void {
       : realtimeState.activity === 'speaking'
         ? 'realtime-speaking'
         : 'realtime-listening'
-    const levels = formatPillWaveformLevels(
-      realtimeState.microphoneMuted ? 0 : realtimeMicLevel,
-      realtimeState.speakerMuted ? 0 : realtimeOutputLevel,
-      realtimeOutputBands,
-      waveBars.length,
-    )
+    const levels = waveBars.length === 12 && !realtimeState.speakerMuted && realtimeOutputLevel > 0.02
+      ? lastRealtimeBands12
+      : formatPillWaveformLevels(
+          realtimeState.microphoneMuted ? 0 : realtimeMicLevel,
+          realtimeState.speakerMuted ? 0 : realtimeOutputLevel,
+          realtimeOutputBands,
+          waveBars.length,
+        )
     for (let i = 0; i < waveBars.length; i++) {
       const pct = levels[i] ?? 0.22
       waveBars[i]!.style.height = `${Math.max(4, Math.round(pct * 18))}px`
@@ -402,6 +406,11 @@ const orbController = orbCanvas
     }))
   : undefined
 
+const reconnectController = new RealtimeReconnectController()
+let realtimeUserEnded = false
+let lastRealtimeBands12: number[] = Array(12).fill(0.16)
+let lastRealtimeNoiseFloor = 12
+
 const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endRealtime && api?.realtimeControl
   ? new PetRealtimeClient({
       transport: {
@@ -412,12 +421,38 @@ const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endR
         appendAudio: api.realtimeAudio ? value => api.realtimeAudio(value) : undefined,
       },
       state: next => {
+        const wasConnected = realtimeState.phase === 'active'
         realtimeState = next
+        if (next.phase === 'active') {
+          realtimeUserEnded = false
+          reconnectController.reset()
+        }
         if (next.phase === 'inactive') {
           realtimeMicLevel = 0
           realtimeOutputLevel = 0
           realtimeOutputBands = [0, 0, 0, 0]
           if (waveformEl && state === 'idle') waveformEl.hidden = true
+          if (wasConnected && !realtimeUserEnded && !preferTextMode) {
+            reconnectController.schedule({
+              onTick: sec => {
+                showNotice(
+                  lang === 'zh' ? `语音连接断开，${sec} 秒后自动重连… 按 Esc 取消` : `Voice disconnected, reconnecting in ${sec}s… Esc to cancel`,
+                  'warn',
+                  1500,
+                )
+              },
+              onReconnect: () => {
+                void startContinuousVoice({ auto: true })
+              },
+              onExhausted: () => {
+                showNotice(
+                  lang === 'zh' ? '语音重连未成功，可继续打字或手动重试' : 'Voice reconnect failed — keep typing or retry',
+                  'warn',
+                  4000,
+                )
+              },
+            })
+          }
         }
         // Auto-collapse prior completion receipt when the user speaks turn 2 / turn 3.
         const latestUser = [...next.transcript].reverse().find(item => item.role === 'user' && item.text.trim().length > 0)
@@ -462,6 +497,13 @@ const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endR
         updateLiveWaveforms()
       },
       outputBands: bands => {
+        const syntheticBins = bands.flatMap(v => [Math.round(v * 255), Math.round(v * 235), Math.round(v * 215)])
+        const spec = extract12BandLogSpectrum(syntheticBins, {
+          prevBands: lastRealtimeBands12,
+          noiseFloor: lastRealtimeNoiseFloor,
+        })
+        lastRealtimeBands12 = spec.bands
+        lastRealtimeNoiseFloor = spec.nextNoiseFloor
         realtimeOutputBands = bands
         updateLiveWaveforms()
       },
@@ -1060,6 +1102,11 @@ async function submitText(raw: string): Promise<void> {
   if (!text || submitting) return
   submitting = true
   clearNotice()
+  const cardEl = document.querySelector<HTMLElement>('.qi-card')
+  if (cardEl) {
+    cardEl.classList.add('is-submitting-ink')
+    setTimeout(() => cardEl.classList.remove('is-submitting-ink'), 220)
+  }
   // Immediately clear any prior turn receipt when starting a new turn so active state & old receipt never overlap.
   if (companionState.lastReceipt) {
     dismissedReceiptKey = `${companionState.lastReceipt.sessionId}:${companionState.lastReceipt.completedAt}`
@@ -1442,12 +1489,16 @@ pillMuteBtn?.addEventListener('click', () => {
   void realtimeClient?.microphone(!realtimeState.microphoneMuted).catch(() => {})
 })
 pillHangupBtn?.addEventListener('click', () => {
+  realtimeUserEnded = true
+  reconnectController.cancel()
   preferTextMode = true
   inputMode = 'text'
   writeCompanionInputMode(inputMode, storage)
   cancelAllVoice()
 })
 btnHangup?.addEventListener('click', () => {
+  realtimeUserEnded = true
+  reconnectController.cancel()
   preferTextMode = true
   inputMode = 'text'
   writeCompanionInputMode(inputMode, storage)
@@ -1542,6 +1593,12 @@ micBtn?.addEventListener('click', () => {
 })
 
 function handleEscapeKey() {
+  if (reconnectController.active) {
+    reconnectController.cancel()
+    realtimeUserEnded = true
+    showNotice(lang === 'zh' ? '已取消语音自动重连' : 'Auto-reconnect cancelled', 'info', 1800)
+    return
+  }
   const escKind = doubleEscape.press(performance.now())
   if (companionState.mode === 'control-companion') {
     if (escKind === 'double') {

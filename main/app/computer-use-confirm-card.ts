@@ -90,19 +90,109 @@ function escapeHtml(value: string): string {
 }
 
 /**
+ * Coordinate-anchored circular SVG countdown review ring for pacing confirmation.
+ * Wraps directly around the interaction target with an animated countdown stroke
+ * so the user can approve immediately (click / Tab / voice) or cancel with Esc.
+ */
+export function pacingReviewRingHtml(
+  card: Pick<InPlaceConfirmCardPresentation, 'requestId' | 'actionLabel' | 'reason' | 'riskCategory' | 'timeoutMs'>,
+  language: ComputerUseOverlayLanguage,
+): string {
+  const zh = language === 'zh';
+  const encodedId = encodeURIComponent(card.requestId);
+  const allowUrl = `${CONFIRM_CARD_ALLOW_PREFIX}${encodedId}?method=click`;
+  const denyUrl = `${CONFIRM_CARD_DENY_PREFIX}${encodedId}?method=cancel`;
+  const durationMs = Math.max(1000, Math.min(30000, Math.round(card.timeoutMs || 3500)));
+  const accent = card.riskCategory === 'delete' || card.riskCategory === 'payment' ? '#ef4444' : '#2563eb';
+  const allowText = zh ? '继续' : 'Continue';
+  const cancelText = zh ? '取消' : 'Cancel';
+
+  return `<!doctype html>
+<html lang="${language}">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  }
+  .ring-wrap {
+    position: relative; width: 64px; height: 64px; display: flex; align-items: center; justify-content: center;
+  }
+  .ring-svg { width: 64px; height: 64px; transform: rotate(-90deg); }
+  .ring-track { fill: rgba(15, 23, 42, 0.24); stroke: rgba(255, 255, 255, 0.35); stroke-width: 4; }
+  .ring-progress {
+    fill: none; stroke: ${accent}; stroke-width: 4.5; stroke-linecap: round;
+    stroke-dasharray: 163.4; stroke-dashoffset: 0;
+    animation: pacing-drain ${durationMs}ms linear forwards;
+  }
+  .ring-dot {
+    position: absolute; width: 14px; height: 14px; border-radius: 999px;
+    background: ${accent}; border: 2.5px solid #ffffff;
+    box-shadow: 0 0 14px ${accent};
+  }
+  .ring-pill {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.84); color: #f8fafc;
+    backdrop-filter: blur(20px) saturate(180%); -webkit-backdrop-filter: blur(20px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+    font-size: 11px; max-width: 202px;
+  }
+  .ring-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 84px; font-weight: 600; }
+  .ring-btn {
+    padding: 3px 8px; border-radius: 999px; text-decoration: none; font-size: 11px; font-weight: 600;
+  }
+  .ring-btn.allow { background: ${accent}; color: #ffffff; }
+  .ring-btn.deny { background: rgba(255, 255, 255, 0.14); color: #e2e8f0; }
+  @keyframes pacing-drain {
+    from { stroke-dashoffset: 0; }
+    to { stroke-dashoffset: 163.4; }
+  }
+</style>
+</head>
+<body>
+  <div class="ring-wrap" data-confirm-mode="pacing" data-request-id="${escapeHtml(card.requestId)}">
+    <svg class="ring-svg" viewBox="0 0 64 64">
+      <circle class="ring-track" cx="32" cy="32" r="26" />
+      <circle class="ring-progress" cx="32" cy="32" r="26" />
+    </svg>
+    <span class="ring-dot"></span>
+  </div>
+  <div class="ring-pill">
+    <span class="ring-label">${escapeHtml(card.actionLabel)}</span>
+    <a class="ring-btn allow" href="${escapeHtml(allowUrl)}">${escapeHtml(allowText)}</a>
+    <a class="ring-btn deny" href="${escapeHtml(denyUrl)}">${escapeHtml(cancelText)}</a>
+  </div>
+</body>
+</html>`;
+}
+
+/**
  * Pure HTML renderer for the compact in-place coordinate confirmation card.
  * Uses strict self-contained markup with no preload or Node access; decisions are
  * signaled through intercepted navigation URLs or host keyboard listeners.
  */
 export function confirmCardHtml(
-  card: Pick<InPlaceConfirmCardPresentation, 'requestId' | 'actionLabel' | 'reason' | 'riskCategory'>,
+  card: Pick<InPlaceConfirmCardPresentation, 'requestId' | 'actionLabel' | 'reason' | 'riskCategory' | 'mode' | 'guardianState' | 'timeoutMs'>,
   language: ComputerUseOverlayLanguage,
 ): string {
+  if (card.mode === 'pacing') {
+    return pacingReviewRingHtml({ ...card, timeoutMs: card.timeoutMs ?? 3500 }, language);
+  }
   const copy = CONFIRM_CARD_COPY[language];
   const encodedId = encodeURIComponent(card.requestId);
   const allowUrl = `${CONFIRM_CARD_ALLOW_PREFIX}${encodedId}?method=click`;
   const denyUrl = `${CONFIRM_CARD_DENY_PREFIX}${encodedId}?method=cancel`;
-  const accent = card.riskCategory === 'delete' || card.riskCategory === 'payment' ? '#dc2626' : '#d97706';
+  const guardianState = card.mode === 'guardian' ? (card.guardianState ?? 'checking') : undefined;
+  const accent = guardianState === 'approved'
+    ? '#16a34a'
+    : guardianState === 'checking'
+      ? '#2563eb'
+      : card.riskCategory === 'delete' || card.riskCategory === 'payment'
+        ? '#dc2626'
+        : '#d97706';
 
   return `<!doctype html>
 <html lang="${language}">
@@ -228,6 +318,7 @@ export function parseConfirmCardNavigation(url: string): {
 export class ComputerUseConfirmCard {
   private window?: BrowserWindow;
   private activeRequestId?: string;
+  private activeMode: 'confirm' | 'pacing' | 'guardian' = 'confirm';
   private destroyed = false;
   private blurTimer?: NodeJS.Timeout;
   private deferredBlurRequestId?: string;
@@ -263,6 +354,7 @@ export class ComputerUseConfirmCard {
       this.clearBlurGrace();
       const win = this.ensureWindow();
       this.activeRequestId = card.requestId;
+      this.activeMode = card.mode ?? 'confirm';
       win.setBounds({
         x: Math.round(card.bounds.x),
         y: Math.round(card.bounds.y),
@@ -273,8 +365,12 @@ export class ComputerUseConfirmCard {
       void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(error => {
         this.deps.log(`confirm card render failed: ${String(error)}`);
       });
-      win.show();
-      win.focus();
+      if (this.activeMode === 'pacing') {
+        win.showInactive();
+      } else {
+        win.show();
+        win.focus();
+      }
     } catch (error) {
       this.deps.log(`confirm card present failed: ${String(error)}`);
       this.deps.onDecision(card.requestId, 'deny', 'aborted');
@@ -389,7 +485,7 @@ export class ComputerUseConfirmCard {
     });
     win.on('blur', () => {
       const reqId = this.activeRequestId;
-      if (!reqId) return;
+      if (!reqId || this.activeMode === 'pacing') return;
       if (this.blurTimer) clearTimeout(this.blurTimer);
       // Wait a brief tick so focusing the companion voice bar registers before
       // evaluating whether focus left to an external application.

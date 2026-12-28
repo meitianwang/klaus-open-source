@@ -11,16 +11,23 @@ export const AI_CURSOR_WINDOW_SIZE = 72;
 export const AI_CURSOR_HOTSPOT_OFFSET_X = 24;
 export const AI_CURSOR_HOTSPOT_OFFSET_Y = 20;
 
+export type AiCursorStyle = 'companion' | 'system' | 'black' | 'cua' | 'clickEffects';
+export const AI_CURSOR_STYLES: readonly AiCursorStyle[] = ['companion', 'system', 'black', 'cua', 'clickEffects'];
+
 export interface AiCursorOverlayDependencies {
   log(message: string): void;
   /** Optional override for screen DIP conversion (used in tests). */
   convertPoint?(point: { x: number; y: number }, space: 'logical' | 'physical'): { x: number; y: number };
+  /** Optional dynamic provider for the active cursor visual style. */
+  style?(): AiCursorStyle;
 }
 
 export interface AiCursorRenderState {
   phase: 'idle' | 'moving' | 'clicking' | 'dragging';
   button?: 'left' | 'right' | 'middle';
   rippleId: number;
+  style?: AiCursorStyle;
+  tiltDeg?: number;
 }
 
 /**
@@ -58,6 +65,79 @@ export function computeLogarithmicPointerPath(
   return points;
 }
 
+/**
+ * Compute a smooth quadratic Bezier flight arc for departing from or returning to
+ * the top Screen Companion island.
+ */
+export function computeBezierDeparturePath(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  options?: { steps?: number; durationMs?: number },
+): Array<{ x: number; y: number; delayMs: number; tiltDeg: number }> {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y);
+  if (!Number.isFinite(dist) || dist <= 4) {
+    return [{ x: to.x, y: to.y, delayMs: 0, tiltDeg: 0 }];
+  }
+  const steps = Math.max(6, Math.min(20, options?.steps ?? 14));
+  const durationMs = Math.max(120, Math.min(360, options?.durationMs ?? 240));
+  const delayMs = Math.max(8, Math.round(durationMs / steps));
+  const midX = (from.x + to.x) / 2;
+  const midY = (from.y + to.y) / 2;
+  const arcOffset = Math.min(90, dist * 0.18);
+  const ctrlX = midX + (to.x >= from.x ? -arcOffset * 0.35 : arcOffset * 0.35);
+  const ctrlY = midY - arcOffset * 0.65;
+  const points: Array<{ x: number; y: number; delayMs: number; tiltDeg: number }> = [];
+  let prevX = from.x;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const u = 1 - Math.pow(1 - t, 2.4);
+    const inv = 1 - u;
+    const x = inv * inv * from.x + 2 * inv * u * ctrlX + u * u * to.x;
+    const y = inv * inv * from.y + 2 * inv * u * ctrlY + u * u * to.y;
+    const vx = x - prevX;
+    prevX = x;
+    const tiltDeg = i === steps ? 0 : Math.max(-16, Math.min(16, Math.round(vx * 0.35 * 10) / 10));
+    points.push({ x, y, delayMs: i === steps ? 0 : delayMs, tiltDeg });
+  }
+  return points;
+}
+
+function cursorBodySvg(style: AiCursorStyle, accent: string): string {
+  if (style === 'clickEffects') {
+    return `<g id="cursor-body" data-style="clickEffects">
+      <circle cx="0" cy="0" r="4.5" fill="${accent}" fill-opacity="0.85" stroke="#ffffff" stroke-width="1.5" />
+    </g>`;
+  }
+  if (style === 'system') {
+    return `<g id="cursor-body" data-style="system">
+      <path id="cursor-arrow" d="M 0 0 L 0 21 L 5.4 15.8 L 9.4 24.4 L 12.6 22.8 L 8.6 14.3 L 15.8 14.3 Z"
+        fill="#0b0d12" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
+    </g>`;
+  }
+  if (style === 'black') {
+    return `<g id="cursor-body" data-style="black">
+      <path id="cursor-arrow" d="M 0 0 L 0 22 L 6 16.5 L 10.6 25.2 L 14 23.4 L 9.4 14.8 L 17 14.8 Z"
+        fill="#050608" stroke="rgba(255,255,255,0.94)" stroke-width="2.2" stroke-linejoin="round" />
+      <circle id="cursor-badge" cx="15" cy="21" r="3.4" fill="${accent}" stroke="#ffffff" stroke-width="1.4" />
+    </g>`;
+  }
+  if (style === 'cua') {
+    return `<g id="cursor-body" data-style="cua">
+      <circle cx="0" cy="0" r="9.5" fill="rgba(15,23,42,0.12)" stroke="${accent}" stroke-width="1.8" stroke-dasharray="4 2.5" />
+      <line x1="-13" y1="0" x2="-4" y2="0" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
+      <line x1="4" y1="0" x2="13" y2="0" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
+      <line x1="0" y1="-13" x2="0" y2="-4" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
+      <line x1="0" y1="4" x2="0" y2="13" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
+      <circle id="cursor-badge" cx="0" cy="0" r="2.8" fill="${accent}" stroke="#ffffff" stroke-width="1.2" />
+    </g>`;
+  }
+  return `<g id="cursor-body" data-style="companion">
+    <path id="cursor-arrow" d="M 0 0 L 0 21 L 5.6 15.8 L 9.8 24.4 L 13.2 22.8 L 9.0 14.3 L 16.2 14.3 Z"
+      fill="${accent}" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
+    <circle id="cursor-badge" cx="15" cy="21" r="4" fill="#ffffff" stroke="${accent}" stroke-width="1.6" />
+  </g>`;
+}
+
 /** Position the cursor overlay window so its SVG pointer tip lands exactly at `(x, y)`. */
 export function computeCursorWindowBounds(tipDip: { x: number; y: number }): Bounds {
   return {
@@ -75,11 +155,12 @@ export function computeCursorWindowBounds(tipDip: { x: number; y: number }): Bou
  * per-frame `loadURL` reloads.
  */
 export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
+  const style: AiCursorStyle = state.style ?? 'companion';
+  const tilt = Number.isFinite(state.tiltDeg) ? state.tiltDeg! : 0;
   const accent = state.button === 'right' ? '#d97706' : state.phase === 'dragging' ? '#16a34a' : '#2563eb';
   const showRipple = state.phase === 'clicking';
-  const rippleSvg = showRipple
-    ? `<circle id="cursor-ripple" class="cursor-ripple" data-ripple-id="${state.rippleId}" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="7" fill="none" stroke="${accent}" stroke-width="2.5" />`
-    : `<circle id="cursor-ripple" class="cursor-ripple is-hidden" data-ripple-id="${state.rippleId}" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="7" fill="none" stroke="${accent}" stroke-width="2.5" />`;
+  const rippleClass = showRipple ? 'cursor-ripple' : 'cursor-ripple is-hidden';
+  const rippleOuterClass = showRipple ? 'cursor-ripple-outer' : 'cursor-ripple-outer is-hidden';
 
   return `<!doctype html>
 <html lang="en">
@@ -101,7 +182,12 @@ export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
     transform-origin: ${AI_CURSOR_HOTSPOT_OFFSET_X}px ${AI_CURSOR_HOTSPOT_OFFSET_Y}px;
     animation: ai-cursor-ripple 380ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
   }
-  .cursor-ripple.is-hidden { display: none; animation: none; }
+  .cursor-ripple-outer {
+    transform-origin: ${AI_CURSOR_HOTSPOT_OFFSET_X}px ${AI_CURSOR_HOTSPOT_OFFSET_Y}px;
+    animation: ai-cursor-ripple-outer 480ms cubic-bezier(0.22, 1, 0.36, 1) 60ms forwards;
+  }
+  .cursor-ripple.is-hidden, .cursor-ripple-outer.is-hidden { display: none; animation: none; }
+  #cursor-transform { transition: transform 60ms ease-out; }
   @keyframes ai-cursor-breathe {
     0%, 100% { opacity: 0.16; transform: scale(0.92); }
     50% { opacity: 0.3; transform: scale(1.1); }
@@ -110,48 +196,61 @@ export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
     0% { opacity: 0.92; transform: scale(0.5); stroke-width: 3; }
     100% { opacity: 0; transform: scale(2.8); stroke-width: 1; }
   }
+  @keyframes ai-cursor-ripple-outer {
+    0% { opacity: 0.65; transform: scale(0.65); stroke-width: 2; }
+    100% { opacity: 0; transform: scale(3.5); stroke-width: 0.7; }
+  }
   @media (prefers-reduced-motion: reduce) {
-    .cursor-halo, .cursor-ripple { animation: none !important; }
+    .cursor-halo, .cursor-ripple, .cursor-ripple-outer { animation: none !important; }
   }
 </style>
 </head>
 <body>
-  <svg id="ai-cursor-svg" class="ai-cursor-svg" data-phase="${state.phase}" data-ripple-id="${state.rippleId}" viewBox="0 0 ${AI_CURSOR_WINDOW_SIZE} ${AI_CURSOR_WINDOW_SIZE}" width="${AI_CURSOR_WINDOW_SIZE}" height="${AI_CURSOR_WINDOW_SIZE}" xmlns="http://www.w3.org/2000/svg">
-    <circle id="cursor-halo" class="cursor-halo" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="9" />
-    ${rippleSvg}
-    <g transform="translate(${AI_CURSOR_HOTSPOT_OFFSET_X}, ${AI_CURSOR_HOTSPOT_OFFSET_Y})">
-      <path id="cursor-arrow" d="M 0 0 L 0 21 L 5.6 15.8 L 9.8 24.4 L 13.2 22.8 L 9.0 14.3 L 16.2 14.3 Z"
-        fill="${accent}" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
-      <circle id="cursor-badge" cx="15" cy="21" r="4" fill="#ffffff" stroke="${accent}" stroke-width="1.6" />
+  <svg id="ai-cursor-svg" class="ai-cursor-svg" data-phase="${state.phase}" data-style="${style}" data-ripple-id="${state.rippleId}" viewBox="0 0 ${AI_CURSOR_WINDOW_SIZE} ${AI_CURSOR_WINDOW_SIZE}" width="${AI_CURSOR_WINDOW_SIZE}" height="${AI_CURSOR_WINDOW_SIZE}" xmlns="http://www.w3.org/2000/svg">
+    <circle id="cursor-halo" class="cursor-halo" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="${style === 'clickEffects' ? 11 : 9}" />
+    <circle id="cursor-ripple" class="${rippleClass}" data-ripple-id="${state.rippleId}" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="7" fill="none" stroke="${accent}" stroke-width="2.5" />
+    <circle id="cursor-ripple-outer" class="${rippleOuterClass}" data-ripple-id="${state.rippleId}" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="9" fill="none" stroke="${accent}" stroke-width="1.5" />
+    <g id="cursor-transform" transform="translate(${AI_CURSOR_HOTSPOT_OFFSET_X}, ${AI_CURSOR_HOTSPOT_OFFSET_Y}) rotate(${tilt})">
+      ${cursorBodySvg(style, accent)}
     </g>
   </svg>
   <script>
-    window.__klausSetCursor = function(phase, button, rippleId) {
+    window.__klausSetCursor = function(phase, button, rippleId, tiltDeg) {
       var accent = button === 'right' ? '#d97706' : phase === 'dragging' ? '#16a34a' : '#2563eb';
       var svg = document.getElementById('ai-cursor-svg');
       var halo = document.getElementById('cursor-halo');
       var arrow = document.getElementById('cursor-arrow');
       var badge = document.getElementById('cursor-badge');
       var ripple = document.getElementById('cursor-ripple');
+      var rippleOuter = document.getElementById('cursor-ripple-outer');
+      var transformG = document.getElementById('cursor-transform');
+      var curStyle = svg ? svg.getAttribute('data-style') : 'companion';
       if (svg) {
         svg.setAttribute('data-phase', String(phase));
         svg.setAttribute('data-ripple-id', String(rippleId));
       }
-      if (halo) halo.style.fill = accent;
-      if (arrow) arrow.setAttribute('fill', accent);
-      if (badge) badge.setAttribute('stroke', accent);
-      if (ripple) {
-        ripple.setAttribute('stroke', accent);
-        ripple.setAttribute('data-ripple-id', String(rippleId));
-        if (phase === 'clicking') {
-          ripple.classList.remove('is-hidden');
-          ripple.style.animation = 'none';
-          void ripple.getBoundingClientRect();
-          ripple.style.animation = '';
-        } else {
-          ripple.classList.add('is-hidden');
-        }
+      if (transformG && typeof tiltDeg === 'number' && isFinite(tiltDeg)) {
+        transformG.setAttribute('transform', 'translate(${AI_CURSOR_HOTSPOT_OFFSET_X}, ${AI_CURSOR_HOTSPOT_OFFSET_Y}) rotate(' + tiltDeg + ')');
       }
+      if (halo) halo.style.fill = accent;
+      if (arrow && curStyle === 'companion') arrow.setAttribute('fill', accent);
+      if (badge) {
+        if (curStyle === 'black' || curStyle === 'cua') badge.setAttribute('fill', accent);
+        else badge.setAttribute('stroke', accent);
+      }
+      [ripple, rippleOuter].forEach(function(r) {
+        if (!r) return;
+        r.setAttribute('stroke', accent);
+        r.setAttribute('data-ripple-id', String(rippleId));
+        if (phase === 'clicking') {
+          r.classList.remove('is-hidden');
+          r.style.animation = 'none';
+          void r.getBoundingClientRect();
+          r.style.animation = '';
+        } else {
+          r.classList.add('is-hidden');
+        }
+      });
     };
   </script>
 </body>
@@ -168,13 +267,16 @@ export class AiCursorOverlay {
   private windowReady = false;
   private destroyed = false;
   private position?: { x: number; y: number };
+  private activeStyle: AiCursorStyle = 'companion';
   private rippleCounter = 0;
   private lastVisualKey = '';
   private pendingVisualState?: AiCursorRenderState;
   private moveTimer?: NodeJS.Timeout;
   private hideTimer?: NodeJS.Timeout;
 
-  constructor(private readonly deps: AiCursorOverlayDependencies) {}
+  constructor(private readonly deps: AiCursorOverlayDependencies) {
+    if (deps.style) this.activeStyle = deps.style();
+  }
 
   get visible(): boolean {
     return Boolean(this.window && !this.window.isDestroyed() && this.window.isVisible());
@@ -182,6 +284,81 @@ export class AiCursorOverlay {
 
   get currentPosition(): { x: number; y: number } | undefined {
     return this.position ? { ...this.position } : undefined;
+  }
+
+  get style(): AiCursorStyle {
+    return this.deps.style ? this.deps.style() : this.activeStyle;
+  }
+
+  setStyle(style: AiCursorStyle): void {
+    if (this.activeStyle === style) return;
+    this.activeStyle = style;
+    if (this.window && !this.window.isDestroyed()) {
+      this.windowReady = false;
+      this.lastVisualKey = '';
+      const html = aiCursorOverlayHtml({ phase: 'idle', rippleId: this.rippleCounter, style });
+      void this.window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {});
+    }
+  }
+
+  /** Smoothly launch the AI cursor along a curved Bezier flight arc from the top island to the first target. */
+  departFromIsland(
+    islandOrigin: { x: number; y: number },
+    target: { x: number; y: number },
+    options?: { space?: 'logical' | 'physical'; phase?: AiCursorRenderState['phase']; button?: 'left' | 'right' | 'middle' },
+  ): void {
+    if (this.destroyed) return;
+    const space = options?.space ?? 'logical';
+    const startDip = this.toDip(islandOrigin, space);
+    const endDip = this.toDip(target, space);
+    const phase = options?.phase ?? 'moving';
+    this.cancelTimers();
+    const path = computeBezierDeparturePath(startDip, endDip);
+    let idx = 0;
+    const step = (): void => {
+      if (this.destroyed) return;
+      const wp = path[idx++];
+      if (!wp) return;
+      const isLast = idx >= path.length;
+      this.placeAndRender({ x: wp.x, y: wp.y }, isLast ? phase : 'moving', isLast ? options?.button : undefined, wp.tiltDeg);
+      if (!isLast) {
+        this.moveTimer = setTimeout(step, wp.delayMs);
+        this.moveTimer.unref?.();
+      } else {
+        this.scheduleAutoHide();
+      }
+    };
+    step();
+  }
+
+  /** Fly the AI cursor gently back into the top island and hide upon arrival. */
+  returnToIsland(islandOrigin: { x: number; y: number }): void {
+    if (this.destroyed) return;
+    const start = this.position;
+    if (!start || !this.visible) {
+      this.hide();
+      return;
+    }
+    this.cancelTimers();
+    const path = computeBezierDeparturePath(start, islandOrigin, { steps: 10, durationMs: 180 });
+    let idx = 0;
+    const step = (): void => {
+      if (this.destroyed) return;
+      const wp = path[idx++];
+      if (!wp) {
+        this.hide();
+        return;
+      }
+      const isLast = idx >= path.length;
+      this.placeAndRender({ x: wp.x, y: wp.y }, 'moving', undefined, wp.tiltDeg);
+      if (!isLast) {
+        this.moveTimer = setTimeout(step, wp.delayMs);
+        this.moveTimer.unref?.();
+      } else {
+        this.hide();
+      }
+    };
+    step();
   }
 
   /** Smoothly animate a drag gesture from `from` to `to` in the green `dragging` phase. */
@@ -280,15 +457,22 @@ export class AiCursorOverlay {
     }
   }
 
-  private placeAndRender(tip: { x: number; y: number }, phase: AiCursorRenderState['phase'], button?: 'left' | 'right' | 'middle'): void {
+  private placeAndRender(
+    tip: { x: number; y: number },
+    phase: AiCursorRenderState['phase'],
+    button?: 'left' | 'right' | 'middle',
+    tiltDeg = 0,
+  ): void {
     try {
+      const desiredStyle = this.style;
+      if (desiredStyle !== this.activeStyle) this.setStyle(desiredStyle);
       const win = this.ensureWindow();
       this.position = { ...tip };
       const bounds = computeCursorWindowBounds(tip);
       win.setBounds(bounds);
       if (phase === 'clicking') this.rippleCounter++;
-      const state: AiCursorRenderState = { phase, button, rippleId: this.rippleCounter };
-      const visualKey = `${state.phase}:${state.button ?? ''}:${state.rippleId}`;
+      const state: AiCursorRenderState = { phase, button, rippleId: this.rippleCounter, style: this.activeStyle, tiltDeg };
+      const visualKey = `${state.phase}:${state.button ?? ''}:${state.rippleId}:${state.style}:${Math.round(tiltDeg)}`;
       if (visualKey !== this.lastVisualKey) {
         this.lastVisualKey = visualKey;
         this.applyVisualState(win, state);
@@ -304,7 +488,7 @@ export class AiCursorOverlay {
       this.pendingVisualState = state;
       return;
     }
-    const script = `window.__klausSetCursor && window.__klausSetCursor(${JSON.stringify(state.phase)}, ${JSON.stringify(state.button ?? '')}, ${Number(state.rippleId)})`;
+    const script = `window.__klausSetCursor && window.__klausSetCursor(${JSON.stringify(state.phase)}, ${JSON.stringify(state.button ?? '')}, ${Number(state.rippleId)}, ${Number(state.tiltDeg ?? 0)})`;
     void win.webContents.executeJavaScript(script, true).catch(() => {});
   }
 
@@ -355,14 +539,14 @@ export class AiCursorOverlay {
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', event => { event.preventDefault(); });
     this.windowReady = false;
-    win.webContents.once('did-finish-load', () => {
+    win.webContents.on('did-finish-load', () => {
       if (this.destroyed || win.isDestroyed() || this.window !== win) return;
       this.windowReady = true;
       const pending = this.pendingVisualState;
       this.pendingVisualState = undefined;
       if (pending) this.applyVisualState(win, pending);
     });
-    const initialHtml = aiCursorOverlayHtml({ phase: 'moving', rippleId: 0 });
+    const initialHtml = aiCursorOverlayHtml({ phase: 'moving', rippleId: 0, style: this.activeStyle });
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(initialHtml)}`).catch(() => {});
     win.on('closed', () => {
       if (this.window === win) {

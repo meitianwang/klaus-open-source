@@ -373,7 +373,12 @@ static BOOL IsHostOverlayTitle(NSString *title) {
         || [title isEqualToString:@"Klaus Computer Use Confirm"]
         || [title isEqualToString:@"Klaus Computer Use Diagnostics"]
         || [title isEqualToString:@"Klaus Permission Guide"]
-        || [title isEqualToString:@"Klaus Screen Guide"];
+        || [title isEqualToString:@"Klaus Permission Veil"]
+        || [title isEqualToString:@"Klaus Permission Arrow"]
+        || [title isEqualToString:@"Klaus Screen Guide"]
+        || [title isEqualToString:@"Klaus Screen Veil"]
+        || [title isEqualToString:@"Klaus Desktop Canvas"]
+        || [title isEqualToString:@"Klaus Companion Notes"];
 }
 static NSData *ComputeLumaGridRawBGRA(const uint8_t *base, size_t width, size_t height, size_t bytesPerRow) {
     if (!base || width == 0 || height == 0 || bytesPerRow < width * 4) return nil;
@@ -1990,13 +1995,14 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     }
 
     pid_t selfPid = getpid();
+    BOOL excludeHostUi = !([args[@"includeHostUi"] isKindOfClass:NSNumber.class] && [args[@"includeHostUi"] boolValue]);
     NSMutableArray<SCWindow *> *excludedOverlays = [NSMutableArray array];
     NSMutableArray<NSValue *> *redactionRects = [NSMutableArray array];
     for (SCWindow *win in content.windows) {
         pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
         NSString *title = win.title ?: @"";
         NSString *bundleId = win.owningApplication.bundleIdentifier ?: @"";
-        if ((ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
+        if (excludeHostUi && (ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
             [excludedOverlays addObject:win];
             continue;
         }
@@ -2230,9 +2236,7 @@ static BOOL IsClickThroughHostOverlay(NSDictionary *info, pid_t hostPid, pid_t h
     if (helperPid > 0 && ownerPid == helperPid) return YES;
     if (hostPid > 0 && ownerPid == hostPid) {
         NSString *title = Clean(info[(__bridge NSString *)kCGWindowName]);
-        if ([title isEqualToString:@"Klaus Computer Use"]
-            || [title isEqualToString:@"Klaus Computer Use Cursor"]
-            || [title isEqualToString:@"Klaus Screen Guide"]) return YES;
+        if (IsHostOverlayTitle(title)) return YES;
     }
     return NO;
 }

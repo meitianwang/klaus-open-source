@@ -1,6 +1,9 @@
 import { BrowserWindow, screen } from 'electron';
+import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
 
 export const PERMISSION_COMPANION_WINDOW_TITLE = 'Klaus Permission Guide';
+export const PERMISSION_VEIL_WINDOW_TITLE = 'Klaus Permission Veil';
+export const PERMISSION_ARROW_WINDOW_TITLE = 'Klaus Permission Arrow';
 
 export interface PermissionChecklistSnapshot {
   screenRecording: 'granted' | 'denied' | 'unknown';
@@ -8,6 +11,78 @@ export interface PermissionChecklistSnapshot {
   microphone: 'granted' | 'denied' | 'unknown';
   focusedKind?: string;
   language: 'zh' | 'en';
+}
+
+export function permissionTransitionVeilHtml(language: 'zh' | 'en', focusedKind?: string): string {
+  const zh = language === 'zh';
+  const focusLabel = focusedKind === 'accessibility'
+    ? (zh ? '辅助功能' : 'Accessibility')
+    : focusedKind === 'microphone'
+      ? (zh ? '麦克风' : 'Microphone')
+      : (zh ? '录屏与系统录音' : 'Screen Recording');
+  return `<!doctype html>
+<html lang="${zh ? 'zh-CN' : 'en'}">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  }
+  .perm-veil {
+    position: fixed; inset: 0;
+    background: radial-gradient(circle at 38% 42%, rgba(37, 99, 235, 0.08) 0%, rgba(15, 23, 42, 0.34) 100%);
+    backdrop-filter: blur(8px) saturate(135%); -webkit-backdrop-filter: blur(8px) saturate(135%);
+    animation: perm-veil-in 260ms ease-out forwards;
+  }
+  .perm-veil-ribbon {
+    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+    padding: 8px 16px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.78); color: #f8fafc; font-size: 12px; font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+  }
+  @keyframes perm-veil-in { from { opacity: 0; } to { opacity: 1; } }
+</style>
+</head>
+<body>
+  <div class="perm-veil" data-permission-veil="true" data-focused="${escapeHtml(focusedKind ?? 'screenRecording')}">
+    <div class="perm-veil-ribbon">${escapeHtml(zh ? `正在等待开启「${focusLabel}」权限… 授权后自动淡出恢复` : `Waiting for ${focusLabel} permission… Resumes automatically once granted`)}</div>
+  </div>
+</body>
+</html>`;
+}
+
+export function permissionArrowHtml(language: 'zh' | 'en'): string {
+  const zh = language === 'zh';
+  return `<!doctype html>
+<html lang="${zh ? 'zh-CN' : 'en'}">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .arrow-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+    background: rgba(37, 99, 235, 0.94); color: #ffffff; font-size: 12px; font-weight: 700;
+    box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    animation: arrow-nudge 1.2s ease-in-out infinite;
+  }
+  @keyframes arrow-nudge {
+    0%, 100% { transform: translateX(0); }
+    50% { transform: translateX(-8px); }
+  }
+</style>
+</head>
+<body>
+  <div class="arrow-chip" data-permission-arrow="true">&larr; ${escapeHtml(zh ? '在这里勾选 Klaus' : 'Enable Klaus here')}</div>
+</body>
+</html>`;
 }
 
 function escapeHtml(text: string): string {
@@ -117,6 +192,19 @@ export function permissionCompanionHtml(snapshot: PermissionChecklistSnapshot): 
     background: rgba(255, 255, 255, 0.08);
   }
   .btn.primary { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+  .drag-app-chip {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 10px; border-radius: 10px;
+    background: linear-gradient(135deg, rgba(59, 130, 246, 0.18), rgba(147, 51, 234, 0.14));
+    border: 1px dashed rgba(147, 197, 253, 0.55);
+  }
+  .drag-app-icon {
+    width: 28px; height: 28px; border-radius: 7px; flex: none;
+    background: linear-gradient(135deg, #2563eb, #6366f1); color: #ffffff;
+    display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 14px;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.36);
+  }
+  .drag-app-copy { flex: 1; min-width: 0; font-size: 11px; color: rgba(244, 244, 245, 0.85); line-height: 1.35; }
 </style>
 </head>
 <body>
@@ -126,6 +214,10 @@ export function permissionCompanionHtml(snapshot: PermissionChecklistSnapshot): 
       <div class="arrow-hint">← ${zh ? '系统设置' : 'System Settings'}</div>
     </div>
     <div class="subtitle">${escapeHtml(subtitle)}</div>
+    <div class="drag-app-chip" data-draggable-app="true">
+      <span class="drag-app-icon" aria-hidden="true">K</span>
+      <div class="drag-app-copy">${escapeHtml(zh ? '列表里若未出现 Klaus，可从「应用程序」拖入 Klaus.app 或点「+」添加' : 'If Klaus is not listed, drag Klaus.app from Applications or click “+”')}</div>
+    </div>
     <div class="list">${rows}</div>
     <div class="actions">
       <a class="btn" href="klaus-perm-guide://close">${escapeHtml(closeLabel)}</a>
@@ -144,15 +236,19 @@ export interface PermissionCompanionDependencies {
   }>;
   language(): 'zh' | 'en';
   onRestart(): void;
+  onAllGranted?(): void;
   log?(message: string): void;
 }
 
 /**
- * Lightweight always-on-top checklist window shown beside macOS System Settings
- * while the user grants Screen Recording / Accessibility / Microphone permissions.
+ * Permission transition companion: full-screen soft-blur veil + pointing arrow
+ * + liquid-glass checklist card shown beside macOS System Settings while the
+ * user grants Screen Recording / Accessibility / Microphone permissions.
  */
 export class PermissionCompanionOverlay {
   private window: BrowserWindow | undefined;
+  private veilWindow: BrowserWindow | undefined;
+  private arrowWindow: BrowserWindow | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private focusedKind: string | undefined;
   private destroyed = false;
@@ -168,13 +264,16 @@ export class PermissionCompanionOverlay {
       return false;
     }
     const win = this.ensureWindow();
-    const area = screen.getPrimaryDisplay().workArea;
-    const width = 336;
-    const height = 278;
+    const display = screen.getPrimaryDisplay();
+    const area = display.workArea;
+    const width = 348;
+    const height = 336;
     const x = Math.round(area.x + area.width - width - 20);
     const y = Math.round(area.y + 44);
     win.setBounds({ x, y, width, height });
-    this.render(win, { ...perms, focusedKind: this.focusedKind, language: this.deps.language() });
+    const lang = this.deps.language();
+    this.showVeilAndArrow(display.bounds, { x, y }, lang, this.focusedKind);
+    this.render(win, { ...perms, focusedKind: this.focusedKind, language: lang });
     win.showInactive();
     this.startPolling();
     return true;
@@ -182,18 +281,91 @@ export class PermissionCompanionOverlay {
 
   hide(): void {
     this.stopPolling();
-    if (this.window && !this.window.isDestroyed()) {
-      this.window.hide();
-    }
+    if (this.window && !this.window.isDestroyed()) this.window.hide();
+    if (this.veilWindow && !this.veilWindow.isDestroyed()) this.veilWindow.hide();
+    if (this.arrowWindow && !this.arrowWindow.isDestroyed()) this.arrowWindow.hide();
   }
 
   destroy(): void {
     this.destroyed = true;
     this.stopPolling();
-    if (this.window && !this.window.isDestroyed()) {
-      try { this.window.destroy(); } catch { /* ignore */ }
+    for (const win of [this.window, this.veilWindow, this.arrowWindow]) {
+      if (win && !win.isDestroyed()) {
+        try { win.destroy(); } catch { /* ignore */ }
+      }
     }
     this.window = undefined;
+    this.veilWindow = undefined;
+    this.arrowWindow = undefined;
+  }
+
+  private showVeilAndArrow(
+    displayBounds: { x: number; y: number; width: number; height: number },
+    cardOrigin: { x: number; y: number },
+    language: 'zh' | 'en',
+    focusedKind?: string,
+  ): void {
+    try {
+      if (!this.veilWindow || this.veilWindow.isDestroyed()) {
+        const veil = new BrowserWindow({
+          title: PERMISSION_VEIL_WINDOW_TITLE,
+          x: displayBounds.x,
+          y: displayBounds.y,
+          width: displayBounds.width,
+          height: displayBounds.height,
+          show: false,
+          frame: false,
+          transparent: true,
+          resizable: false,
+          movable: false,
+          focusable: false,
+          skipTaskbar: true,
+          hasShadow: false,
+          alwaysOnTop: true,
+          backgroundColor: '#00000000',
+          ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+          webPreferences: { javascript: false, contextIsolation: true, sandbox: true, nodeIntegration: false },
+        });
+        configureClickThroughOverlay(veil, msg => this.deps.log?.(msg));
+        veil.setAlwaysOnTop(true, 'floating');
+        this.veilWindow = veil;
+      }
+      this.veilWindow.setBounds(displayBounds);
+      void this.veilWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionTransitionVeilHtml(language, focusedKind))}`).catch(() => {});
+      this.veilWindow.showInactive();
+
+      if (!this.arrowWindow || this.arrowWindow.isDestroyed()) {
+        const arrow = new BrowserWindow({
+          title: PERMISSION_ARROW_WINDOW_TITLE,
+          width: 176,
+          height: 36,
+          show: false,
+          frame: false,
+          transparent: true,
+          resizable: false,
+          movable: false,
+          focusable: false,
+          skipTaskbar: true,
+          hasShadow: false,
+          alwaysOnTop: true,
+          backgroundColor: '#00000000',
+          ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+          webPreferences: { javascript: false, contextIsolation: true, sandbox: true, nodeIntegration: false },
+        });
+        configureClickThroughOverlay(arrow, msg => this.deps.log?.(msg));
+        this.arrowWindow = arrow;
+      }
+      this.arrowWindow.setBounds({
+        x: Math.max(displayBounds.x + 12, cardOrigin.x - 188),
+        y: cardOrigin.y + 68,
+        width: 176,
+        height: 36,
+      });
+      void this.arrowWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionArrowHtml(language))}`).catch(() => {});
+      this.arrowWindow.showInactive();
+    } catch (err) {
+      this.deps.log?.(`permission veil/arrow render failed: ${String(err)}`);
+    }
   }
 
   private startPolling(): void {
@@ -207,6 +379,7 @@ export class PermissionCompanionOverlay {
         if (this.destroyed || !this.window || this.window.isDestroyed()) return;
         if (allCorePermissionsGranted(perms)) {
           this.hide();
+          this.deps.onAllGranted?.();
           return;
         }
         this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language() });
@@ -243,8 +416,8 @@ export class PermissionCompanionOverlay {
         javascript: false,
       },
     });
-    win.setAlwaysOnTop(true, 'floating');
-    win.setContentProtection(true);
+    win.setAlwaysOnTop(true, 'screen-saver');
+    applyOverlayCaptureProtection(win, msg => this.deps.log?.(msg));
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     }

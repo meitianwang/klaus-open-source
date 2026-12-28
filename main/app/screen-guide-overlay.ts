@@ -5,7 +5,9 @@ import {
   type ScreenGuideAnnotation,
   type ScreenGuideColor,
   type ScreenGuideDisplay,
+  type ScreenGuideInkTool,
   type ScreenGuideSemanticColor,
+  type ScreenGuideTypographyStyle,
 } from '../services/computer-use/screen-guide';
 import type { Bounds } from '../services/computer-use/types';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
@@ -21,8 +23,58 @@ export interface ScreenGuideOverlayDependencies {
   log(message: string): void;
   /** Called when displays are added, removed, or change scale/geometry so guides can re-anchor. */
   onDisplayTopologyChanged?(displays: ScreenGuideDisplay[]): void;
-  /** Called when the user clicks a per-group dismiss pill on the screen guide overlay. */
+  /** Called when the user clicks a per-group hover-revealed dismiss pill on the screen guide overlay. */
   onDismissGroup?(groupId: string): void;
+  /** Called when the user drags a frosted platter to a new screen offset. */
+  onMovePlatter?(id: string, dx: number, dy: number): void;
+}
+
+const TYPOGRAPHY_CSS: Record<ScreenGuideTypographyStyle, { size: number; weight: number; tracking: string }> = {
+  largeTitle: { size: 28, weight: 700, tracking: '-0.02em' },
+  title: { size: 22, weight: 700, tracking: '-0.015em' },
+  title2: { size: 19, weight: 650, tracking: '-0.01em' },
+  title3: { size: 17, weight: 650, tracking: '-0.005em' },
+  headline: { size: 15, weight: 650, tracking: '0' },
+  subheadline: { size: 14, weight: 500, tracking: '0' },
+  body: { size: 14, weight: 450, tracking: '0' },
+  callout: { size: 13.5, weight: 550, tracking: '0' },
+  footnote: { size: 12, weight: 500, tracking: '0.005em' },
+  caption: { size: 11.5, weight: 550, tracking: '0.01em' },
+  caption2: { size: 10.5, weight: 550, tracking: '0.015em' },
+};
+
+const INK_TOOL_RENDER: Record<ScreenGuideInkTool, { width: number; opacity: number; dash?: string; filter?: string; linecap: 'round' | 'square' }> = {
+  pen: { width: 3.4, opacity: 0.96, linecap: 'round' },
+  pen2: { width: 6.2, opacity: 0.92, linecap: 'round' },
+  pen3: { width: 2.2, opacity: 0.84, dash: '2.5 2.5', linecap: 'round' },
+  pen4: { width: 13, opacity: 0.34, linecap: 'square' },
+  pen5: { width: 7.2, opacity: 0.86, filter: 'url(#guide-ink-glow)', linecap: 'round' },
+  pen6: { width: 4.4, opacity: 0.78, dash: '8 3 2 3', linecap: 'round' },
+  pen7: { width: 9.6, opacity: 0.62, linecap: 'round' },
+  eraser: { width: 16, opacity: 0.88, linecap: 'round' },
+  selection: { width: 2.4, opacity: 0.96, dash: '7 5', linecap: 'round' },
+  bg: { width: 0, opacity: 0.2, linecap: 'round' },
+  text1: { width: 1.5, opacity: 0.96, linecap: 'round' },
+};
+
+const INLINE_ICON_SVG: Record<string, string> = {
+  check: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.2 8.4l3 3.1 6.6-6.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  'checkmark.circle': '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.2 8.2l2 2 3.8-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  arrow: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8h9.5M8.8 4.2L12.8 8l-4 3.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  sparkle: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5l1.6 4.9L14.5 8l-4.9 1.6L8 14.5l-1.6-4.9L1.5 8l4.9-1.6z" fill="currentColor"/></svg>',
+  warn: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.2l6.2 11.2H1.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M8 6.4v3.4M8 11.7v.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  lock: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+  info: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 7.3v4.2M8 4.8v.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  pin: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4.2 2.3 2v1.1H8.7v3.7h-1.4V9.8H4V8.7l2.3-2z" fill="currentColor"/></svg>',
+};
+
+/** Safely escape text and expand inline `[[icon:name]]` or `[[sf:name]]` tokens into pure SVG icons. */
+export function renderGuideRichText(text: string): string {
+  const escaped = escapeHtml(text);
+  return escaped.replace(/\[\[(?:icon|sf):([a-zA-Z0-9._-]+)\]\]/g, (_match, rawName: string) => {
+    const key = rawName.toLowerCase();
+    return INLINE_ICON_SVG[key] ?? INLINE_ICON_SVG[key.split('.')[0] ?? ''] ?? INLINE_ICON_SVG.sparkle!;
+  });
 }
 
 const COLOR_TOKENS: Record<ScreenGuideSemanticColor, { stroke: string; fill: string; badge: string; platter: string }> = {
@@ -112,10 +164,11 @@ export function partitionAnnotationsByDisplay(
 export interface GuideDismissPillPlacement {
   groupId: string;
   bounds: Bounds;
+  groupBounds: Bounds;
   color: string;
 }
 
-/** Compute compact top-right dismiss pill positions (in global DIP coordinates) per visible group on a display. */
+/** Compute compact top-right hover-reveal erase pill positions (in global DIP coordinates) per visible group on a display. */
 export function computeGroupDismissPills(
   displayBounds: Bounds,
   annotations: readonly ScreenGuideAnnotation[],
@@ -136,22 +189,23 @@ export function computeGroupDismissPills(
       existing.bounds = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
     }
   }
-  const pillW = 28;
-  const pillH = 28;
+  const pillW = 30;
+  const pillH = 30;
   const placements: GuideDismissPillPlacement[] = [];
   for (const [groupId, info] of groups) {
     const x = clamp(info.bounds.x + info.bounds.width - pillW, displayBounds.x + 8, displayBounds.x + displayBounds.width - pillW - 8);
-    const y = clamp(info.bounds.y - 4, displayBounds.y + 8, displayBounds.y + displayBounds.height - pillH - 8);
+    const y = clamp(info.bounds.y - 6, displayBounds.y + 8, displayBounds.y + displayBounds.height - pillH - 8);
     placements.push({
       groupId,
       color: info.color,
+      groupBounds: info.bounds,
       bounds: { x: Math.round(x), y: Math.round(y), width: pillW, height: pillH },
     });
   }
   return placements;
 }
 
-/** HTML for a single hover-revealed clickable dismiss pill window (JS disabled). */
+/** HTML for a hover-revealed frosted-glass dismiss pill window (JS disabled). */
 export function guideDismissPillHtml(groupId: string, strokeColor: string): string {
   const href = `${DISMISS_ACTION_PREFIX}${encodeURIComponent(groupId)}`;
   return `<!doctype html>
@@ -165,17 +219,19 @@ export function guideDismissPillHtml(groupId: string, strokeColor: string): stri
     display: flex; align-items: center; justify-content: center;
   }
   a.dismiss-pill {
-    width: 24px; height: 24px; border-radius: 999px;
+    width: 26px; height: 26px; border-radius: 999px;
     display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(17, 20, 25, 0.72); color: #f8fafc; text-decoration: none;
-    border: 1.5px solid ${escapeHtml(strokeColor)};
+    background: rgba(255, 255, 255, 0.78); color: #0f172a; text-decoration: none;
+    backdrop-filter: blur(18px) saturate(180%); -webkit-backdrop-filter: blur(18px) saturate(180%);
+    border: 1.25px solid ${escapeHtml(strokeColor)};
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.22);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-    font-size: 13px; font-weight: 700; line-height: 1;
-    opacity: 0.45; transition: opacity 140ms ease, transform 140ms ease, background 140ms ease;
+    font-size: 14px; font-weight: 600; line-height: 1;
+    opacity: 0.92; transition: opacity 140ms ease, transform 140ms ease, background 140ms ease, color 140ms ease;
     cursor: pointer;
   }
   a.dismiss-pill:hover, a.dismiss-pill:focus-visible {
-    opacity: 1; transform: scale(1.08); background: rgba(17, 20, 25, 0.94); outline: none;
+    opacity: 1; transform: scale(1.08); background: rgba(239, 68, 68, 0.92); color: #ffffff; border-color: rgba(255,255,255,0.65); outline: none;
   }
   @media (prefers-reduced-motion: reduce) {
     a.dismiss-pill { transition: none !important; transform: none !important; }
@@ -183,7 +239,7 @@ export function guideDismissPillHtml(groupId: string, strokeColor: string): stri
 </style>
 </head>
 <body>
-  <a class="dismiss-pill" data-dismiss-group="${escapeHtml(groupId)}" href="${escapeHtml(href)}" aria-label="Dismiss guide">×</a>
+  <a class="dismiss-pill" data-dismiss-group="${escapeHtml(groupId)}" href="${escapeHtml(href)}" aria-label="Erase guide group">&times;</a>
 </body>
 </html>`;
 }
@@ -225,14 +281,70 @@ export function screenGuideOverlayHtml(
     if (item.shape === 'platter') {
       const rw = Math.max(8, item.width ?? 120);
       const rh = Math.max(8, item.height ?? 64);
-      const cornerRadius = Math.max(0, Math.min(48, item.radius ?? 14));
+      const cornerRadius = Math.max(0, Math.min(48, item.radius ?? 16));
+      const pad = item.paddingPx ?? 14;
+      const typo = item.typography ? TYPOGRAPHY_CSS[item.typography] : TYPOGRAPHY_CSS.callout;
       const tintTokens = item.tint ? resolveColorTokens(item.tint) : tokens;
+      const dragGrip = item.draggable !== false ? '<span class="guide-platter-grip" aria-hidden="true"></span>' : '';
+      const stepBadge = item.step !== undefined ? `<span class="guide-step" style="background:${tokens.badge};">${item.step}</span>` : '';
+      const bodyText = item.label
+        ? `<div class="guide-platter-body" style="font-size:${typo.size}px;font-weight:${typo.weight};letter-spacing:${typo.tracking};">${stepBadge}<span>${renderGuideRichText(item.label)}</span></div>`
+        : '';
       platterParts.push(
-        `<div class="guide-platter${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}"${persistentAttr}` +
-          ` style="left:${num(lx)}px;top:${num(ly)}px;width:${num(rw)}px;height:${num(rh)}px;border-radius:${num(cornerRadius)}px;background:${tintTokens.platter};border-color:${tokens.stroke};${fadeStyle}"></div>`,
+        `<div class="guide-platter${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-draggable="${item.draggable !== false ? 'true' : 'false'}"${persistentAttr}` +
+          ` style="left:${num(lx)}px;top:${num(ly)}px;width:${num(rw)}px;min-height:${num(rh)}px;padding:${pad}px;border-radius:${num(cornerRadius)}px;background:linear-gradient(145deg, rgba(255,255,255,0.78), ${tintTokens.platter});border-color:${tokens.stroke};${fadeStyle}">${dragGrip}${bodyText}</div>`,
       );
-      anchorX = lx + 12;
-      anchorY = ly + 10;
+      // Platter already embeds its own formatted label + step so skip duplicate floating tag.
+      continue;
+    } else if (item.shape === 'ink') {
+      const tool: ScreenGuideInkTool = item.inkTool ?? 'pen';
+      const spec = INK_TOOL_RENDER[tool] ?? INK_TOOL_RENDER.pen;
+      const strokeWidth = item.strokeWidthPx ?? spec.width;
+      const speedMs = Math.max(120, Math.round(360 / (item.strokeSpeed ?? 1)));
+      if (tool === 'bg') {
+        const bw = Math.max(12, item.width ?? 160);
+        const bh = Math.max(12, item.height ?? 90);
+        svgParts.push(
+          `<g class="guide-item guide-ink-bg${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
+            `<rect x="${num(lx)}" y="${num(ly)}" width="${num(bw)}" height="${num(bh)}" rx="${num(item.radius ?? 14)}" fill="${tokens.stroke}" fill-opacity="${spec.opacity}" />` +
+          `</g>`,
+        );
+      } else if (tool === 'text1' && item.label) {
+        const typo = item.typography ? TYPOGRAPHY_CSS[item.typography] : TYPOGRAPHY_CSS.title3;
+        svgParts.push(
+          `<g class="guide-item guide-ink-text${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
+            `<text x="${num(lx)}" y="${num(ly)}" fill="${tokens.stroke}" stroke="rgba(255,255,255,0.92)" stroke-width="3.5" paint-order="stroke" font-size="${typo.size}" font-weight="${typo.weight}" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${escapeHtml(item.label)}</text>` +
+          `</g>`,
+        );
+        continue;
+      } else if (item.points && item.points.length >= 2) {
+        const pts = item.points.map(pt => `${num(pt.x - displayBounds.x)},${num(pt.y - displayBounds.y)}`).join(' ');
+        const dashAttr = spec.dash ? ` stroke-dasharray="${spec.dash}"` : '';
+        const filterAttr = spec.filter ? ` filter="${spec.filter}"` : '';
+        const inkColor = tool === 'eraser' ? 'rgba(255,255,255,0.92)' : tokens.stroke;
+        const extraClass = tool === 'selection' ? ' guide-ink-selection' : '';
+        svgParts.push(
+          `<g class="guide-item${extraClass}${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
+            (tool !== 'pen4' && tool !== 'selection' && tool !== 'eraser'
+              ? `<polyline class="guide-stroke-halo" pathLength="100" points="${pts}" fill="none" stroke="rgba(255,255,255,0.82)" stroke-width="${num(strokeWidth + 3.2)}" stroke-linecap="${spec.linecap}" stroke-linejoin="round" style="animation-duration:${speedMs}ms;" />`
+              : '') +
+            `<polyline class="${tool === 'selection' ? 'guide-marching-ants' : 'guide-stroke-draw'}" ${tool === 'selection' ? '' : 'pathLength="100" '}points="${pts}" fill="none" stroke="${inkColor}" stroke-width="${num(strokeWidth)}" stroke-opacity="${spec.opacity}" stroke-linecap="${spec.linecap}" stroke-linejoin="round"${dashAttr}${filterAttr} style="${tool === 'selection' ? '' : `animation-duration:${speedMs}ms;`}" />` +
+          `</g>`,
+        );
+        anchorX = item.points[0]!.x - displayBounds.x;
+        anchorY = item.points[0]!.y - displayBounds.y - 10;
+      } else if (item.width !== undefined && item.height !== undefined) {
+        const rw = Math.max(8, item.width);
+        const rh = Math.max(8, item.height);
+        const dashAttr = spec.dash ? ` stroke-dasharray="${spec.dash}"` : '';
+        svgParts.push(
+          `<g class="guide-item${tool === 'selection' ? ' guide-ink-selection' : ''}${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
+            `<rect class="${tool === 'selection' ? 'guide-marching-ants' : 'guide-stroke-draw'}" x="${num(lx)}" y="${num(ly)}" width="${num(rw)}" height="${num(rh)}" rx="${num(item.radius ?? 8)}" fill="${tool === 'selection' ? tokens.fill : 'none'}" stroke="${tokens.stroke}" stroke-width="${num(strokeWidth)}" stroke-opacity="${spec.opacity}"${dashAttr} />` +
+          `</g>`,
+        );
+        anchorX = lx;
+        anchorY = ly - 10;
+      }
     } else if (item.shape === 'circle') {
       const rx = Math.max(8, (item.width ?? 48) / 2);
       const ry = Math.max(8, (item.height ?? 48) / 2);
@@ -329,8 +441,10 @@ export function screenGuideOverlayHtml(
       const stepMarkup = item.step !== undefined
         ? `<span class="guide-step" style="background:${tokens.badge};">${item.step}</span>`
         : '';
+      const typo = item.typography ? TYPOGRAPHY_CSS[item.typography] : undefined;
+      const textStyle = typo ? ` style="font-size:${typo.size}px;font-weight:${typo.weight};letter-spacing:${typo.tracking};"` : '';
       const textMarkup = item.label
-        ? `<span class="guide-text">${escapeHtml(item.label)}</span>`
+        ? `<span class="guide-text"${textStyle}>${renderGuideRichText(item.label)}</span>`
         : '';
       const badgeOnlyClass = !item.label ? ' guide-badge-only' : '';
       labelParts.push(
@@ -354,12 +468,30 @@ export function screenGuideOverlayHtml(
   }
   .guide-platter {
     position: fixed;
-    border: 1.5px solid #2563eb;
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.65);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+    color: #0f172a;
     pointer-events: none;
     transition: opacity 180ms ease-out;
+  }
+  .guide-platter-grip {
+    display: block; width: 28px; height: 3.5px; border-radius: 999px;
+    margin: 0 auto 8px; background: rgba(15, 23, 42, 0.22);
+  }
+  .guide-platter-body {
+    display: flex; align-items: center; gap: 8px; line-height: 1.38;
+  }
+  .guide-inline-icon {
+    display: inline-block; vertical-align: -2px; margin-right: 3px; flex-shrink: 0;
+  }
+  .guide-marching-ants {
+    animation: guide-ants 700ms linear infinite;
+  }
+  @keyframes guide-ants {
+    from { stroke-dashoffset: 0; }
+    to { stroke-dashoffset: -24; }
   }
   svg.guide-canvas {
     position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none;
@@ -426,6 +558,12 @@ export function screenGuideOverlayHtml(
 <body>
   ${platterParts.join('\n  ')}
   <svg class="guide-canvas" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <filter id="guide-ink-glow" x="-30%" y="-30%" width="160%" height="160%">
+        <feGaussianBlur stdDeviation="3.2" result="blur" />
+        <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+      </filter>
+    </defs>
     ${svgParts.join('\n    ')}
   </svg>
   ${labelParts.join('\n  ')}
@@ -476,6 +614,8 @@ function guideWindowOptions(bounds: Bounds) {
 export class ScreenGuideOverlay {
   private readonly windows = new Map<number, BrowserWindow>();
   private readonly dismissWindows = new Map<string, BrowserWindow>();
+  private readonly dismissRegions = new Map<string, { groupBounds: Bounds; pillBounds: Bounds }>();
+  private hoverPollTimer?: NodeJS.Timeout;
   private destroyed = false;
   private topologyBound = false;
   private readonly handleTopologyChange = (): void => {
@@ -569,11 +709,13 @@ export class ScreenGuideOverlay {
           for (const pill of pills) {
             const key = `${display.id}:${pill.groupId}`;
             activeDismissKeys.add(key);
+            this.dismissRegions.set(key, { groupBounds: pill.groupBounds, pillBounds: pill.bounds });
             const pillWindow = this.ensureDismissWindow(key, pill.bounds);
             pillWindow.setBounds(pill.bounds);
             const pillHtml = guideDismissPillHtml(pill.groupId, pill.color);
             void pillWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(pillHtml)}`);
-            if (!pillWindow.isVisible()) pillWindow.showInactive();
+            // Hover-reveal: only show the dismiss pill while the pointer hovers near this group.
+            this.syncDismissPillVisibility(key, pillWindow);
           }
         }
       }
@@ -582,8 +724,10 @@ export class ScreenGuideOverlay {
         if (!activeDismissKeys.has(key)) {
           if (!win.isDestroyed()) { try { win.destroy(); } catch { /* already gone */ } }
           this.dismissWindows.delete(key);
+          this.dismissRegions.delete(key);
         }
       }
+      this.ensureHoverPoll(activeDismissKeys.size > 0);
     } catch (error) {
       this.deps.log(`screen guide overlay render failed: ${String(error)}`);
     }
@@ -648,7 +792,57 @@ export class ScreenGuideOverlay {
     return win;
   }
 
+  private syncDismissPillVisibility(key: string, win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+    const region = this.dismissRegions.get(key);
+    if (!region) return;
+    try {
+      const pt = screen.getCursorScreenPoint();
+      const pad = 44;
+      const inGroup =
+        pt.x >= region.groupBounds.x - pad
+        && pt.x <= region.groupBounds.x + region.groupBounds.width + pad
+        && pt.y >= region.groupBounds.y - pad
+        && pt.y <= region.groupBounds.y + region.groupBounds.height + pad;
+      const inPill =
+        pt.x >= region.pillBounds.x - 16
+        && pt.x <= region.pillBounds.x + region.pillBounds.width + 16
+        && pt.y >= region.pillBounds.y - 16
+        && pt.y <= region.pillBounds.y + region.pillBounds.height + 16;
+      if (inGroup || inPill) {
+        if (!win.isVisible()) win.showInactive();
+      } else if (win.isVisible()) {
+        win.hide();
+      }
+    } catch {
+      // Ignore transient cursor query errors on headless environments.
+    }
+  }
+
+  private ensureHoverPoll(active: boolean): void {
+    if (!active) {
+      if (this.hoverPollTimer) {
+        clearInterval(this.hoverPollTimer);
+        this.hoverPollTimer = undefined;
+      }
+      return;
+    }
+    if (this.hoverPollTimer) return;
+    this.hoverPollTimer = setInterval(() => {
+      if (this.destroyed || this.dismissWindows.size === 0) {
+        this.ensureHoverPoll(false);
+        return;
+      }
+      for (const [key, win] of this.dismissWindows.entries()) {
+        this.syncDismissPillVisibility(key, win);
+      }
+    }, 90);
+    this.hoverPollTimer.unref?.();
+  }
+
   private destroyDismissWindows(): void {
+    this.ensureHoverPoll(false);
+    this.dismissRegions.clear();
     for (const win of this.dismissWindows.values()) {
       if (!win.isDestroyed()) {
         try { win.destroy(); } catch { /* already gone */ }

@@ -62,7 +62,7 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import { buildCompanionRealtimeInstructions, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
 import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
@@ -3636,11 +3636,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   refreshCustomModelCache();
   let syncCompanionRealtimeContext: (() => void) | undefined;
+  let syncTrayStateRef: (() => void) | undefined;
   computerUse = await createComputerUseRuntime(registry, { configRoot,
     onControlStateChange: () => {
       quickInputRef?.refreshCompanionState();
       if (computerUse) emit('computer-use:control-state-changed', computerUse.controlState() as unknown as Json);
       syncCompanionRealtimeContext?.();
+      syncTrayStateRef?.();
     },
     isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
     isCompanionIslandVisible: () => quickInputRef?.snapshot().visible === true,
@@ -4864,9 +4866,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 350)),
           ]);
       signal.throwIfAborted();
-      const instructions = fgContext
-        ? `Current foreground window: ${fgContext.appName}${fgContext.windowTitle ? ` — ${fgContext.windowTitle.slice(0, 120)}` : ''}.`
-        : undefined;
+      const cuSettings = computerUse?.policy.get();
+      const instructions = buildCompanionRealtimeInstructions({
+        appName: fgContext?.appName,
+        windowTitle: fgContext?.windowTitle,
+        language: menuChinese() ? 'zh' : 'en',
+        voiceSpeed: cuSettings?.companionVoiceSpeed,
+      });
       return {
         sessionId,
         engineId,
@@ -5528,14 +5534,73 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           .replace(/Option\+|Alt\+/gi, '⌥')
           .replace(/Shift\+/gi, '⇧')
       : companionShortcutRaw;
+    const stopShortcutRaw = (shortcuts?.state('screenCompanionStop')?.effective
+      ?? keymap.globalSlotValue('stopScreenCompanion'))
+      || 'CommandOrControl+Shift+.';
+    const stopShortcutLabel = process.platform === 'darwin'
+      ? stopShortcutRaw
+          .replace(/CommandOrControl\+|CmdOrCtrl\+|Command\+|Cmd\+/gi, '⌘')
+          .replace(/Control\+|Ctrl\+/gi, '⌃')
+          .replace(/Option\+|Alt\+/gi, '⌥')
+          .replace(/Shift\+/gi, '⇧')
+      : stopShortcutRaw;
+    const ctrlState = computerUse?.controlState();
+    const cuSettings = computerUse?.policy.get();
+    const isControlling = ctrlState?.mode === 'control-companion' && (ctrlState.status === 'controlling' || ctrlState.status === 'guiding');
+    const isPaused = ctrlState?.mode === 'control-companion' && ctrlState.status === 'paused';
+    const statusHeaderLabel = isControlling
+      ? (chinese ? '● 屏幕协作：执行中' : '● Screen Companion: Active')
+      : isPaused
+        ? (chinese ? '● 屏幕协作：已暂停' : '● Screen Companion: Paused')
+        : (chinese ? '○ 屏幕协作：待命' : '○ Screen Companion: Ready');
     const screenCompanionTrayLabel = chinese
-      ? `屏幕协作（${companionShortcutLabel}）`
-      : `Screen Companion (${companionShortcutLabel})`;
+      ? `唤出屏幕协作（${companionShortcutLabel}）`
+      : `Summon Screen Companion (${companionShortcutLabel})`;
+    const displays = (() => { try { return screen.getAllDisplays(); } catch { return []; } })();
+    const displaySubmenu: Electron.MenuItemConstructorOptions[] = [
+      {
+        label: chinese ? '自动跟随焦点屏幕' : 'Follow Focused Display',
+        type: 'radio',
+        checked: !cuSettings?.companionDisplayId || cuSettings.companionDisplayId === 'auto',
+        click: () => { void computerUse?.policy.setWorkspaceOptions({ companionDisplayId: 'auto' }).then(() => refreshMenus()).catch(() => {}); },
+      },
+      ...displays.map((d, idx) => ({
+        label: `${chinese ? `显示器 ${idx + 1}` : `Display ${idx + 1}`} (${d.bounds.width}×${d.bounds.height})`,
+        type: 'radio' as const,
+        checked: cuSettings?.companionDisplayId === String(d.id),
+        click: () => { void computerUse?.policy.setWorkspaceOptions({ companionDisplayId: String(d.id) }).then(() => refreshMenus()).catch(() => {}); },
+      })),
+    ];
+    const companionControlItems: Electron.MenuItemConstructorOptions[] = [
+      { label: statusHeaderLabel, enabled: false },
+      { label: screenCompanionTrayLabel, click: openQuickInput },
+      ...(isControlling
+        ? [{ label: chinese ? '暂停控屏' : 'Pause Control', click: () => { computerUse?.pauseTurn(); } }]
+        : isPaused
+          ? [{ label: chinese ? '恢复控屏' : 'Resume Control', click: () => { computerUse?.resumeTurn(); } }]
+          : []),
+      ...(isControlling || isPaused
+        ? [{ label: chinese ? `急停控屏（${stopShortcutLabel}）` : `Emergency Stop (${stopShortcutLabel})`, click: () => { computerUse?.stopTurn(); } }]
+        : []),
+      { label: chinese ? '独立笔记与规则窗' : 'Companion Notes Window', click: () => { computerUse?.toggleNotesWindow(); } },
+      ...(displays.length > 1
+        ? [{ label: chinese ? '目标显示器' : 'Target Display', submenu: displaySubmenu }]
+        : []),
+      ...(cuSettings?.reviewRecordingEnabled
+        ? [{
+            label: chinese ? '打开复盘录像目录' : 'Open Review Recordings',
+            click: () => {
+              const dir = cuSettings.reviewRecordingDir || join(configRoot, 'computer-use-archives');
+              void shell.openPath(dir).catch(() => {});
+            },
+          }]
+        : []),
+    ];
     tray?.setContextMenu(Menu.buildFromTemplate([
+      ...companionControlItems,
+      { type: 'separator' },
       { label: labels.newChat, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:new-chat'); } },
       { label: labels.show, click: show },
-      { label: screenCompanionTrayLabel, click: openQuickInput },
-      { label: labels.quickInput, click: openQuickInput },
       { label: labels.mini, click: () => { void desktopPet?.toggleFromShortcut().catch(error => log.write('desktop-pet', String(error))); } },
       { label: labels.settings, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:open-settings'); } },
       { type: 'separator' }, { label: labels.quit, click: () => app.quit() },
@@ -5550,6 +5615,57 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     tray.setToolTip(edition.productName);
     tray.on('click', show);
   }
+  const baseTrayIconPath = join(resourceRoot(), 'tray-icon.png');
+  const buildStatefulTrayIcon = (mode: 'idle' | 'listening' | 'controlling' | 'paused'): Electron.NativeImage | null => {
+    if (!existsSync(baseTrayIconPath)) return null;
+    if (mode === 'idle') {
+      const base = nativeImage.createFromPath(baseTrayIconPath).resize({ width: 18, height: 18 });
+      if (process.platform === 'darwin') base.setTemplateImage(true);
+      return base;
+    }
+    const dotColor = mode === 'controlling'
+      ? '#10b981'
+      : mode === 'paused'
+        ? '#f59e0b'
+        : '#38bdf8';
+    const ringColor = mode === 'controlling'
+      ? '#059669'
+      : mode === 'paused'
+        ? '#d97706'
+        : '#0284c7';
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36"><circle cx="18" cy="18" r="11" fill="none" stroke="${ringColor}" stroke-width="3.2"/><circle cx="18" cy="18" r="6.2" fill="${dotColor}"/><circle cx="28" cy="8" r="4.5" fill="${dotColor}" stroke="#ffffff" stroke-width="1.5"/></svg>`;
+    const img = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`).resize({ width: 18, height: 18 });
+    return img;
+  };
+  let lastTrayIconMode: 'idle' | 'listening' | 'controlling' | 'paused' = 'idle';
+  const syncTrayState = (): void => {
+    if (!tray) return;
+    const ctrl = computerUse?.controlState();
+    const realtimeReserved = companionRealtime?.reserved() === true;
+    const nextMode: 'idle' | 'listening' | 'controlling' | 'paused' = ctrl?.mode === 'control-companion' && ctrl.status === 'paused'
+      ? 'paused'
+      : ctrl?.mode === 'control-companion' && (ctrl.status === 'controlling' || ctrl.status === 'guiding')
+        ? 'controlling'
+        : realtimeReserved
+          ? 'listening'
+          : 'idle';
+    if (nextMode !== lastTrayIconMode) {
+      lastTrayIconMode = nextMode;
+      const nextImg = buildStatefulTrayIcon(nextMode);
+      if (nextImg) tray.setImage(nextImg);
+      const chinese = menuChinese();
+      const tipSuffix = nextMode === 'controlling'
+        ? (chinese ? ' · 屏幕协作执行中' : ' · Controlling screen')
+        : nextMode === 'paused'
+          ? (chinese ? ' · 屏幕协作已暂停' : ' · Control paused')
+          : nextMode === 'listening'
+            ? (chinese ? ' · 语音聆听中' : ' · Listening')
+            : '';
+      tray.setToolTip(`${edition.productName}${tipSuffix}`);
+    }
+    if (menusInitialized) refreshMenus();
+  };
+  syncTrayStateRef = syncTrayState;
   menusInitialized = true;
   refreshMenus();
   const drainForQuit = (): Promise<void> => drainPromise ??= (async () => {

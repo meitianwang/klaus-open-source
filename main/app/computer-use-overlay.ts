@@ -73,18 +73,46 @@ const bannerWindowOptions = () => ({
 });
 
 /**
- * Keep the operator-visible Windows banner out of screenshots and recordings.
- * Capture support varies by Windows version, so a rejected or unsupported update
- * retains the existing banner rather than interrupting the Computer Use turn.
+ * Canonical registry of all host overlay window titles excluded from screen capture
+ * and hit-testing across macOS and Windows.
  */
-export function applyOverlayCaptureProtection(window: Pick<BrowserWindow, 'setContentProtection'>, log: (message: string) => void, platform: NodeJS.Platform = process.platform): void {
-  if (platform !== 'win32') return;
-  try { window.setContentProtection(true); }
+export const HOST_OVERLAY_WINDOW_TITLES: readonly string[] = [
+  'Klaus Computer Use',
+  'Klaus Computer Use Cursor',
+  'Klaus Computer Use Confirm',
+  'Klaus Computer Use Diagnostics',
+  'Klaus Permission Guide',
+  'Klaus Permission Veil',
+  'Klaus Permission Arrow',
+  'Klaus Screen Guide',
+  'Klaus Screen Veil',
+  'Klaus Desktop Canvas',
+  'Klaus Companion Notes',
+];
+
+/**
+ * Keep operator-visible overlays out of OS screen captures and recordings across
+ * both macOS (NSWindowSharingNone) and Windows (WDA_EXCLUDEFROMCAPTURE).
+ * Callers can pass `{ allowCapture: true }` only when the user explicitly opts in
+ * to letting the model see companion overlays.
+ */
+export function applyOverlayCaptureProtection(
+  window: Pick<BrowserWindow, 'setContentProtection'>,
+  log: (message: string) => void,
+  platform: NodeJS.Platform = process.platform,
+  options?: { allowCapture?: boolean },
+): void {
+  if (platform !== 'win32' && platform !== 'darwin') return;
+  try { window.setContentProtection(options?.allowCapture !== true); }
   catch (error) { log(`computer use overlay capture protection failed: ${String(error)}`); }
 }
 
 /** Shared post-construction behaviour: above other panels, on every workspace, click-through. */
-export function configureClickThroughOverlay(window: BrowserWindow, log: (message: string) => void): void {
+export function configureClickThroughOverlay(
+  window: BrowserWindow,
+  log: (message: string) => void,
+  options?: { allowCapture?: boolean },
+): void {
   // Above normal overlays so it survives other always-on-top panels; visible on
   // every workspace including full-screen ones so it is never hidden by the app
   // the operator is being pulled into.
@@ -94,7 +122,7 @@ export function configureClickThroughOverlay(window: BrowserWindow, log: (messag
   window.setIgnoreMouseEvents(true);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   // Every newly created or rebuilt overlay is protected before it can be shown.
-  applyOverlayCaptureProtection(window, log);
+  applyOverlayCaptureProtection(window, log, process.platform, options);
 }
 
 function configureBanner(window: BrowserWindow, log: (message: string) => void): void {

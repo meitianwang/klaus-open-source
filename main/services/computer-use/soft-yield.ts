@@ -68,9 +68,17 @@ export function categorizeYieldSource(source: UserYieldInputSource): SoftYieldCa
  * for their respective quiet period and resume automatically once idle;
  * sustained user takeover escalates cleanly into a hard pause.
  */
+export interface SoftYieldUserBusyState {
+  composing: boolean;
+  menuOpen: boolean;
+}
+
 export class SoftYieldController {
   private readonly sessions = new Map<string, SessionYieldState>();
   private readonly lastResumed = new Map<string, { category: SoftYieldCategory; resumedAtMs: number }>();
+  private readonly pictureRequiredAfter = new Map<string, number>();
+  private readonly userBusyWaiters = new Set<() => void>();
+  private userBusy: SoftYieldUserBusyState = { composing: false, menuOpen: false };
   private readonly quietPeriods: SoftYieldQuietPeriodsMs;
   private readonly escalationEvents: number;
   private readonly escalationWindowMs: number;
@@ -93,6 +101,58 @@ export class SoftYieldController {
 
   quietPeriodFor(category: SoftYieldCategory): number {
     return this.quietPeriods[category];
+  }
+
+  /** Update the three quiet-period durations live when user preferences change. */
+  updateQuietPeriods(partial: Partial<SoftYieldQuietPeriodsMs>): SoftYieldQuietPeriodsMs {
+    if (typeof partial.pointer === 'number' && Number.isFinite(partial.pointer)) {
+      this.quietPeriods.pointer = Math.max(300, Math.min(5000, Math.round(partial.pointer)));
+    }
+    if (typeof partial.keyboard === 'number' && Number.isFinite(partial.keyboard)) {
+      this.quietPeriods.keyboard = Math.max(500, Math.min(6000, Math.round(partial.keyboard)));
+    }
+    if (typeof partial.click === 'number' && Number.isFinite(partial.click)) {
+      this.quietPeriods.click = Math.max(500, Math.min(6000, Math.round(partial.click)));
+    }
+    return { ...this.quietPeriods };
+  }
+
+  /**
+   * Hold automated OS actions while the user is composing in the companion input
+   * or navigating an open companion menu, resuming automatically once cleared.
+   */
+  setUserBusy(next: Partial<SoftYieldUserBusyState>): SoftYieldUserBusyState {
+    const wasBusy = this.userBusy.composing || this.userBusy.menuOpen;
+    this.userBusy = {
+      composing: typeof next.composing === 'boolean' ? next.composing : this.userBusy.composing,
+      menuOpen: typeof next.menuOpen === 'boolean' ? next.menuOpen : this.userBusy.menuOpen,
+    };
+    const isBusy = this.userBusy.composing || this.userBusy.menuOpen;
+    if (wasBusy && !isBusy) {
+      for (const wake of [...this.userBusyWaiters]) wake();
+      this.userBusyWaiters.clear();
+    }
+    return { ...this.userBusy };
+  }
+
+  isUserBusy(): boolean {
+    return this.userBusy.composing || this.userBusy.menuOpen;
+  }
+
+  /** Stale-frame barrier: require a fresh screen observation captured after `timestampMs`. */
+  markPictureRequiredAfter(sessionId: string, timestampMs: number = this.now()): number {
+    const next = Math.max(this.pictureRequiredAfter.get(sessionId) ?? 0, timestampMs);
+    this.pictureRequiredAfter.set(sessionId, next);
+    return next;
+  }
+
+  pictureRequiredAfterFor(sessionId: string): number {
+    return this.pictureRequiredAfter.get(sessionId) ?? 0;
+  }
+
+  isFrameFresh(sessionId: string, capturedAtMs: number): boolean {
+    const barrier = this.pictureRequiredAfter.get(sessionId) ?? 0;
+    return capturedAtMs >= barrier;
   }
 
   recordInput(sessionId: string, turnId: string, source: UserYieldInputSource): SoftYieldRecordOutcome {
@@ -127,6 +187,7 @@ export class SoftYieldController {
     state.untilMs = untilMs;
     state.recentEventsMs = recent;
     this.sessions.set(sessionId, state);
+    this.markPictureRequiredAfter(sessionId, nowMs);
     this.scheduleResume(state, nowMs);
     this.deps.onStateChange?.(sessionId, this.snapshot(sessionId));
     return {
@@ -160,6 +221,7 @@ export class SoftYieldController {
     state.turnId = turnId;
     state.untilMs = untilMs;
     this.sessions.set(sessionId, state);
+    this.markPictureRequiredAfter(sessionId, nowMs);
     this.scheduleResume(state, nowMs);
     this.deps.onStateChange?.(sessionId, this.snapshot(sessionId));
     return {
@@ -196,6 +258,22 @@ export class SoftYieldController {
     while (true) {
       if (signal.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+      }
+      if (this.isUserBusy()) {
+        await new Promise<void>((resolve, reject) => {
+          const onWake = (): void => {
+            signal.removeEventListener('abort', onAbort);
+            this.userBusyWaiters.delete(onWake);
+            resolve();
+          };
+          const onAbort = (): void => {
+            this.userBusyWaiters.delete(onWake);
+            reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+          };
+          this.userBusyWaiters.add(onWake);
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        continue;
       }
       const state = this.sessions.get(sessionId);
       if (!state) return;

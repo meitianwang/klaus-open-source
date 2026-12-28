@@ -62,6 +62,7 @@ export function diagnosticsHudHtml(snapshot: ComputerUseDiagnosticsSnapshot, lan
     <div class="row"><span class="k">Secure Input</span><span class="v${snapshot.secureInputActive || snapshot.secureDesktopActive ? ' warn' : ''}" id="diag-secure">${escapeHtml(secureLabel)}</span></div>
     <div class="row"><span class="k">${zh ? '帧门控跳过' : 'Frame Gate'}</span><span class="v" id="diag-frame">${escapeHtml(frameGateLabel)}</span></div>
     <div class="row"><span class="k">${zh ? '让权状态' : 'Yield'}</span><span class="v" id="diag-yield">${escapeHtml(snapshot.softYieldState)}</span></div>
+    <div class="row"><span class="k">${zh ? '绘图追踪' : 'Draw Trace'}</span><span class="v" id="diag-trace">${escapeHtml(snapshot.drawingTraceEnabled ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off'))}</span></div>
     <div class="row"><span class="k">${zh ? '最近标注' : 'Guide'}</span><span class="v" id="diag-guide">${escapeHtml(guideLabel)}</span></div>
   </div>
 </body>

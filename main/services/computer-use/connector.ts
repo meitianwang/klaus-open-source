@@ -109,6 +109,12 @@ interface Owner {
   desktopFrameGate?: FrameGateState;
   /** Whether shared task notes have been injected once for this session. */
   taskNotesSent?: boolean;
+  /** Last full-desktop capture round-trip duration in milliseconds. */
+  lastDesktopRttMs?: number;
+  /** Modifiers currently held by desktop actions; cleared on cross-display switch. */
+  heldModifiers?: Set<string>;
+  /** Number of confirmed commands executed in this session. */
+  confirmedCommandCount?: number;
 }
 export type UserYieldPauseSource = 'mouse' | 'keyboard' | 'wheel' | 'command';
 export interface ActiveControlSummary {
@@ -555,6 +561,33 @@ function cropFractionFromPrevious(
   const fw = Math.max(0.001, Math.min(1 - fx, srcW / fullBounds.width));
   const fh = Math.max(0.001, Math.min(1 - fy, srcH / fullBounds.height));
   return { x: fx, y: fy, width: fw, height: fh };
+}
+
+/**
+ * Build a compact per-frame telemetry header attached to desktop observations
+ * so the model tracks real wall-clock time, monotonic elapsed ms, capture/RTT
+ * latency, held modifiers, and confirmed command count across turns.
+ */
+export function buildDesktopFrameTelemetryHeader(options: {
+  capturedAtMs: number;
+  monotonicMs: number;
+  frameDurationMs: number;
+  lastRttMs?: number;
+  heldModifiers?: readonly string[];
+  confirmedCommands?: number;
+  activeDisplayId?: number;
+  pointerDisplayId?: number;
+}): string {
+  const iso = new Date(options.capturedAtMs).toISOString();
+  const mono = `${Math.round(options.monotonicMs)}ms`;
+  const frame = `${Math.max(0, Math.round(options.frameDurationMs))}ms`;
+  const rtt = options.lastRttMs !== undefined ? `${Math.max(0, Math.round(options.lastRttMs))}ms` : 'n/a';
+  const mods = options.heldModifiers && options.heldModifiers.length > 0 ? options.heldModifiers.join('+') : 'none';
+  const confirmed = options.confirmedCommands ?? 0;
+  const displayPart = options.activeDisplayId !== undefined || options.pointerDisplayId !== undefined
+    ? ` | ActiveDisplay: ${options.activeDisplayId ?? 'auto'} | PointerDisplay: ${options.pointerDisplayId ?? 'auto'}`
+    : '';
+  return `[frame_telemetry] Date/Time: ${iso} | Monotonic: ${mono} | FrameTime: ${frame} | RTT: ${rtt} | HeldModifiers: ${mods} | ConfirmedCommands: ${confirmed}${displayPart}`;
 }
 
 export function desktopSnapshot(value: unknown): DesktopSnapshot {
@@ -1037,13 +1070,19 @@ export class ComputerUseConnector {
             if (!owner.desktop) throw new Error('crop_region requires a previous desktop screenshot in this session');
             cropFraction = cropFractionFromPrevious(cropRegion, owner.desktop.screenshot, owner.desktop.virtualBounds);
           }
+          const configuredDisplayId = settings.companionDisplayId && settings.companionDisplayId !== 'auto' && /^\d+$/.test(settings.companionDisplayId)
+            ? Number(settings.companionDisplayId)
+            : undefined;
+          const effectiveDisplayId = displayId ?? (viewMode === undefined ? configuredDisplayId : undefined);
           const desktopArgs: Row = {
             ...(imageDetail !== 'standard' ? { imageDetail } : {}),
             ...(cropFraction ? { cropFraction } : {}),
-            ...(displayId !== undefined ? { displayId } : {}),
+            ...(effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
             ...(viewMode ? { viewMode } : {}),
+            ...(settings.companionAllowModelSeeUi ? { includeHostUi: true } : {}),
             includeCursor,
           };
+          const captureStartedMs = performance.now();
           // Only the native capture needs exclusive access. Approval concerns the
           // identity in this exact frame and must not hold up other sessions.
           const capture = this.tail.then(async () => {
@@ -1060,6 +1099,7 @@ export class ComputerUseConnector {
           });
           this.tail = capture.then(() => {}, () => {});
           const state = await capture;
+          const frameDurationMs = Math.max(0, performance.now() - captureStartedMs);
           let lease: ComputerUseOperation | undefined;
           try {
             current();
@@ -1267,9 +1307,23 @@ export class ComputerUseConnector {
             const pointerNote = state.pointer && state.pointer.pixelX !== undefined && state.pointer.pixelY !== undefined
               ? `\nMouse cursor is at screenshot pixel (${state.pointer.pixelX}, ${state.pointer.pixelY})${state.pointer.composited ? ' (rendered on image)' : ''}.`
               : '';
+            const telemetryLine = buildDesktopFrameTelemetryHeader({
+              capturedAtMs: Date.now(),
+              monotonicMs: performance.now(),
+              frameDurationMs,
+              lastRttMs: owner.lastDesktopRttMs,
+              heldModifiers: owner.heldModifiers ? [...owner.heldModifiers] : undefined,
+              confirmedCommands: owner.confirmedCommandCount ?? 0,
+              activeDisplayId: state.activeDisplayId,
+              pointerDisplayId: state.pointerDisplayId,
+            });
+            owner.lastDesktopRttMs = frameDurationMs;
+            if (prevPointerDisplayId !== undefined && state.pointerDisplayId !== undefined && prevPointerDisplayId !== state.pointerDisplayId) {
+              owner.heldModifiers?.clear();
+            }
             const content: Array<Row> = [{
               type: 'text',
-              text: `${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
+              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });

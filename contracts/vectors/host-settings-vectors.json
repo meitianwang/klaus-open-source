@@ -31,7 +31,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": false,
@@ -63,7 +75,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -95,7 +119,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -127,7 +163,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -164,7 +212,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -196,7 +256,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -228,7 +300,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -260,7 +344,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       },
       {
         "enabled": true,
@@ -295,7 +391,19 @@
         "companionAutoVoice": true,
         "companionSoundCue": true,
         "companionTtsSummary": false,
-        "companionFocusLock": true
+        "companionFocusLock": true,
+        "companionVeilStyle": "glow",
+        "companionCursorStyle": "companion",
+        "softYieldPointerMs": 900,
+        "softYieldKeyboardMs": 1800,
+        "softYieldClickMs": 1600,
+        "companionDisplayId": "auto",
+        "companionCaptureQuality": "fast",
+        "companionVoiceSpeed": 1,
+        "companionWaveformPreset": "balanced",
+        "companionNotesAlwaysOnTop": true,
+        "companionAllowModelSeeUi": false,
+        "companionOnboardingCompleted": false
       }
     ],
     "mutations": [
@@ -330,7 +438,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.enabled": "0"
@@ -367,7 +487,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.enabled": "1"
@@ -409,7 +541,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.allowed_apps": "[\"Notes\",\"Mail\"]",
@@ -447,7 +591,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.pointer_speed": "medium"
@@ -484,7 +640,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.yield_on_input": "0"
@@ -524,7 +692,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "feature_models.computer_use_fast": "antigravity:gemini-2.5-flash",
@@ -563,7 +743,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.quota_guard_enabled": "1",
@@ -602,7 +794,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.custom_rules": "Stay inside the active tab.",
@@ -640,7 +844,19 @@
           "companionAutoVoice": true,
           "companionSoundCue": true,
           "companionTtsSummary": false,
-          "companionFocusLock": true
+          "companionFocusLock": true,
+          "companionVeilStyle": "glow",
+          "companionCursorStyle": "companion",
+          "softYieldPointerMs": 900,
+          "softYieldKeyboardMs": 1800,
+          "softYieldClickMs": 1600,
+          "companionDisplayId": "auto",
+          "companionCaptureQuality": "fast",
+          "companionVoiceSpeed": 1,
+          "companionWaveformPreset": "balanced",
+          "companionNotesAlwaysOnTop": true,
+          "companionAllowModelSeeUi": false,
+          "companionOnboardingCompleted": false
         },
         "kv": {
           "computer_use.custom_rules": "",

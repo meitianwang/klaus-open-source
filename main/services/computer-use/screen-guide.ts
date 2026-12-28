@@ -1,12 +1,45 @@
 import { randomUUID } from 'node:crypto';
 import { number, object, string, type AppSnapshot, type Bounds, type Row } from './types';
 
-export type ScreenGuideShape = 'circle' | 'rect' | 'arrow' | 'label' | 'line' | 'polyline' | 'arc' | 'platter';
+export type ScreenGuideShape = 'circle' | 'rect' | 'arrow' | 'label' | 'line' | 'polyline' | 'arc' | 'platter' | 'ink';
+export type ScreenGuideInkTool =
+  | 'pen'
+  | 'pen2'
+  | 'pen3'
+  | 'pen4'
+  | 'pen5'
+  | 'pen6'
+  | 'pen7'
+  | 'eraser'
+  | 'selection'
+  | 'bg'
+  | 'text1';
+export type ScreenGuideTypographyStyle =
+  | 'largeTitle'
+  | 'title'
+  | 'title2'
+  | 'title3'
+  | 'headline'
+  | 'subheadline'
+  | 'body'
+  | 'callout'
+  | 'footnote'
+  | 'caption'
+  | 'caption2';
 export type ScreenGuideSemanticColor = 'accent' | 'warning' | 'success' | 'danger';
 export type ScreenGuideColor = ScreenGuideSemanticColor | `#${string}`;
 export type ScreenGuideMode = 'replace' | 'append';
 export type ScreenGuideSource = 'app' | 'desktop';
 export type ScreenGuideCoordinateSpace = 'logical' | 'physical';
+
+export const SCREEN_GUIDE_INK_TOOLS: readonly ScreenGuideInkTool[] = [
+  'pen', 'pen2', 'pen3', 'pen4', 'pen5', 'pen6', 'pen7', 'eraser', 'selection', 'bg', 'text1',
+];
+export const SCREEN_GUIDE_TYPOGRAPHY_STYLES: readonly ScreenGuideTypographyStyle[] = [
+  'largeTitle', 'title', 'title2', 'title3', 'headline', 'subheadline', 'body', 'callout', 'footnote', 'caption', 'caption2',
+];
+export const SCREEN_GUIDE_USER_CLEARED_NOTICE =
+  'User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.';
 
 export const SCREEN_GUIDE_DEFAULT_TTL_MS = 8_000;
 export const SCREEN_GUIDE_MIN_TTL_MS = 1_000;
@@ -24,7 +57,9 @@ const DEFAULT_ARC_RADIUS = 36;
 const DEFAULT_PLATTER_RADIUS = 14;
 const CLAMP_MARGIN_DIP = 8;
 
-const SHAPES = new Set<ScreenGuideShape>(['circle', 'rect', 'arrow', 'label', 'line', 'polyline', 'arc', 'platter']);
+const SHAPES = new Set<ScreenGuideShape>(['circle', 'rect', 'arrow', 'label', 'line', 'polyline', 'arc', 'platter', 'ink']);
+const INK_TOOLS = new Set<ScreenGuideInkTool>(SCREEN_GUIDE_INK_TOOLS);
+const TYPOGRAPHY_STYLES = new Set<ScreenGuideTypographyStyle>(SCREEN_GUIDE_TYPOGRAPHY_STYLES);
 const SEMANTIC_COLORS = new Set<ScreenGuideSemanticColor>(['accent', 'warning', 'success', 'danger']);
 const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
 const MODES = new Set<ScreenGuideMode>(['replace', 'append']);
@@ -88,6 +123,15 @@ export interface ScreenGuideAnnotation {
   label?: string;
   step?: number;
   color: ScreenGuideColor;
+  inkTool?: ScreenGuideInkTool;
+  strokeWidthPx?: number;
+  strokeSpeed?: number;
+  typography?: ScreenGuideTypographyStyle;
+  paddingPx?: number;
+  draggable?: boolean;
+  userOffset?: ScreenGuidePoint;
+  preserveOnInterrupt?: boolean;
+  canvasId?: string;
   createdAtMs: number;
   expiresAtMs: number;
   persistent?: boolean;
@@ -388,7 +432,7 @@ export function clampAnnotationToDisplays(
     y = p1.y;
     toX = p2.x;
     toY = p2.y;
-  } else if (annotation.shape === 'polyline' && points && points.length > 0) {
+  } else if ((annotation.shape === 'polyline' || annotation.shape === 'ink') && points && points.length > 0) {
     const clampedPoints = points.map(pt => clampPoint(pt.x, pt.y));
     points = clampedPoints;
     x = clampedPoints[0]!.x;
@@ -447,6 +491,14 @@ export function parseShowScreenGuideArgs(payload: unknown): {
     label?: string;
     step?: number;
     color: ScreenGuideColor;
+    inkTool?: ScreenGuideInkTool;
+    strokeWidthPx?: number;
+    strokeSpeed?: number;
+    typography?: ScreenGuideTypographyStyle;
+    paddingPx?: number;
+    draggable?: boolean;
+    preserveOnInterrupt?: boolean;
+    canvasId?: string;
   }>;
 } {
   const args = object(payload);
@@ -493,6 +545,8 @@ export function parseShowScreenGuideArgs(payload: unknown): {
   const allowedKeys = new Set([
     'id', 'group_id', 'shape', 'x', 'y', 'width', 'height', 'to_x', 'to_y',
     'points', 'start_angle', 'end_angle', 'radius', 'tint', 'label', 'step', 'color',
+    'ink_tool', 'stroke_width', 'stroke_speed', 'typography', 'padding_px',
+    'draggable', 'preserve_on_interrupt', 'canvas_id',
   ]);
 
   const annotations = args.annotations.map((raw, index) => {
@@ -521,10 +575,10 @@ export function parseShowScreenGuideArgs(payload: unknown): {
       });
     }
 
-    const x = item.x === undefined && shape === 'polyline' && points
+    const x = item.x === undefined && (shape === 'polyline' || shape === 'ink') && points
       ? points[0]!.x
       : number(item.x, `annotation[${index}].x`, 0, 4096);
-    const y = item.y === undefined && shape === 'polyline' && points
+    const y = item.y === undefined && (shape === 'polyline' || shape === 'ink') && points
       ? points[0]!.y
       : number(item.y, `annotation[${index}].y`, 0, 4096);
     const width = item.width === undefined ? undefined : number(item.width, `annotation[${index}].width`, 1, 4096);
@@ -554,6 +608,35 @@ export function parseShowScreenGuideArgs(payload: unknown): {
       tint = item.tint;
     }
 
+    let inkTool: ScreenGuideInkTool | undefined;
+    if (item.ink_tool !== undefined) {
+      if (typeof item.ink_tool !== 'string' || !INK_TOOLS.has(item.ink_tool as ScreenGuideInkTool)) {
+        throw new Error(`Invalid screen guide ink_tool at index ${index}`);
+      }
+      inkTool = item.ink_tool as ScreenGuideInkTool;
+    } else if (shape === 'ink') {
+      inkTool = 'pen';
+    }
+    const strokeWidthPx = item.stroke_width === undefined ? undefined : number(item.stroke_width, `annotation[${index}].stroke_width`, 1, 64);
+    const strokeSpeed = item.stroke_speed === undefined ? undefined : number(item.stroke_speed, `annotation[${index}].stroke_speed`, 0.25, 4);
+    let typography: ScreenGuideTypographyStyle | undefined;
+    if (item.typography !== undefined) {
+      if (typeof item.typography !== 'string' || !TYPOGRAPHY_STYLES.has(item.typography as ScreenGuideTypographyStyle)) {
+        throw new Error(`Invalid screen guide typography at index ${index}`);
+      }
+      typography = item.typography as ScreenGuideTypographyStyle;
+    }
+    const paddingPx = item.padding_px === undefined ? undefined : number(item.padding_px, `annotation[${index}].padding_px`, 0, 48);
+    if (item.draggable !== undefined && typeof item.draggable !== 'boolean') {
+      throw new Error(`Invalid screen guide draggable flag at index ${index}`);
+    }
+    const draggable = item.draggable;
+    if (item.preserve_on_interrupt !== undefined && typeof item.preserve_on_interrupt !== 'boolean') {
+      throw new Error(`Invalid screen guide preserve_on_interrupt flag at index ${index}`);
+    }
+    const preserveOnInterrupt = item.preserve_on_interrupt;
+    const canvasId = item.canvas_id === undefined ? undefined : string(item.canvas_id, `annotation[${index}].canvas_id`, SCREEN_GUIDE_MAX_ID_LENGTH).trim() || undefined;
+
     if ((shape === 'rect' || shape === 'platter') && (width === undefined || height === undefined)) {
       throw new Error(`Screen guide ${shape} at index ${index} requires width and height`);
     }
@@ -563,10 +646,16 @@ export function parseShowScreenGuideArgs(payload: unknown): {
     if (shape === 'polyline' && (!points || points.length < 2)) {
       throw new Error(`Screen guide polyline at index ${index} requires at least 2 points`);
     }
+    if (shape === 'ink' && inkTool !== 'bg' && inkTool !== 'text1' && (!points || points.length < 2) && (width === undefined || height === undefined)) {
+      throw new Error(`Screen guide ink at index ${index} requires at least 2 points or width and height`);
+    }
     if (shape === 'label' && !label && step === undefined) {
       throw new Error(`Screen guide label at index ${index} requires label or step`);
     }
-    return { id, groupId: itemGroupId, shape, x, y, width, height, toX, toY, points, startAngle, endAngle, radius, tint, label, step, color };
+    return {
+      id, groupId: itemGroupId, shape, x, y, width, height, toX, toY, points, startAngle, endAngle, radius, tint, label, step, color,
+      inkTool, strokeWidthPx, strokeSpeed, typography, paddingPx, draggable, preserveOnInterrupt, canvasId,
+    };
   });
 
   return { mode, source, app, ttlMs, persistent, groupId, annotations };
@@ -695,8 +784,17 @@ export class ScreenGuideService {
         const dest = mapPoint(item.toX!, item.toY!);
         toX = dest.x;
         toY = dest.y;
-      } else if (item.shape === 'polyline' && item.points) {
+      } else if ((item.shape === 'polyline' || item.shape === 'ink') && item.points) {
         points = item.points.map(pt => mapPoint(pt.x, pt.y));
+        if (item.shape === 'ink' && item.width !== undefined && item.height !== undefined) {
+          const size = mapExtent(item.x, item.y, item.width, item.height);
+          width = size.width;
+          height = size.height;
+        }
+      } else if (item.shape === 'ink' && item.width !== undefined && item.height !== undefined) {
+        const size = mapExtent(item.x, item.y, item.width, item.height);
+        width = size.width;
+        height = size.height;
       }
 
       const mapped: ScreenGuideAnnotation = clampAnnotationToDisplays({
@@ -717,6 +815,14 @@ export class ScreenGuideService {
         ...(item.label !== undefined ? { label: item.label } : {}),
         ...(item.step !== undefined ? { step: item.step } : {}),
         color: item.color,
+        ...(item.inkTool !== undefined ? { inkTool: item.inkTool } : {}),
+        ...(item.strokeWidthPx !== undefined ? { strokeWidthPx: item.strokeWidthPx } : {}),
+        ...(item.strokeSpeed !== undefined ? { strokeSpeed: item.strokeSpeed } : {}),
+        ...(item.typography !== undefined ? { typography: item.typography } : {}),
+        ...(item.paddingPx !== undefined ? { paddingPx: item.paddingPx } : {}),
+        ...(item.draggable !== undefined ? { draggable: item.draggable } : {}),
+        ...(item.preserveOnInterrupt !== undefined ? { preserveOnInterrupt: item.preserveOnInterrupt } : {}),
+        ...(item.canvasId !== undefined ? { canvasId: item.canvasId } : {}),
         createdAtMs: nowMs,
         expiresAtMs,
         persistent,
@@ -850,13 +956,64 @@ export class ScreenGuideService {
     return { sessionId, dismissedIds, remainingCount: this.annotations.length };
   }
 
+  /** Record a user drag offset on a draggable frosted platter and keep display anchoring current. */
+  updatePlatterOffset(id: string, dx: number, dy: number): boolean {
+    if (this.destroyed || !Number.isFinite(dx) || !Number.isFinite(dy)) return false;
+    const entry = this.annotations.find(item => item.id === id);
+    if (!entry) return false;
+    const prev = entry.userOffset ?? { x: 0, y: 0 };
+    entry.userOffset = { x: prev.x + dx, y: prev.y + dy };
+    entry.x += dx;
+    entry.y += dy;
+    const clamped = clampAnnotationToDisplays(entry, this.deps.displays());
+    Object.assign(entry, clamped);
+    this.notify(this.now());
+    return true;
+  }
+
+  /** User-initiated clear of all annotations on a display (or all displays when omitted). */
+  dismissAll(displayId?: number): { dismissedIds: string[]; remainingCount: number } {
+    if (this.destroyed) return { dismissedIds: [], remainingCount: this.annotations.length };
+    const nowMs = this.now();
+    this.pruneExpired(nowMs, false);
+    const bySession = new Map<string, string[]>();
+    const dismissedIds: string[] = [];
+    for (let i = this.annotations.length - 1; i >= 0; i--) {
+      const entry = this.annotations[i]!;
+      if (displayId !== undefined && entry.displayId !== displayId) continue;
+      dismissedIds.unshift(entry.id);
+      const list = bySession.get(entry.sessionId) ?? [];
+      list.unshift(entry.id);
+      bySession.set(entry.sessionId, list);
+      this.annotations.splice(i, 1);
+    }
+    for (const [sessionId, ids] of bySession.entries()) {
+      const event: ScreenGuideDismissalEvent = {
+        sessionId,
+        groupId: 'all',
+        ids,
+        dismissedAtMs: nowMs,
+      };
+      const queue = this.pendingDismissals.get(sessionId) ?? [];
+      queue.push(event);
+      if (queue.length > 8) queue.splice(0, queue.length - 8);
+      this.pendingDismissals.set(sessionId, queue);
+      this.deps.onDismissed?.(event);
+    }
+    if (dismissedIds.length > 0) {
+      this.scheduleNext(nowMs);
+      this.notify(nowMs);
+    }
+    return { dismissedIds, remainingCount: this.annotations.length };
+  }
+
   /** Consume queued user-dismissal notices for injection into the next model tool response. */
   consumeDismissalNotice(sessionId: string): string | undefined {
     const events = this.pendingDismissals.get(sessionId);
     if (!events || events.length === 0) return undefined;
     this.pendingDismissals.delete(sessionId);
     const parts = events.map(ev => `group "${ev.groupId}" (${ev.ids.join(', ')})`);
-    return `User manually dismissed screen guide ${parts.join('; ')}. Check a fresh picture before assuming dismissed annotations are still visible.`;
+    return `${SCREEN_GUIDE_USER_CLEARED_NOTICE} Dismissed ${parts.join('; ')}.`;
   }
 
   /**

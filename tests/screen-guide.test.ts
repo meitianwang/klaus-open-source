@@ -212,8 +212,10 @@ h.test('renders static click-through SVG+CSS overlay with strict HTML escaping a
   let protectedCalls = 0;
   applyOverlayCaptureProtection({ setContentProtection: enabled => { if (enabled) protectedCalls++; } }, () => {}, 'win32');
   strict.equal(protectedCalls, 1, 'Windows overlay applies WDA_EXCLUDEFROMCAPTURE protection');
-  applyOverlayCaptureProtection({ setContentProtection: () => { protectedCalls++; } }, () => {}, 'darwin');
-  strict.equal(protectedCalls, 1, 'macOS relies on native overlay exclusion rather than setContentProtection');
+  applyOverlayCaptureProtection({ setContentProtection: enabled => { if (enabled) protectedCalls++; } }, () => {}, 'darwin');
+  strict.equal(protectedCalls, 2, 'macOS overlay also enables NSWindowSharingNone capture exclusion by default');
+  applyOverlayCaptureProtection({ setContentProtection: enabled => { if (enabled) protectedCalls++; } }, () => {}, 'darwin', { allowCapture: true });
+  strict.equal(protectedCalls, 2, 'allowCapture opt-in disables capture exclusion when explicitly requested');
 });
 
 void h.finish(join(temporary, 'result.json'), 'screen-guide').then(code => {

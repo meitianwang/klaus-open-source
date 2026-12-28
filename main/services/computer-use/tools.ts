@@ -1014,8 +1014,74 @@ export const COMPUTER_USE_TOOLS = [
                   "line",
                   "polyline",
                   "arc",
-                  "platter"
+                  "platter",
+                  "ink"
                 ],
+                "type": "string"
+              },
+              "ink_tool": {
+                "description": "Hand-drawn ink tool when shape is ink",
+                "enum": [
+                  "pen",
+                  "pen2",
+                  "pen3",
+                  "pen4",
+                  "pen5",
+                  "pen6",
+                  "pen7",
+                  "eraser",
+                  "selection",
+                  "bg",
+                  "text1"
+                ],
+                "type": "string"
+              },
+              "stroke_width": {
+                "description": "Stroke width in pixels for vector or ink shapes (1 to 48)",
+                "maximum": 48,
+                "minimum": 1,
+                "type": "number"
+              },
+              "stroke_speed": {
+                "description": "Progressive draw-in speed multiplier for ink strokes (0.25 to 4)",
+                "maximum": 4,
+                "minimum": 0.25,
+                "type": "number"
+              },
+              "typography": {
+                "description": "Semantic typography scale for platter and text1 annotations",
+                "enum": [
+                  "largeTitle",
+                  "title",
+                  "title2",
+                  "title3",
+                  "headline",
+                  "subheadline",
+                  "body",
+                  "callout",
+                  "footnote",
+                  "caption",
+                  "caption2"
+                ],
+                "type": "string"
+              },
+              "padding_px": {
+                "description": "Inner padding in pixels for platter annotations (4 to 32)",
+                "maximum": 32,
+                "minimum": 4,
+                "type": "integer"
+              },
+              "draggable": {
+                "description": "Allow the user to reposition a platter annotation",
+                "type": "boolean"
+              },
+              "preserve_on_interrupt": {
+                "description": "Keep this annotation visible when a turn is interrupted",
+                "type": "boolean"
+              },
+              "canvas_id": {
+                "description": "Optional floating canvas window identifier (up to 32 concurrent canvases)",
+                "maxLength": 64,
                 "type": "string"
               },
               "start_angle": {

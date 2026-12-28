@@ -427,9 +427,75 @@ export function shouldSpeakBrowserTtsSummary(options: {
   return options.ttsEnabled && options.hasSummary && !options.isRealtimeActive;
 }
 
+export type CompanionWaveformPreset = 'calm' | 'balanced' | 'reactive' | 'vivid';
+
+const WAVEFORM_PRESET_TUNING: Record<CompanionWaveformPreset, { gain: number; smooth: number; floorBias: number }> = {
+  calm: { gain: 1.05, smooth: 0.72, floorBias: 0.14 },
+  balanced: { gain: 1.35, smooth: 0.52, floorBias: 0.1 },
+  reactive: { gain: 1.75, smooth: 0.34, floorBias: 0.08 },
+  vivid: { gain: 2.15, smooth: 0.22, floorBias: 0.06 },
+};
+
+/**
+ * Compute 12 logarithmically spaced spectrum bands (0.14..1.0) from raw FFT
+ * magnitude bytes (`Uint8Array` 0..255) with adaptive noise-floor subtraction,
+ * soft AGC normalization, and temporal smoothing across 4 visual presets.
+ */
+export function extract12BandLogSpectrum(
+  bins: ArrayLike<number>,
+  options?: {
+    preset?: CompanionWaveformPreset;
+    prevBands?: readonly number[];
+    noiseFloor?: number;
+  },
+): { bands: number[]; nextNoiseFloor: number } {
+  const bandCount = 12;
+  const preset = options?.preset ?? 'balanced';
+  const tuning = WAVEFORM_PRESET_TUNING[preset] ?? WAVEFORM_PRESET_TUNING.balanced;
+  const len = Math.max(1, bins.length);
+  const prev = options?.prevBands;
+  let floor = options?.noiseFloor ?? 12;
+
+  const rawEnergies: number[] = [];
+  let minBinEnergy = 255;
+  for (let b = 0; b < bandCount; b++) {
+    const t0 = b / bandCount;
+    const t1 = (b + 1) / bandCount;
+    // Logarithmic frequency mapping emphasizes voice formants (150 Hz – 4.5 kHz).
+    const startIdx = Math.min(len - 1, Math.floor(Math.pow(len, t0) - 1));
+    const endIdx = Math.max(startIdx + 1, Math.min(len, Math.ceil(Math.pow(len, t1))));
+    let sum = 0;
+    let count = 0;
+    for (let i = startIdx; i < endIdx; i++) {
+      const val = Number(bins[i] ?? 0);
+      sum += val;
+      count++;
+    }
+    const avg = count > 0 ? sum / count : 0;
+    rawEnergies.push(avg);
+    if (avg < minBinEnergy) minBinEnergy = avg;
+  }
+
+  // Slowly adapt noise floor toward the quietest band.
+  floor = Math.max(4, Math.min(48, floor * 0.92 + minBinEnergy * 0.08));
+  const peak = Math.max(40, ...rawEnergies);
+  const agcScale = Math.min(2.2, 165 / peak);
+
+  const bands: number[] = [];
+  for (let b = 0; b < bandCount; b++) {
+    const cleaned = Math.max(0, rawEnergies[b]! - floor * (1 + tuning.floorBias));
+    const normalized = Math.min(1, (cleaned / 180) * agcScale * tuning.gain);
+    const shaped = Math.pow(normalized, 0.85);
+    const prior = prev && Number.isFinite(prev[b]) ? prev[b]! : 0.16;
+    const smoothed = prior * tuning.smooth + shaped * (1 - tuning.smooth);
+    bands.push(Math.round(Math.max(0.14, Math.min(1, smoothed)) * 100) / 100);
+  }
+  return { bands, nextNoiseFloor: Math.round(floor * 10) / 10 };
+}
+
 /**
  * Derive compact normalized bar heights (0.18..1.0) for the collapsed capsule's
- * live audio waveform indicator from microphone level, output level, and 4-band output.
+ * live audio waveform indicator from microphone level, output level, and multi-band data.
  */
 export function formatPillWaveformLevels(
   micLevel: number,
@@ -483,36 +549,114 @@ export function formatQuickInputSubmitError(
   return lang === 'zh' ? `${labels.submitFailed}：${trimmed}` : `${labels.submitFailed}: ${trimmed}`;
 }
 
-/** Play a subtle local Web Audio start/stop chime unless muted or unsupported. */
-export function playVoiceCue(kind: 'start' | 'end', muted: boolean): boolean {
+export type CompanionVoiceCueKind = 'start' | 'end' | 'confirm' | 'pause' | 'complete';
+
+/**
+ * Synthesize a clean 48 kHz studio multi-harmonic AudioBuffer earcon (soft warm
+ * chord with Hann attack and exponential decay) unless muted or unsupported.
+ */
+export function playVoiceCue(kind: CompanionVoiceCueKind, muted: boolean): boolean {
   if (muted || typeof window === 'undefined') return false;
   const AudioCtx = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
     ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return false;
   try {
     const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    const now = ctx.currentTime;
-    osc.type = 'sine';
-    if (kind === 'start') {
-      osc.frequency.setValueAtTime(587.33, now);
-      osc.frequency.exponentialRampToValueAtTime(880, now + 0.085);
-    } else {
-      osc.frequency.setValueAtTime(740, now);
-      osc.frequency.exponentialRampToValueAtTime(493.88, now + 0.085);
+    const sampleRate = Math.max(24000, Math.min(96000, ctx.sampleRate || 48000));
+    const recipe: Record<CompanionVoiceCueKind, { freqs: number[]; durationSec: number; peak: number; glide?: number }> = {
+      start: { freqs: [523.25, 659.25, 783.99], durationSec: 0.14, peak: 0.055, glide: 1.06 },
+      end: { freqs: [659.25, 523.25], durationSec: 0.13, peak: 0.05, glide: 0.92 },
+      confirm: { freqs: [587.33, 880], durationSec: 0.16, peak: 0.055, glide: 1.02 },
+      pause: { freqs: [493.88, 392.0], durationSec: 0.14, peak: 0.048, glide: 0.96 },
+      complete: { freqs: [523.25, 659.25, 1046.5], durationSec: 0.2, peak: 0.058, glide: 1.0 },
+    };
+    const spec = recipe[kind] ?? recipe.start;
+    const frameCount = Math.max(1, Math.floor(sampleRate * spec.durationSec));
+    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+    const channel = buffer.getChannelData(0);
+    const attackSamples = Math.max(1, Math.floor(sampleRate * 0.012));
+    for (let i = 0; i < frameCount; i++) {
+      const t = i / sampleRate;
+      const progress = i / frameCount;
+      const attack = i < attackSamples ? 0.5 * (1 - Math.cos((Math.PI * i) / attackSamples)) : 1;
+      const decay = Math.exp(-progress * 4.2) * (1 - progress * 0.15);
+      const env = attack * decay * spec.peak;
+      let sample = 0;
+      for (let fIdx = 0; fIdx < spec.freqs.length; fIdx++) {
+        const baseFreq = spec.freqs[fIdx]!;
+        const freq = baseFreq * (1 + ((spec.glide ?? 1) - 1) * progress);
+        const weight = 1 / (fIdx + 1);
+        sample += Math.sin(2 * Math.PI * freq * t) * weight;
+      }
+      channel[i] = sample * env;
     }
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.exponentialRampToValueAtTime(0.06, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.1);
-    osc.onended = () => { void ctx.close().catch(() => {}); };
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    source.start();
+    source.onended = () => { void ctx.close().catch(() => {}); };
     return true;
   } catch {
     return false;
+  }
+}
+
+export const REALTIME_RECONNECT_DELAYS_SEC = [3, 6, 12] as const;
+
+/**
+ * Deterministic countdown state machine for automatic realtime voice reconnect
+ * (`3s → 6s → 12s`) with instant Esc cancellation (`D3-09`).
+ */
+export class RealtimeReconnectController {
+  private attempt = 0;
+  private remainingSec = 0;
+  private timer?: ReturnType<typeof setInterval>;
+
+  get active(): boolean {
+    return this.timer !== undefined;
+  }
+
+  get countdownSec(): number {
+    return this.remainingSec;
+  }
+
+  get currentAttempt(): number {
+    return this.attempt;
+  }
+
+  schedule(callbacks: { onTick(remainingSec: number, attempt: number): void; onReconnect(): void; onExhausted?(): void }): boolean {
+    this.cancel();
+    if (this.attempt >= REALTIME_RECONNECT_DELAYS_SEC.length) {
+      callbacks.onExhausted?.();
+      return false;
+    }
+    const delaySec = REALTIME_RECONNECT_DELAYS_SEC[this.attempt]!;
+    this.attempt++;
+    this.remainingSec = delaySec;
+    callbacks.onTick(this.remainingSec, this.attempt);
+    this.timer = setInterval(() => {
+      this.remainingSec = Math.max(0, this.remainingSec - 1);
+      if (this.remainingSec <= 0) {
+        this.cancel();
+        callbacks.onReconnect();
+      } else {
+        callbacks.onTick(this.remainingSec, this.attempt);
+      }
+    }, 1000);
+    return true;
+  }
+
+  reset(): void {
+    this.cancel();
+    this.attempt = 0;
+  }
+
+  cancel(): void {
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    this.remainingSec = 0;
   }
 }
 

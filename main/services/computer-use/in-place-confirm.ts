@@ -9,6 +9,8 @@ const TARGET_CLEARANCE_DIP = 18;
 
 export type InPlaceConfirmDecision = 'allow' | 'deny';
 export type InPlaceConfirmMethod = 'click' | 'tab' | 'voice' | 'escape' | 'blur' | 'timeout' | 'cancel' | 'aborted';
+export type InPlaceConfirmMode = 'confirm' | 'pacing' | 'guardian';
+export type InPlaceConfirmGuardianState = 'checking' | 'approved' | 'blocked';
 
 export interface InPlaceConfirmResult {
   decision: InPlaceConfirmDecision;
@@ -31,6 +33,9 @@ export interface InPlaceConfirmRequest {
   targetPoint: InPlaceConfirmPoint;
   targetBounds?: Bounds;
   timeoutMs?: number;
+  mode?: InPlaceConfirmMode;
+  guardianState?: InPlaceConfirmGuardianState;
+  autoApproveOnTimeout?: boolean;
   signal: AbortSignal;
 }
 
@@ -50,6 +55,8 @@ export interface InPlaceConfirmCardPresentation {
   bounds: Bounds;
   targetDip: { x: number; y: number };
   timeoutMs: number;
+  mode?: InPlaceConfirmMode;
+  guardianState?: InPlaceConfirmGuardianState;
 }
 
 export interface HighRiskClassification {
@@ -331,18 +338,27 @@ export class InPlaceConfirmCoordinator {
       };
     }
 
+    const mode = req.mode ?? 'confirm';
     const displays = this.deps.displays();
     const display = selectConfirmDisplay(displays, targetDip);
     const workArea = display?.workArea ?? display?.bounds ?? { x: 0, y: 0, width: 1280, height: 800 };
-    const bounds = computeConfirmCardBounds(targetDip, workArea, { targetBounds: targetBoundsDip });
-    const timeoutMs = Math.max(1_000, Math.min(60_000, Math.round(req.timeoutMs ?? IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS)));
+    const bounds = mode === 'pacing'
+      ? {
+          x: clamp(targetDip.x - 104, workArea.x + CARD_MARGIN_DIP, workArea.x + workArea.width - 208 - CARD_MARGIN_DIP),
+          y: clamp(targetDip.y - 68, workArea.y + CARD_MARGIN_DIP, workArea.y + workArea.height - 136 - CARD_MARGIN_DIP),
+          width: 208,
+          height: 136,
+        }
+      : computeConfirmCardBounds(targetDip, workArea, { targetBounds: targetBoundsDip });
+    const timeoutMs = Math.max(1_000, Math.min(60_000, Math.round(req.timeoutMs ?? (mode === 'pacing' ? 3_500 : IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS))));
+    const timeoutDecision: InPlaceConfirmDecision = mode === 'pacing' && req.autoApproveOnTimeout ? 'allow' : 'deny';
 
     return new Promise<InPlaceConfirmResult>(resolve => {
       const onAbort = (): void => {
         this.settle(requestId, 'deny', 'aborted');
       };
       const timer = setTimeout(() => {
-        this.settle(requestId, 'deny', 'timeout');
+        this.settle(requestId, timeoutDecision, 'timeout');
       }, timeoutMs);
       timer.unref?.();
       req.signal.addEventListener('abort', onAbort, { once: true });
@@ -368,6 +384,8 @@ export class InPlaceConfirmCoordinator {
           bounds,
           targetDip,
           timeoutMs,
+          mode,
+          ...(req.guardianState ? { guardianState: req.guardianState } : {}),
         });
       } catch {
         this.settle(requestId, 'deny', 'aborted');

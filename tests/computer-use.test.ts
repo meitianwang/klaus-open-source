@@ -1337,8 +1337,10 @@ h.test('Windows banners exclude their own HWND from capture and retain the visib
   const log = (message: string) => { logs.push(message); };
   applyOverlayCaptureProtection({ setContentProtection: value => { strict.equal(value, true); calls++; } }, log, 'win32');
   strict.equal(calls, 1);
-  applyOverlayCaptureProtection({ setContentProtection: () => { calls++; } }, log, 'darwin');
-  strict.equal(calls, 1);
+  applyOverlayCaptureProtection({ setContentProtection: value => { strict.equal(value, true); calls++; } }, log, 'darwin');
+  strict.equal(calls, 2);
+  applyOverlayCaptureProtection({ setContentProtection: value => { strict.equal(value, false); calls++; } }, log, 'darwin', { allowCapture: true });
+  strict.equal(calls, 3);
   strict.doesNotThrow(() => applyOverlayCaptureProtection({ setContentProtection: () => { throw new Error('capture protection unavailable'); } }, log, 'win32'));
   strict.equal(logs.length, 1);
   strict.ok(logs[0]?.includes('capture protection failed') && logs[0]?.includes('capture protection unavailable'));

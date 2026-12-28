@@ -266,6 +266,7 @@
 
     /* 3. EXPANDED FORM: top-anchored liquid-glass Dynamic Island editor */
     .qi-card {
+      position: relative;
       width: 100%;
       max-width: 524px;
       display: flex;
@@ -280,6 +281,31 @@
       padding: 8px 12px 9px;
       -webkit-app-region: drag;
       animation: qi-island-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease, filter 220ms ease;
+    }
+    /* Liquid-glass animated focus halo ring around the expanded island */
+    .qi-card::before {
+      content: "";
+      position: absolute;
+      inset: -1.5px;
+      border-radius: 21px;
+      padding: 1.5px;
+      background: linear-gradient(125deg, rgba(56, 189, 248, 0.55), rgba(99, 102, 241, 0.35), rgba(245, 158, 11, 0.4), rgba(56, 189, 248, 0.55));
+      background-size: 220% 220%;
+      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+      -webkit-mask-composite: xor;
+      mask-composite: exclude;
+      pointer-events: none;
+      opacity: 0.72;
+      animation: qi-halo-flow 5.5s ease-in-out infinite;
+    }
+    .qi-card.is-submitting-ink {
+      transform: translateY(-4px) scale(0.985);
+      filter: blur(0.6px) saturate(130%);
+    }
+    @keyframes qi-halo-flow {
+      0%, 100% { background-position: 0% 50%; opacity: 0.58; }
+      50% { background-position: 100% 50%; opacity: 0.92; }
     }
 
     .qi-header {
@@ -531,7 +557,7 @@
     .qi-notice[data-tone="warn"] { background: var(--qi-warn-bg); color: var(--qi-warn-fg); border-color: var(--qi-warn-border); }
     .qi-notice[data-tone="error"] { background: var(--qi-err-bg); color: var(--qi-err-fg); border-color: var(--qi-err-border); }
 
-    /* Detached slide-out completion receipt card below the top island */
+    /* Detached 3D origami slide-out completion receipt card below the top island */
     .qi-receipt-card {
       width: 100%;
       max-width: 520px;
@@ -546,7 +572,12 @@
       flex-direction: column;
       gap: 8px;
       -webkit-app-region: no-drag;
-      animation: qi-slide-down 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+      transform-origin: top center;
+      animation: qi-origami-fold 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    @keyframes qi-origami-fold {
+      from { opacity: 0; transform: perspective(760px) rotateX(-18deg) translateY(-8px) scale(0.97); }
+      to { opacity: 1; transform: perspective(760px) rotateX(0deg) translateY(0) scale(1); }
     }
     .qi-receipt-card[hidden] { display: none; }
     .qi-receipt-head {

@@ -53,10 +53,13 @@ import { RecordingService, type RecordingEnded } from '../services/recording/ser
 import type { PipService } from '../services/pip';
 import { RecorderPanel } from './recorder-panel';
 import { AiCursorOverlay } from './ai-cursor-overlay';
+import { CompanionNotesWindow } from './companion-notes-window';
+import { CompanionScreenVeil, type CompanionVeilPhase } from './companion-screen-veil';
 import { ComputerUseConfirmCard } from './computer-use-confirm-card';
 import { ComputerUseDiagnosticsHud } from './computer-use-diagnostics-hud';
 import { ComputerUseOverlay } from './computer-use-overlay';
 import { ComputerUseYieldBar } from './computer-use-yield-bar';
+import { DesktopCanvasWindowManager } from './desktop-canvas-windows';
 import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services/computer-use/task-notes';
@@ -226,6 +229,85 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       signal.throwIfAborted(); await deps.enabledChanged(signal);
     },
   });
+  const companionVeil = new CompanionScreenVeil({
+    log: message => deps.log('companion-screen-veil', message),
+  });
+  const desktopCanvases = new DesktopCanvasWindowManager({
+    log: message => deps.log('desktop-canvas-windows', message),
+    allowCapture: () => policy.get().companionAllowModelSeeUi,
+  });
+  const companionNotesWindow = new CompanionNotesWindow({
+    log: message => deps.log('companion-notes-window', message),
+    getState: () => {
+      const current = policy.get();
+      const targetSession = activeCompanionSessionId ?? overlayOwner ?? 'default';
+      const rows = taskNotes.list(targetSession);
+      return {
+        language: resolvedLanguage(),
+        alwaysOnTop: current.companionNotesAlwaysOnTop,
+        taskNotes: rows.map(row => ({
+          id: row.id,
+          text: row.title ? `${row.title}: ${row.content}` : row.content,
+          done: false,
+          updatedAtMs: Date.parse(row.updatedAt) || undefined,
+        })),
+        customRules: current.customRules,
+      };
+    },
+    onAddNote: text => {
+      const targetSession = activeCompanionSessionId ?? overlayOwner ?? 'default';
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      taskNotes.upsert({
+        sessionId: targetSession,
+        title: trimmed.slice(0, 48),
+        content: trimmed,
+        author: 'user',
+      });
+      companionNotesWindow.refresh();
+    },
+    onToggleNote: () => {
+      companionNotesWindow.refresh();
+    },
+    onDeleteNote: id => {
+      taskNotes.remove(id);
+      companionNotesWindow.refresh();
+    },
+    onClearCompleted: () => {
+      const protectedSessions = new Set<string>([...turns.keys()]);
+      if (activeCompanionSessionId) protectedSessions.add(activeCompanionSessionId);
+      taskNotes.clearCompleted(protectedSessions);
+      companionNotesWindow.refresh();
+    },
+    onSaveCustomRules: rules => {
+      void policy.setCustomRules({ customRules: rules }).then(() => companionNotesWindow.refresh()).catch(() => {});
+    },
+    onToggleAlwaysOnTop: pinned => {
+      void policy.setWorkspaceOptions({ companionNotesAlwaysOnTop: pinned }).then(() => companionNotesWindow.refresh()).catch(() => {});
+    },
+  });
+  let overlayOwner: string | undefined;
+  let overlayTurn: string | undefined;
+  let yieldBarOwner: { sessionId: string; turnId: string } | undefined;
+  const resolvedLanguage = (): 'zh' | 'en' => {
+    const lang = deps.language?.();
+    return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  };
+  let companionVeilVoicePhase: CompanionVeilPhase = 'idle';
+  const syncCompanionVeil = (): void => {
+    const current = policy.get();
+    const phase: CompanionVeilPhase = yieldBarOwner
+      ? 'paused'
+      : overlayOwner
+        ? 'controlling'
+        : companionVeilVoicePhase;
+    companionVeil.setState({
+      phase,
+      style: current.companionVeilStyle,
+      targetDisplayId: current.companionDisplayId !== undefined ? String(current.companionDisplayId) : 'auto',
+      allowCapture: current.companionAllowModelSeeUi,
+    });
+  };
   const syncWorkspaceSettings = (): void => {
     const current = policy.get();
     sessionArchive.configure({
@@ -238,21 +320,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       hudEnabled: current.diagnosticsHudEnabled,
       drawingTraceEnabled: current.drawingTraceEnabled,
     });
+    softYield.updateQuietPeriods({
+      pointer: current.softYieldPointerMs,
+      keyboard: current.softYieldKeyboardMs,
+      click: current.softYieldClickMs,
+    });
+    syncCompanionVeil();
     if (current.diagnosticsHudEnabled) diagnosticsHud.update(diagnostics.snapshot());
     else diagnosticsHud.hide();
   };
-  syncWorkspaceSettings();
-  const panel = new RecorderPanel({ createWindow: deps.createRecorderWindow, registerOwner: deps.registerRecorderOwner,
-    unregisterOwner: deps.unregisterRecorderOwner, log: message => deps.log('recorder-panel', message) });
-  const recording = new RecordingService({ recordingsRoot: join(deps.configRoot, 'computer-use-recordings'), command: deps.recordingCommand,
-    policy: () => ({ blockedApps: policy.get().deniedApps }),
-    showPanel: state => panel.show(state), closePanel: id => panel.close(id), ended: deps.recordingEnded,
-    log: message => deps.log('recording', message),
-  });
-  panel.bind(recording);
-  const recordingConnector = new RecordingConnector(recording);
-  const audio = new ComputerUseAudioRecorder({ command: deps.command, root: join(deps.configRoot, 'computer-use-audio'),
-    available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
   const screenGuideOverlay = new ScreenGuideOverlay({
     log: message => deps.log('screen-guide-overlay', message),
     onDisplayTopologyChanged: displays => { screenGuide.reconcileDisplays(displays); },
@@ -380,6 +456,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const aiCursorOverlay = new AiCursorOverlay({
     log: message => deps.log('ai-cursor-overlay', message),
     convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
+    style: () => policy.get().companionCursorStyle,
   });
   const softYield = new SoftYieldController({
     isSelfCompanionFocused: () => deps.isSelfCompanionFocused?.() === true,
@@ -398,6 +475,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       deps.onControlStateChange?.();
     },
   });
+  const panel = new RecorderPanel({ createWindow: deps.createRecorderWindow, registerOwner: deps.registerRecorderOwner,
+    unregisterOwner: deps.unregisterRecorderOwner, log: message => deps.log('recorder-panel', message) });
+  const recording = new RecordingService({ recordingsRoot: join(deps.configRoot, 'computer-use-recordings'), command: deps.recordingCommand,
+    policy: () => ({ blockedApps: policy.get().deniedApps }),
+    showPanel: state => panel.show(state), closePanel: id => panel.close(id), ended: deps.recordingEnded,
+    log: message => deps.log('recording', message),
+  });
+  panel.bind(recording);
+  const recordingConnector = new RecordingConnector(recording);
+  const audio = new ComputerUseAudioRecorder({ command: deps.command, root: join(deps.configRoot, 'computer-use-audio'),
+    available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
+  syncWorkspaceSettings();
   const connector = new ComputerUseConnector({ policy, backend,
     screenGuide,
     screenGuideCoordinateSpace: process.platform === 'win32' ? 'physical' : 'logical',
@@ -421,8 +510,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return true;
     },
     onPointerActivity: event => {
+      const dip = screenGuideOverlay.convertPoint(event.point, event.space);
       if (event.kind === 'click') {
         aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left' });
+        companionVeil.pulseAt(dip, 'click');
       } else if (event.kind === 'drag' && event.to) {
         aiCursorOverlay.animateDrag(event.point, event.to, { space: event.space });
       } else {
@@ -457,15 +548,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const overlay = new ComputerUseOverlay({ language: () => deps.language?.(), log: message => deps.log('computer-use-overlay', message) });
   // The banner belongs to the session whose call armed it, independent of whether the
   // escape watch itself could arm; that session's turn end or release hides it.
-  let overlayOwner: string | undefined;
-  let overlayTurn: string | undefined;
-  let yieldBarOwner: { sessionId: string; turnId: string } | undefined;
-  const resolvedLanguage = (): 'zh' | 'en' => {
-    const lang = deps.language?.();
-    return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
-  };
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;
+    syncCompanionVeil();
     if (yieldBarOwner) {
       overlay.hide();
       const showYieldBar = shouldShowComputerUseBanner({
@@ -1231,6 +1316,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     syncBannerVisibility(): void {
       syncControlBannerVisibility();
     },
+    setVeilPhase(phase: CompanionVeilPhase): void {
+      companionVeilVoicePhase = phase;
+      syncCompanionVeil();
+    },
+    toggleNotesWindow(): boolean {
+      return companionNotesWindow.toggle();
+    },
+    openNotesWindow(): void {
+      companionNotesWindow.show();
+    },
+    clearCanvases(): void {
+      desktopCanvases.clearAll();
+    },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
       return connector.preemptBatch(sessionId, turnId);
     },
@@ -1401,6 +1499,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         confirmCoordinator.cancelSession(undefined, 'aborted');
         confirmCard.destroy();
         diagnosticsHud.destroy();
+        companionVeil.destroy();
+        desktopCanvases.destroy();
+        companionNotesWindow.destroy();
         aiCursorOverlay.destroy();
         screenGuide.destroy();
         screenGuideOverlay.destroy();
