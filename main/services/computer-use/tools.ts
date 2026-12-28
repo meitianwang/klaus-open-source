@@ -23,13 +23,32 @@ export const COMPUTER_USE_TOOLS = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Launch or bring an application to the foreground directly by display name, localized name (e.g. WeChat / 微信), bundle identifier, or full app path. Prefer this single tool whenever the user asks to open, launch, or switch to an application without taking a screenshot first.",
+    "description": "Launch or bring an application to the foreground directly by display name, localized name (e.g. WeChat / 微信), bundle identifier, or full app path. By default settles briefly, returns a compressed post-focus screen observation with the current cursor rendered, and synchronizes the active desktop snapshot so follow-up batch_actions can run immediately without a separate screenshot call. Set observe_after: false to skip the inline frame.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "app": {
           "description": "App name, localized name, full app path, or bundle identifier to open or focus",
           "type": "string"
+        },
+        "observe_after": {
+          "default": true,
+          "description": "Capture a settled compressed desktop observation and sync active desktop state after focusing (default true)",
+          "type": "boolean"
+        },
+        "image_detail": {
+          "description": "Optional resolution preset for the post-focus observation: fast (default 1024px), standard (1280px), or original (2560px)",
+          "enum": [
+            "standard",
+            "fast",
+            "original"
+          ],
+          "type": "string"
+        },
+        "include_cursor": {
+          "default": true,
+          "description": "Composite the live mouse cursor into the post-focus observation (default true)",
+          "type": "boolean"
         }
       },
       "required": [
@@ -539,6 +558,11 @@ export const COMPUTER_USE_TOOLS = [
             "height"
           ],
           "type": "object"
+        },
+        "include_cursor": {
+          "default": true,
+          "description": "Composite the live system mouse cursor onto the screenshot so pointer-relative questions can identify what the cursor is over (default true)",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1116,12 +1140,17 @@ export const COMPUTER_USE_TOOLS = [
           "type": "string"
         },
         "mode": {
-          "description": "Execution surface: ax for app-scoped actions (macOS/Windows) or desktop for full-desktop actions (Windows)",
+          "description": "Execution surface: ax for app-scoped actions (macOS/Windows) or desktop for full-desktop actions (macOS/Windows)",
           "enum": [
             "ax",
             "desktop"
           ],
           "type": "string"
+        },
+        "include_cursor": {
+          "default": true,
+          "description": "Composite the live mouse cursor into the post-batch desktop observation (default true)",
+          "type": "boolean"
         },
         "observe_after": {
           "default": true,

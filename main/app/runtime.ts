@@ -62,7 +62,7 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import { companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
 import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
@@ -3643,6 +3643,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       syncCompanionRealtimeContext?.();
     },
     isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
+    isCompanionIslandVisible: () => quickInputRef?.snapshot().visible === true,
     activeModelCapabilities: sessionId => {
       try {
         const pref = readSessionModel(sessionId, configRoot);
@@ -3922,7 +3923,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return { sessionId, created: false };
     }
     const companionSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
-    const thinkingOverride = companionSpeed === 'deliberate' ? 'high' : companionSpeed === 'balanced' ? 'medium' : 'low';
+    const thinkingOverride = companionThinkingLevelForSpeed(companionSpeed);
     const row = object(await sessions.newSession({
       screenCompanion: true,
       thinkingOverride,
@@ -4122,6 +4123,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       computerUse?.pauseTurn(sessionId);
     },
     onShow: () => {
+      computerUse?.syncBannerVisibility();
       prewarmCompanionSession();
       const sessionId = lastCompanionSessionId;
       if (sessionId) {
@@ -4140,7 +4142,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         .catch(() => {});
     },
     onHide: ownerId => {
+      computerUse?.syncBannerVisibility();
       void companionRealtime?.release(ownerId).catch(error => log.write('companion-realtime-hide', String(error)));
+    },
+    onVisibilityChange: () => {
+      computerUse?.syncBannerVisibility();
     },
     isVoiceActive: () => companionRealtime?.reserved() === true,
     log: message => log.write('quick-input', message),
@@ -5512,7 +5518,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     } else {
       Menu.setApplicationMenu(null);
     }
-    const companionShortcutRaw = keymap.globalSlotValue('openQuickInput') || 'Alt+Space';
+    const companionShortcutRaw = (shortcuts?.state('screenCompanion')?.effective
+      ?? keymap.globalSlotValue('toggleScreenCompanion'))
+      || 'Alt+Space';
     const companionShortcutLabel = process.platform === 'darwin'
       ? companionShortcutRaw
           .replace(/CommandOrControl\+|CmdOrCtrl\+|Command\+|Cmd\+/gi, '⌘')

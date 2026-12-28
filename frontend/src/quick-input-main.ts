@@ -53,16 +53,14 @@ const pillHangupBtn = document.getElementById('qi-pill-hangup') as HTMLButtonEle
 const pillStopBtn = document.getElementById('qi-pill-stop') as HTMLButtonElement | null
 const pillOrbBtn = document.getElementById('qi-pill-orb') as HTMLButtonElement | null
 const pillCloseBtn = document.getElementById('qi-pill-close') as HTMLButtonElement | null
-const titleBadgeEl = document.getElementById('qi-title-badge') as HTMLElement | null
-const realtimeBadgeEl = document.getElementById('qi-realtime-badge') as HTMLElement | null
-const realtimeBadgeTextEl = document.getElementById('qi-realtime-badge-text') as HTMLElement | null
+const voiceStatusEl = document.getElementById('qi-voice-status') as HTMLElement | null
+const voiceStatusTextEl = document.getElementById('qi-voice-status-text') as HTMLElement | null
 const btnHangup = document.getElementById('qi-btn-hangup') as HTMLButtonElement | null
 const btnCollapse = document.getElementById('qi-btn-collapse') as HTMLButtonElement | null
 const btnOrb = document.getElementById('qi-btn-orb') as HTMLButtonElement | null
 const btnClose = document.getElementById('qi-btn-close') as HTMLButtonElement | null
 const input = document.getElementById('qi-input') as HTMLInputElement
 const logoEl = document.getElementById('qi-logo') as HTMLElement | null
-const hintLine = document.getElementById('qi-hint-line') as HTMLElement | null
 const micBtn = document.getElementById('qi-mic') as HTMLButtonElement | null
 const muteCueBtn = document.getElementById('qi-btn-mute-cue') as HTMLButtonElement | null
 const waveformEl = document.getElementById('qi-waveform') as HTMLElement | null
@@ -157,20 +155,16 @@ const VOICE_KEY_LABEL = isMac ? '⌘D' : 'Ctrl+D'
 const COPY = {
   en: {
     brandTitle: 'Screen Companion',
-    realtimeLive: 'Live voice',
+    realtimeLive: 'Listening',
     realtimeConnecting: 'Connecting…',
     realtimeSpeaking: 'Speaking',
     realtimeMuted: 'Muted',
-    hintRealtime: `Full-duplex voice active · Speak anytime to interrupt · ${VOICE_KEY_LABEL} Text`,
-    placeholder: 'Speak or type an on-screen task…',
-    companionPlaceholder: 'Speak or type live guidance…',
-    hintIdle: `${VOICE_KEY_LABEL} Voice · Enter Send · Esc Close`,
-    hintRecording: `Listening — type anytime · Auto-sends on pause · ${VOICE_KEY_LABEL} Text`,
-    hintCompanionKeep: `${VOICE_KEY_LABEL} Voice · Enter Steer · Esc Hide · Double Esc / {stop} Stop`,
-    hintCompanionPause: `${VOICE_KEY_LABEL} Voice · Enter Steer · Esc Pause · Double Esc / {stop} Stop`,
-    listening: 'Listening… start speaking or type directly',
-    runningBackground: 'Working in background…',
-    doubleEscHint: 'Press Esc again to emergency stop',
+    placeholder: 'Type a command…',
+    voicePlaceholder: 'Speak or type…',
+    companionPlaceholder: 'Speak or type…',
+    listening: 'Listening',
+    runningBackground: 'Working',
+    doubleEscHint: 'Press Esc again to stop',
     autoVoiceFallback: `Microphone unavailable — typing mode active (${VOICE_KEY_LABEL} to retry)`,
     noSpeech: 'No speech detected — try speaking again.',
     followup: 'Follow up',
@@ -183,9 +177,9 @@ const COPY = {
     speedFast: 'Fast',
     muteCueLabel: 'Mute voice cue tone',
     unmuteCueLabel: 'Unmute voice cue tone',
-    statusControlling: 'Controlling screen',
-    statusGuiding: 'Screen guide active',
-    statusPaused: 'Paused — you have control',
+    statusControlling: 'Working',
+    statusGuiding: 'Guiding',
+    statusPaused: 'Paused',
     pause: 'Pause',
     resume: 'Resume',
     clearGuides: 'Clear guides',
@@ -204,20 +198,16 @@ const COPY = {
   },
   zh: {
     brandTitle: '屏幕协作',
-    realtimeLive: '全双工语音',
+    realtimeLive: '聆听中',
     realtimeConnecting: '连接中…',
     realtimeSpeaking: '播报中',
     realtimeMuted: '已静音',
-    hintRealtime: `全双工语音已接通 · 随时开口即可打断 · ${VOICE_KEY_LABEL} 切打字`,
-    placeholder: '直接说话或输入指令…',
-    companionPlaceholder: '说话或输入实时纠偏…',
-    hintIdle: `${VOICE_KEY_LABEL} 语音 · Enter 发送 · Esc 关闭`,
-    hintRecording: `聆听中，直接打字即切键盘 · 说完自动发送 · ${VOICE_KEY_LABEL} 切打字`,
-    hintCompanionKeep: `${VOICE_KEY_LABEL} 语音 · Enter 引导 · 单按 Esc 收起 · 双按 Esc / {stop} 急停`,
-    hintCompanionPause: `${VOICE_KEY_LABEL} 语音 · Enter 引导 · 单按 Esc 暂停 · 双按 Esc / {stop} 急停`,
-    listening: '聆听中，直接说话或打字均可…',
-    runningBackground: '正在后台执行…',
-    doubleEscHint: '再按一次 Esc 立即急停',
+    placeholder: '输入指令…',
+    voicePlaceholder: '说话或打字…',
+    companionPlaceholder: '说话或打字…',
+    listening: '聆听中',
+    runningBackground: '执行中',
+    doubleEscHint: '再按一次 Esc 停止',
     autoVoiceFallback: `麦克风未就绪，已切换打字模式（按 ${VOICE_KEY_LABEL} 可重试语音）`,
     noSpeech: '没听清，请重试',
     followup: '继续追问',
@@ -230,9 +220,9 @@ const COPY = {
     speedFast: '快速',
     muteCueLabel: '关闭提示音',
     unmuteCueLabel: '开启提示音',
-    statusControlling: '正在控屏',
-    statusGuiding: '屏幕引导中',
-    statusPaused: '已暂停控制',
+    statusControlling: '执行中',
+    statusGuiding: '屏幕标注',
+    statusPaused: '已暂停',
     pause: '暂停',
     resume: '继续',
     clearGuides: '清标注',
@@ -440,19 +430,16 @@ const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endR
         })) {
           dismissReceipt()
         }
-        // Stream latest user or assistant transcript smoothly into live caption line.
+        // Stream only non-empty live transcript text; avoid duplicating status words.
         const latest = next.transcript[next.transcript.length - 1]
         if (liveText && isRealtimeActive()) {
           if (latest?.text?.trim()) {
             liveText.hidden = false
             liveText.textContent = latest.text.trim()
             liveText.scrollTop = liveText.scrollHeight
-          } else if (next.phase === 'connecting') {
-            liveText.hidden = false
-            liveText.textContent = COPY[lang].realtimeConnecting
-          } else if (next.activity === 'listening') {
-            liveText.hidden = false
-            liveText.textContent = COPY[lang].listening
+          } else {
+            liveText.hidden = true
+            liveText.textContent = ''
           }
         } else if (liveText && state === 'idle') {
           liveText.hidden = true
@@ -504,37 +491,35 @@ api?.onRealtimeEvent?.((event: PetVoiceEvent) => {
   }
 })
 
-function renderHintLine() {
-  if (!hintLine) return
-  const copy = COPY[lang]
-  const summonBadge = formatShortcutBadge(companionState.summonShortcut || 'Alt+Space', isMac)
-  const stopBadge = formatShortcutBadge(companionState.stopShortcut || 'CommandOrControl+Shift+.', isMac)
-  if (isRealtimeActive()) {
-    hintLine.textContent = copy.hintRealtime
-    return
-  }
-  if (state === 'recording') {
-    hintLine.textContent = copy.hintRecording
-    return
-  }
-  if (companionState.mode === 'control-companion') {
-    const template = companionState.keepActiveOnHide === false ? copy.hintCompanionPause : copy.hintCompanionKeep
-    hintLine.textContent = template.replace('{stop}', stopBadge)
-    return
-  }
-  hintLine.textContent = `${summonBadge} · ${copy.hintIdle}`
-}
-
 function renderCompanion() {
   const copy = COPY[lang]
   const active = companionState.mode === 'control-companion'
   const status = active ? (companionState.status ?? 'controlling') : 'idle'
   const stopBadge = formatShortcutBadge(companionState.stopShortcut || 'CommandOrControl+Shift+.', isMac)
-  if (companionBar) companionBar.hidden = !active
-  input.placeholder = active ? copy.companionPlaceholder : copy.placeholder
   const realtimeLive = isRealtimeActive()
+  const voiceListening = realtimeLive || state === 'recording'
   const continuousVoiceLive = isAnyContinuousVoiceActive()
-  if (logoEl) logoEl.dataset.status = status
+  if (companionBar) companionBar.hidden = !active
+  input.placeholder = active
+    ? copy.companionPlaceholder
+    : voiceListening
+      ? copy.voicePlaceholder
+      : copy.placeholder
+  const voiceHeaderState = realtimeLive
+    ? (realtimeState.phase === 'connecting'
+      ? 'connecting'
+      : realtimeState.microphoneMuted
+        ? 'muted'
+        : realtimeState.activity === 'speaking'
+          ? 'speaking'
+          : 'listening')
+    : state === 'recording'
+      ? 'listening'
+      : 'idle'
+  if (logoEl) {
+    logoEl.dataset.status = status
+    logoEl.dataset.voice = voiceHeaderState
+  }
   if (orbBtn) {
     orbBtn.dataset.status = status
     orbBtn.dataset.voice = realtimeLive
@@ -561,23 +546,16 @@ function renderCompanion() {
   }
   if (pillHangupBtn) pillHangupBtn.hidden = !continuousVoiceLive
   if (btnHangup) btnHangup.hidden = !continuousVoiceLive
-  if (realtimeBadgeEl && realtimeBadgeTextEl) {
-    realtimeBadgeEl.hidden = !realtimeLive
-    const badgeState = realtimeState.phase === 'connecting'
-      ? 'connecting'
-      : realtimeState.microphoneMuted
-        ? 'muted'
-        : realtimeState.activity === 'speaking'
-          ? 'speaking'
-          : 'listening'
-    realtimeBadgeEl.dataset.state = badgeState
-    realtimeBadgeTextEl.textContent = badgeState === 'connecting'
+  if (voiceStatusEl && voiceStatusTextEl) {
+    voiceStatusEl.hidden = voiceHeaderState === 'idle'
+    voiceStatusEl.dataset.state = voiceHeaderState
+    voiceStatusTextEl.textContent = voiceHeaderState === 'connecting'
       ? copy.realtimeConnecting
-      : badgeState === 'muted'
+      : voiceHeaderState === 'muted'
         ? copy.realtimeMuted
-        : badgeState === 'speaking'
+        : voiceHeaderState === 'speaking'
           ? copy.realtimeSpeaking
-          : copy.realtimeLive
+          : copy.listening
   }
   if (micBtn) {
     if (realtimeLive) {
@@ -594,27 +572,26 @@ function renderCompanion() {
       micBtn.disabled = state === 'transcribing' || state === 'starting'
     }
   }
-  if (titleBadgeEl) {
-    titleBadgeEl.textContent = active && companionState.appName
-      ? `${copy.brandTitle} · ${companionState.appName}`
-      : copy.brandTitle
-  }
   if (pillLabelEl) {
     if (active) {
-      if (companionState.activeStepLabel) {
+      if (status === 'paused') {
+        pillLabelEl.textContent = copy.statusPaused
+      } else if (companionState.activeStepLabel) {
         pillLabelEl.textContent = companionState.activeStepLabel
       } else {
-        const base = status === 'paused' ? copy.statusPaused : status === 'guiding' ? copy.statusGuiding : copy.statusControlling
+        const base = status === 'guiding' ? copy.statusGuiding : copy.statusControlling
         pillLabelEl.textContent = companionState.appName ? `${base} · ${companionState.appName}` : base
       }
     } else if (lastSubmittedSummary) {
-      pillLabelEl.textContent = `${copy.runningBackground} ${lastSubmittedSummary}`
-    } else if (realtimeLive) {
-      pillLabelEl.textContent = realtimeState.microphoneMuted
-        ? copy.realtimeMuted
-        : realtimeState.activity === 'speaking'
-          ? copy.realtimeSpeaking
-          : copy.realtimeLive
+      pillLabelEl.textContent = `${copy.runningBackground} · ${lastSubmittedSummary}`
+    } else if (voiceHeaderState !== 'idle') {
+      pillLabelEl.textContent = voiceHeaderState === 'connecting'
+        ? copy.realtimeConnecting
+        : voiceHeaderState === 'muted'
+          ? copy.realtimeMuted
+          : voiceHeaderState === 'speaking'
+            ? copy.realtimeSpeaking
+            : copy.listening
     } else {
       pillLabelEl.textContent = copy.brandTitle
     }
@@ -628,7 +605,6 @@ function renderCompanion() {
     muteCueBtn.setAttribute('aria-pressed', cueMuted ? 'true' : 'false')
     muteCueBtn.setAttribute('aria-label', cueMuted ? copy.unmuteCueLabel : copy.muteCueLabel)
   }
-  renderHintLine()
   const receipt = companionState.lastReceipt
   const receiptKey = receipt ? `${receipt.sessionId}:${receipt.completedAt}` : undefined
   const showReceipt = Boolean(!active && receipt && (receipt.stepCount > 0 || Boolean(receipt.summaryText)) && receiptKey !== dismissedReceiptKey)
@@ -729,14 +705,15 @@ function renderCompanion() {
   if (!active) return
   if (statusPill) statusPill.dataset.status = status
   if (statusText) {
-    if (companionState.activeStepLabel) {
+    if (status === 'paused') {
+      statusText.textContent = copy.statusPaused
+    } else if (companionState.activeStepLabel) {
       statusText.textContent = companionState.activeStepLabel
     } else {
-      const base = status === 'paused' ? copy.statusPaused : status === 'guiding' ? copy.statusGuiding : copy.statusControlling
+      const base = status === 'guiding' ? copy.statusGuiding : copy.statusControlling
       statusText.textContent = companionState.appName ? `${base} · ${companionState.appName}` : base
     }
   }
-  if (btnStop) btnStop.textContent = `${copy.stop} ${stopBadge}`
   if (btnSpeed) {
     const sp = companionState.pointerSpeed ?? 'fast'
     btnSpeed.textContent = sp === 'slow' ? copy.speedSlow : sp === 'medium' ? copy.speedMedium : copy.speedFast
@@ -750,7 +727,7 @@ function renderCompanion() {
     btnClearGuides.textContent = copy.clearGuides
   }
   if (btnStop) {
-    btnStop.textContent = copy.stop
+    btnStop.textContent = `${copy.stop} ${stopBadge}`
   }
 }
 
@@ -877,7 +854,7 @@ function setVoiceState(next: VoiceState) {
   }
   if (orbBtn) orbBtn.dataset.voice = next
   if (muteCueBtn) muteCueBtn.hidden = next !== 'recording'
-  renderHintLine()
+  renderCompanion()
 }
 
 function current(value: Capture) { return capture === value && !value.cancelled }
@@ -1199,7 +1176,7 @@ async function startRecording(options?: { auto?: boolean }) {
       })
       await value.pcm.start()
       if (!current(value)) { await value.pcm.close(); return }
-      if (liveText) { liveText.hidden = false; liveText.textContent = COPY[lang].listening }
+      if (liveText) { liveText.hidden = true; liveText.textContent = '' }
       value.waveformStop = startWaveform(stream, {
         hasTranscript: () => Boolean(value.lastPartial?.trim()),
         noSpeechTimeoutMs,
@@ -1225,8 +1202,8 @@ async function startRecording(options?: { auto?: boolean }) {
           const trimmed = (text || '').trim()
           if (trimmed) value.lastPartial = trimmed
           if (liveText) {
-            liveText.hidden = false
-            liveText.textContent = trimmed || COPY[lang].listening
+            liveText.hidden = !trimmed
+            liveText.textContent = trimmed
             liveText.scrollTop = liveText.scrollHeight
           }
         },
@@ -1254,7 +1231,7 @@ async function startRecording(options?: { auto?: boolean }) {
     value.pipeline = pipeline
     await pipeline.start(stream)
     if (!current(value)) { await pipeline.cancel(); return }
-    if (liveText) { liveText.hidden = false; liveText.textContent = COPY[lang].listening }
+    if (liveText) { liveText.hidden = true; liveText.textContent = '' }
     value.waveformStop = startWaveform(stream, {
       hasTranscript: () => false,
       noSpeechTimeoutMs,
@@ -1387,7 +1364,7 @@ api?.onSessionEvent?.((event: { sessionId?: string; seq?: number; type?: string;
   if (event.type === 'partial') {
     const partial = (event.text || '').trim()
     if (partial) value.lastPartial = partial
-    if (liveText) { liveText.hidden = false; liveText.textContent = event.text || COPY[lang].listening; liveText.scrollTop = liveText.scrollHeight }
+    if (liveText) { liveText.hidden = !partial; liveText.textContent = partial; liveText.scrollTop = liveText.scrollHeight }
     return
   }
   if (event.type === 'error') {

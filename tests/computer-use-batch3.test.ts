@@ -15,8 +15,9 @@ import { ComputerUseSessionArchive } from '../main/services/computer-use/session
 import { ComputerUseTaskNotes, countNoteWords } from '../main/services/computer-use/task-notes';
 import type { ComputerUseBackend, ComputerUseContext } from '../main/services/computer-use/types';
 import { diagnosticsHudHtml } from '../main/app/computer-use-diagnostics-hud';
-import { createComputerUseRuntime } from '../main/app/computer-use-runtime';
+import { createComputerUseRuntime, shouldShowComputerUseBanner } from '../main/app/computer-use-runtime';
 import { kvSet } from '../main/services/settings';
+import { applySessionThinkingSelection } from '../main/services/session-store';
 import { permissionCompanionHtml } from '../main/app/permission-companion-overlay';
 import { ChannelRegistry } from '../main/ipc/registry';
 import {
@@ -30,7 +31,7 @@ import {
 } from '../main/app/quick-input';
 import { KLAUS_COMMANDS } from '../contracts/keybindings-commands';
 import { DesktopShortcuts, diagnoseShortcutConflict } from '../main/app/shortcuts';
-import { buildSessionInit } from '../main/services/session-init';
+import { buildSessionInit, companionThinkingLevelForSpeed } from '../main/services/session-init';
 import { SystemPermissions } from '../main/services/system-permissions';
 import {
   AFTER_TCC_RESTART_FLAG,
@@ -1096,6 +1097,154 @@ h.test('Round 5 P0-1/P0-2/P1-1/P1-2/P1-4/P1-5: open_app records previousFocusApp
   strict.equal(rt.consumeContextResetNeeded('sess-rot'), false);
 
   await rt.shutdown();
+});
+
+h.test('Screen Companion fast execution: single-island banner suppression, lowest reasoning effort, open_app inline frame sync, companion batch_actions without redundant screenshots, and pointer metadata', async () => {
+  // 1. Single-island banner suppression & fallback when island hides
+  strict.equal(shouldShowComputerUseBanner({ isCompanionSession: true, isCompanionIslandVisible: true }), false);
+  strict.equal(shouldShowComputerUseBanner({ isCompanionSession: true, isCompanionIslandVisible: false }), true);
+  strict.equal(shouldShowComputerUseBanner({ isCompanionSession: false, isCompanionIslandVisible: true }), true);
+
+  // 2. Lowest reasoning effort mapping & buildSessionInit effort='none' for fast companion sessions
+  strict.equal(companionThinkingLevelForSpeed('fast'), 'off');
+  strict.equal(companionThinkingLevelForSpeed('balanced'), 'low');
+  strict.equal(companionThinkingLevelForSpeed('deliberate'), 'medium');
+  const root = tempRoot();
+  const prevCfg = process.env.KLAUS_CONFIG_DIR;
+  process.env.KLAUS_CONFIG_DIR = root;
+  try {
+    applySessionThinkingSelection('sess-fast-comp', 'off', root, undefined, { updateDefaults: false });
+    const built = buildSessionInit({
+      rendererId: 'sess-fast-comp',
+      cwd: root,
+      screenCompanion: true,
+      configRoot: root,
+      resolvedAuth: {
+        kind: 'ready',
+        source: 'codex',
+        selection: 'codex:gpt-5.4',
+        nativeThinkingLevel: 'high',
+        supportsFastMode: true,
+      } as any,
+    });
+    strict.equal(built.ok, true);
+    if (built.ok) {
+      const cfg = built.init.config as Record<string, unknown>;
+      strict.equal(cfg.thinking, false);
+      strict.equal(cfg.effort, 'none');
+      strict.equal(cfg.fastMode, true);
+      const prompt = String(built.init.baseInstructions ?? '');
+      strict.match(prompt, /batch_actions/);
+      strict.match(prompt, /open_app/);
+      strict.match(prompt, /mouse cursor/i);
+    }
+  } finally {
+    if (prevCfg === undefined) delete process.env.KLAUS_CONFIG_DIR;
+    else process.env.KLAUS_CONFIG_DIR = prevCfg;
+  }
+
+  // 3. open_app inline frame + desktop snapshot sync -> immediate batch_actions without get_desktop_screenshot
+  const cuRoot = tempRoot();
+  const policy = new ComputerUsePolicyService({ configRoot: cuRoot, availability: () => ({ available: true }), enabledChanged: async () => {} });
+  await policy.setEnabled({ enabled: true });
+  policy.markCompanionSession('sess-fast-cu');
+  const validJpeg = Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]).toString('base64');
+  let desktopStateCalls = 0;
+  let lastIncludeCursor: unknown;
+  let currentApp = { input: 'Google Chrome', name: 'Google Chrome', path: '/Applications/Google Chrome.app', bundleId: 'com.google.Chrome', pid: 501, windowTitle: 'New Tab' };
+  const actionsSent: string[] = [];
+  const backend: ComputerUseBackend = {
+    availability: () => ({ available: true }),
+    close: async () => ({ complete: true }),
+    request: async req => {
+      if (req.method === 'resolve') return currentApp;
+      if (req.method === 'activate') return currentApp;
+      if (req.method === 'foregroundWindow') {
+        return { appName: currentApp.name, bundleId: currentApp.bundleId, windowTitle: currentApp.windowTitle, secureInputActive: false };
+      }
+      if (req.method === 'desktopState') {
+        desktopStateCalls += 1;
+        lastIncludeCursor = (req.args as any)?.includeCursor;
+        return {
+          app: currentApp,
+          screenshot: { data: validJpeg, mimeType: 'image/jpeg', width: 1, height: 1 },
+          virtualBounds: { x: 0, y: 0, width: 1440, height: 900 },
+          displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, width: 1440, height: 900, scaleFactor: 2, isPrimary: true }],
+          sourceWidth: 1440,
+          sourceHeight: 900,
+          pointer: { screenX: 420, screenY: 180, pixelX: 300, pixelY: 120, composited: lastIncludeCursor !== false },
+          secureInputActive: false,
+        };
+      }
+      if (req.method === 'desktopAction') {
+        actionsSent.push(String((req.args as any)?.name ?? ''));
+        return { ok: true };
+      }
+      return {};
+    },
+  };
+  const connector = new ComputerUseConnector({
+    policy,
+    backend,
+    desktopAvailable: true,
+    saveScreenshot: () => '/tmp/fast-comp.jpg',
+  });
+  connector.attachSession('sess-fast-cu');
+  const ctx: ComputerUseContext = {
+    sessionId: 'sess-fast-cu',
+    turnId: 'turn-fast-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'decline' }),
+  };
+
+  // open_app with default observe_after=true returns inline image + pointer + syncs desktop snapshot
+  const openRes = await connector.call('open_app', { app: 'Google Chrome' }, ctx);
+  strict.equal(desktopStateCalls, 1);
+  strict.equal(lastIncludeCursor, true);
+  strict.equal(openRes.content.some(c => c.type === 'image'), true);
+  strict.match(String(openRes.content[0]?.text ?? ''), /Mouse cursor is at screenshot pixel \(300, 120\) \(rendered on image\)/);
+  strict.equal((openRes.structuredContent as any)?.desktopSynced, true);
+
+  // Immediately run desktop batch_actions (⌘T + paste + Return) WITHOUT calling get_desktop_screenshot first!
+  const batchRes = await connector.call('batch_actions', {
+    mode: 'desktop',
+    steps: [
+      { action: 'desktop_press_key', key: 'super+t' },
+      { action: 'desktop_paste', text: '附近车管所' },
+      { action: 'desktop_press_key', key: 'Return' },
+    ],
+  }, ctx);
+  strict.deepEqual(actionsSent, ['press_key', 'paste', 'press_key']);
+  strict.equal((batchRes.structuredContent as any)?.completedCount, 3);
+  strict.equal((batchRes.structuredContent as any)?.desktopSynced, true);
+  strict.equal(desktopStateCalls, 2);
+
+  // Companion single-step desktop action omits the redundant screenshot nudge
+  const singleRes = await connector.call('desktop_press_key', { key: 'Return' }, ctx);
+  strict.equal(String(singleRes.content[0]?.text ?? ''), 'Applied desktop_press_key.');
+
+  // Non-companion session preserves the screenshot reminder
+  connector.attachSession('sess-normal-cu');
+  const normalCtx: ComputerUseContext = {
+    sessionId: 'sess-normal-cu',
+    turnId: 'turn-norm-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept', content: { decision: 'session' } }),
+  };
+  await connector.call('get_desktop_screenshot', { include_cursor: false }, normalCtx);
+  strict.equal(lastIncludeCursor, false);
+  const normalSingle = await connector.call('desktop_press_key', { key: 'Return' }, normalCtx);
+  strict.match(String(normalSingle.content[0]?.text ?? ''), /Call get_desktop_screenshot to observe the result/);
+
+  // open_app with observe_after: false skips desktopState capture
+  const beforeCalls = desktopStateCalls;
+  const skipObsRes = await connector.call('open_app', { app: 'Google Chrome', observe_after: false }, ctx);
+  strict.equal(desktopStateCalls, beforeCalls);
+  strict.equal(skipObsRes.content.some(c => c.type === 'image'), false);
+
+  await connector.close();
 });
 
 const resultDir = tempRoot();

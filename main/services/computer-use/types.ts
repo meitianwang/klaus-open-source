@@ -28,6 +28,13 @@ export interface DesktopDisplayInfo {
   isPrimary?: boolean;
   isPointerDisplay?: boolean;
 }
+export interface DesktopPointerInfo {
+  screenX: number;
+  screenY: number;
+  pixelX?: number;
+  pixelY?: number;
+  composited: boolean;
+}
 export interface DesktopSnapshot {
   /** The foreground application at capture time; null when no identity is resolvable. */
   app: AppIdentity | null;
@@ -38,6 +45,7 @@ export interface DesktopSnapshot {
   activeDisplayId?: number;
   pointerDisplayId?: number;
   pointerDisplayIndex?: number;
+  pointer?: DesktopPointerInfo;
   sourceWidth: number; sourceHeight: number;
   windowTitle?: string;
   foregroundWindowId?: number;

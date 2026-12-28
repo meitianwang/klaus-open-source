@@ -81,7 +81,7 @@ export function computeQuickInputFormSize(options: {
     const receiptHeight = options.hasReceipt ? 168 : 0;
     return { width: 452, height: baseHeight + noticeHeight + receiptHeight };
   }
-  const baseHeight = options.isCompanion ? 164 : 148;
+  const baseHeight = options.isCompanion ? 152 : 108;
   const noticeHeight = options.hasNotice ? 44 : 0;
   const receiptHeight = options.hasReceipt ? 168 : 0;
   return { width: 540, height: baseHeight + noticeHeight + receiptHeight };
@@ -214,6 +214,8 @@ export interface QuickInputDependencies {
   onShow?(): void;
   /** Invoked when a quick-input owner window hides or closes (used to release active realtime calls). */
   onHide?(ownerId: number): void;
+  /** Invoked whenever the island window transitions between visible and hidden so secondary banners stay suppressed or re-arm safely. */
+  onVisibilityChange?(visible: boolean): void;
   /** Returns true while a continuous voice session is active so blur collapses instead of hiding. */
   isVoiceActive?(): boolean;
   log(message: string): void;
@@ -419,6 +421,7 @@ export class QuickInputRuntime {
     if (this.retry?.owner === owner) this.retry = undefined;
     if (!owner.window.isDestroyed()) owner.window.hide();
     try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
+    try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
     void this.detach(owner).then(result => {
       if (!result.complete) this.deps.log('Quick input voice owner has not drained');
     }).catch(error => this.deps.log(errorText(error)));
@@ -463,6 +466,7 @@ export class QuickInputRuntime {
       if (owner.destroyed || window.isVisible()) return;
       this.showing?.abort.abort();
       try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
+      try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       if (owner.attached) void this.detach(owner).catch(error => this.deps.log(errorText(error)));
     });
     window.on('moved', () => {
@@ -498,6 +502,7 @@ export class QuickInputRuntime {
       owner.destroyed = true; owner.ready.reject(new Error('quick-input-window-closed'));
       this.invalidate(owner, 'quick-input-window-closed'); this.deps.unregisterOwner(owner.id);
       try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
+      try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       if (this.current === owner) this.current = undefined;
     });
     void window.loadURL(this.deps.pageUrl).catch(error => {
@@ -650,6 +655,7 @@ export class QuickInputRuntime {
         // Windows can acknowledge focus after the previous hide's blur notification.
         await wait(owner.focus.promise, signal, this.timeout); owner.focusing = false;
       }
+      try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
       const focusPayload: QuickInputFocusPayload = {
         language: this.language(),
         preserveDraft: owner.preserveDraft,
@@ -663,6 +669,7 @@ export class QuickInputRuntime {
       // A deadline is cancellation too: a late physical attach must immediately detach.
       abort.abort(); owner.focusing = false;
       if (!owner.destroyed) owner.window.hide();
+      try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       await this.detach(owner); throw error;
     }
   }
@@ -683,6 +690,7 @@ export class QuickInputRuntime {
     }
     if (!owner.destroyed) owner.window.hide();
     try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
+    try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
     return { ok: true, ...await this.detach(owner) };
   }
   submit(ownerId: number, value: unknown): Promise<QuickInputSubmitResult> {

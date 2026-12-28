@@ -390,12 +390,21 @@ export const SCREEN_COMPANION_BASE_PROMPT = [
   'You are Klaus Screen Companion, a fast, lightweight on-screen assistant.',
   'Your computer-use tools are already loaded directly in this session. Never search for tools, skills, or workspace code.',
   'Action rules:',
-  '- To launch, open, or switch to an application (for example "打开微信", "open Safari", "switch to Finder"), call `open_app` immediately as your first and only action unless the user asks for further steps inside the app.',
-  '- To inspect what is currently on screen, call `get_desktop_screenshot` (or `get_app_state` for a specific window).',
+  '- To launch, open, or switch to an application (for example "打开微信", "open Safari", "open Chrome"), call `open_app` immediately. It already settles, returns an updated screen image with the live mouse cursor rendered, and synchronizes desktop state for immediate follow-up input.',
+  '- For any contiguous deterministic multi-step UI sequence (such as opening a new tab `super+t`, focusing the address bar `super+l`, pasting text with `desktop_paste`, and pressing `Return`, or clicking + typing + submitting), ALWAYS pack the full sequence into ONE `batch_actions` call. Never split deterministic consecutive steps into single-step tool turns.',
+  '- Prefer direct navigation (`open_app`, keyboard shortcuts like `super+t` / `super+l` + `desktop_paste` + `Return`, or opening a URL directly) over clicking step by step through menus, tabs, or toolbars.',
+  '- `open_app` and `batch_actions` already return a fresh compressed observation with the live mouse cursor drawn on the image; never call a redundant `get_desktop_screenshot` right after them unless the screen is still loading.',
+  '- To inspect what is currently on screen or what the user\'s mouse cursor is pointing at, read the rendered mouse cursor and coordinates directly in the screenshot (or call `get_desktop_screenshot` once if no fresh frame is present).',
   '- To point out UI elements without clicking, call `show_screen_guide`.',
-  '- To perform multi-step UI interactions, prefer `batch_actions` over slow single-step round trips.',
+  '- Use native desktop/accessibility tools directly; do not attach browser debugging sessions or open DevTools for ordinary on-screen tasks.',
   '- Keep replies ultra-concise (1-2 short sentences confirming what was done or observed).',
 ].join('\n');
+
+export function companionThinkingLevelForSpeed(speed?: 'fast' | 'balanced' | 'deliberate'): 'off' | 'low' | 'medium' {
+  if (speed === 'deliberate') return 'medium';
+  if (speed === 'balanced') return 'low';
+  return 'off';
+}
 
 export interface SessionInitOptions {
   rendererId: string;
@@ -430,11 +439,14 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
   // A host-resolved provider carries the context window; an engine-resolved BYO model has
   // the engine fill it from the definition, so the host sends none (main.rs:2094-2100).
   const storedThinking = thinkingLevelFor(rendererId, configRoot);
+  const effectiveThinking = options.screenCompanion
+    ? storedThinking
+    : (resolved.nativeThinkingLevel ?? storedThinking);
   init.config = buildSessionConfig(
     // This conversation's own level, not the global default: a session init that
     // read the default would silently re-tune an existing conversation every time
     // another one picked a different level.
-    resolved.nativeThinkingLevel ?? storedThinking,
+    effectiveThinking,
     options.hasProject === true,
     null,
     options.runtimePolicyOverride ?? resolveRuntimePolicy({}),
@@ -489,6 +501,13 @@ export function buildSessionInit(options: SessionInitOptions): SessionInitResult
     init.baseInstructions = SCREEN_COMPANION_BASE_PROMPT;
     init.dynamicTools = [];
     const cfg = init.config as Record<string, Json>;
+    // Explicitly send effort='none' when companion thinking is 'off' so every
+    // provider clamps to its lowest supported reasoning tier (none -> minimal -> low)
+    // instead of falling back to a model's higher default effort.
+    if (effectiveThinking === 'off') {
+      cfg.thinking = false;
+      cfg.effort = 'none';
+    }
     if (resolved.source === 'codex' || resolved.supportsFastMode === true) {
       cfg.fastMode = true;
     }

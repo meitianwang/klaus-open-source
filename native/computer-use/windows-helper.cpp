@@ -1411,6 +1411,74 @@ static JsonObject ForegroundWindowInfo() {
     }
     return result;
 }
+static void BlendPixelBGRA(std::vector<BYTE>& pixels, UINT width, UINT height, int x, int y, BYTE r, BYTE g, BYTE b, double alpha) {
+    if (x < 0 || y < 0 || x >= static_cast<int>(width) || y >= static_cast<int>(height) || alpha <= 0.0) return;
+    BYTE* px = pixels.data() + (static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4;
+    const double inv = 1.0 - alpha;
+    px[0] = static_cast<BYTE>(std::clamp(std::lround(b * alpha + px[0] * inv), 0L, 255L));
+    px[1] = static_cast<BYTE>(std::clamp(std::lround(g * alpha + px[1] * inv), 0L, 255L));
+    px[2] = static_cast<BYTE>(std::clamp(std::lround(r * alpha + px[2] * inv), 0L, 255L));
+    px[3] = 255;
+}
+static bool PointInPolygon2D(double px, double py, const double (*poly)[2], int count) {
+    bool inside = false;
+    for (int i = 0, j = count - 1; i < count; j = i++) {
+        const double xi = poly[i][0], yi = poly[i][1];
+        const double xj = poly[j][0], yj = poly[j][1];
+        if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+static double DistanceToSegmentSq(double px, double py, double x1, double y1, double x2, double y2) {
+    const double dx = x2 - x1, dy = y2 - y1;
+    const double lenSq = dx * dx + dy * dy;
+    const double t = lenSq > 1e-9 ? std::clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0.0, 1.0) : 0.0;
+    const double ex = px - (x1 + t * dx), ey = py - (y1 + t * dy);
+    return ex * ex + ey * ey;
+}
+static void CompositeCursorBGRA(std::vector<BYTE>& pixels, UINT width, UINT height, double cx, double cy, double scale) {
+    const double s = std::clamp(scale, 0.8, 2.2);
+    const double ringR = 4.5 * s;
+    const double ringHalf = std::max(0.8, 0.85 * s);
+    const double poly[7][2] = {
+        { cx + 0.0 * s,  cy + 0.0 * s },
+        { cx + 0.0 * s,  cy + 17.5 * s },
+        { cx + 4.2 * s,  cy + 13.6 * s },
+        { cx + 7.4 * s,  cy + 20.0 * s },
+        { cx + 10.0 * s, cy + 18.8 * s },
+        { cx + 6.9 * s,  cy + 12.5 * s },
+        { cx + 12.6 * s, cy + 12.5 * s },
+    };
+    const double outlineRadius = std::max(1.2, 1.45 * s);
+    const double outlineSq = outlineRadius * outlineRadius;
+    const int minX = std::max(0, static_cast<int>(std::floor(cx - ringR - 3.0 * s)));
+    const int maxX = std::min(static_cast<int>(width) - 1, static_cast<int>(std::ceil(cx + 15.0 * s)));
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - ringR - 3.0 * s)));
+    const int maxY = std::min(static_cast<int>(height) - 1, static_cast<int>(std::ceil(cy + 22.0 * s)));
+    for (int y = minY; y <= maxY; ++y) {
+        for (int x = minX; x <= maxX; ++x) {
+            const double px = static_cast<double>(x) + 0.5;
+            const double py = static_cast<double>(y) + 0.5;
+            const double distTip = std::hypot(px - cx, py - cy);
+            if (std::abs(distTip - ringR) <= ringHalf) {
+                BlendPixelBGRA(pixels, width, height, x, y, 245, 158, 11, 0.90);
+            }
+            const bool inside = PointInPolygon2D(px, py, poly, 7);
+            double minEdgeSq = 1e9;
+            for (int i = 0; i < 7; ++i) {
+                const int j = (i + 1) % 7;
+                minEdgeSq = std::min(minEdgeSq, DistanceToSegmentSq(px, py, poly[i][0], poly[i][1], poly[j][0], poly[j][1]));
+            }
+            if (minEdgeSq <= outlineSq) {
+                BlendPixelBGRA(pixels, width, height, x, y, 15, 23, 42, 0.96);
+            } else if (inside) {
+                BlendPixelBGRA(pixels, width, height, x, y, 255, 255, 255, 0.98);
+            }
+        }
+    }
+}
 static JsonObject DesktopState(const JsonObject& args) {
     Desktop();if(!GraphicsCaptureSession::IsSupported())Fail("Windows Graphics Capture is unavailable");
     auto options = CaptureOptionsFromArgs(args);
@@ -1495,7 +1563,10 @@ static JsonObject DesktopState(const JsonObject& args) {
         UINT height;
         RECT virtualBounds;
         uint32_t* count;
-    } redactCtx{&stitched.pixels, canvasWidth, canvasHeight, virtualBounds, &redactedWindowCount};
+        std::vector<RECT>* rects;
+    };
+    std::vector<RECT> redactedRects;
+    RedactContext redactCtx{&stitched.pixels, canvasWidth, canvasHeight, virtualBounds, &redactedWindowCount, &redactedRects};
     EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
         DWORD wpid = 0;
@@ -1514,6 +1585,7 @@ static JsonObject DesktopState(const JsonObject& args) {
         LONG x1 = std::min<LONG>(static_cast<LONG>(ctx->width), wr.right - ctx->virtualBounds.left);
         LONG y1 = std::min<LONG>(static_cast<LONG>(ctx->height), wr.bottom - ctx->virtualBounds.top);
         if (x1 <= x0 || y1 <= y0) return TRUE;
+        ctx->rects->push_back(wr);
         for (LONG y = y0; y < y1; ++y) {
             BYTE* row = ctx->pixels->data() + (static_cast<size_t>(y) * ctx->width + static_cast<size_t>(x0)) * 4;
             for (LONG x = x0; x < x1; ++x) {
@@ -1524,6 +1596,27 @@ static JsonObject DesktopState(const JsonObject& args) {
         (*ctx->count)++;
         return TRUE;
     }, reinterpret_cast<LPARAM>(&redactCtx));
+    const bool includeCursor = !args.HasKey(L"includeCursor")
+        || args.GetNamedValue(L"includeCursor").ValueType() != JsonValueType::Boolean
+        || args.GetNamedBoolean(L"includeCursor");
+    bool pointerRedacted = false;
+    if (hasCursor) {
+        for (const auto& rr : redactedRects) {
+            if (PtInRect(&rr, cursorPt) != FALSE) { pointerRedacted = true; break; }
+        }
+    }
+    bool cursorComposited = false;
+    if (includeCursor && hasCursor && !pointerRedacted && PtInRect(&virtualBounds, cursorPt) != FALSE) {
+        const double cursorScale = std::clamp(static_cast<double>(canvasHeight) * 0.025 / 20.0, 0.9, 2.2);
+        CompositeCursorBGRA(
+            stitched.pixels,
+            canvasWidth,
+            canvasHeight,
+            static_cast<double>(cursorPt.x - virtualBounds.left),
+            static_cast<double>(cursorPt.y - virtualBounds.top),
+            cursorScale);
+        cursorComposited = true;
+    }
     HWND foreground=GetForegroundWindow();DWORD pid=0;if(foreground)GetWindowThreadProcessId(foreground,&pid);
     JsonObject value;std::wstring path=pid&&pid!=GetCurrentProcessId()?ProcessPath(pid):std::wstring{};
     std::wstring fgTitle = foreground ? WindowTitle(foreground) : std::wstring{};
@@ -1557,6 +1650,26 @@ static JsonObject DesktopState(const JsonObject& args) {
     if (activeDisplayId > 0) value.Insert(L"activeDisplayId", N(activeDisplayId));
     if (pointerDisplayId > 0) value.Insert(L"pointerDisplayId", N(pointerDisplayId));
     if (pointerDisplayIndex >= 0) value.Insert(L"pointerDisplayIndex", N(pointerDisplayIndex));
+    if (hasCursor && !pointerRedacted) {
+        JsonObject ptr;
+        ptr.Insert(L"screenX", N(static_cast<double>(cursorPt.x)));
+        ptr.Insert(L"screenY", N(static_cast<double>(cursorPt.y)));
+        const LONG relX = cursorPt.x - virtualBounds.left;
+        const LONG relY = cursorPt.y - virtualBounds.top;
+        const LONG cropW = std::max<LONG>(1, appliedCrop.right - appliedCrop.left);
+        const LONG cropH = std::max<LONG>(1, appliedCrop.bottom - appliedCrop.top);
+        const bool inCrop = relX >= appliedCrop.left && relX < appliedCrop.right && relY >= appliedCrop.top && relY < appliedCrop.bottom;
+        if (inCrop && encoded.HasKey(L"width") && encoded.HasKey(L"height")) {
+            const double encW = encoded.GetNamedNumber(L"width");
+            const double encH = encoded.GetNamedNumber(L"height");
+            ptr.Insert(L"pixelX", N(std::llround(static_cast<double>(relX - appliedCrop.left) / static_cast<double>(cropW) * encW)));
+            ptr.Insert(L"pixelY", N(std::llround(static_cast<double>(relY - appliedCrop.top) / static_cast<double>(cropH) * encH)));
+            ptr.Insert(L"composited", JsonValue::CreateBooleanValue(cursorComposited));
+        } else {
+            ptr.Insert(L"composited", JsonValue::CreateBooleanValue(false));
+        }
+        value.Insert(L"pointer", ptr);
+    }
     return value;
 }
 static JsonObject DesktopAction(const JsonObject& args) {

@@ -340,6 +340,7 @@ function summarizeBatchStepPayload(
   return { summary: action, redactedInput: false };
 }
 const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on macOS and Windows';
+const POST_ACTION_SETTLE_MS = 180;
 const SECURE_INPUT_BLOCK_ERROR = 'macOS Secure Input is currently active (for example in a password field); keyboard input is blocked until Secure Input ends.';
 const SECURE_DESKTOP_BLOCK_ERROR = 'Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.';
 const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn before sending input';
@@ -596,6 +597,20 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
   const foregroundWindowBounds = row.foregroundWindowBounds && typeof row.foregroundWindowBounds === 'object'
     ? bounds(row.foregroundWindowBounds)
     : undefined;
+  const rawPointer = row.pointer && typeof row.pointer === 'object' && !Array.isArray(row.pointer)
+    ? row.pointer as Row
+    : undefined;
+  const pointer = rawPointer
+    && typeof rawPointer.screenX === 'number' && Number.isFinite(rawPointer.screenX)
+    && typeof rawPointer.screenY === 'number' && Number.isFinite(rawPointer.screenY)
+    ? {
+        screenX: rawPointer.screenX,
+        screenY: rawPointer.screenY,
+        ...(typeof rawPointer.pixelX === 'number' && Number.isFinite(rawPointer.pixelX) ? { pixelX: Math.round(rawPointer.pixelX) } : {}),
+        ...(typeof rawPointer.pixelY === 'number' && Number.isFinite(rawPointer.pixelY) ? { pixelY: Math.round(rawPointer.pixelY) } : {}),
+        composited: rawPointer.composited === true,
+      }
+    : undefined;
   return {
     app: normalizedApp,
     screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) },
@@ -604,6 +619,7 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     ...(typeof row.activeDisplayId === 'number' && Number.isSafeInteger(row.activeDisplayId) ? { activeDisplayId: row.activeDisplayId } : {}),
     ...(typeof row.pointerDisplayId === 'number' && Number.isSafeInteger(row.pointerDisplayId) ? { pointerDisplayId: row.pointerDisplayId } : {}),
     ...(typeof row.pointerDisplayIndex === 'number' && Number.isSafeInteger(row.pointerDisplayIndex) ? { pointerDisplayIndex: row.pointerDisplayIndex } : {}),
+    ...(pointer ? { pointer } : {}),
     sourceWidth,
     sourceHeight,
     ...(windowTitle ? { windowTitle } : {}),
@@ -1006,6 +1022,10 @@ export class ComputerUseConnector {
           if (args.screen_targets !== undefined && typeof args.screen_targets !== 'boolean') {
             throw new Error('Invalid Computer Use screen_targets');
           }
+          if (args.include_cursor !== undefined && typeof args.include_cursor !== 'boolean') {
+            throw new Error('Invalid Computer Use include_cursor');
+          }
+          const includeCursor = args.include_cursor !== false;
           const imageDetail = parseImageDetail(args.image_detail);
           const cropRegion = parseCropRegion(args.crop_region);
           const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0x7fffffff, true);
@@ -1022,6 +1042,7 @@ export class ComputerUseConnector {
             ...(cropFraction ? { cropFraction } : {}),
             ...(displayId !== undefined ? { displayId } : {}),
             ...(viewMode ? { viewMode } : {}),
+            includeCursor,
           };
           // Only the native capture needs exclusive access. Approval concerns the
           // identity in this exact frame and must not hold up other sessions.
@@ -1243,9 +1264,12 @@ export class ComputerUseConnector {
             const sourceUnits = (this.deps.screenGuideCoordinateSpace ?? 'physical') === 'logical'
               ? 'logical points'
               : 'physical pixels';
+            const pointerNote = state.pointer && state.pointer.pixelX !== undefined && state.pointer.pixelY !== undefined
+              ? `\nMouse cursor is at screenshot pixel (${state.pointer.pixelX}, ${state.pointer.pixelY})${state.pointer.composited ? ' (rendered on image)' : ''}.`
+              : '';
             const content: Array<Row> = [{
               type: 'text',
-              text: `${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
+              text: `${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
@@ -1259,6 +1283,7 @@ export class ComputerUseConnector {
                 ...(omitImage ? { imageOmitted: true } : {}),
                 ...(visionFallback ? { visionFallback: true } : {}),
                 ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
+                ...(state.pointer ? { pointer: state.pointer } : {}),
                 ...(state.secureInputActive ? { secureInputActive: true } : {}),
                 ...(state.redactedWindowCount ? { redactedWindowCount: state.redactedWindowCount } : {}),
                 ...(visualFastTrackMeta ? { fastTrack: visualFastTrackMeta } : {}),
@@ -1271,6 +1296,7 @@ export class ComputerUseConnector {
                     displayCount: state.displays.length,
                     ...(state.activeDisplayId !== undefined ? { activeDisplayId: state.activeDisplayId } : {}),
                     ...(state.pointerDisplayId !== undefined ? { pointerDisplayId: state.pointerDisplayId } : {}),
+                    ...(state.pointer ? { pointer: state.pointer } : {}),
                     mapping,
                     observation,
                     ...(visionFallback ? { visionFallback: true } : {}),
@@ -1401,7 +1427,9 @@ export class ComputerUseConnector {
             }
             enteredNative = true; await native('desktopAction', values); completed = true;
             if (name === 'desktop_drag_handle') owner.desktopDrag = { dragging: action.op !== 'end', x: Number(values.x), y: Number(values.y) };
-            return text(`Applied ${name}. Call get_desktop_screenshot to observe the result.`);
+            return this.deps.policy.isCompanionSession(context.sessionId)
+              ? text(`Applied ${name}.`)
+              : text(`Applied ${name}. Call get_desktop_screenshot to observe the result.`);
           });
           this.tail = operation.catch(() => {}); return await operation;
         } catch (error) {
@@ -1431,9 +1459,16 @@ export class ComputerUseConnector {
         if (args.observe_after !== undefined && typeof args.observe_after !== 'boolean') {
           throw new Error('Invalid batch_actions observe_after');
         }
+        if (args.include_cursor !== undefined && typeof args.include_cursor !== 'boolean') {
+          throw new Error('Invalid batch_actions include_cursor');
+        }
         const stopOnFocusChange = args.stop_on_focus_change !== false;
         const observeAfter = args.observe_after !== false;
-        const imageDetail = parseImageDetail(args.image_detail);
+        const includeCursor = args.include_cursor !== false;
+        const isCompanion = this.deps.policy.isCompanionSession(context.sessionId);
+        const imageDetail = args.image_detail === undefined && isCompanion
+          ? 'fast'
+          : parseImageDetail(args.image_detail);
         const steps = validateBatchSteps(mode, args.steps);
         const batchId = `batch-${randomUUID()}`;
         const emitStepLedger = (
@@ -1761,8 +1796,20 @@ export class ComputerUseConnector {
                 };
               }
 
-              const postState = desktopSnapshot(await invoke('desktopState', imageDetail !== 'standard' ? { imageDetail } : {}, lease.signal));
+              if (completedCount > 0 && stopReason === 'completed') {
+                await abortableSleep(POST_ACTION_SETTLE_MS, lease.signal);
+                check();
+              }
+              const postDesktopArgs: Row = {
+                ...(imageDetail !== 'standard' ? { imageDetail } : {}),
+                includeCursor,
+              };
+              const postState = desktopSnapshot(await invoke('desktopState', postDesktopArgs, lease.signal));
+              const postPrivacy = postState.app
+                ? evaluatePrivacyProtection({ ...postState.app, windowTitle: postState.windowTitle ?? postState.app.windowTitle })
+                : undefined;
               const sameFocus = postState.app !== null && sameApp(postState.app, targetApp);
+              const canSyncSnapshot = !postState.secureDesktopActive && !postPrivacy && (sameFocus || (isCompanion && postState.app !== null));
               const image = postState.screenshot.bounds ?? postState.virtualBounds;
               const mapping = {
                 screenshotPixelWidth: postState.screenshot.width,
@@ -1778,7 +1825,7 @@ export class ComputerUseConnector {
                 scaleY: image.height / postState.screenshot.height,
               };
               const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
-              if (sameFocus) {
+              if (canSyncSnapshot) {
                 owner.desktop = {
                   turnId,
                   app: postState.app,
@@ -1789,8 +1836,14 @@ export class ComputerUseConnector {
                   },
                   virtualBounds: postState.virtualBounds,
                   source: { width: postState.sourceWidth, height: postState.sourceHeight },
+                  ...(postState.secureInputActive !== undefined ? { secureInputActive: postState.secureInputActive } : {}),
+                  ...(postState.activeDisplayId !== undefined ? { activeDisplayId: postState.activeDisplayId } : {}),
+                  ...(postState.pointerDisplayId !== undefined ? { pointerDisplayId: postState.pointerDisplayId } : {}),
                 };
                 owner.lastCaptureKind = 'desktop';
+                if (postState.app) {
+                  owner.lastFocusedAppSelector = postState.app.bundleId ? `bundle:${postState.app.bundleId}` : postState.app.name;
+                }
               } else {
                 owner.desktop = undefined;
               }
@@ -1809,9 +1862,16 @@ export class ComputerUseConnector {
               });
               owner.desktopFrameGate = gate.nextState;
               const visionFallback = modelCaps?.supportsVision === false;
-              const omitImage = gate.skipImage || visionFallback;
-              const focusNote = sameFocus ? '' : '\nForeground application changed after batch; call get_desktop_screenshot before further desktop input.';
-              const textBody = `${header}${focusNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
+              const omitImage = gate.skipImage || visionFallback || Boolean(postPrivacy) || postState.secureDesktopActive === true;
+              const focusNote = sameFocus
+                ? ''
+                : canSyncSnapshot && postState.app
+                  ? `\nForeground switched to ${postState.app.name}; desktop observation synced.`
+                  : '\nForeground application changed after batch; call get_desktop_screenshot before further desktop input.';
+              const pointerNote = !omitImage && postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
+                ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
+                : '';
+              const textBody = `${header}${focusNote}${pointerNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
               return {
                 content: omitImage
                   ? [{ type: 'text', text: textBody }]
@@ -1825,9 +1885,11 @@ export class ComputerUseConnector {
                   stopReason,
                   executed,
                   focusChangedAfterBatch: !sameFocus,
+                  desktopSynced: canSyncSnapshot,
                   path: shotPath,
                   mimeType: postState.screenshot.mimeType,
                   saved: true,
+                  ...(postState.pointer ? { pointer: postState.pointer } : {}),
                   ...(omitImage ? { imageOmitted: true } : {}),
                 },
                 _meta: {
@@ -2291,6 +2353,15 @@ export class ComputerUseConnector {
       if (name === 'open_app') {
         const input = string(args.app, 'app').trim();
         if (!input) throw new Error('An application name, bundle ID, or path is required');
+        if (args.observe_after !== undefined && typeof args.observe_after !== 'boolean') {
+          throw new Error('Invalid open_app observe_after');
+        }
+        if (args.include_cursor !== undefined && typeof args.include_cursor !== 'boolean') {
+          throw new Error('Invalid open_app include_cursor');
+        }
+        const observeAfter = args.observe_after !== false;
+        const includeCursor = args.include_cursor !== false;
+        const openImageDetail = args.image_detail === undefined ? 'fast' : parseImageDetail(args.image_detail);
         this.deps.policy.guardInput(context.sessionId, input);
         const epoch = this.deps.beginOperation?.(context.sessionId);
         let resolved: AppIdentity;
@@ -2330,7 +2401,122 @@ export class ComputerUseConnector {
               appName: active.name,
               ...(active.bundleId ? { bundleId: active.bundleId } : {}),
             });
-            return text(`Opened and focused ${active.name}${active.bundleId ? ` (${active.bundleId})` : ''}.`);
+            const summaryLine = `Opened and focused ${active.name}${active.bundleId ? ` (${active.bundleId})` : ''}.`;
+            if (!observeAfter || !this.deps.desktopAvailable || restricted || owner.desktopClosed) {
+              return text(summaryLine);
+            }
+            await abortableSleep(POST_ACTION_SETTLE_MS, lease.signal);
+            check();
+            let postState: DesktopSnapshot | undefined;
+            try {
+              const rawState = await invoke('desktopState', { imageDetail: openImageDetail, includeCursor }, lease.signal);
+              check();
+              postState = desktopSnapshot(rawState);
+            } catch (captureErr) {
+              if (lease.signal.aborted || controller.signal.aborted || owner.closing) throw captureErr;
+              return text(summaryLine);
+            }
+            if (postState.secureDesktopActive) {
+              return text(`${summaryLine}\n[security_notice] Secure desktop is active; observation image omitted.`);
+            }
+            const postPrivacy = postState.app
+              ? evaluatePrivacyProtection({ ...postState.app, windowTitle: postState.windowTitle ?? postState.app.windowTitle })
+              : undefined;
+            if (postPrivacy) {
+              return text(`${summaryLine}\n[privacy_notice] ${postPrivacy.reason}`);
+            }
+            const observedApp = postState.app ?? active;
+            const image = postState.screenshot.bounds ?? postState.virtualBounds;
+            const mapping = {
+              screenshotPixelWidth: postState.screenshot.width,
+              screenshotPixelHeight: postState.screenshot.height,
+              screenshotScreenX: image.x,
+              screenshotScreenY: image.y,
+              screenshotScreenWidth: image.width,
+              screenshotScreenHeight: image.height,
+            };
+            const observation = {
+              imageDetail: openImageDetail,
+              scaleX: image.width / postState.screenshot.width,
+              scaleY: image.height / postState.screenshot.height,
+            };
+            const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+            owner.desktop = {
+              turnId,
+              app: observedApp,
+              screenshot: {
+                width: postState.screenshot.width,
+                height: postState.screenshot.height,
+                ...(postState.screenshot.bounds ? { bounds: postState.screenshot.bounds } : {}),
+              },
+              virtualBounds: postState.virtualBounds,
+              source: { width: postState.sourceWidth, height: postState.sourceHeight },
+              ...(postState.secureInputActive !== undefined ? { secureInputActive: postState.secureInputActive } : {}),
+              ...(postState.activeDisplayId !== undefined ? { activeDisplayId: postState.activeDisplayId } : {}),
+              ...(postState.pointerDisplayId !== undefined ? { pointerDisplayId: postState.pointerDisplayId } : {}),
+            };
+            owner.lastCaptureKind = 'desktop';
+            const fingerprint = buildFrameFingerprint({
+              jpegBase64: postState.screenshot.data,
+              width: postState.screenshot.width,
+              height: postState.screenshot.height,
+              bounds: image,
+              lumaGrid: postState.screenshot.lumaGrid,
+            });
+            owner.desktopFrameGate = evaluateFrameGate({
+              previous: owner.desktopFrameGate,
+              current: fingerprint,
+              turnId,
+              forceScreenshot: true,
+            }).nextState;
+            this.deps.sessionArchive?.recordFrame({
+              sessionId: context.sessionId,
+              turnId,
+              source: 'desktop',
+              imageBase64: postState.screenshot.data,
+              mimeType: postState.screenshot.mimeType,
+              width: postState.screenshot.width,
+              height: postState.screenshot.height,
+              appName: observedApp.name,
+              bundleId: observedApp.bundleId,
+              windowTitle: postState.windowTitle ?? observedApp.windowTitle,
+              sensitive: postState.secureInputActive === true,
+              redactedWindowCount: postState.redactedWindowCount,
+            });
+            const visionFallback = modelCaps?.supportsVision === false;
+            const pointerNote = postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
+              ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
+              : '';
+            const bodyText = `${summaryLine} Desktop observation synced (${postState.screenshot.width}x${postState.screenshot.height}); ready for batch_actions or input.${pointerNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
+            return {
+              content: visionFallback
+                ? [{ type: 'text', text: bodyText }]
+                : [{ type: 'text', text: bodyText }, { type: 'image', data: postState.screenshot.data, mimeType: postState.screenshot.mimeType }],
+              structuredContent: {
+                app: observedApp,
+                observed: true,
+                desktopSynced: true,
+                path: shotPath,
+                mimeType: postState.screenshot.mimeType,
+                saved: true,
+                ...(postState.pointer ? { pointer: postState.pointer } : {}),
+                ...(visionFallback ? { imageOmitted: true } : {}),
+              },
+              _meta: {
+                klaus: {
+                  computerUse: {
+                    app: observedApp,
+                    screenshotMode: 'desktop',
+                    displayCount: postState.displays.length,
+                    ...(postState.activeDisplayId !== undefined ? { activeDisplayId: postState.activeDisplayId } : {}),
+                    ...(postState.pointerDisplayId !== undefined ? { pointerDisplayId: postState.pointerDisplayId } : {}),
+                    ...(postState.pointer ? { pointer: postState.pointer } : {}),
+                    mapping,
+                    observation,
+                  },
+                },
+              },
+            };
           });
           this.tail = operation.catch(() => {});
           return await operation;

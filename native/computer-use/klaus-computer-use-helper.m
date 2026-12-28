@@ -1861,6 +1861,48 @@ static CGImageRef CaptureDisplayCGImage(SCDisplay *display, NSArray<SCWindow *> 
     return CGImageRetain(capture.image);
 }
 
+static void DrawCompositedCursor(CGContextRef ctx, CGFloat px, CGFloat pyQuartz, size_t dstH) {
+    CGFloat s = (CGFloat)fmax(16.0, fmin(24.0, (double)dstH * 0.025)) / 20.0;
+    CGContextSaveGState(ctx);
+    // Subtle high-contrast amber ring around exact hotspot tip (unfilled so underlying text stays legible).
+    CGFloat ringR = 4.5 * s;
+    CGContextSetRGBStrokeColor(ctx, 0.96, 0.62, 0.04, 0.92);
+    CGContextSetLineWidth(ctx, fmax(1.4, 1.6 * s));
+    CGContextStrokeEllipseInRect(ctx, CGRectMake(px - ringR, pyQuartz - ringR, ringR * 2.0, ringR * 2.0));
+
+    // Crisp classic arrow pointer anchored at (px, pyQuartz) in Quartz bottom-left coordinates.
+    const CGPoint pts[7] = {
+        { px + 0.0 * s,  pyQuartz - 0.0 * s },
+        { px + 0.0 * s,  pyQuartz - 17.5 * s },
+        { px + 4.2 * s,  pyQuartz - 13.6 * s },
+        { px + 7.4 * s,  pyQuartz - 20.0 * s },
+        { px + 10.0 * s, pyQuartz - 18.8 * s },
+        { px + 6.9 * s,  pyQuartz - 12.5 * s },
+        { px + 12.6 * s, pyQuartz - 12.5 * s },
+    };
+    CGMutablePathRef arrow = CGPathCreateMutable();
+    CGPathMoveToPoint(arrow, NULL, pts[0].x, pts[0].y);
+    for (int i = 1; i < 7; i++) CGPathAddLineToPoint(arrow, NULL, pts[i].x, pts[i].y);
+    CGPathCloseSubpath(arrow);
+
+    CGColorSpaceRef shadowCs = CGColorSpaceCreateDeviceRGB();
+    const CGFloat shadowComponents[4] = { 0.0, 0.0, 0.0, 0.42 };
+    CGColorRef shadowColor = CGColorCreate(shadowCs, shadowComponents);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0.8 * s, -1.2 * s), 2.5 * s, shadowColor);
+    CGColorRelease(shadowColor);
+    CGColorSpaceRelease(shadowCs);
+
+    CGContextAddPath(ctx, arrow);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineWidth(ctx, fmax(2.0, 2.6 * s));
+    CGContextSetRGBStrokeColor(ctx, 0.06, 0.09, 0.16, 0.96);
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.98);
+    CGContextDrawPath(ctx, kCGPathFillStroke);
+    CGPathRelease(arrow);
+    CGContextRestoreGState(ctx);
+}
+
 static NSDictionary *DesktopState(NSDictionary *args) {
     Permissions(YES);
     CaptureOptions options = CaptureOptionsFromArgs(args, YES);
@@ -1993,6 +2035,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     if (!ctx) Fail(@"Desktop screenshot context allocation failed");
     NSData *encoded = nil;
     NSData *lumaGrid = nil;
+    NSDictionary *pointerMeta = nil;
     NSUInteger redactedCount = 0;
     @try {
         CGContextSetRGBFillColor(ctx, 0.05, 0.06, 0.08, 1.0);
@@ -2026,6 +2069,29 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             CGContextFillRect(ctx, CGRectMake(rx, ry, rw, rh));
             redactedCount++;
         }
+        BOOL includeCursor = [args[@"includeCursor"] isKindOfClass:NSNumber.class]
+            ? [args[@"includeCursor"] boolValue]
+            : YES;
+        BOOL pointerRedacted = NO;
+        if (hasPointerLoc) {
+            for (NSValue *val in redactionRects) {
+                if (CGRectContainsPoint(NSRectToCGRect(val.rectValue), pointerLoc)) {
+                    pointerRedacted = YES;
+                    break;
+                }
+            }
+        }
+        BOOL pointerInCrop = hasPointerLoc && !pointerRedacted && CGRectContainsPoint(cropRect, pointerLoc);
+        double pointerPixelX = 0.0, pointerPixelY = 0.0;
+        BOOL cursorComposited = NO;
+        if (pointerInCrop) {
+            pointerPixelX = (pointerLoc.x - cropRect.origin.x) * scaleX;
+            pointerPixelY = (pointerLoc.y - cropRect.origin.y) * scaleY;
+            if (includeCursor) {
+                DrawCompositedCursor(ctx, (CGFloat)pointerPixelX, (CGFloat)dstH - (CGFloat)pointerPixelY, dstH);
+                cursorComposited = YES;
+            }
+        }
         lumaGrid = ComputeLumaGridRawBGRA((const uint8_t *)CGBitmapContextGetData(ctx), dstW, dstH, CGBitmapContextGetBytesPerRow(ctx));
         CGImageRef composed = CGBitmapContextCreateImage(ctx);
         if (!composed) Fail(@"Desktop screenshot composition failed");
@@ -2035,6 +2101,19 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
         } @finally {
             CGImageRelease(composed);
+        }
+        if (hasPointerLoc && !pointerRedacted) {
+            // Stash pointer metadata on a local dictionary returned below via args-independent capture.
+            NSMutableDictionary *ptr = [@{
+                @"screenX": @(pointerLoc.x),
+                @"screenY": @(pointerLoc.y),
+                @"composited": @(cursorComposited),
+            } mutableCopy];
+            if (pointerInCrop) {
+                ptr[@"pixelX"] = @(llround(pointerPixelX));
+                ptr[@"pixelY"] = @(llround(pointerPixelY));
+            }
+            pointerMeta = ptr;
         }
     } @finally {
         CGContextRelease(ctx);
@@ -2086,6 +2165,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     if (anchoredDisplay) result[@"activeDisplayId"] = @(anchoredDisplay.displayID);
     if (pointerDisplayId) result[@"pointerDisplayId"] = pointerDisplayId;
     if (pointerDisplayIndex) result[@"pointerDisplayIndex"] = pointerDisplayIndex;
+    if (pointerMeta) result[@"pointer"] = pointerMeta;
     if (frontTitle.length) result[@"windowTitle"] = frontTitle;
     if (frontWindowId != kCGNullWindowID) result[@"foregroundWindowId"] = @(frontWindowId);
     if (!CGRectIsNull(frontWindowBounds)) result[@"foregroundWindowBounds"] = Rectangle(frontWindowBounds);

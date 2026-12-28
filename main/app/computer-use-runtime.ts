@@ -88,6 +88,8 @@ export interface ComputerUseRuntimeDependencies {
   onControlStateChange?(): void;
   /** Returns true when Klaus's companion floating input bar currently holds focus so typing steers instead of triggering yield. */
   isSelfCompanionFocused?(): boolean;
+  /** Returns true when the top-center Screen Companion island is visible and owns the single active-control status and stop affordance. */
+  isCompanionIslandVisible?(): boolean;
   /** Resolve the active session's model and vision capability for adaptive routing. */
   activeModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
   /** Read-only same-source model catalog lookup for visual fast-track routing. */
@@ -137,6 +139,14 @@ const COMPANION_READONLY_TOOLS = new Set([
   'read_task_notes',
 ]);
 
+/** Suppress the secondary screen-saver control banner whenever the top-center companion island already hosts status and emergency stop. */
+export function shouldShowComputerUseBanner(options: {
+  isCompanionSession: boolean;
+  isCompanionIslandVisible: boolean;
+}): boolean {
+  return !(options.isCompanionSession && options.isCompanionIslandVisible);
+}
+
 /** Computer tools, approval transport and recording share one authenticated task owner. */
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
   const native: NativeComputerUse = new NativeComputerUse({ command: deps.command, autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled() });
@@ -167,16 +177,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
 
   const formatActiveStepLabel = (toolName: string, args: Record<string, unknown>, lang: 'zh' | 'en'): string => {
     const appName = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
-    if (toolName === 'open_app') return lang === 'zh' ? (appName ? `正在打开 ${appName}…` : '正在打开应用…') : (appName ? `Opening ${appName}…` : 'Opening app…');
-    if (toolName === 'get_desktop_screenshot' || toolName === 'get_app_state') return lang === 'zh' ? (appName ? `正在查看 ${appName} 界面…` : '正在查看屏幕…') : (appName ? `Inspecting ${appName}…` : 'Inspecting screen…');
-    if (toolName === 'desktop_click' || toolName === 'click') return lang === 'zh' ? '正在点击目标…' : 'Clicking target…';
-    if (toolName === 'desktop_type_text' || toolName === 'type_text' || toolName === 'desktop_paste' || toolName === 'paste') return lang === 'zh' ? '正在输入内容…' : 'Typing text…';
-    if (toolName === 'desktop_press_key' || toolName === 'press_key') return lang === 'zh' ? '正在发送快捷键…' : 'Pressing shortcut…';
-    if (toolName === 'desktop_scroll' || toolName === 'scroll') return lang === 'zh' ? '正在滚动页面…' : 'Scrolling view…';
-    if (toolName === 'batch_actions') return lang === 'zh' ? '正在执行连续步骤…' : 'Running action sequence…';
-    if (toolName === 'show_screen_guide') return lang === 'zh' ? '正在绘制屏幕引导…' : 'Drawing screen guide…';
-    if (toolName === 'list_apps') return lang === 'zh' ? '正在查找应用…' : 'Listing applications…';
-    return lang === 'zh' ? '正在操作屏幕…' : 'Working on screen…';
+    if (toolName === 'open_app') return lang === 'zh' ? (appName ? `执行中 · 打开 ${appName}` : '执行中 · 打开应用') : (appName ? `Working · Open ${appName}` : 'Working · Open app');
+    if (toolName === 'get_desktop_screenshot' || toolName === 'get_app_state') return lang === 'zh' ? (appName ? `执行中 · 查看 ${appName}` : '执行中 · 查看屏幕') : (appName ? `Working · View ${appName}` : 'Working · View screen');
+    if (toolName === 'desktop_click' || toolName === 'click') return lang === 'zh' ? '执行中 · 点击' : 'Working · Click';
+    if (toolName === 'desktop_type_text' || toolName === 'type_text' || toolName === 'desktop_paste' || toolName === 'paste') return lang === 'zh' ? '执行中 · 输入' : 'Working · Type';
+    if (toolName === 'desktop_press_key' || toolName === 'press_key') return lang === 'zh' ? '执行中 · 快捷键' : 'Working · Shortcut';
+    if (toolName === 'desktop_scroll' || toolName === 'scroll') return lang === 'zh' ? '执行中 · 滚动' : 'Working · Scroll';
+    if (toolName === 'batch_actions') return lang === 'zh' ? '执行中 · 连续操作' : 'Working · Batch';
+    if (toolName === 'show_screen_guide') return lang === 'zh' ? '执行中 · 屏幕标注' : 'Working · Guide';
+    if (toolName === 'list_apps') return lang === 'zh' ? '执行中 · 查找应用' : 'Working · Find app';
+    return lang === 'zh' ? '执行中' : 'Working';
   };
   let occlusionPollTimer: NodeJS.Timeout | undefined;
   let occlusionPollInFlight = false;
@@ -454,6 +464,30 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const lang = deps.language?.();
     return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   };
+  const syncControlBannerVisibility = (): void => {
+    const islandVisible = deps.isCompanionIslandVisible?.() === true;
+    if (yieldBarOwner) {
+      overlay.hide();
+      const showYieldBar = shouldShowComputerUseBanner({
+        isCompanionSession: policy.isCompanionSession(yieldBarOwner.sessionId),
+        isCompanionIslandVisible: islandVisible,
+      });
+      if (showYieldBar) yieldBar.show();
+      else yieldBar.hide();
+      return;
+    }
+    yieldBar.hide();
+    if (overlayOwner) {
+      const showOverlay = shouldShowComputerUseBanner({
+        isCompanionSession: policy.isCompanionSession(overlayOwner),
+        isCompanionIslandVisible: islandVisible,
+      });
+      if (showOverlay) overlay.show();
+      else overlay.hide();
+      return;
+    }
+    overlay.hide();
+  };
   const hideOverlayFor = (id: string): void => {
     let changed = false;
     softYield.clearSession(id);
@@ -484,7 +518,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void userYieldWatcher.stop();
     overlay.hide();
     yieldBarOwner = { sessionId, turnId };
-    yieldBar.show();
+    syncControlBannerVisibility();
     deps.onControlStateChange?.();
     return true;
   };
@@ -593,7 +627,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     yieldBar.hide();
     overlayOwner = targetSessionId;
     overlayTurn = result.turnId ?? turns.get(targetSessionId);
-    overlay.show();
+    syncControlBannerVisibility();
     if (overlayTurn && !connector.turnStopped(targetSessionId, overlayTurn)) {
       escapeWatcher.ensure(targetSessionId, overlayTurn);
       if (policy.yieldOnInputEnabled() && !lockedUseWatcher.watching) {
@@ -1000,7 +1034,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (policy.yieldOnInputEnabled() && !lockedUseWatcher.watching) {
         userYieldWatcher.ensure(context.sessionId, context.turnId);
       }
-      overlayOwner = context.sessionId; overlayTurn = context.turnId; overlay.show();
+      overlayOwner = context.sessionId; overlayTurn = context.turnId; syncControlBannerVisibility();
       quotaGuard.startSession(context.sessionId, context.turnId, true);
       deps.onControlStateChange?.();
     }
@@ -1193,6 +1227,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     isCompanionSession(sessionId: string): boolean {
       return policy.isCompanionSession(sessionId);
+    },
+    syncBannerVisibility(): void {
+      syncControlBannerVisibility();
     },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
       return connector.preemptBatch(sessionId, turnId);
