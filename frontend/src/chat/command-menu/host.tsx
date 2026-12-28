@@ -6,7 +6,7 @@ import { getMainModelPaletteBridge } from '../composer/model-select'
 import { openWorkspaceFilePath } from '../workspace-panel'
 import { mountBrowserSecretFillDialogs } from '../panels/browser-secret-fill'
 import { CommandMenu, type CommandMenuDeps } from './command-menu'
-import type { CommandMenuLocation, CommandMenuMode } from './model'
+import type { CommandMenuContentHit, CommandMenuLocation, CommandMenuMode } from './model'
 import {
   currentThemeChoice,
   loadSavedCommandMenuLocations,
@@ -46,7 +46,22 @@ function Host() {
   const deps: CommandMenuDeps = useMemo(() => ({
     sessions: () => api()?.sessions?.() ?? [],
     locations: () => locations,
+    currentScope: () => api()?.currentScope?.() ?? null,
+    projectLabelForSession: (session: Record<string, unknown>) => api()?.projectLabelForSession?.(session) ?? null,
+    searchSessions: (request) => (window as any).klaus?.session?.search
+      ? (window as any).klaus.session.search(request)
+      : Promise.resolve({ items: [], hasMore: false }),
+    cancelSearch: (operationId) => (window as any).klaus?.session?.cancelSearch
+      ? (window as any).klaus.session.cancelSearch(operationId)
+      : Promise.resolve({ cancelled: false }),
     switchSession: (id: string) => { (window as any).klausSwitchSession?.(id) },
+    openSearchHit: (hit: CommandMenuContentHit) => {
+      if (typeof api()?.openSearchHit === 'function') {
+        void api().openSearchHit(hit)
+      } else {
+        (window as any).klausSwitchSession?.(hit.sessionId)
+      }
+    },
     openLocation: (location: CommandMenuLocation) => { openCommandMenuLocation(location) },
     newChat: () => { api()?.newChat?.() },
     openFolder: () => { api()?.openFolder?.() },

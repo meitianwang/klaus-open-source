@@ -12,9 +12,14 @@
 // Fuzzy matching and ranking come from ./matcher, never a plain substring filter.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import type {
+  SessionSearchCancelResponse,
+  SessionSearchRequest,
+  SessionSearchResponse,
+} from '../../../../contracts/session-search'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
-import { useCommandMenuExtText } from '../../i18n/command-menu-ext-messages'
+import { useCommandMenuExtText, type CommandMenuExtKey } from '../../i18n/command-menu-ext-messages'
 import type { MainModelPaletteSnapshot } from '../composer/model-select'
 import { WorkspaceFileSearchSession } from '../composer/workspace-file-search-session'
 import { matchFragments } from './matcher'
@@ -26,19 +31,26 @@ import {
   chatSearchPlan,
   filterCommands,
   filterOptions,
+  filterSessionsByScope,
   flattenRows,
   isImportQuery,
   isSubViewMode,
   rankLocations,
   rankSessions,
+  shouldRunContentSearch,
+  splitLiteralHighlight,
   splitSessionGroups,
+  type CommandMenuArchiveScope,
   type CommandMenuCommand,
+  type CommandMenuContentHit,
   type CommandMenuLocation,
   type CommandMenuMode,
   type CommandMenuOption,
   type CommandMenuRow,
+  type CommandMenuScopeContext,
   type CommandMenuSection,
   type CommandMenuSession,
+  type CommandMenuWorkspaceScope,
   type FileSearchResult,
 } from './model'
 import {
@@ -55,7 +67,12 @@ import styles from './command-menu.module.css'
 export interface CommandMenuDeps {
   sessions(): CommandMenuSession[]
   locations?(): CommandMenuLocation[]
+  currentScope?(): CommandMenuScopeContext | null
+  projectLabelForSession?(session: Record<string, unknown>): string | null
+  searchSessions?(request: SessionSearchRequest): Promise<SessionSearchResponse>
+  cancelSearch?(operationId: string): Promise<SessionSearchCancelResponse>
   switchSession(id: string): void
+  openSearchHit?(hit: CommandMenuContentHit): void
   openLocation?(location: CommandMenuLocation): void
   newChat(): void
   openFolder(): void
@@ -66,6 +83,7 @@ export interface CommandMenuDeps {
   themeChoice?(): ThemeChoice
   selectTheme?(choice: ThemeChoice): void
   keybindingActions?(): Record<string, (() => void) | undefined> | undefined
+  searchDebounceMs?: number
 }
 
 interface Props {
@@ -75,6 +93,8 @@ interface Props {
   query: string
   highlighted: number | null
   deps: CommandMenuDeps
+  initialArchiveScope?: CommandMenuArchiveScope
+  initialWorkspaceScope?: CommandMenuWorkspaceScope
   onQueryChange(query: string): void
   onModeChange(mode: CommandMenuMode): void
   onHighlightedChange(index: number | null): void
@@ -102,8 +122,27 @@ function HighlightedTitle({ title, query }: { title: string; query: string }) {
   )
 }
 
+function HighlightedSnippet({ snippet, query }: { snippet: string; query: string }) {
+  const parts = useMemo(() => splitLiteralHighlight(snippet, query), [snippet, query])
+  return (
+    <>
+      {parts.map((part, index) => part.hit
+        ? <mark key={index} className={styles['cm-snippet-hit']}>{part.text}</mark>
+        : <span key={index}>{part.text}</span>)}
+    </>
+  )
+}
+
+function roleLabelKey(role: CommandMenuContentHit['role']): CommandMenuExtKey {
+  if (role === 'user') return 'cm_role_user'
+  if (role === 'tool') return 'cm_role_tool'
+  if (role === 'summary') return 'cm_role_summary'
+  return 'cm_role_assistant'
+}
+
 export function CommandMenu({
   open, mode, chatSearchIntent, query, highlighted, deps,
+  initialArchiveScope = 'active', initialWorkspaceScope = 'all',
   onQueryChange, onModeChange, onHighlightedChange, onRowsChange, onClose,
 }: Props) {
   const t = useT()
@@ -114,8 +153,49 @@ export function CommandMenu({
   const [filesLoading, setFilesLoading] = useState(false)
   const fileSessionRef = useRef<WorkspaceFileSearchSession | null>(null)
 
+  const [archiveScope, setArchiveScope] = useState<CommandMenuArchiveScope>(initialArchiveScope)
+  const [workspaceScope, setWorkspaceScope] = useState<CommandMenuWorkspaceScope>(initialWorkspaceScope)
+  const [contentHits, setContentHits] = useState<CommandMenuContentHit[]>([])
+  const [contentLoading, setContentLoading] = useState(false)
+  const [contentError, setContentError] = useState<string | null>(null)
+  const [contentHasMore, setContentHasMore] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const searchSeqRef = useRef(0)
+  const activeOpIdRef = useRef<string | null>(null)
+
+  const cancelActiveSearch = useCallback(() => {
+    const opId = activeOpIdRef.current
+    activeOpIdRef.current = null
+    if (opId) {
+      void deps.cancelSearch?.(opId).catch(() => {})
+    }
+  }, [deps])
+
+  // Reset filter pills cleanly each time the panel reopens.
+  useEffect(() => {
+    if (!open) {
+      searchSeqRef.current += 1
+      cancelActiveSearch()
+      setContentHits(prev => (prev.length === 0 ? prev : []))
+      setContentLoading(false)
+      setContentError(null)
+      setContentHasMore(false)
+      setArchiveScope(initialArchiveScope)
+      setWorkspaceScope(initialWorkspaceScope)
+    }
+  }, [open, initialArchiveScope, initialWorkspaceScope, cancelActiveSearch])
+
   const sessions = useMemo(() => (open ? deps.sessions() : []), [open, deps, query])
   const locations = useMemo(() => (open ? (deps.locations?.() ?? []) : []), [open, deps, query])
+  const currentScope = useMemo(
+    () => (open ? (deps.currentScope?.() ?? null) : null),
+    [open, deps],
+  )
+  const effectiveWorkspaceScope: CommandMenuWorkspaceScope = currentScope ? workspaceScope : 'all'
+  const scopedSessions = useMemo(
+    () => filterSessionsByScope(sessions, effectiveWorkspaceScope, currentScope),
+    [sessions, effectiveWorkspaceScope, currentScope],
+  )
   const modelSnapshot = useMemo(
     () => (open ? (deps.modelSnapshot ? deps.modelSnapshot() : readModelPaletteSnapshot()) : null),
     [open, deps, mode, query],
@@ -128,10 +208,16 @@ export function CommandMenu({
   const trimmed = query.trim()
   const plan = chatSearchPlan(mode, chatSearchIntent, query)
   const searching = plan !== null && trimmed.length > 0
+  const contentSearchActive = shouldRunContentSearch(mode, chatSearchIntent, query, archiveScope, effectiveWorkspaceScope)
+  const showFilterBar = open && mode === 'root' && (
+    chatSearchIntent || trimmed.length > 0 || archiveScope !== 'active' || effectiveWorkspaceScope !== 'all'
+  )
 
   const ranked = useMemo(
-    () => rankSessions(sessions, mode === 'root' ? query : '', plan?.maxResults ?? sessions.length),
-    [sessions, query, mode, plan?.maxResults],
+    () => archiveScope === 'archived'
+      ? []
+      : rankSessions(scopedSessions, mode === 'root' ? query : '', plan?.maxResults ?? scopedSessions.length),
+    [archiveScope, scopedSessions, query, mode, plan?.maxResults],
   )
 
   const rankedLocations = useMemo(() => {
@@ -274,6 +360,85 @@ export function CommandMenu({
     return () => { cancelled = true }
   }, [open, mode, trimmed])
 
+  // Cross-session full-text message search with debounce, cancellation, and monotonic anti-race sequence.
+  const tRef = useRef(t)
+  tRef.current = t
+  const teRef = useRef(te)
+  teRef.current = te
+  useEffect(() => {
+    const seq = ++searchSeqRef.current
+    cancelActiveSearch()
+    if (!open || !contentSearchActive || typeof deps.searchSessions !== 'function') {
+      setContentHits(prev => (prev.length === 0 ? prev : []))
+      setContentLoading(false)
+      setContentError(null)
+      setContentHasMore(false)
+      return
+    }
+    setContentLoading(true)
+    setContentError(null)
+    const delayMs = deps.searchDebounceMs ?? 160
+    const timer = window.setTimeout(() => {
+      if (seq !== searchSeqRef.current) return
+      const opId = `cm-${Date.now().toString(36)}-${seq}`
+      activeOpIdRef.current = opId
+      const req: SessionSearchRequest = {
+        query: trimmed,
+        limit: 25,
+        archiveScope,
+        operationId: opId,
+        ...(effectiveWorkspaceScope === 'current' && currentScope?.workspaceId ? { workspaceId: currentScope.workspaceId } : {}),
+        ...(effectiveWorkspaceScope === 'current' && !currentScope?.workspaceId && currentScope?.projectRoot ? { projectRoot: currentScope.projectRoot } : {}),
+      }
+      void deps.searchSessions!(req)
+        .then((res) => {
+          if (seq !== searchSeqRef.current) return
+          if (activeOpIdRef.current === opId) activeOpIdRef.current = null
+          if (res.cancelled) {
+            setContentLoading(false)
+            return
+          }
+          const mapped: CommandMenuContentHit[] = (res.items ?? []).map((item) => {
+            const raw = (item.session ?? {}) as Record<string, unknown>
+            const id = typeof raw.id === 'string' ? raw.id : ''
+            const rawTitle = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : tRef.current('new_chat')
+            const projectLabel = deps.projectLabelForSession
+              ? deps.projectLabelForSession(raw)
+              : (typeof raw.projectLabel === 'string' ? raw.projectLabel : null)
+            const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : (typeof raw.createdAt === 'number' ? raw.createdAt : 0)
+            return {
+              sessionId: id,
+              title: rawTitle,
+              projectLabel,
+              archived: raw.archived === true,
+              role: item.role,
+              snippet: item.snippet,
+              matches: item.matches,
+              ...(item.messageUuid ? { messageUuid: item.messageUuid } : {}),
+              updatedAt,
+              rawSession: raw,
+            }
+          }).filter(hit => Boolean(hit.sessionId))
+          setContentHits(mapped)
+          setContentHasMore(res.hasMore === true)
+          setContentError(null)
+          setContentLoading(false)
+        })
+        .catch((err: unknown) => {
+          if (seq !== searchSeqRef.current) return
+          if (activeOpIdRef.current === opId) activeOpIdRef.current = null
+          setContentHits(prev => (prev.length === 0 ? prev : []))
+          setContentHasMore(false)
+          setContentError(err instanceof Error && err.message ? err.message : teRef.current('cm_search_error'))
+          setContentLoading(false)
+        })
+    }, delayMs)
+    return () => {
+      window.clearTimeout(timer)
+      if (seq === searchSeqRef.current) cancelActiveSearch()
+    }
+  }, [open, contentSearchActive, trimmed, archiveScope, effectiveWorkspaceScope, currentScope, retryNonce, deps, cancelActiveSearch])
+
   const sections = useMemo<CommandMenuSection[]>(() => {
     const out: CommandMenuSection[] = []
     if (mode === 'files') {
@@ -290,20 +455,19 @@ export function CommandMenu({
       }
       return out
     }
-    // Chats group: present whenever the search plan exists — always in
-    // chat-search intent, from two typed characters in plain root mode.
-    if (plan !== null) {
+    // Chats group: title matches / pinned-recent fallback (hidden when strictly filtering archived-only).
+    if (plan !== null && archiveScope !== 'archived') {
       const groups = splitSessionGroups(ranked)
       const chatRows: CommandMenuRow[] = [
         ...groups.pinned.map(r => ({ kind: 'session' as const, session: r.session, fragments: r.fragments })),
         ...groups.recent.map(r => ({ kind: 'session' as const, session: r.session, fragments: r.fragments })),
       ]
       if (chatRows.length > 0 || trimmed.length === 0) {
-        out.push({ key: 'chats', label: t('command_menu_chats_group'), loading: searching || undefined, rows: chatRows })
+        out.push({ key: 'chats', label: t('command_menu_chats_group'), loading: searching && !contentSearchActive ? true : undefined, rows: chatRows })
       }
-    } else if (trimmed.length === 0 && !chatSearchIntent) {
+    } else if (trimmed.length === 0 && !chatSearchIntent && archiveScope !== 'archived') {
       // Plain root, empty query: recent chats capped at seven.
-      const recent = rankSessions(sessions.filter(session => !session.pinned), '', RECENT_GROUP_LIMIT)
+      const recent = rankSessions(scopedSessions.filter(session => !session.pinned), '', RECENT_GROUP_LIMIT)
       if (recent.length > 0) {
         out.push({
           key: 'recent',
@@ -312,16 +476,25 @@ export function CommandMenu({
         })
       }
     }
+    // Cross-session message body matches.
+    if (contentSearchActive && (contentHits.length > 0 || contentLoading || contentError)) {
+      out.push({
+        key: 'contentHits',
+        label: te('cm_group_message_matches'),
+        loading: contentLoading || undefined,
+        rows: contentHits.map(hit => ({ kind: 'contentHit' as const, hit })),
+      })
+    }
     // Saved workspaces & projects group: searchable in both unified and chat-search modes.
-    if (rankedLocations.length > 0) {
+    if (rankedLocations.length > 0 && archiveScope !== 'archived') {
       out.push({
         key: 'locations',
         label: te('cm_group_locations'),
         rows: rankedLocations.map(r => ({ kind: 'location' as const, location: r.location, fragments: r.fragments })),
       })
     }
-    // Quick actions: always listed, filtered by the query like every other group.
-    if (quickActions.length > 0) {
+    // Quick actions: always listed in active/all scope, filtered by the query like every other group.
+    if (quickActions.length > 0 && archiveScope !== 'archived') {
       out.push({
         key: 'suggested',
         label: t('command_menu_suggested_group'),
@@ -329,7 +502,7 @@ export function CommandMenu({
       })
     }
     return out
-  }, [mode, trimmed, chatSearchIntent, ranked, rankedLocations, sessions, quickActions, subViewOptions, plan, searching, fileResults, filesLoading, t, te])
+  }, [mode, trimmed, chatSearchIntent, archiveScope, ranked, rankedLocations, scopedSessions, quickActions, subViewOptions, plan, searching, contentSearchActive, contentHits, contentLoading, contentError, fileResults, filesLoading, t, te])
 
   const rows = useMemo(() => flattenRows(sections), [sections])
 
@@ -353,6 +526,12 @@ export function CommandMenu({
     if (row.kind === 'session') {
       onClose()
       deps.switchSession(row.session.id)
+      return
+    }
+    if (row.kind === 'contentHit') {
+      onClose()
+      if (deps.openSearchHit) deps.openSearchHit(row.hit)
+      else deps.switchSession(row.hit.sessionId)
       return
     }
     if (row.kind === 'location') {
@@ -427,14 +606,28 @@ export function CommandMenu({
             ? t('command_menu_chat_placeholder')
             : t('command_menu_unified_placeholder')
 
-  const showEmpty = rows.length === 0 && !filesLoading
+  const showEmpty = rows.length === 0 && !filesLoading && !contentLoading && !contentError
   const emptyText = mode === 'model'
     ? (trimmed ? t('command_menu_no_results') : te('cm_empty_models'))
     : mode === 'thinking'
       ? (trimmed ? t('command_menu_no_results') : te('cm_empty_thinking'))
-      : mode === 'root' && sessions.length === 0 && locations.length === 0 && quickActions.length === 0
-        ? t('command_menu_no_chats')
-        : t('command_menu_no_results')
+      : mode === 'root' && archiveScope === 'archived' && trimmed.length === 0
+        ? te('cm_search_min_hint')
+        : mode === 'root' && sessions.length === 0 && locations.length === 0 && quickActions.length === 0
+          ? t('command_menu_no_chats')
+          : t('command_menu_no_results')
+
+  const selectArchiveScope = (next: CommandMenuArchiveScope) => {
+    setArchiveScope(next)
+    onHighlightedChange(0)
+    inputRef.current?.focus()
+  }
+
+  const toggleWorkspaceScope = (next: CommandMenuWorkspaceScope) => {
+    setWorkspaceScope(next)
+    onHighlightedChange(0)
+    inputRef.current?.focus()
+  }
 
   return createPortal(
     <div className={styles['cm-overlay']} onPointerDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
@@ -474,15 +667,77 @@ export function CommandMenu({
           autoComplete="off"
           onChange={event => { onQueryChange(event.target.value); onHighlightedChange(0) }}
         />
+        {showFilterBar ? (
+          <div className={styles['cm-filter-bar']} data-cm-filter-bar="1">
+            <div className={styles['cm-filter-group']} role="group" aria-label={te('cm_filter_archive_aria')}>
+              {(['active', 'all', 'archived'] as const).map(scope => (
+                <button
+                  key={scope}
+                  type="button"
+                  data-cm-archive-scope={scope}
+                  className={`${styles['cm-filter-pill']}${archiveScope === scope ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                  aria-pressed={archiveScope === scope}
+                  onClick={() => selectArchiveScope(scope)}
+                >
+                  <span className={styles['cm-filter-pill-label']}>
+                    {scope === 'active' ? te('cm_filter_active') : scope === 'all' ? te('cm_filter_all') : te('cm_filter_archived')}
+                  </span>
+                </button>
+              ))}
+            </div>
+            {currentScope ? (
+              <div className={styles['cm-filter-group']} role="group" aria-label={te('cm_filter_workspace_aria')}>
+                <button
+                  type="button"
+                  data-cm-workspace-scope="all"
+                  className={`${styles['cm-filter-pill']}${effectiveWorkspaceScope === 'all' ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                  aria-pressed={effectiveWorkspaceScope === 'all'}
+                  onClick={() => toggleWorkspaceScope('all')}
+                >
+                  <span className={styles['cm-filter-pill-label']}>{te('cm_filter_all_workspaces')}</span>
+                </button>
+                <button
+                  type="button"
+                  data-cm-workspace-scope="current"
+                  className={`${styles['cm-filter-pill']}${effectiveWorkspaceScope === 'current' ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                  aria-pressed={effectiveWorkspaceScope === 'current'}
+                  onClick={() => toggleWorkspaceScope('current')}
+                >
+                  <Icon name={currentScope.workspaceId ? 'project-sb-workspace' : 'folder'} size={12} />
+                  <span className={styles['cm-filter-pill-label']}>
+                    {te('cm_filter_current_workspace', { name: currentScope.label })}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <div ref={listRef} id="command-menu-list" className={styles['cm-list']} role="listbox">
           {sections.map(section => (
-            <section key={section.key} className={styles['cm-section']}>
+            <section key={section.key} className={styles['cm-section']} data-cm-section={section.key}>
               {section.label !== null && (
                 <div className={styles['cm-section-label']}>
                   <span>{section.label}</span>
                   {section.loading ? <span className={styles['cm-spinner']} aria-hidden="true" /> : null}
                 </div>
               )}
+              {section.key === 'contentHits' && contentError ? (
+                <div className={`${styles['cm-status-row']} ${styles['cm-status-error']}`} role="alert" data-cm-search-error="1">
+                  <span>{te('cm_search_error')}</span>
+                  <button
+                    type="button"
+                    className={styles['cm-retry-btn']}
+                    onClick={() => setRetryNonce(n => n + 1)}
+                  >
+                    {te('cm_search_retry')}
+                  </button>
+                </div>
+              ) : null}
+              {section.key === 'contentHits' && contentLoading && section.rows.length === 0 ? (
+                <div className={styles['cm-status-row']} data-cm-search-loading="1">
+                  <span>{te('cm_searching_messages')}</span>
+                </div>
+              ) : null}
               {section.rows.map(row => {
                 const index = rows.indexOf(row)
                 const active = index === highlighted
@@ -503,6 +758,44 @@ export function CommandMenu({
                         <HighlightedTitle title={row.session.title} query={mode === 'root' ? query : ''} />
                       </span>
                       {row.session.projectLabel ? <span className={styles['cm-row-desc']}>{row.session.projectLabel}</span> : null}
+                    </button>
+                  )
+                }
+                if (row.kind === 'contentHit') {
+                  const hit = row.hit
+                  return (
+                    <button
+                      key={`m-${hit.sessionId}`}
+                      type="button"
+                      data-cm-row={index}
+                      data-cm-content-hit={hit.sessionId}
+                      data-cm-archived={hit.archived ? '1' : '0'}
+                      className={`${rowClass} ${styles['cm-content-row']}`}
+                      role="option"
+                      aria-selected={active}
+                      onPointerMove={() => onHighlightedChange(index)}
+                      onClick={() => selectRow(row)}
+                    >
+                      <span className={styles['cm-content-header']}>
+                        <span className={styles['cm-content-title']}>
+                          <HighlightedTitle title={hit.title} query={mode === 'root' ? query : ''} />
+                        </span>
+                        <span className={styles['cm-content-meta']}>
+                          <span className={styles['cm-role-badge']}>{te(roleLabelKey(hit.role))}</span>
+                          {hit.matches > 1 ? (
+                            <span className={styles['cm-count-badge']}>{te('cm_matches_count', { count: hit.matches })}</span>
+                          ) : null}
+                          {hit.archived ? (
+                            <span className={styles['cm-archived-badge']}>{te('cm_badge_archived')}</span>
+                          ) : null}
+                          {hit.projectLabel ? (
+                            <span className={styles['cm-content-project']}>{hit.projectLabel}</span>
+                          ) : null}
+                        </span>
+                      </span>
+                      <span className={styles['cm-content-snippet']} data-cm-snippet="1">
+                        <HighlightedSnippet snippet={hit.snippet} query={trimmed} />
+                      </span>
                     </button>
                   )
                 }
@@ -615,6 +908,11 @@ export function CommandMenu({
                   </button>
                 )
               })}
+              {section.key === 'contentHits' && contentHasMore && section.rows.length > 0 ? (
+                <div className={styles['cm-more-hint']} data-cm-has-more="1">
+                  {te('cm_search_has_more', { count: section.rows.length })}
+                </div>
+              ) : null}
             </section>
           ))}
           {showEmpty && (

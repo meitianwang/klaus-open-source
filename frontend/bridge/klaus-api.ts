@@ -417,6 +417,10 @@ expose('klaus', {
     recoveryResolve: (request: import('../../contracts/session-recovery').RecoveryResolveRequest): Promise<import('../../contracts/session-recovery').RecoveryResolveResult> =>
       call('session:recovery-resolve', request),
     listArchived: () => call('session:list-archived'),
+    search: (opts: import('../../contracts/session-search').SessionSearchRequest): Promise<import('../../contracts/session-search').SessionSearchResponse> =>
+      call('session:search', opts),
+    cancelSearch: (operationId: string): Promise<import('../../contracts/session-search').SessionSearchCancelResponse> =>
+      call('session:cancel-search', { operationId }),
     scanMissing: (): Promise<import('../../contracts/missing-sessions').MissingSessionScanResult> =>
       call('session:scan-missing'),
     retainView: (sessionId: string, viewId: string) => call('session:view-retain', { sessionId, viewId }),

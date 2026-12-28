@@ -34,6 +34,14 @@ import type { FriendContinuationAssociation } from '../services/friend-message-s
 import { friendFilesRoots } from '../services/friend-directory';
 import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRuntimeRead, SessionRuntimeSnapshot } from '../../contracts/session-runtime';
+import type {
+  SessionSearchArchiveScope,
+  SessionSearchCancelResponse,
+  SessionSearchHit,
+  SessionSearchHitRole,
+  SessionSearchRequest,
+  SessionSearchResponse,
+} from '../../contracts/session-search';
 import { clientMessageId } from '../../contracts/message-identity';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, existsSync, openSync, readSync, readdirSync, rmdirSync } from 'node:fs';
@@ -4256,6 +4264,138 @@ export class SessionService {
 
   async listArchivedSessions(): Promise<Json[]> {
     return this.listSessionPageRecovering('archived');
+  }
+
+  /**
+   * Full-text search across local persisted main-session transcripts via the
+   * engine's ripgrep-accelerated `engine/searchSessions` RPC.
+   */
+  async searchSessions(request: SessionSearchRequest): Promise<SessionSearchResponse> {
+    const query = typeof request.query === 'string' ? request.query.trim() : '';
+    if (!query) return { items: [], hasMore: false };
+    const limit = Math.max(1, Math.min(100, Math.floor(typeof request.limit === 'number' && Number.isFinite(request.limit) ? request.limit : 25)));
+    const archiveScope: SessionSearchArchiveScope = request.archiveScope === 'all' || request.archiveScope === 'archived'
+      ? request.archiveScope
+      : 'active';
+    const workspaceId = typeof request.workspaceId === 'string' && request.workspaceId.trim() ? request.workspaceId.trim() : undefined;
+    const projectRoot = typeof request.projectRoot === 'string' && request.projectRoot.trim() ? request.projectRoot.trim() : undefined;
+    if (projectRoot?.startsWith('ssh://')) return { items: [], hasMore: false };
+
+    const scoped = (workspaceId || projectRoot)
+      ? this.deps.workspaces?.localSearchCwdsForScope({ workspaceId, projectRoot })
+      : null;
+    if (scoped?.isRemoteOnly) return { items: [], hasMore: false };
+    const filterCwds = scoped && scoped.cwds.length > 0 && scoped.cwds.length <= 64
+      ? scoped.cwds
+      : (projectRoot && !scoped ? [projectRoot] : undefined);
+    // Over-fetch modestly when host-level visibility or workspace filters apply
+    // so catalog exclusions do not under-fill the requested page.
+    const engineLimit = Math.min(100, (workspaceId || projectRoot) ? Math.max(limit * 2, 40) : limit);
+    const params: Record<string, Json> = {
+      query,
+      limit: engineLimit,
+      ...(archiveScope === 'all' ? { includeArchived: true } : {}),
+      ...(archiveScope === 'archived' ? { archivedOnly: true } : {}),
+      ...(filterCwds && filterCwds.length > 0 ? { cwds: filterCwds } : {}),
+      ...(typeof request.operationId === 'string' && request.operationId.trim() ? { operationId: request.operationId.trim() } : {}),
+    };
+
+    const client = await this.client();
+    let reply: Record<string, Json>;
+    try {
+      reply = wire(await client.requestWithTimeout('engine/searchSessions', params, READ_TIMEOUT_MS, {
+        priority: 'interactive',
+        source: 'thread_catalog',
+      })) as Record<string, Json>;
+    } catch (error) {
+      const msg = errorMessage(error);
+      if (msg.includes('session_search_cancelled')) {
+        return { items: [], hasMore: false, cancelled: true };
+      }
+      throw error;
+    }
+
+    const rawItems = Array.isArray(reply.items) ? reply.items : [];
+    const engineHasMore = reply.hasMore === true;
+    const validRaw: Array<{
+      id: string;
+      thread: Record<string, Json>;
+      role: SessionSearchHitRole;
+      snippet: string;
+      matches: number;
+      messageUuid?: string;
+    }> = [];
+    for (const entry of rawItems) {
+      const record = object(entry);
+      const thread = record ? object(record.thread) : undefined;
+      const id = typeof thread?.id === 'string' ? thread.id : '';
+      if (!record || !thread || !id) continue;
+      this.noteArchivedState(id, thread.archived);
+      if (!this.isCatalogVisible(id) || this.deleted.has(id) || this.isSideTask(id)) continue;
+      if (archiveScope === 'active' && thread.archived === true) continue;
+      if (archiveScope === 'archived' && thread.archived !== true) continue;
+      const rawRole = typeof record.role === 'string' ? record.role : 'assistant';
+      const role: SessionSearchHitRole = rawRole === 'user' || rawRole === 'assistant' || rawRole === 'tool' || rawRole === 'summary'
+        ? rawRole
+        : 'assistant';
+      const snippet = typeof record.snippet === 'string' ? record.snippet : '';
+      const matches = typeof record.matches === 'number' && Number.isFinite(record.matches) && record.matches > 0
+        ? Math.floor(record.matches)
+        : 1;
+      const messageUuid = typeof record.messageUuid === 'string' && record.messageUuid.trim()
+        ? record.messageUuid.trim()
+        : undefined;
+      validRaw.push({ id, thread, role, snippet, matches, ...(messageUuid ? { messageUuid } : {}) });
+    }
+
+    const decorated = this.decorateSessionRows(validRaw.map(item => item.thread));
+    const normalizedFilterRoot = projectRoot ? projectRoot.replace(/[\\/]+$/, '').toLowerCase() : undefined;
+    const items: SessionSearchHit[] = [];
+    let filteredOverflow = false;
+    for (let i = 0; i < validRaw.length; i += 1) {
+      const raw = validRaw[i]!;
+      const session = object(decorated[i]) ?? raw.thread;
+      if (workspaceId) {
+        if (session.workspaceId !== workspaceId) continue;
+      } else if (normalizedFilterRoot) {
+        const rowRoot = typeof session.projectRoot === 'string' ? session.projectRoot.replace(/[\\/]+$/, '').toLowerCase() : '';
+        const rowWorkdir = typeof session.workdir === 'string' ? session.workdir.replace(/[\\/]+$/, '').toLowerCase() : '';
+        const matchesRoot = rowRoot === normalizedFilterRoot
+          || rowWorkdir === normalizedFilterRoot
+          || rowWorkdir.startsWith(normalizedFilterRoot + '/')
+          || rowWorkdir.startsWith(normalizedFilterRoot + '\\');
+        if (!matchesRoot) continue;
+      }
+      if (items.length >= limit) {
+        filteredOverflow = true;
+        break;
+      }
+      items.push({
+        session: session as Record<string, unknown>,
+        role: raw.role,
+        snippet: raw.snippet,
+        matches: raw.matches,
+        ...(raw.messageUuid ? { messageUuid: raw.messageUuid } : {}),
+      });
+    }
+    return { items, hasMore: engineHasMore || filteredOverflow };
+  }
+
+  /** Cancel an in-flight `session:search` operation by caller-assigned id. */
+  async cancelSessionSearch(operationId: string): Promise<SessionSearchCancelResponse> {
+    const trimmed = operationId.trim();
+    if (!trimmed) return { cancelled: false };
+    const live = this.attached?.client;
+    if (!live || live.isClosed()) return { cancelled: false };
+    try {
+      const reply = wire(await live.requestWithTimeout('engine/cancelSessionSearch', { operationId: trimmed }, 5_000, {
+        priority: 'critical',
+        source: 'thread_catalog',
+      })) as Record<string, Json>;
+      return { cancelled: reply.cancelled === true };
+    } catch {
+      return { cancelled: false };
+    }
   }
 
   /**

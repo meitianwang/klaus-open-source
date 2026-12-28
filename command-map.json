@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 882,
+    "invokeDeclared": 884,
     "pushDeclared": 102
   },
   "rows": [
@@ -2313,6 +2313,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "session:cancel-search",
+      "kind": "invoke"
+    },
+    {
       "channel": "session:clear-workdir",
       "kind": "invoke"
     },
@@ -2442,6 +2446,10 @@
     },
     {
       "channel": "session:scan-missing",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:search",
       "kind": "invoke"
     },
     {

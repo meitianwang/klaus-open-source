@@ -317,7 +317,8 @@ void (async () => {
       // 881 adds `window:new`, `window:reopen-closed`, `window:report-state`, and
       // `window:consume-restore-state` for owner desktop window lifecycle and restoration.
       // 882 adds `chat:rewind-preview`, the owner rewind dialog's read-only file-checkpoint preview.
-      assert.equal(channels.size, 882);
+      // 884 adds `session:search` and `session:cancel-search` for interactive cross-session full-text search in the command palette.
+      assert.equal(channels.size, 884);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

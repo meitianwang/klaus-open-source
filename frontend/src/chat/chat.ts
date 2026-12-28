@@ -9102,6 +9102,59 @@ function commandMenuProjectLabel(session: SessionInfo): string | null {
   return project?.name || null
 }
 
+function commandMenuCurrentScope(): { workspaceId?: string; projectRoot?: string; label: string } | null {
+  const current = window.currentSessionId ? findKnownSession(window.currentSessionId) : null
+  const workspaceId = current?.workspaceId || (!window.currentSessionId ? pendingNewChatWorkspaceId : null)
+  if (workspaceId) {
+    const ws = workspaceById(workspaceId)
+    if (ws) {
+      const hasLocalRoot = (ws.roots || []).some(root => typeof root === 'string' && root && !root.startsWith('ssh://'))
+      if (hasLocalRoot) {
+        return { workspaceId: ws.id, label: ws.name || workspacePrimaryRoot(ws.id) || ws.id }
+      }
+      return null
+    }
+  }
+  const rawRoot = normalizeProjectWorkdir(
+    current?.projectRoot
+      ?? current?.workdir
+      ?? (!window.currentSessionId ? (pendingNewChatProjectRoot ?? pendingNewChatWorkdir ?? activeProjectWorkdir) : activeProjectWorkdir),
+  )
+  if (!rawRoot || rawRoot.startsWith('ssh://')) return null
+  const project = projectRowsFromSessions().find(candidate => normalizeProjectWorkdir(candidate.workdir) === rawRoot)
+  const fallbackName = rawRoot.split(/[\\/]/).filter(Boolean).pop() || rawRoot
+  return { projectRoot: rawRoot, label: project?.name || fallbackName }
+}
+
+async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boolean; messageUuid?: string; rawSession?: Record<string, unknown> }) {
+  const id = typeof hit?.sessionId === 'string' ? hit.sessionId : ''
+  if (!id) return
+  const sequence = ++scheduledJumpSequence
+  if (hit.archived && !archivedSessions.some(s => s.id === id)) {
+    const raw = hit.rawSession && typeof hit.rawSession === 'object' ? hit.rawSession : {}
+    const placeholder: SessionInfo = {
+      ...(raw as Partial<SessionInfo>),
+      id,
+      title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : tt('new_chat'),
+      archived: true,
+      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : (typeof raw.createdAt === 'number' ? raw.createdAt : Date.now()),
+    }
+    archivedSessions = [placeholder, ...archivedSessions.filter(s => s.id !== id)]
+    void listArchivedSessions()
+  }
+  await switchSession(id)
+  if (!hit.messageUuid || window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  if (getSessionStream(id).history === null) await loadSessionHistory(id)
+  if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  const targetUuid = hit.messageUuid
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+      messagesEl.dispatchEvent(new CustomEvent('klaus-transcript-jump', { detail: { uuid: targetUuid } }))
+    })
+  })
+}
+
 ;(window as any).klausCommandMenu = {
   sessions: () => commandMenuVisibleSessions().map(session => ({
     id: session.id,
@@ -9109,7 +9162,12 @@ function commandMenuProjectLabel(session: SessionInfo): string | null {
     projectLabel: commandMenuProjectLabel(session),
     pinned: isPinnedSession(session),
     updatedAt: session.updatedAt,
+    workspaceId: session.workspaceId ?? null,
+    projectRoot: normalizeProjectWorkdir(session.projectRoot ?? session.workdir) ?? null,
   })),
+  currentScope: () => commandMenuCurrentScope(),
+  projectLabelForSession: (raw: Record<string, unknown>) => commandMenuProjectLabel(raw as unknown as SessionInfo),
+  openSearchHit: (hit: { sessionId: string; archived?: boolean; messageUuid?: string; rawSession?: Record<string, unknown> }) => openCommandMenuSearchHit(hit),
   newChat: () => { newChat() },
   openFolder: () => { void pickAndRegisterProjectWorkdir() },
 }
