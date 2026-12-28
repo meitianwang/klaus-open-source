@@ -803,10 +803,10 @@ function desktopActionValues(name: string, action: Row, cached: DesktopCache): R
   };
   const point = () => map(action.x, action.y);
   switch (name) {
-    case 'desktop_click': return { name: 'click', app, ...point(), click_count: action.click_count, mouse_button: action.mouse_button,
+    case 'desktop_click': return { name: 'click', app, ...point(), click_count: action.click_count, mouse_button: action.mouse_button, pointerBackend: 'auto',
       ...(action.duration === undefined ? {} : { duration: action.duration }) };
-    case 'desktop_move': return { name: 'move', app, ...point() };
-    case 'desktop_scroll': return { name: 'scroll', app, ...point(),
+    case 'desktop_move': return { name: 'move', app, ...point(), pointerBackend: 'auto' };
+    case 'desktop_scroll': return { name: 'scroll', app, ...point(), pointerBackend: 'auto',
       ...(action.delta_x === undefined ? {} : { delta_x: action.delta_x }), ...(action.delta_y === undefined ? {} : { delta_y: action.delta_y }) };
     case 'desktop_type_text': return { name: 'type_text', app, text: action.text };
     case 'desktop_press_key': return { name: 'press_key', app, key: action.key, ...(action.duration === undefined ? {} : { duration: action.duration }) };
@@ -3696,7 +3696,7 @@ export class ComputerUseConnector {
           generation: owner.generation,
           sequence: ++owner.sequence,
           method: 'desktopAction',
-          args: { name: 'scroll', app: owner.desktop.app, x: center.x, y: center.y, delta_y: deltaY },
+          args: { name: 'scroll', app: owner.desktop.app, x: center.x, y: center.y, delta_y: deltaY, pointerBackend: 'auto' },
         }, controller.signal);
         return { ok: true as const };
       }

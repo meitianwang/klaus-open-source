@@ -517,10 +517,17 @@ h.test('desktop observation caches turn geometry, approves the foreground identi
   strict.equal(f.approvals.length, 1);
   await f.connector.call('desktop_click', { x: 0.5, y: 0.25 }, f.context());
   const action = f.requests.find(request => request.method === 'desktopAction')!;
-  strict.deepEqual({ name: action.args.name, x: action.args.x, y: action.args.y, click_count: action.args.click_count, mouse_button: action.args.mouse_button },
-    { name: 'click', x: -99, y: 0.5, click_count: 1, mouse_button: 'left' });
+  strict.deepEqual({ name: action.args.name, x: action.args.x, y: action.args.y, click_count: action.args.click_count, mouse_button: action.args.mouse_button, pointerBackend: action.args.pointerBackend },
+    { name: 'click', x: -99, y: 0.5, click_count: 1, mouse_button: 'left', pointerBackend: 'auto' });
   strict.deepEqual(action.args.app, app);
   strict.match(String((await f.connector.call('desktop_move', { x: 0, y: 0 }, f.context())).content[0]?.text), /Applied desktop_move/);
+  const moveAction = f.requests.filter(request => request.method === 'desktopAction').pop()!;
+  strict.equal(moveAction.args.name, 'move');
+  strict.equal(moveAction.args.pointerBackend, 'auto');
+  await f.connector.call('desktop_scroll', { x: 0.5, y: 0.5, delta_y: 120 }, f.context());
+  const scrollAction = f.requests.filter(request => request.method === 'desktopAction').pop()!;
+  strict.equal(scrollAction.args.name, 'scroll');
+  strict.equal(scrollAction.args.pointerBackend, 'auto');
 });
 h.test('desktop input needs a same-turn observation carrying a foreground identity', async () => {
   const f = desktopFixture();
@@ -1609,11 +1616,13 @@ h.test('fastScroll dispatches deterministic native scroll for active app or desk
   strict.equal(down.ok, true);
   const lastDesktopScroll = f.requests.filter(r => r.method === 'desktopAction' && r.args.name === 'scroll').pop();
   strict.ok(lastDesktopScroll);
+  strict.equal(lastDesktopScroll!.args.pointerBackend, 'auto');
   strict.ok(Number(lastDesktopScroll!.args.delta_y) > 0, 'Windows desktop scroll down uses positive delta_y');
 
   const up = await f.connector.fastScroll('a', 'up', 1.0);
   strict.equal(up.ok, true);
   const lastUp = f.requests.filter(r => r.method === 'desktopAction' && r.args.name === 'scroll').pop();
+  strict.equal(lastUp!.args.pointerBackend, 'auto');
   strict.ok(Number(lastUp!.args.delta_y) < 0, 'Windows desktop scroll up uses negative delta_y');
 });
 

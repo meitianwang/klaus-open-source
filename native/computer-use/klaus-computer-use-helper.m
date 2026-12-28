@@ -1719,6 +1719,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
     NSUInteger clampedW = w < 64 ? 64 : (w > 3840 ? 3840 : w);
     NSUInteger clampedH = h < 64 ? 64 : (h > 2160 ? 2160 : h);
     NSInteger clampedFps = captureFps >= 1 && captureFps <= 60 ? captureFps : (live ? 15 : 2);
+    SCStream *streamToUpdate = nil;
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
             && self.targetWidth == clampedW && self.targetHeight == clampedH
@@ -1729,28 +1730,30 @@ static const double ShareableContentCacheTtlSec = 8.0;
                 return YES;
             }
             // Dynamically adjust minimumFrameInterval in-place without tearing down SCStream or resetting frameSequence.
-            SCStream *liveStream = self.stream;
-            SCStreamConfiguration *updated = [SCStreamConfiguration new];
-            updated.width = clampedW;
-            updated.height = clampedH;
-            updated.pixelFormat = kCVPixelFormatType_32BGRA;
-            updated.showsCursor = NO;
-            updated.queueDepth = 5;
-            updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
-            updated.capturesAudio = NO;
+            streamToUpdate = self.stream;
             self.targetFps = clampedFps;
             self.liveMode = live;
-            __block BOOL done = NO;
-            [liveStream updateConfiguration:updated completionHandler:^(NSError *error) {
-                (void)error;
-                done = YES;
-            }];
-            double deadline = CFAbsoluteTimeGetCurrent() + 0.08;
-            while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
-                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
-            }
-            return YES;
         }
+    }
+    if (streamToUpdate) {
+        SCStreamConfiguration *updated = [SCStreamConfiguration new];
+        updated.width = clampedW;
+        updated.height = clampedH;
+        updated.pixelFormat = kCVPixelFormatType_32BGRA;
+        updated.showsCursor = NO;
+        updated.queueDepth = 5;
+        updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+        updated.capturesAudio = NO;
+        __block BOOL done = NO;
+        [streamToUpdate updateConfiguration:updated completionHandler:^(NSError *error) {
+            (void)error;
+            done = YES;
+        }];
+        double deadline = CFAbsoluteTimeGetCurrent() + 0.08;
+        while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
+            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+        }
+        return YES;
     }
     [self stopSynchronously];
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded ?: @[]];
@@ -5040,15 +5043,18 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         ? (NSInteger)Numeric(args[@"tailCaptureFps"], 15, 60)
         : 60;
     NSInteger priorStreamFps = DisplayPool ? [DisplayPool targetFpsForDisplayId:targetObserveDisplay] : 0;
+    BOOL boostedTailFps = NO;
     if (observeAfter && DisplayPool && priorStreamFps > 0 && priorStreamFps < tailCaptureFps) {
         // Temporarily boost the resident SCStream to high-rate cadence before steps run so the
         // post-action tail frame lands within one refresh interval even when user idle FPS is 5.
         [DisplayPool setTargetFps:tailCaptureFps forDisplayId:targetObserveDisplay];
+        boostedTailFps = YES;
     }
     uint64_t preActionFrameSeq = DisplayPool ? [DisplayPool latestSequenceForDisplayId:targetObserveDisplay] : 0;
 
-    if (isolateCursor) SetSystemCursorIsolated(YES);
     @try {
+        if (isolateCursor) SetSystemCursorIsolated(YES);
+        @try {
         for (NSUInteger i = 0; i < steps.count; i++) {
             Check();
             NSDictionary *step = Dict(steps[i]);
@@ -5213,14 +5219,16 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         out[@"preActionFrameSequence"] = @(preActionFrameSeq);
         out[@"tailFrameSequence"] = obs[@"frameSequence"] ?: @0;
         NSString *shotB64 = [obs[@"screenshot"] isKindOfClass:NSDictionary.class] ? Text(obs[@"screenshot"][@"data"]) : @"";
-        out[@"tailImageBytes"] = @(shotB64.length > 0 ? (shotB64.length * 3) / 4 : 0);
-        // Restore the user's configured idle captureFps in-place after the high-rate tail capture.
+            out[@"tailImageBytes"] = @(shotB64.length > 0 ? (shotB64.length * 3) / 4 : 0);
+        }
+        return out;
+    } @finally {
+        // Always restore the user's configured idle captureFps in-place even on exception or early abort.
         NSInteger restoreFps = callerCaptureFps > 0 ? callerCaptureFps : priorStreamFps;
-        if (DisplayPool && restoreFps > 0 && restoreFps < tailCaptureFps) {
+        if ((boostedTailFps || observeAfter) && DisplayPool && restoreFps > 0 && restoreFps < tailCaptureFps) {
             [DisplayPool setTargetFps:restoreFps forDisplayId:targetObserveDisplay];
         }
     }
-    return out;
 }
 
 // --- Direct compressed AX tree + AXObserver incremental diff (D4-03 / D6-01) ---
