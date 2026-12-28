@@ -20,7 +20,7 @@ export function parseDeviceIdentity(value: unknown): { hostId: string; id: strin
 }
 
 export const DESKTOP_REMOTE_CHANNELS = [
-  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list', 'session:mark-read', 'session:fork', 'session:search',
+  'session:new', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list', 'session:mark-read', 'session:fork', 'session:search', 'session:cancel-search', 'session:search-index-status',
   'session:rename', 'session:set-pinned', 'session:archive', 'session:unarchive', 'session:delete',
   'session:get-workdir', 'session:get-resolved-workdir', 'session:set-workdir', 'session:clear-workdir', 'session:set-workspace', 'session:move-to-project',
   'session:file-changes', 'session:background-processes', 'session:background-process-output', 'session:stop-background-process',
