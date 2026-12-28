@@ -26,6 +26,7 @@ const DEFAULT_TICK_INTERVAL_MS = 15_000;
 const MAX_TITLE_CHARS = 120;
 const MAX_PROMPT_CHARS = 4_000;
 const MAX_SUMMARY_CHARS = 1_000;
+const MAX_TOOL_ERROR_SUMMARY_CHARS = 200;
 const MAX_WAKEUP_ATTEMPTS = 3;
 
 export interface StoredFollowupCheckRecord {
@@ -76,6 +77,7 @@ interface ActiveCheckRun {
     summary: string;
     question?: string | null;
   } | null;
+  lastToolError: string | null;
   turnIds: Set<string>;
   done: Promise<{ status: 'done' | 'failed' | 'stopped'; error: string | null }>;
   resolveDone: (result: { status: 'done' | 'failed' | 'stopped'; error: string | null }) => void;
@@ -205,7 +207,7 @@ export const BOT_FOLLOWUP_CHECK_TOOL_SPEC: JsonObject = {
 export const BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC: JsonObject = {
   type: 'function',
   name: 'bot_report_followup_check',
-  readOnly: false,
+  readOnly: true,
   description:
     'Report the structured verdict of the current quiet follow-up check run. Always call this tool once before finishing the check turn.',
   inputSchema: {
@@ -243,6 +245,36 @@ function atomicWriteUtf8(filePath: string, content: string): void {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function extractRawToolErrorText(rawContent: unknown): string {
+  if (typeof rawContent === 'string') return rawContent;
+  const record = object(rawContent);
+  if (record) {
+    if (typeof record.message === 'string' && record.message.trim()) return record.message;
+    if (typeof record.error === 'string' && record.error.trim()) return record.error;
+  }
+  if (rawContent !== undefined && rawContent !== null) {
+    try {
+      return JSON.stringify(rawContent);
+    } catch {
+      return String(rawContent);
+    }
+  }
+  return '';
+}
+
+function summarizeToolError(toolName: string, rawContent: unknown): string | null {
+  const cleanToolName = toolName.trim();
+  const normalized = scrubSecretsFromText(extractRawToolErrorText(rawContent))
+    .replace(/\s+/g, ' ')
+    .trim();
+  const combined = normalized
+    ? (cleanToolName ? `${cleanToolName}: ${normalized}` : normalized)
+    : (cleanToolName ? `${cleanToolName} failed` : '');
+  if (!combined) return null;
+  if (combined.length <= MAX_TOOL_ERROR_SUMMARY_CHARS) return combined;
+  return `${combined.slice(0, MAX_TOOL_ERROR_SUMMARY_CHARS - 1).trimEnd()}…`;
 }
 
 function parseTimestampInput(raw: unknown): number | null {
@@ -1334,6 +1366,17 @@ export class BotFollowupCheckService {
       if (turnId && active.turnIds.size > 0 && !active.turnIds.has(turnId)) continue;
       if (turnId) active.turnIds.add(turnId);
 
+      if (event.type === 'tool_end' && event.isError === true) {
+        const summary = summarizeToolError(
+          string(event.toolName),
+          event.content ?? event.error,
+        );
+        if (summary) {
+          active.lastToolError = summary;
+        }
+        continue;
+      }
+
       if (event.type === 'api_error' && event.terminal === true) {
         this.settleActiveRun(active, {
           status: 'failed',
@@ -1452,6 +1495,7 @@ export class BotFollowupCheckService {
       cancelKind: null,
       cancelNote: null,
       reported: null,
+      lastToolError: null,
       turnIds: new Set(),
       done,
       resolveDone,
@@ -1669,9 +1713,14 @@ export class BotFollowupCheckService {
     }
 
     // Execution failed or completed without calling `bot_report_followup_check`.
-    const failureReason = scrubSecretsFromText(
-      outcome.error || 'Follow-up check finished without reporting a structured verdict via bot_report_followup_check.',
-    ).trim().slice(0, MAX_SUMMARY_CHARS);
+    const baseFailureReason =
+      outcome.error
+      || 'Follow-up check finished without reporting a structured verdict via bot_report_followup_check.';
+    const withToolError =
+      active.lastToolError && !baseFailureReason.includes(active.lastToolError)
+        ? `${baseFailureReason} Last tool error: ${active.lastToolError}`
+        : baseFailureReason;
+    const failureReason = scrubSecretsFromText(withToolError).trim().slice(0, MAX_SUMMARY_CHARS);
     record.consecutiveFailures += 1;
     record.lastError = failureReason;
     this.deps.log?.(`follow-up check ${record.id} (${record.botId}) failure #${record.consecutiveFailures}: ${failureReason}`);
