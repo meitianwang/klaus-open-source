@@ -104,6 +104,7 @@ export function mountComputerUseStatusPill(bridge?: ControlStatusBridge): () => 
   }
 
   const applySnapshot = (snapshot: ControlStatusSnapshot | null) => {
+    const prevPhase = resolveControlPillPhase(latest)
     latest = snapshot
     const phase = resolveControlPillPhase(snapshot)
     const shouldHide = phase === 'idle' && snapshot !== null && snapshot.companionEnabled === false
@@ -113,6 +114,24 @@ export function mountComputerUseStatusPill(bridge?: ControlStatusBridge): () => 
     button.setAttribute('aria-label', label)
     delete button.dataset.klausTip
     button.removeAttribute('title')
+    if (
+      typeof window !== 'undefined'
+      && typeof window.dispatchEvent === 'function'
+      && phase !== 'idle'
+      && (phase !== prevPhase || Boolean(snapshot?.appName))
+    ) {
+      const EventCtor = (window as unknown as { CustomEvent?: typeof CustomEvent }).CustomEvent ?? (typeof CustomEvent === 'function' ? CustomEvent : null)
+      if (EventCtor) {
+        window.dispatchEvent(new EventCtor('klaus:companion-practice-event', {
+          detail: {
+            phase,
+            status: snapshot?.status,
+            mode: snapshot?.mode,
+            appName: snapshot?.appName,
+          },
+        }))
+      }
+    }
   }
 
   const openContextMenu = (event: MouseEvent) => {

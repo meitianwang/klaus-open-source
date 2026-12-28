@@ -9,7 +9,7 @@ export const SHORTCUTS = {
   voiceChat: { setting: 'voice_chat_shortcut', default: '', does: 'start or end live voice from any app' },
 } as const;
 export type ShortcutSlot = keyof typeof SHORTCUTS;
-export type ShortcutConflictSource = 'spotlight' | 'input_source' | 'system_reserved' | 'internal_slot' | 'unknown';
+export type ShortcutConflictSource = 'spotlight' | 'input_source' | 'system_reserved' | 'internal_slot' | 'raycast' | 'alfred' | 'claude' | 'unknown';
 export interface ShortcutConflictInfo {
   source: ShortcutConflictSource;
   occupiedSlot?: ShortcutSlot;
@@ -209,11 +209,16 @@ export function diagnoseShortcutConflict(
     if (norm === 'control+space' || norm === 'ctrl+space' || norm === 'alt+space' || norm === 'option+space' || norm === 'control+alt+space') {
       const isOptionSpace = norm === 'alt+space' || norm === 'option+space';
       const detectedLaunchers = isOptionSpace ? detectRunningConflictingLaunchers(platform) : [];
+      const firstLauncherLower = (detectedLaunchers[0] ?? '').toLowerCase();
+      const detectedSource: ShortcutConflictSource =
+        firstLauncherLower === 'raycast' || firstLauncherLower === 'alfred' || firstLauncherLower === 'claude'
+          ? firstLauncherLower
+          : 'input_source';
       const launcherTag = detectedLaunchers.length
         ? `${detectedLaunchers.join(' / ')} (e.g. Raycast / Alfred)`
         : 'Raycast / Alfred';
       return {
-        source: 'input_source',
+        source: detectedSource,
         ...(detectedLaunchers.length ? { detectedLaunchers } : {}),
         reasonEn: isOptionSpace
           ? `Conflicts with macOS input source switching or running launcher (${launcherTag}) on ⌥Space. Choose a safe alternative below.`

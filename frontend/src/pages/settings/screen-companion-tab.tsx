@@ -103,6 +103,7 @@ interface ShortcutConflictRow {
   error?: string
   conflict?: {
     source: string
+    detectedLaunchers?: string[]
     reasonEn: string
     reasonZh: string
     suggestions: string[]
@@ -345,6 +346,13 @@ export function ScreenCompanionSettingsTab() {
       if (typeof client.shortcutConflicts === 'function') {
         const res = await client.shortcutConflicts()
         if (alive.current && Array.isArray(res?.states)) setShortcutStates(res.states as ShortcutConflictRow[])
+        if (alive.current && Array.isArray(res?.borrowed)) {
+          setBorrowedSources(
+            (res.borrowed as unknown[])
+              .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              .map(item => item.toLowerCase()),
+          )
+        }
       }
     } catch { /* best effort */ }
     try {
@@ -717,11 +725,15 @@ export function ScreenCompanionSettingsTab() {
           </div>
         </div>
         {activeConflicts.map(row => {
-          const rawSource = (row.conflict?.source ?? '').toLowerCase()
-          const borrowableSource = (rawSource === 'raycast' || rawSource === 'alfred' || rawSource === 'spotlight' || rawSource === 'claude')
-            ? rawSource
-            : null
-          const isBorrowed = borrowableSource ? borrowedSources.includes(borrowableSource) : false
+          const candidates = [
+            (row.conflict?.source ?? '').toLowerCase(),
+            ...((row.conflict?.detectedLaunchers ?? []).map(item => String(item).toLowerCase())),
+          ]
+          const borrowableSources = [...new Set(
+            candidates.filter((src): src is 'raycast' | 'alfred' | 'spotlight' | 'claude' =>
+              src === 'raycast' || src === 'alfred' || src === 'spotlight' || src === 'claude',
+            ),
+          )]
           return (
             <div key={row.slot} className={`${styles.speedRow} ${styles.prefDivider}`} data-shortcut-conflict={row.slot}>
               <div className={styles.speedCopy}>
@@ -729,38 +741,43 @@ export function ScreenCompanionSettingsTab() {
                 <p className={styles.speedDesc}>{isZh ? (row.conflict?.reasonZh || row.conflict?.reasonEn) : (row.conflict?.reasonEn || row.conflict?.reasonZh)}</p>
               </div>
               <div className={styles.queueActions}>
-                {isMac && borrowableSource && (
-                  <StorageButton
-                    disabled={borrowBusy}
-                    onClick={async () => {
-                      const client = api()
-                      if (!client) return
-                      setBorrowBusy(true)
-                      try {
-                        if (isBorrowed) {
-                          const res = await client.restoreShortcut?.(borrowableSource)
-                          if (res?.ok) {
-                            setBorrowedSources(prev => prev.filter(s => s !== borrowableSource))
-                            showToast(isZh ? `已归还 ${borrowableSource} 热键` : `Restored ${borrowableSource} shortcut`)
+                {isMac && borrowableSources.map(borrowableSource => {
+                  const isBorrowed = borrowedSources.includes(borrowableSource)
+                  return (
+                    <StorageButton
+                      key={borrowableSource}
+                      data-borrow-source={borrowableSource}
+                      disabled={borrowBusy}
+                      onClick={async () => {
+                        const client = api()
+                        if (!client) return
+                        setBorrowBusy(true)
+                        try {
+                          if (isBorrowed) {
+                            const res = await client.restoreShortcut?.(borrowableSource)
+                            if (res?.ok) {
+                              setBorrowedSources(prev => prev.filter(s => s !== borrowableSource))
+                              showToast(isZh ? `已归还 ${borrowableSource} 热键` : `Restored ${borrowableSource} shortcut`)
+                            }
+                          } else {
+                            const res = await client.borrowShortcut?.(borrowableSource)
+                            if (res?.ok) {
+                              setBorrowedSources(prev => [...new Set([...prev, borrowableSource])])
+                              showToast(isZh ? `已临时借用 ${borrowableSource} 冲突热键，退出时自动归还` : `Temporarily borrowed ${borrowableSource} shortcut (auto-restored on exit)`)
+                            }
                           }
-                        } else {
-                          const res = await client.borrowShortcut?.(borrowableSource)
-                          if (res?.ok) {
-                            setBorrowedSources(prev => [...new Set([...prev, borrowableSource])])
-                            showToast(isZh ? `已临时借用 ${borrowableSource} 冲突热键，退出时自动归还` : `Temporarily borrowed ${borrowableSource} shortcut (auto-restored on exit)`)
-                          }
+                          await loadWorkspaceExtras()
+                        } finally {
+                          setBorrowBusy(false)
                         }
-                        await loadWorkspaceExtras()
-                      } finally {
-                        setBorrowBusy(false)
-                      }
-                    }}
-                  >
-                    {isBorrowed
-                      ? (isZh ? `归还 ${borrowableSource} 热键` : `Restore ${borrowableSource}`)
-                      : (isZh ? `临时借用 ${borrowableSource} 热键` : `Borrow from ${borrowableSource}`)}
-                  </StorageButton>
-                )}
+                      }}
+                    >
+                      {isBorrowed
+                        ? (isZh ? `归还 ${borrowableSource} 热键` : `Restore ${borrowableSource}`)
+                        : (isZh ? `临时借用 ${borrowableSource} 热键` : `Borrow from ${borrowableSource}`)}
+                    </StorageButton>
+                  )
+                })}
                 {(row.conflict?.suggestions ?? []).slice(0, 2).map(candidate => (
                   <StorageButton key={candidate} onClick={() => void applySafeShortcut(row.slot, candidate)}>
                     {t('computer_use_shortcut_conflict_apply').replace('{shortcut}', formatShortcutBadge(candidate, isMac))}

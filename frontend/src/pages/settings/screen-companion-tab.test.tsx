@@ -6,6 +6,8 @@ import { NAV_ENTRIES, visibleNavEntries } from './settings-nav-entries'
 import { SETTINGS_TAB_IDS } from './shell'
 import { ComputerUseSettingsTab } from './computer-use-tab'
 import { ScreenCompanionSettingsTab } from './screen-companion-tab'
+import CompanionOnboardingModal from '../companion-onboarding/CompanionOnboardingModal'
+import { mountComputerUseStatusPill, type ControlStatusSnapshot } from '../../chat/panels/computer-use-status-pill'
 
 describe('Screen Companion & Computer Use settings split (Plan A)', () => {
   const prevWindow = (globalThis as any).window
@@ -208,9 +210,10 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     expect(savedKv).toEqual([{ key: 'desktop_pet.realtime_voice.codex', value: 'sage' }])
     rtRoot.unmount()
 
-    // 5. Verify macOS conflicting shortcut Borrow -> Restore flow and default 0.32 fall speed.
+    // 5. Verify macOS conflicting shortcut Borrow -> Remount Hydrate -> Restore flow with real detectedLaunchers shape.
     const borrowedCalls: string[] = []
     const restoredCalls: Array<string | undefined> = []
+    const activeBorrowed = new Set<string>()
     ;(domWindow as any).settingsApi.computerUse.shortcutConflicts = async () => ({
       states: [
         {
@@ -218,20 +221,25 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
           effective: 'Alt+Space',
           active: null,
           conflict: {
-            source: 'raycast',
-            reasonEn: 'Conflicts with Raycast',
-            reasonZh: '与 Raycast 冲突',
+            source: 'input_source',
+            detectedLaunchers: ['Raycast'],
+            reasonEn: 'Conflicts with macOS input source switching or running launcher (Raycast)',
+            reasonZh: '⌥Space 与 macOS 输入法切换或第三方启动器（Raycast）冲突',
             suggestions: ['Control+Option+Space'],
           },
         },
       ],
+      borrowed: [...activeBorrowed],
     })
     ;(domWindow as any).settingsApi.computerUse.borrowShortcut = async (src: string) => {
       borrowedCalls.push(src)
+      activeBorrowed.add(src)
       return { ok: true }
     }
     ;(domWindow as any).settingsApi.computerUse.restoreShortcut = async (src?: string) => {
       restoredCalls.push(src)
+      if (src) activeBorrowed.delete(src)
+      else activeBorrowed.clear()
       return { ok: true, restored: src ? [src] : ['raycast'] }
     }
     const borrowHost = domWindow.document.createElement('div')
@@ -241,21 +249,96 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     await new Promise(resolve => setTimeout(resolve, 25))
     const conflictRow = borrowHost.querySelector('[data-shortcut-conflict="screenCompanion"]')
     expect(conflictRow).not.toBeNull()
-    const borrowBtn = Array.from(conflictRow?.querySelectorAll('button') ?? []).find(b =>
-      (b.textContent ?? '').toLowerCase().includes('raycast'),
-    ) as unknown as HTMLButtonElement | undefined
-    expect(borrowBtn).toBeDefined()
+    const borrowBtn = conflictRow?.querySelector('button[data-borrow-source="raycast"]') as unknown as HTMLButtonElement | null
+    expect(borrowBtn).not.toBeNull()
     borrowBtn?.click()
     await new Promise(resolve => setTimeout(resolve, 25))
     expect(borrowedCalls).toEqual(['raycast'])
-    const restoreBtn = Array.from(conflictRow?.querySelectorAll('button') ?? []).find(b =>
-      (b.textContent ?? '').includes('Restore') || (b.textContent ?? '').includes('归还'),
-    ) as unknown as HTMLButtonElement | undefined
-    expect(restoreBtn).toBeDefined()
+    borrowRoot.unmount()
+
+    // Remount settings tab from scratch: must hydrate borrowedSources from shortcutConflicts().borrowed!
+    const remountHost = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(remountHost)
+    const remountRoot = createRoot(remountHost as unknown as Element)
+    flushSync(() => { remountRoot.render(<ScreenCompanionSettingsTab />) })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const remountRow = remountHost.querySelector('[data-shortcut-conflict="screenCompanion"]')
+    const restoreBtn = remountRow?.querySelector('button[data-borrow-source="raycast"]') as unknown as HTMLButtonElement | null
+    expect(restoreBtn).not.toBeNull()
+    expect((restoreBtn?.textContent ?? '').includes('Restore') || (restoreBtn?.textContent ?? '').includes('归还')).toBe(true)
     restoreBtn?.click()
     await new Promise(resolve => setTimeout(resolve, 25))
     expect(restoredCalls).toEqual(['raycast'])
-    expect(borrowHost.textContent).not.toContain('0.72')
-    borrowRoot.unmount()
+    expect(remountHost.textContent).not.toContain('0.72')
+    remountRoot.unmount()
+  })
+
+  test('CompanionOnboardingModal advances on real controlling status and real klaus:companion-practice-event from status pill', async () => {
+    let pushedControlHandler: ((payload: any) => void) | null = null
+    ;(domWindow as any).settingsApi = {
+      computerUse: {
+        controlState: async () => ({ mode: 'control-companion', status: 'controlling', appName: 'Notes' }),
+        openCompanion: async () => ({ ok: true }),
+      },
+    }
+    ;(domWindow as any).klaus = {
+      settings: { computerUse: (domWindow as any).settingsApi.computerUse },
+      on: {
+        computerUseControlStateChanged: (cb: (payload: any) => void) => {
+          pushedControlHandler = cb
+          return () => { pushedControlHandler = null }
+        },
+      },
+    }
+
+    // Mount status pill controller (real dispatcher of klaus:companion-practice-event)
+    const pillBtn = domWindow.document.createElement('button')
+    pillBtn.id = 'btn-rail-screen-companion'
+    domWindow.document.body.appendChild(pillBtn)
+    const practicedEvents: Array<{ detail?: { status?: string; phase?: string } }> = []
+    domWindow.addEventListener('klaus:companion-practice-event', ev => { practicedEvents.push(ev as unknown as { detail?: { status?: string; phase?: string } }) })
+    let pillSub: ((snap: ControlStatusSnapshot) => void) | null = null
+    const unmountPill = mountComputerUseStatusPill({
+      getState: async () => ({ mode: 'new-conversation', guideCount: 0 }),
+      subscribeControl: (h: (snap: ControlStatusSnapshot) => void) => { pillSub = h; return () => { pillSub = null } },
+      openCompanion: async () => {},
+    })
+
+    // Mount CompanionOnboardingModal
+    const modalHost = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(modalHost)
+    const modalRoot = createRoot(modalHost as unknown as Element)
+    flushSync(() => {
+      modalRoot.render(
+        <CompanionOnboardingModal open={true} isZh={true} onClose={() => {}} onComplete={() => {}} />,
+      )
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    // Real status === 'controlling' (NOT nonexistent 'active') must unlock Step 1 Next button!
+    // StorageDialog renders via portal into document.body, so query from domWindow.document.body.
+    const findBtn = (label: string) =>
+      Array.from(domWindow.document.body.querySelectorAll('button')).find(b => (b.textContent ?? '').includes(label)) as unknown as HTMLButtonElement | undefined
+    const nextBtn = findBtn('下一步')
+    expect(nextBtn).toBeDefined()
+    expect(nextBtn?.disabled).toBe(false)
+
+    // Advance to Step 2 and emit a real status transition via the status pill controller
+    nextBtn?.click()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(pushedControlHandler).not.toBeNull()
+    const firePill = pillSub as ((snap: ControlStatusSnapshot) => void) | null
+    firePill?.({ mode: 'control-companion', status: 'guiding', appName: 'Calendar', guideCount: 0 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(practicedEvents.length).toBeGreaterThan(0)
+    expect(practicedEvents[0]?.detail?.status).toBe('guiding')
+
+    // Step 2 should now be completed by the real event!
+    const step2Next = findBtn('下一步')
+    expect(step2Next?.disabled).toBe(false)
+
+    modalRoot.unmount()
+    unmountPill()
+    pillBtn.remove()
   })
 })

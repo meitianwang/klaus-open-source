@@ -1617,7 +1617,7 @@ static BOOL RunningSessionLoop = NO;
 
 // --- Multi-display resident SCStream ring buffer (zero-disk-IO frame pool) ---
 static const double ResidentDisplayIdleTimeoutSec = 45.0;
-static const double ShareableContentCacheTtlSec = 2.0;
+static const double ShareableContentCacheTtlSec = 8.0;
 
 @interface ResidentDisplayStream : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) CGDirectDisplayID displayId;
@@ -1722,10 +1722,33 @@ static const double ShareableContentCacheTtlSec = 2.0;
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
             && self.targetWidth == clampedW && self.targetHeight == clampedH
-            && self.targetFps == clampedFps
             && fabs(self.frame.size.width - display.frame.size.width) < 1.0
             && fabs(self.frame.size.height - display.frame.size.height) < 1.0) {
             self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+            if (self.targetFps == clampedFps) {
+                return YES;
+            }
+            // Dynamically adjust minimumFrameInterval in-place without tearing down SCStream or resetting frameSequence.
+            SCStream *liveStream = self.stream;
+            SCStreamConfiguration *updated = [SCStreamConfiguration new];
+            updated.width = clampedW;
+            updated.height = clampedH;
+            updated.pixelFormat = kCVPixelFormatType_32BGRA;
+            updated.showsCursor = NO;
+            updated.queueDepth = 5;
+            updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+            updated.capturesAudio = NO;
+            self.targetFps = clampedFps;
+            self.liveMode = live;
+            __block BOOL done = NO;
+            [liveStream updateConfiguration:updated completionHandler:^(NSError *error) {
+                (void)error;
+                done = YES;
+            }];
+            double deadline = CFAbsoluteTimeGetCurrent() + 0.08;
+            while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+            }
             return YES;
         }
     }
@@ -1819,6 +1842,43 @@ static NSString *ActiveDisplayTopologySignature(void) {
     self.cachedDisplaySignature = sig;
     return content;
 }
+- (void)setTargetFps:(NSInteger)fps forDisplayId:(CGDirectDisplayID)displayId {
+    ResidentDisplayStream *entry = self.streams[@(displayId)];
+    if (!entry) return;
+    NSInteger clampedFps = fps >= 1 && fps <= 60 ? fps : 15;
+    SCStream *liveStream = nil;
+    NSUInteger w = 0, h = 0;
+    @synchronized(entry) {
+        if (!entry.active || !entry.stream || entry.streamError || entry.targetFps == clampedFps) return;
+        liveStream = entry.stream;
+        w = entry.targetWidth;
+        h = entry.targetHeight;
+        entry.targetFps = clampedFps;
+    }
+    if (!liveStream || w < 64 || h < 64) return;
+    SCStreamConfiguration *updated = [SCStreamConfiguration new];
+    updated.width = w;
+    updated.height = h;
+    updated.pixelFormat = kCVPixelFormatType_32BGRA;
+    updated.showsCursor = NO;
+    updated.queueDepth = 5;
+    updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+    updated.capturesAudio = NO;
+    __block BOOL done = NO;
+    [liveStream updateConfiguration:updated completionHandler:^(NSError *error) {
+        (void)error;
+        done = YES;
+    }];
+    double deadline = CFAbsoluteTimeGetCurrent() + 0.05;
+    while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+    }
+}
+- (NSInteger)targetFpsForDisplayId:(CGDirectDisplayID)displayId {
+    ResidentDisplayStream *entry = self.streams[@(displayId)];
+    if (!entry) return 0;
+    @synchronized(entry) { return entry.active ? entry.targetFps : 0; }
+}
 - (CGImageRef)copyImageForDisplay:(SCDisplay *)display
                  excludingWindows:(NSArray<SCWindow *> *)excluded
                       targetWidth:(double)capW
@@ -1843,13 +1903,13 @@ static NSString *ActiveDisplayTopologySignature(void) {
         return NULL;
     }
     if (waitAfterMs > 0) {
-        double deadline = CFAbsoluteTimeGetCurrent() + 0.045;
+        double deadline = CFAbsoluteTimeGetCurrent() + 0.036;
         while (CFAbsoluteTimeGetCurrent() < deadline) {
             uint64_t s = 0; double ts = 0;
             CVPixelBufferRef probe = [entry copyLatestPixelBufferWithSequence:&s timestampMs:&ts];
             if (probe) CVPixelBufferRelease(probe);
             if (ts >= waitAfterMs) break;
-            Pause(0.002);
+            Pause(0.001);
         }
     }
     uint64_t seq = 0;
@@ -2784,6 +2844,7 @@ static BOOL ProbeVideoToolboxHardware(void) {
 
 typedef struct {
     size_t encodedBytes;
+    CMSampleBufferRef sampleBuffer;
     BOOL completed;
 } PersistentVtFrameResult;
 
@@ -2801,88 +2862,85 @@ static void PersistentVtOutputCallback(
     if (status == noErr && sampleBuffer) {
         CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
         if (bb) res->encodedBytes = CMBlockBufferGetDataLength(bb);
+        res->sampleBuffer = (CMSampleBufferRef)CFRetain(sampleBuffer);
     }
     res->completed = YES;
 }
 
 static VTCompressionSessionRef PersistentVtSession = NULL;
+static CMFormatDescriptionRef PersistentVtFormatDesc = NULL;
 static int32_t PersistentVtWidth = 0;
 static int32_t PersistentVtHeight = 0;
-static int64_t PersistentVtFrameIndex = 0;
 
-static NSDictionary *EncodeRealtimeFrameVideoToolbox(CGImageRef image, size_t width, size_t height) {
-    if (!image || width < 32 || height < 32) return nil;
-    int32_t evenW = (int32_t)(width & ~(size_t)1);
-    int32_t evenH = (int32_t)(height & ~(size_t)1);
-    BOOL reused = NO;
-    if (PersistentVtSession && PersistentVtWidth == evenW && PersistentVtHeight == evenH) {
-        reused = YES;
-    } else {
-        if (PersistentVtSession) {
-            VTCompressionSessionInvalidate(PersistentVtSession);
-            CFRelease(PersistentVtSession);
-            PersistentVtSession = NULL;
-        }
-        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
-        OSStatus createStatus = VTCompressionSessionCreate(
-            kCFAllocatorDefault, evenW, evenH, kCMVideoCodecType_H264,
-            (__bridge CFDictionaryRef)spec, NULL, NULL, PersistentVtOutputCallback, NULL, &PersistentVtSession);
-        if (createStatus != noErr || !PersistentVtSession) {
-            PersistentVtSession = NULL;
-            return nil;
-        }
-        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
-        int32_t bitrate = MAX(600000, evenW * evenH * 2);
-        CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
-        if (brRef) {
-            VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
-            CFRelease(brRef);
-        }
-        VTCompressionSessionPrepareToEncodeFrames(PersistentVtSession);
-        PersistentVtWidth = evenW;
-        PersistentVtHeight = evenH;
+static VTCompressionSessionRef EnsurePersistentVtSession(int32_t evenW, int32_t evenH, int32_t fps, BOOL *reusedOut) {
+    if (reusedOut) *reusedOut = NO;
+    if (evenW < 32 || evenH < 32) return NULL;
+    if (PersistentVtSession && PersistentVtFormatDesc && PersistentVtWidth == evenW && PersistentVtHeight == evenH) {
+        if (reusedOut) *reusedOut = YES;
+        return PersistentVtSession;
     }
-
-    double t0 = NowMs();
-    CVPixelBufferRef pb = NULL;
+    if (PersistentVtSession) {
+        VTCompressionSessionInvalidate(PersistentVtSession);
+        CFRelease(PersistentVtSession);
+        PersistentVtSession = NULL;
+    }
+    if (PersistentVtFormatDesc) {
+        CFRelease(PersistentVtFormatDesc);
+        PersistentVtFormatDesc = NULL;
+    }
+    NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
+    OSStatus createStatus = VTCompressionSessionCreate(
+        kCFAllocatorDefault, evenW, evenH, kCMVideoCodecType_H264,
+        (__bridge CFDictionaryRef)spec, NULL, NULL, PersistentVtOutputCallback, NULL, &PersistentVtSession);
+    if (createStatus != noErr || !PersistentVtSession) {
+        PersistentVtSession = NULL;
+        return NULL;
+    }
+    VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    int32_t maxKey = MAX(1, fps * 2);
+    CFNumberRef keyRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &maxKey);
+    if (keyRef) {
+        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyRef);
+        CFRelease(keyRef);
+    }
+    int32_t bitrate = MAX(600000, evenW * evenH * 2);
+    CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+    if (brRef) {
+        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
+        CFRelease(brRef);
+    }
+    VTCompressionSessionPrepareToEncodeFrames(PersistentVtSession);
+    // Warm up once to obtain the H.264 CMFormatDescription (SPS/PPS avcC) required by AVAssetWriter passthrough.
+    CVPixelBufferRef warmPb = NULL;
     NSDictionary *pbAttrs = @{
         (__bridge NSString *)kCVPixelBufferCGImageCompatibilityKey: @YES,
         (__bridge NSString *)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
     };
-    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)evenW, (size_t)evenH, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &pb) != kCVReturnSuccess || !pb) {
-        return nil;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)evenW, (size_t)evenH, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &warmPb) == kCVReturnSuccess && warmPb) {
+        PersistentVtFrameResult warmRes = { 0, NULL, NO };
+        NSDictionary *kfProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+        OSStatus wSt = VTCompressionSessionEncodeFrame(
+            PersistentVtSession, warmPb, CMTimeMake(0, MAX(1, fps)), CMTimeMake(1, MAX(1, fps)),
+            (__bridge CFDictionaryRef)kfProps, &warmRes, NULL);
+        if (wSt == noErr) VTCompressionSessionCompleteFrames(PersistentVtSession, CMTimeMake(0, MAX(1, fps)));
+        if (warmRes.sampleBuffer) {
+            CMFormatDescriptionRef desc = CMSampleBufferGetFormatDescription(warmRes.sampleBuffer);
+            if (desc) PersistentVtFormatDesc = (CMFormatDescriptionRef)CFRetain(desc);
+            CFRelease(warmRes.sampleBuffer);
+        }
+        CVPixelBufferRelease(warmPb);
     }
-    CVPixelBufferLockBaseAddress(pb, 0);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(
-        CVPixelBufferGetBaseAddress(pb), (size_t)evenW, (size_t)evenH, 8, CVPixelBufferGetBytesPerRow(pb), cs,
-        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
-    if (ctx) {
-        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)evenW, (CGFloat)evenH), image);
-        CGContextRelease(ctx);
+    if (!PersistentVtFormatDesc) {
+        VTCompressionSessionInvalidate(PersistentVtSession);
+        CFRelease(PersistentVtSession);
+        PersistentVtSession = NULL;
+        return NULL;
     }
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-
-    PersistentVtFrameResult res = { 0, NO };
-    CMTime pts = CMTimeMake(PersistentVtFrameIndex++, 30);
-    NSDictionary *frameProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
-    OSStatus encStatus = VTCompressionSessionEncodeFrame(
-        PersistentVtSession, pb, pts, CMTimeMake(1, 30), (__bridge CFDictionaryRef)frameProps, &res, NULL);
-    if (encStatus == noErr) {
-        VTCompressionSessionCompleteFrames(PersistentVtSession, pts);
-    }
-    CVPixelBufferRelease(pb);
-    double elapsedMs = round((NowMs() - t0) * 100.0) / 100.0;
-    if (encStatus != noErr || !res.completed || res.encodedBytes == 0) return nil;
-    return @{
-        @"vtEncodedBytes": @(res.encodedBytes),
-        @"vtEncodeMs": @(elapsedMs),
-        @"vtSessionReused": @(reused),
-        @"codec": @"h264",
-    };
+    PersistentVtWidth = evenW;
+    PersistentVtHeight = evenH;
+    return PersistentVtSession;
 }
 
 static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
@@ -2914,6 +2972,10 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
 @property(nonatomic) double startedAtMs;
 @property(nonatomic) BOOL recording;
 @property(nonatomic) BOOL hardwareAccelerated;
+@property(nonatomic) BOOL usesPersistentVtPassthrough;
+@property(nonatomic) BOOL vtSessionReused;
+@property(nonatomic) uint64_t vtEncodedBytesTotal;
+@property(nonatomic) double vtEncodeMsTotal;
 @property(nonatomic) NSMutableData *mixSamples;
 @property(nonatomic) int64_t uplinkCursorSamples;
 @property(nonatomic) int64_t downlinkCursorSamples;
@@ -3044,24 +3106,37 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
     NSError *err = nil;
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&err];
     if (!writer || err) Fail([NSString stringWithFormat:@"Review MP4 writer init failed: %@", err.localizedDescription ?: @"unknown"]);
-    NSDictionary *videoSettings = @{
-        AVVideoCodecKey: AVVideoCodecTypeH264,
-        AVVideoWidthKey: @(evenW),
-        AVVideoHeightKey: @(evenH),
-        AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @(evenW * evenH * 2),
-            AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
-            AVVideoMaxKeyFrameIntervalKey: @(clampedFps * 2),
-        },
-    };
-    AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
-    input.expectsMediaDataInRealTime = YES;
-    NSDictionary *pbAttrs = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-        (__bridge NSString *)kCVPixelBufferWidthKey: @(evenW),
-        (__bridge NSString *)kCVPixelBufferHeightKey: @(evenH),
-    };
-    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:pbAttrs];
+    BOOL vtReused = NO;
+    VTCompressionSessionRef vtSession = EnsurePersistentVtSession((int32_t)evenW, (int32_t)evenH, (int32_t)clampedFps, &vtReused);
+    AVAssetWriterInput *input = nil;
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = nil;
+    BOOL usesVtPassthrough = NO;
+    if (vtSession && PersistentVtFormatDesc) {
+        // Real production VideoToolbox H.264 passthrough: compressed CMSampleBuffer frames from the
+        // persistent VTCompressionSession are written directly into the MP4 track with zero discarded bytes.
+        input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:nil sourceFormatHint:PersistentVtFormatDesc];
+        input.expectsMediaDataInRealTime = YES;
+        usesVtPassthrough = YES;
+    } else {
+        NSDictionary *videoSettings = @{
+            AVVideoCodecKey: AVVideoCodecTypeH264,
+            AVVideoWidthKey: @(evenW),
+            AVVideoHeightKey: @(evenH),
+            AVVideoCompressionPropertiesKey: @{
+                AVVideoAverageBitRateKey: @(evenW * evenH * 2),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
+                AVVideoMaxKeyFrameIntervalKey: @(clampedFps * 2),
+            },
+        };
+        input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+        input.expectsMediaDataInRealTime = YES;
+        NSDictionary *pbAttrs = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(evenW),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(evenH),
+        };
+        adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:pbAttrs];
+    }
     if (![writer canAddInput:input]) Fail(@"Review MP4 writer rejected H.264 video input");
     [writer addInput:input];
 
@@ -3125,6 +3200,10 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
     self.audioChannels = audioChannels;
     self.startedAtMs = NowMs();
     self.hardwareAccelerated = ProbeVideoToolboxHardware();
+    self.usesPersistentVtPassthrough = usesVtPassthrough;
+    self.vtSessionReused = vtReused;
+    self.vtEncodedBytesTotal = 0;
+    self.vtEncodeMsTotal = 0.0;
     self.mixSamples = [NSMutableData data];
     self.uplinkCursorSamples = 0;
     self.downlinkCursorSamples = 0;
@@ -3136,6 +3215,8 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
         @"height": @(evenH),
         @"fps": @(clampedFps),
         @"codec": @"h264",
+        @"videoEncoder": usesVtPassthrough ? @"persistent_videotoolbox_h264" : @"avassetwriter_h264",
+        @"vtSessionReused": @(vtReused),
         @"audioCodec": audioCodecName,
         @"audioSampleRate": @(audioRate),
         @"hardwareAccelerated": @(self.hardwareAccelerated),
@@ -3144,7 +3225,7 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
 - (BOOL)appendCGImage:(CGImageRef)image {
     if (!self.recording || !image || !self.videoInput.isReadyForMoreMediaData) return NO;
     CVPixelBufferRef pb = NULL;
-    CVPixelBufferPoolRef pool = self.adaptor.pixelBufferPool;
+    CVPixelBufferPoolRef pool = self.adaptor ? self.adaptor.pixelBufferPool : NULL;
     if (pool) {
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
     } else {
@@ -3164,7 +3245,31 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
     }
     CVPixelBufferUnlockBaseAddress(pb, 0);
     CMTime pts = CMTimeMake(self.frameCount, (int32_t)self.fps);
-    BOOL ok = [self.adaptor appendPixelBuffer:pb withPresentationTime:pts];
+    CMTime dur = CMTimeMake(1, (int32_t)self.fps);
+    BOOL ok = NO;
+    if (self.usesPersistentVtPassthrough && PersistentVtSession) {
+        double t0 = NowMs();
+        PersistentVtFrameResult res = { 0, NULL, NO };
+        NSDictionary *frameProps = (self.frameCount == 0 || (self.frameCount % MAX(1, self.fps * 2) == 0))
+            ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
+            : nil;
+        OSStatus encStatus = VTCompressionSessionEncodeFrame(
+            PersistentVtSession, pb, pts, dur, (__bridge CFDictionaryRef)frameProps, &res, NULL);
+        if (encStatus == noErr) {
+            VTCompressionSessionCompleteFrames(PersistentVtSession, pts);
+        }
+        double elapsed = fmax(0.0, NowMs() - t0);
+        if (encStatus == noErr && res.completed && res.sampleBuffer) {
+            ok = [self.videoInput appendSampleBuffer:res.sampleBuffer];
+            if (ok) {
+                self.vtEncodedBytesTotal += res.encodedBytes;
+                self.vtEncodeMsTotal += elapsed;
+            }
+        }
+        if (res.sampleBuffer) CFRelease(res.sampleBuffer);
+    } else if (self.adaptor) {
+        ok = [self.adaptor appendPixelBuffer:pb withPresentationTime:pts];
+    }
     CVPixelBufferRelease(pb);
     if (ok) self.frameCount += 1;
     return ok;
@@ -3218,6 +3323,10 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
     NSString *audioCodec = self.audioCodecName ?: @"none";
     double durationMs = fmax(0.0, NowMs() - self.startedAtMs);
     BOOL hw = self.hardwareAccelerated;
+    BOOL vtPassthrough = self.usesPersistentVtPassthrough;
+    BOOL vtReused = self.vtSessionReused;
+    uint64_t vtBytes = self.vtEncodedBytesTotal;
+    double vtAvgMs = frames > 0 ? round((self.vtEncodeMsTotal / (double)frames) * 100.0) / 100.0 : 0.0;
     AVAssetWriterStatus status = self.writer.status;
     self.writer = nil; self.videoInput = nil; self.audioInput = nil; self.adaptor = nil;
     return @{
@@ -3228,6 +3337,10 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
         @"sizeBytes": @(sizeBytes),
         @"durationMs": @(llround(durationMs)),
         @"codec": @"h264",
+        @"videoEncoder": vtPassthrough ? @"persistent_videotoolbox_h264" : @"avassetwriter_h264",
+        @"vtSessionReused": @(vtReused),
+        @"vtEncodedBytesTotal": @(vtBytes),
+        @"vtAvgEncodeMs": @(vtAvgMs),
         @"audioCodec": audioCodec,
         @"hardwareAccelerated": @(hw),
         @"completed": @(status == AVAssetWriterStatusCompleted),
@@ -3863,12 +3976,17 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         encoderBackend = @"imageio_jpeg";
         @try {
             if (ActiveReviewRecorder && ActiveReviewRecorder.recording) {
-                [ActiveReviewRecorder appendCGImage:composed];
-            }
-            BOOL useVtEncode = [args[@"encodeVideoToolbox"] isKindOfClass:NSNumber.class] && [args[@"encodeVideoToolbox"] boolValue];
-            if (useVtEncode && ProbeVideoToolboxHardware()) {
-                vtMeta = EncodeRealtimeFrameVideoToolbox(composed, dstW, dstH);
-                if (vtMeta) encoderBackend = @"videotoolbox_h264+imageio_jpeg";
+                uint64_t beforeVtBytes = ActiveReviewRecorder.vtEncodedBytesTotal;
+                double beforeVtMs = ActiveReviewRecorder.vtEncodeMsTotal;
+                if ([ActiveReviewRecorder appendCGImage:composed] && ActiveReviewRecorder.usesPersistentVtPassthrough) {
+                    vtMeta = @{
+                        @"vtEncodedBytes": @(ActiveReviewRecorder.vtEncodedBytesTotal - beforeVtBytes),
+                        @"vtEncodeMs": @(round((ActiveReviewRecorder.vtEncodeMsTotal - beforeVtMs) * 100.0) / 100.0),
+                        @"vtSessionReused": @(ActiveReviewRecorder.vtSessionReused || ActiveReviewRecorder.frameCount > 1),
+                        @"codec": @"h264",
+                        @"consumedByReviewMp4": @YES,
+                    };
+                }
             }
             double quality = options.jpegQuality > 0 ? options.jpegQuality : ObservationJpegQuality;
             encoded = EncodeJpegFastImageIO(composed, quality);
@@ -4620,7 +4738,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     }
     CGRect virtualBounds = DesktopVirtualBounds();
     NSString *singlePointerBackend = [args[@"pointerBackend"] isKindOfClass:NSString.class] ? args[@"pointerBackend"] : @"cgEvent";
-    BOOL singleTryIoHid = [singlePointerBackend isEqualToString:@"ioHIDPostEvent"];
+    BOOL singleTryIoHid = [singlePointerBackend isEqualToString:@"ioHIDPostEvent"] || [singlePointerBackend isEqualToString:@"auto"];
 
     if ([name isEqualToString:@"click"]) {
         GuardNoMouseHeld();
@@ -4907,13 +5025,27 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
     NSMutableArray<NSDictionary *> *executed = [NSMutableArray arrayWithCapacity:steps.count];
     BOOL displayChangedAborted = NO;
     BOOL usedIoHidBackend = NO;
-    double hidAccel = [pointerBackend isEqualToString:@"ioHIDPostEvent"] ? QueryHidPointerAcceleration() : -1.0;
+    BOOL useHidBackend = [pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"auto"];
+    double hidAccel = useHidBackend ? QueryHidPointerAcceleration() : -1.0;
     if (hidAccel > 0.0) {
         double accelFactor = fmax(0.75, fmin(1.25, 1.0 / fmax(0.5, hidAccel)));
         clickPacingSec *= accelFactor;
     }
     BOOL observeAfter = [args[@"observeAfter"] isKindOfClass:NSNumber.class] ? [args[@"observeAfter"] boolValue] : NO;
-    uint64_t preActionFrameSeq = DisplayPool ? [DisplayPool latestSequenceForDisplayId:initialDisplayId ? initialDisplayId : CGMainDisplayID()] : 0;
+    CGDirectDisplayID targetObserveDisplay = initialDisplayId ? initialDisplayId : CGMainDisplayID();
+    NSInteger callerCaptureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
+        ? (NSInteger)Numeric(args[@"captureFps"], 1, 60)
+        : 0;
+    NSInteger tailCaptureFps = [args[@"tailCaptureFps"] isKindOfClass:NSNumber.class]
+        ? (NSInteger)Numeric(args[@"tailCaptureFps"], 15, 60)
+        : 60;
+    NSInteger priorStreamFps = DisplayPool ? [DisplayPool targetFpsForDisplayId:targetObserveDisplay] : 0;
+    if (observeAfter && DisplayPool && priorStreamFps > 0 && priorStreamFps < tailCaptureFps) {
+        // Temporarily boost the resident SCStream to high-rate cadence before steps run so the
+        // post-action tail frame lands within one refresh interval even when user idle FPS is 5.
+        [DisplayPool setTargetFps:tailCaptureFps forDisplayId:targetObserveDisplay];
+    }
+    uint64_t preActionFrameSeq = DisplayPool ? [DisplayPool latestSequenceForDisplayId:targetObserveDisplay] : 0;
 
     if (isolateCursor) SetSystemCursorIsolated(YES);
     @try {
@@ -5054,7 +5186,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
     }
 
     NSMutableDictionary *out = [@{
-        @"ok": @(!displayChangedAborted),
+        @"ok": displayChangedAborted ? @NO : @YES,
         @"executedCount": @(executed.count),
         @"steps": executed,
         @"pointerBackend": usedIoHidBackend ? @"ioHIDPostEvent" : pointerBackend,
@@ -5072,7 +5204,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
             @"imageDetail": Text(args[@"imageDetail"]).length ? args[@"imageDetail"] : @"fast",
             @"includeCursor": @YES,
             @"waitTimestampMs": @(PostedAt),
-            @"captureFps": @(args[@"captureFps"] ? (NSInteger)Numeric(args[@"captureFps"], 1, 60) : 60),
+            @"captureFps": @(tailCaptureFps),
         } mutableCopy];
         if (args[@"viewMode"]) obsArgs[@"viewMode"] = args[@"viewMode"];
         if (args[@"displayId"]) obsArgs[@"displayId"] = args[@"displayId"];
@@ -5082,6 +5214,11 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         out[@"tailFrameSequence"] = obs[@"frameSequence"] ?: @0;
         NSString *shotB64 = [obs[@"screenshot"] isKindOfClass:NSDictionary.class] ? Text(obs[@"screenshot"][@"data"]) : @"";
         out[@"tailImageBytes"] = @(shotB64.length > 0 ? (shotB64.length * 3) / 4 : 0);
+        // Restore the user's configured idle captureFps in-place after the high-rate tail capture.
+        NSInteger restoreFps = callerCaptureFps > 0 ? callerCaptureFps : priorStreamFps;
+        if (DisplayPool && restoreFps > 0 && restoreFps < tailCaptureFps) {
+            [DisplayPool setTargetFps:restoreFps forDisplayId:targetObserveDisplay];
+        }
     }
     return out;
 }

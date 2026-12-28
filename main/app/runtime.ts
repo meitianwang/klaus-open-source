@@ -5005,7 +5005,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       broadcaster.emit('screen-companion:realtime-event', event as unknown as Json);
     },
     onAudioChunk: chunk => {
-      void computerUse?.appendReviewAudio(chunk.sessionId, chunk.pcm16Base64, { sampleRate: chunk.sampleRate, channels: chunk.channels }).catch(() => {});
+      void computerUse?.appendReviewAudio(chunk.sessionId, chunk.pcm16Base64, {
+        sampleRate: chunk.sampleRate,
+        channels: chunk.channels,
+        direction: chunk.direction,
+      }).catch(() => {});
     },
     onEngineEvent: event => {
       if (!event.sessionId) return;

@@ -19,7 +19,11 @@ import {
 import { companionNotesHtml } from '../main/app/companion-notes-window';
 import { MACOS_SYMBOLIC_HOTKEYS, formatSymbolicHotkeysPromptLine } from '../main/services/computer-use/keys';
 import { SCREEN_COMPANION_BASE_PROMPT } from '../main/services/session-init';
-import { borrowConflictingShortcut, listBorrowedShortcuts, restoreBorrowedShortcuts } from '../main/app/shortcuts';
+import { borrowConflictingShortcut, diagnoseShortcutConflict, listBorrowedShortcuts, restoreBorrowedShortcuts } from '../main/app/shortcuts';
+import { DesktopPetRealtime } from '../main/pets/realtime';
+import { registerComputerUseSettingsHandlers } from '../main/ipc/handlers/computer-use';
+import { ChannelRegistry } from '../main/ipc/registry';
+import type { Json } from '../main/ipc/contract';
 
 function generateSinePcm16Base64(sampleRate: number, durationSec: number, freqHz = 440): string {
   const numSamples = Math.floor(sampleRate * durationSec);
@@ -184,6 +188,84 @@ describe('Screen Companion Batch 4A host fixes', () => {
     assert.ok(!html.includes('屏幕伴侣笔记'));
   });
 
+  it('forwards both uplink and downlink directions through DesktopPetRealtime onAudioChunk and returns borrowed shortcuts over IPC', async () => {
+    // 1. Verify R5-NEW-04: Engine-mediated DesktopPetRealtime emits distinct uplink & downlink directions
+    const seenAudio: Array<{ sessionId: string; direction: 'uplink' | 'downlink'; sampleRate: number; channels: number }> = [];
+    const realtime = new DesktopPetRealtime({
+      owns: () => true,
+      visible: () => true,
+      availability: async () => ({ available: true, protocol: 'qoder', transcriptSource: 'engine', sourceId: 'subscription:qoder' }),
+      prepare: async () => ({ sessionId: 'sess-b6', engineId: 'eng-b6', protocol: 'qoder', transcriptSource: 'engine', authMode: 'qoder' }),
+      request: async (method): Promise<Json> => {
+        if (method === 'session/realtimeStart') return { callId: 'call-b6', protocol: 'qoder', transcriptSource: 'engine' };
+        return { ok: true };
+      },
+      emit: () => {},
+      onAudioChunk: chunk => {
+        seenAudio.push({
+          sessionId: chunk.sessionId,
+          direction: chunk.direction,
+          sampleRate: chunk.sampleRate,
+          channels: chunk.channels,
+        });
+      },
+    });
+    const negotiatePromise = realtime.negotiate(7, {
+      requestId: 'req-b6',
+      microphoneMuted: false,
+      speakerMuted: false,
+    });
+    await new Promise(r => setTimeout(r, 20));
+    realtime.observeEngine({
+      type: 'productEvent',
+      method: 'session/realtimeEvent',
+      params: { sessionId: 'eng-b6', requestId: 'req-b6', event: { type: 'started' } },
+    });
+    const answer = await negotiatePromise;
+
+    await realtime.audio(7, {
+      requestId: 'req-b6',
+      generation: answer.generation,
+      audio: generateSinePcm16Base64(16000, 0.05, 440),
+    });
+    realtime.observeEngine({
+      type: 'productEvent',
+      method: 'session/realtimeEvent',
+      params: {
+        sessionId: 'eng-b6',
+        requestId: 'req-b6',
+        event: { type: 'response.audio.delta', delta: generateSinePcm16Base64(24000, 0.05, 660) },
+      },
+    });
+    assert.equal(seenAudio.some(c => c.direction === 'uplink' && c.sessionId === 'sess-b6'), true, 'Expected uplink audio chunk with direction=uplink');
+    assert.equal(seenAudio.some(c => c.direction === 'downlink' && c.sessionId === 'sess-b6'), true, 'Expected downlink audio chunk with direction=downlink');
+
+    // 2. Verify R5-NEW-01: computer-use:shortcuts:conflicts returns borrowed list alongside diagnosed states
+    const cuReg = new ChannelRegistry();
+    registerComputerUseSettingsHandlers(cuReg, {} as any, undefined, undefined, undefined, {
+      fastCommand: async () => ({ handled: false } as any),
+      resumeTurn: () => ({ ok: true, resumed: false }),
+      stopTurn: () => ({ ok: true, stopped: false }),
+      controlState: () => ({ mode: 'new-conversation', guideCount: 0 }),
+      shortcutConflicts: () => [{
+        slot: 'screenCompanion',
+        setting: 'screen_companion_shortcut',
+        default: 'Alt+Space',
+        does: 'toggle screen companion',
+        stored: 'Alt+Space',
+        effective: 'Alt+Space',
+        active: null,
+        conflict: diagnoseShortcutConflict('Alt+Space', 'screenCompanion', { platform: 'darwin' }),
+      }],
+    });
+    const conflictHandler = cuReg.lookup('computer-use:shortcuts:conflicts');
+    assert.ok(conflictHandler);
+    const conflictRes = await conflictHandler({ sender: { id: 7 } as any, args: [], signal: new AbortController().signal } as any) as any;
+    assert.ok(Array.isArray(conflictRes.states) && conflictRes.states.length === 1);
+    assert.ok(Array.isArray(conflictRes.borrowed));
+    assert.deepEqual(conflictRes.borrowed, listBorrowedShortcuts().map(r => r.source));
+  });
+
   it('produces a duration-aligned non-silent dual-track MP4 through resident helper appendReviewAudio RPC', { skip: process.platform !== 'darwin' }, async () => {
     const candidates = [
       resolve(__dirname, '../../native/artifacts/computer-use/darwin-arm64/klaus-computer-use-helper'),
@@ -250,7 +332,40 @@ describe('Screen Companion Batch 4A host fixes', () => {
         args: {},
       }, AbortSignal.timeout(6000)) as Record<string, unknown>;
       assert.equal(stopRes.recording, false);
+      assert.equal(stopRes.videoEncoder, 'persistent_videotoolbox_h264');
+      assert.ok(Number(stopRes.vtEncodedBytesTotal ?? 0) > 500, `Expected real persistent VT H.264 bytes consumed by MP4, got ${stopRes.vtEncodedBytesTotal}`);
       assert.ok(existsSync(outPath) && statSync(outPath).size > 2048);
+
+      // Verify persistent VTCompressionSession reuse on a 2nd consecutive recording segment
+      const outPath2 = join(workDir, 'dual-track-reuse.mp4');
+      const startRes2 = await native.request({
+        resourceId: 'review-recorder',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 100,
+        method: 'startReviewRecording',
+        args: { path: outPath2, width: 640, height: 360, fps: 5 },
+      }, AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assert.equal(startRes2.videoEncoder, 'persistent_videotoolbox_h264');
+      assert.equal(startRes2.vtSessionReused, true, '2nd recording segment must reuse persistent VTCompressionSession');
+      await native.request({
+        resourceId: 'review-recorder',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 101,
+        method: 'appendReviewFrame',
+        args: {},
+      }, AbortSignal.timeout(4000));
+      const stopRes2 = await native.request({
+        resourceId: 'review-recorder',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 102,
+        method: 'stopReviewRecording',
+        args: {},
+      }, AbortSignal.timeout(6000)) as Record<string, unknown>;
+      assert.equal(stopRes2.vtSessionReused, true);
+      assert.ok(Number(stopRes2.vtEncodedBytesTotal ?? 0) > 200);
 
       // Strictly verify dual streams + duration sync (|video - audio| <= 0.15 s) + non-silent audio
       const probeRaw = execFileSync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', outPath], { encoding: 'utf8' });
@@ -264,6 +379,24 @@ describe('Screen Companion Batch 4A host fixes', () => {
       const audioDur = Number(audioStream.duration ?? 0);
       assert.ok(videoDur > 0.5 && audioDur > 0.5, `Expected valid durations, got video=${videoDur} audio=${audioDur}`);
       assert.ok(Math.abs(videoDur - audioDur) <= 0.15, `Audio/video drift exceeded 0.15s: video=${videoDur}s audio=${audioDur}s`);
+
+      // Verify R5-NEW-03: pointerBackend:'auto' queries real HID pointer acceleration and succeeds on batchExecute
+      const batchRes = await native.request({
+        resourceId: 'desktop',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 103,
+        method: 'batchExecute',
+        args: {
+          pointerBackend: 'auto',
+          isolateCursor: false,
+          observeAfter: false,
+          steps: [{ kind: 'wait', durationMs: 5 }],
+        },
+      }, AbortSignal.timeout(4000)) as Record<string, unknown>;
+      assert.equal(batchRes.ok, true);
+      assert.ok(typeof batchRes.hidPointerAcceleration === 'number' && Number(batchRes.hidPointerAcceleration) >= 0,
+        `Expected real hidPointerAcceleration >= 0 under pointerBackend:'auto', got ${batchRes.hidPointerAcceleration}`);
     } finally {
       await native.close(2000).catch(() => {});
       rmSync(workDir, { recursive: true, force: true });

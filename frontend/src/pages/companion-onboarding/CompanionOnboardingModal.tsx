@@ -76,6 +76,18 @@ export default function CompanionOnboardingModal({
   useEffect(() => {
     if (!open) return
     let stopped = false
+    const applyLiveControlState = (snap: { mode?: string; status?: string } | null | undefined) => {
+      if (stopped || !snap) return
+      const isLiveCompanionStatus =
+        snap.status === 'controlling' || snap.status === 'guiding' || snap.status === 'paused'
+      if (snap.mode === 'control-companion' && isLiveCompanionStatus) {
+        setLiveIslandStatus('active')
+        setStep1Done(true)
+        if (step === 2) setInviteApproved(true)
+        if (step === 3) setTrimDone(true)
+        if (step === 4) setStep4Done(true)
+      }
+    }
     const pollControlState = async () => {
       try {
         const w = window as unknown as {
@@ -85,18 +97,11 @@ export default function CompanionOnboardingModal({
         const cu = w.klaus?.settings?.computerUse ?? w.settingsApi?.computerUse
         if (typeof cu?.controlState !== 'function') return
         const snap = await cu.controlState()
-        if (stopped || !snap) return
-        if (snap.mode === 'control-companion' && (snap.status === 'active' || snap.status === 'paused')) {
-          setLiveIslandStatus('active')
-          setStep1Done(true)
-          if (step === 2) setInviteApproved(true)
-          if (step === 3) setTrimDone(true)
-          if (step === 4) setStep4Done(true)
-        }
+        applyLiveControlState(snap)
       } catch { /* sandbox fallback */ }
     }
     const onLivePracticeEvent = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ step?: number }>).detail
+      const detail = (ev as CustomEvent<{ step?: number; status?: string; mode?: string }>).detail
       setLiveIslandStatus('active')
       const target = detail?.step ?? step
       if (target === 1) {
@@ -116,12 +121,19 @@ export default function CompanionOnboardingModal({
         setStep4Done(true)
       }
     }
+    const wEvents = (window as unknown as {
+      klaus?: { on?: { computerUseControlStateChanged?: (cb: (payload: { mode?: string; status?: string }) => void) => (() => void) } }
+    }).klaus?.on
+    const unsubControl = typeof wEvents?.computerUseControlStateChanged === 'function'
+      ? wEvents.computerUseControlStateChanged(payload => { applyLiveControlState(payload) })
+      : null
     window.addEventListener('klaus:companion-practice-event', onLivePracticeEvent)
     void pollControlState()
     const timer = window.setInterval(() => void pollControlState(), 1500)
     return () => {
       stopped = true
       window.clearInterval(timer)
+      if (typeof unsubControl === 'function') unsubControl()
       window.removeEventListener('klaus:companion-practice-event', onLivePracticeEvent)
     }
   }, [open, step, isZh])

@@ -9,7 +9,7 @@ import type { QuotaGuardDecision } from '../../services/computer-use/quota-guard
 import type { TaskNoteItem } from '../../services/computer-use/task-notes';
 import type { ComputerUseDiagnosticsSnapshot } from '../../services/computer-use/diagnostics-trace';
 import type { ArchivedSessionSummary } from '../../services/computer-use/session-archive';
-import type { ShortcutBorrowSource, ShortcutState } from '../../app/shortcuts';
+import { listBorrowedShortcuts, type ShortcutBorrowSource, type ShortcutState } from '../../app/shortcuts';
 import type { QuickInputTurnReceipt } from '../../app/quick-input';
 import type { Json } from '../contract';
 import { ChannelRegistry } from '../registry';
@@ -215,7 +215,8 @@ export function registerComputerUseSettingsHandlers(
     },
     'computer-use:shortcuts:conflicts': () => {
       const states = companion?.shortcutConflicts ? companion.shortcutConflicts() : [];
-      return { states } as unknown as Json;
+      const borrowed = listBorrowedShortcuts().map(record => record.source);
+      return { states, borrowed } as unknown as Json;
     },
     'computer-use:shortcuts:apply-safe': async context => {
       const payload = arg0(context.args);

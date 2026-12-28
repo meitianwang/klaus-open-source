@@ -1910,6 +1910,7 @@ export class ComputerUseConnector {
                       settleMs: POST_ACTION_SETTLE_MS,
                       imageDetail,
                       captureFps: this.deps.policy.get().companionCaptureFps,
+                      tailCaptureFps: 60,
                       includeCursor,
                       ...(batchConfirmedAtMs !== undefined ? { confirmedByUser: true, confirmedAtMs: batchConfirmedAtMs } : {}),
                     }, lease.signal), 'batchExecute result');
@@ -2112,7 +2113,8 @@ export class ComputerUseConnector {
                 }
                 enteredAny = true;
                 try {
-                  const res = await invoke('desktopAction', values, lease.signal);
+                  const desktopActionArgs = values.pointerBackend ? values : { ...values, pointerBackend: 'auto' };
+                  const res = await invoke('desktopAction', desktopActionArgs, lease.signal);
                   const dur = Math.round(performance.now() - stepStarted);
                   executed.push({
                     index: i,
