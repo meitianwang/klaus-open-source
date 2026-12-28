@@ -375,7 +375,7 @@ export async function callOnDevice(hostId: string | null, channel: string, ...ar
       if (channel === 'chat:pasted-text-release') return null
     }
     if (
-      (channel === 'session:history' || (channel === 'session:history-page' && !nativeArgs?.[0]?.cursor))
+      (channel === 'session:history' || (channel === 'session:history-page' && !nativeArgs?.[0]?.cursor && !nativeArgs?.[0]?.aroundTurnId))
       && typeof nativeArgs?.[0]?.sessionId === 'string'
     ) {
       const cached = await callLocal('remote-desktop:cached-read', {

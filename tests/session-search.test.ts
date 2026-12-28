@@ -114,7 +114,7 @@ h.test('session:search forwards archive scopes, isolates private threads, and pr
   assertEqual(res.items[1]!.session.archived, true, 'archived flag preserved');
 });
 
-h.test('session:search resolves workspace worktrees and short-circuits remote ssh scopes', async () => {
+h.test('session:search resolves workspace worktrees and forwards ssh:// local project scopes', async () => {
   const client = new SearchClient();
   const { root, service } = makeService(client);
   withSettingsDb(root, db => {
@@ -133,20 +133,47 @@ h.test('session:search resolves workspace worktrees and short-circuits remote ss
     db.prepare('INSERT OR REPLACE INTO managed_worktree_origins (path, repo_root) VALUES (?, ?)').run('/tmp/wt-alpha', '/repos/alpha');
   });
 
-  // Remote ssh:// project root returns empty without calling engine.
+  // SSH project root rollouts live locally and are forwarded to engine/searchSessions via workspacePaths.
+  client.handler = (_method, params) => {
+    const p = params as Record<string, Json>;
+    const paths = p.workspacePaths as string[];
+    assert(Array.isArray(paths) && paths.includes('ssh://devbox/repo'), `expected ssh:// root in workspacePaths: ${JSON.stringify(paths)}`);
+    return {
+      hasMore: false,
+      complete: true,
+      backend: 'scan',
+      indexState: 'none',
+      items: [
+        {
+          thread: { id: 'sess-ssh', createdAt: 100, updatedAt: 200, cwd: 'ssh://devbox/repo', model: 'm', title: 'SSH work', archived: false },
+          role: 'assistant',
+          snippet: 'needle over ssh',
+          highlightSpans: [{ start: 0, end: 6 }],
+          matches: 1,
+          turnId: 'turn-ssh-1',
+          messageUuid: 'msg-ssh-1',
+          isArchived: false,
+        },
+      ],
+    };
+  };
   const remoteRes = await service.searchSessions({ query: 'needle', projectRoot: 'ssh://devbox/repo' });
-  assertDeepEqual(remoteRes, { items: [], hasMore: false }, 'remote ssh scope short-circuits');
-  assertEqual(client.calls.length, 0, 'remote ssh scope skips engine RPC');
+  assertEqual(remoteRes.items.length, 1, 'ssh scope returns local ssh rollout hit');
+  assertEqual(remoteRes.items[0]!.turnId, 'turn-ssh-1', 'turnId preserved');
+  assertDeepEqual(remoteRes.items[0]!.highlightSpans, [{ start: 0, end: 6 }], 'highlightSpans preserved');
 
   client.handler = (_method, params) => {
     const p = params as Record<string, Json>;
-    const cwds = p.cwds as string[];
+    const paths = p.workspacePaths as string[];
     assert(
-      Array.isArray(cwds) && cwds.includes('/repos/alpha') && cwds.includes('/tmp/wt-alpha'),
-      `expected workspace roots + worktree in cwds: ${JSON.stringify(cwds)}`,
+      Array.isArray(paths) && paths.includes('/repos/alpha') && paths.includes('/tmp/wt-alpha'),
+      `expected workspace roots + worktree in workspacePaths: ${JSON.stringify(paths)}`,
     );
     return {
       hasMore: false,
+      complete: true,
+      backend: 'scan',
+      indexState: 'none',
       items: [
         {
           thread: { id: 'sess-wt', createdAt: 100, updatedAt: 200, cwd: '/tmp/wt-alpha', model: 'm', title: 'Worktree fix', archived: false },
@@ -183,7 +210,7 @@ h.test('session:search handles cancellation gracefully and session:cancel-search
     throw new Error(`unexpected ${method}`);
   };
   const cancelledRes = await service.searchSessions({ query: 'slow', operationId: 'op-cancel' });
-  assertDeepEqual(cancelledRes, { items: [], hasMore: false, cancelled: true }, 'cancelled resolves cleanly');
+  assertDeepEqual(cancelledRes, { items: [], hasMore: false, complete: false, cancelled: true }, 'cancelled resolves cleanly');
 
   const cancelReply = await service.cancelSessionSearch('op-cancel');
   assertDeepEqual(cancelReply, { cancelled: true }, 'cancel forwards reply');
@@ -191,8 +218,19 @@ h.test('session:search handles cancellation gracefully and session:cancel-search
   assertEqual(client.calls[1]!.options?.priority, 'critical', 'cancel uses critical priority');
 });
 
-h.test('IPC handlers validate session:search and session:cancel-search payloads', async () => {
+h.test('IPC handlers validate session:search, session:search-index-status, session:cancel-search, and aroundTurnId', async () => {
   const client = new SearchClient();
+  client.handler = (method, params) => {
+    if (method === 'engine/searchIndexStatus') {
+      return { backend: 'scan', state: 'none', indexedSessions: 0, totalSessions: 3, pendingDirty: 0 };
+    }
+    if (method === 'engine/readThreadHistory') {
+      const p = params as Record<string, Json>;
+      assertEqual(p.aroundTurnId, 'turn-4', 'aroundTurnId forwarded');
+      return { history: [], turns: [], page: { hasMore: false } };
+    }
+    return { items: [], hasMore: false, complete: true, backend: 'scan', indexState: 'none' };
+  };
   const { root, state, service } = makeService(client);
   const registry = new ChannelRegistry();
   registerSessionHandlers(registry, {
@@ -203,20 +241,30 @@ h.test('IPC handlers validate session:search and session:cancel-search payloads'
     chooseExportPath: async () => undefined,
   });
   const searchHandler = registry.lookup('session:search');
+  const statusHandler = registry.lookup('session:search-index-status');
   const cancelHandler = registry.lookup('session:cancel-search');
-  assert(searchHandler && cancelHandler, 'search and cancel IPC handlers registered');
+  const historyPageHandler = registry.lookup('session:history-page');
+  assert(searchHandler && statusHandler && cancelHandler && historyPageHandler, 'search, status, cancel, and history-page IPC handlers registered');
   const ctx = (channel: string, arg: Json) => ({ channel, role: 'main', senderId: 1, args: [arg] });
 
   await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: '' })); }, 'empty query rejected');
   await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'a'.repeat(513) })); }, 'overlong query rejected');
   await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', archiveScope: 'invalid' })); }, 'invalid archiveScope rejected');
-  await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', limit: 101 })); }, 'overlimit rejected');
+  await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', limit: 51 })); }, 'overlimit > 50 rejected');
+  await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', roles: ['bogus'] })); }, 'unknown role rejected');
+  await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', budgetMs: 6000 })); }, 'over-budget rejected');
   await assertRejects(async () => { await searchHandler!(ctx('session:search', { query: 'ok', operationId: 'bad id!' })); }, 'invalid operationId rejected');
   await assertRejects(async () => { await cancelHandler!(ctx('session:cancel-search', { operationId: '' })); }, 'empty cancel operationId rejected');
   await assertRejects(async () => { await cancelHandler!(ctx('session:cancel-search', { operationId: '../escape' })); }, 'unsafe cancel operationId rejected');
+  await assertRejects(async () => { await historyPageHandler!(ctx('session:history-page', { sessionId: 's1', cursor: 'turn-1', aroundTurnId: 'turn-4' })); }, 'cursor+aroundTurnId rejected');
 
   const ok = await searchHandler!(ctx('session:search', { query: 'hello', archiveScope: 'archived', limit: 10, operationId: 'op_1:2' }));
-  assertDeepEqual(ok, { items: [], hasMore: false }, 'valid payload succeeds');
+  assertDeepEqual(ok, { items: [], hasMore: false, complete: true, backend: 'scan', indexState: 'none' }, 'valid payload succeeds');
+
+  const status = await statusHandler!(ctx('session:search-index-status', {}));
+  assertDeepEqual(status, { backend: 'scan', state: 'none', indexedSessions: 0, totalSessions: 3, pendingDirty: 0 }, 'index status forwarded');
+
+  await historyPageHandler!(ctx('session:history-page', { sessionId: 's1', aroundTurnId: 'turn-4', limit: 6 }));
 });
 
 void (async () => {

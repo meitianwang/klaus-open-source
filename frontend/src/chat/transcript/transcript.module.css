@@ -2489,3 +2489,28 @@ button.compaction-pill:hover {
 .user-document ul, .user-document ol { margin: .5em 0; padding-inline-start: 1.5em; }
 .user-document blockquote { margin: .5em 0; padding-inline-start: .75em; border-inline-start: 2px solid currentColor; }
 .user-document img { max-width: 100%; height: auto; }
+
+@keyframes search-jump-pulse {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme-accent, #2563eb) 55%, transparent);
+    background-color: color-mix(in srgb, var(--theme-accent, #2563eb) 14%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme-accent, #2563eb) 28%, transparent);
+    background-color: color-mix(in srgb, var(--theme-accent, #2563eb) 8%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+:global([data-search-jump-highlight="1"]) {
+  border-radius: 10px;
+  animation: search-jump-pulse 2.5s ease-out;
+}
+
+:global(::highlight(klaus-search-jump)) {
+  background-color: color-mix(in srgb, var(--theme-accent, #f59e0b) 28%, transparent);
+  color: inherit;
+}

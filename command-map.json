@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 884,
+    "invokeDeclared": 885,
     "pushDeclared": 102
   },
   "rows": [
@@ -2450,6 +2450,10 @@
     },
     {
       "channel": "session:search",
+      "kind": "invoke"
+    },
+    {
+      "channel": "session:search-index-status",
       "kind": "invoke"
     },
     {

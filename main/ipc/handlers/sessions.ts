@@ -95,8 +95,12 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       const query = requiredString(value, 'query');
       if (query.trim().length > 512) throw new IpcHandlerError('BAD_REQUEST', 'query exceeds maximum length');
       const limit = value.limit;
-      if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1 || limit > 100)) {
-        throw new IpcHandlerError('BAD_REQUEST', 'limit must be a number between 1 and 100');
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1 || limit > 50)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'limit must be a number between 1 and 50');
+      }
+      const cursor = value.cursor;
+      if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 512)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'cursor must be a bounded string');
       }
       const archiveScope = value.archiveScope;
       if (archiveScope !== undefined && archiveScope !== 'active' && archiveScope !== 'all' && archiveScope !== 'archived') {
@@ -110,6 +114,39 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       if (projectRoot !== undefined && projectRoot !== null && (typeof projectRoot !== 'string' || projectRoot.length > 4096)) {
         throw new IpcHandlerError('BAD_REQUEST', 'projectRoot must be a bounded string');
       }
+      const workdir = value.workdir;
+      if (workdir !== undefined && workdir !== null && (typeof workdir !== 'string' || workdir.length > 4096)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'workdir must be a bounded string');
+      }
+      const workspacePaths = value.workspacePaths;
+      if (workspacePaths !== undefined) {
+        if (!Array.isArray(workspacePaths) || workspacePaths.length > 64 || workspacePaths.some(p => typeof p !== 'string' || p.length > 4096)) {
+          throw new IpcHandlerError('BAD_REQUEST', 'workspacePaths must be a bounded array of strings');
+        }
+      }
+      const roles = value.roles;
+      const allowedRoles = new Set(['title', 'user', 'assistant', 'tool_result', 'tool', 'summary', 'thinking', 'tool_use', 'subagent']);
+      if (roles !== undefined) {
+        if (!Array.isArray(roles) || roles.length > 16 || roles.some(r => typeof r !== 'string' || !allowedRoles.has(r))) {
+          throw new IpcHandlerError('BAD_REQUEST', 'roles contains an unknown search role');
+        }
+      }
+      const sinceMs = value.sinceMs;
+      if (sinceMs !== undefined && (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs) || sinceMs < 0)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'sinceMs must be a non-negative number');
+      }
+      const untilMs = value.untilMs;
+      if (untilMs !== undefined && (typeof untilMs !== 'number' || !Number.isFinite(untilMs) || untilMs < 0)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'untilMs must be a non-negative number');
+      }
+      const maxHitsPerSession = value.maxHitsPerSession;
+      if (maxHitsPerSession !== undefined && (typeof maxHitsPerSession !== 'number' || !Number.isFinite(maxHitsPerSession) || maxHitsPerSession < 1 || maxHitsPerSession > 3)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'maxHitsPerSession must be between 1 and 3');
+      }
+      const budgetMs = value.budgetMs;
+      if (budgetMs !== undefined && (typeof budgetMs !== 'number' || !Number.isFinite(budgetMs) || budgetMs < 50 || budgetMs > 5000)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'budgetMs must be between 50 and 5000');
+      }
       const operationId = value.operationId;
       if (operationId !== undefined && (typeof operationId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(operationId))) {
         throw new IpcHandlerError('BAD_REQUEST', 'operationId must be a valid operation token');
@@ -117,12 +154,21 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       return sessions.searchSessions({
         query,
         ...(typeof limit === 'number' ? { limit } : {}),
+        ...(typeof cursor === 'string' && cursor ? { cursor } : {}),
         ...(archiveScope !== undefined ? { archiveScope } : {}),
         ...(typeof workspaceId === 'string' && workspaceId ? { workspaceId } : {}),
         ...(typeof projectRoot === 'string' && projectRoot ? { projectRoot } : {}),
+        ...(typeof workdir === 'string' && workdir ? { workdir } : {}),
+        ...(Array.isArray(workspacePaths) && workspacePaths.length > 0 ? { workspacePaths: workspacePaths as string[] } : {}),
+        ...(Array.isArray(roles) && roles.length > 0 ? { roles: roles as import('../../../contracts/session-search').SessionSearchHitRole[] } : {}),
+        ...(typeof sinceMs === 'number' ? { sinceMs } : {}),
+        ...(typeof untilMs === 'number' ? { untilMs } : {}),
+        ...(typeof maxHitsPerSession === 'number' ? { maxHitsPerSession } : {}),
+        ...(typeof budgetMs === 'number' ? { budgetMs } : {}),
         ...(typeof operationId === 'string' ? { operationId } : {}),
       }) as unknown as Promise<Json>;
     },
+    'session:search-index-status': () => sessions.searchIndexStatus() as unknown as Promise<Json>,
     'session:cancel-search': context => {
       const operationId = requiredString(payload(context), 'operationId');
       if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(operationId)) {
@@ -184,8 +230,14 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
     'session:history': context => sessions.history(requiredString(payload(context), 'sessionId')),
     'session:history-page': context => {
       const value = payload(context);
+      const cursor = typeof value.cursor === 'string' ? value.cursor : undefined;
+      const aroundTurnId = typeof value.aroundTurnId === 'string' ? value.aroundTurnId : undefined;
+      if (cursor && aroundTurnId) {
+        throw new IpcHandlerError('BAD_REQUEST', 'cursor and aroundTurnId cannot be combined');
+      }
       return sessions.historyPage(requiredString(value, 'sessionId'), {
-        ...(typeof value.cursor === 'string' ? { cursor: value.cursor } : {}),
+        ...(cursor ? { cursor } : {}),
+        ...(aroundTurnId ? { aroundTurnId } : {}),
         ...(typeof value.limit === 'number' ? { limit: value.limit } : {}),
         ...(typeof value.itemsView === 'string' ? { itemsView: value.itemsView } : {}),
         ...(typeof value.sortDirection === 'string' ? { sortDirection: value.sortDirection } : {}),

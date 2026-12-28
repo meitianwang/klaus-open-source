@@ -403,7 +403,33 @@
 }
 
 .cm-more-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 4px 10px 6px;
   font-size: 11px;
   color: var(--fg-tertiary);
+}
+
+.cm-load-more-btn {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--fg-secondary);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cm-load-more-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+.cm-load-more-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }

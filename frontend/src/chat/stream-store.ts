@@ -29,8 +29,8 @@ import { ensureArtifactsForSession, retireArtifactsForSession } from './overview
 import { retireTranscriptViewport } from './transcript/viewport-state'
 import { retireEndResources } from './end-resources'
 import { retainSavedHistoryItems, type SavedHistoryViewport } from './saved-history-retention'
-import { fetchTurnItemsPage, loadFirstPaint, loadOlderTurnsPage, type FirstPaintResult, type TranscriptPaginationState, type TranscriptTurnShell } from './transcript-pagination'
-import { commitOlderTurns, commitSavedSnapshot, commitTurnItems, ownsSavedBoundary, patchSavedTurn, savedBoundary, savedPagination, savedRowId, savedRows, savedShells, savedTurn, savedTurns, type SavedTranscript, type TurnBoundaryRequest, type TurnItemsPagination } from './saved-transcript'
+import { fetchTurnItemsPage, loadAroundTurnPage, loadFirstPaint, loadOlderTurnsPage, type FirstPaintResult, type TranscriptPaginationState, type TranscriptTurnShell } from './transcript-pagination'
+import { commitAroundTurn, commitOlderTurns, commitSavedSnapshot, commitTurnItems, ownsSavedBoundary, patchSavedTurn, savedBoundary, savedPagination, savedRowId, savedRows, savedShells, savedTurn, savedTurns, type SavedTranscript, type TurnBoundaryRequest, type TurnItemsPagination } from './saved-transcript'
 import { peekRewindCut, rememberRewindCut, replyWithoutRewoundTail, rewindCutFor, savedTranscriptWithoutTurns, sessionWithoutRewoundTail, settleRewindCut, unitsBeforeRewind } from './rewind-tail'
 // Chat 流式状态 store（Batch 4 架构核心）：引擎事件 → store → 组件订阅，
 // 替换 chat.js 的手动 DOM diff。chat.js 的 chatEvent handler 头部把每个事件
@@ -4523,6 +4523,48 @@ export async function loadOlderHistoryPage(sessionId: string, requested?: TurnBo
     }
   })()
   return owner.promise
+}
+
+/**
+ * Fetch and merge the saved turn window centered around `aroundTurnId` when
+ * the target turn is not yet present in memory. Returns true if the target turn
+ * is available after the call.
+ */
+export async function loadSessionHistoryAroundTurn(sessionId: string, aroundTurnId: string): Promise<boolean> {
+  const target = aroundTurnId.trim()
+  if (!sessionId || !target || isSessionStreamRetired(sessionId)) return false
+  const stream = getSessionStream(sessionId)
+  if (stream.provisional) return false
+  if (stream.savedTranscript && savedTurn(stream.savedTranscript, target)) return true
+  if (stream.history?.some((row: any) => row?.turnId === target)) return true
+  const api = (window as any).klaus
+  if (typeof api?.session?.historyPage !== 'function') {
+    if (stream.history === null) await loadSessionHistory(sessionId)
+    return Boolean(getSessionStream(sessionId).history?.some((row: any) => row?.turnId === target))
+  }
+  try {
+    if (stream.history === null) await loadSessionHistory(sessionId)
+    const afterInitial = getSessionStream(sessionId)
+    if (afterInitial.savedTranscript && savedTurn(afterInitial.savedTranscript, target)) return true
+    if (afterInitial.history?.some((row: any) => row?.turnId === target)) return true
+    const page = await loadAroundTurnPage(api, sessionId, target, 12)
+    if (!page || isSessionStreamRetired(sessionId)) return false
+    const current = () => !isSessionStreamRetired(sessionId) && !!getSessionStream(sessionId).savedTranscript
+    await loadSessionHistory(sessionId, {
+      savedPage: {
+        current,
+        reply: page.reply,
+        update: latest => commitAroundTurn(latest, page.reply, target, latest.generation),
+      },
+    })
+    const settled = getSessionStream(sessionId)
+    return Boolean(
+      (settled.savedTranscript && savedTurn(settled.savedTranscript, target))
+      || settled.history?.some((row: any) => row?.turnId === target),
+    )
+  } catch {
+    return false
+  }
 }
 
 interface TurnItemsLoad {

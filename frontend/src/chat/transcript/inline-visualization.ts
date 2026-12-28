@@ -255,7 +255,7 @@ export function unwrapMsgActionsHtml(actionsHtml: string, copyText: string): { a
 }
 
 /** Run the mount only after RawHtml has committed its actual DOM. */
-export function InlineVisualizationHtml({ html, fragments = [], className, sessionId, onOpenExternal, message, afterContent }: {
+export function InlineVisualizationHtml({ html, fragments = [], className, sessionId, onOpenExternal, message, afterContent, dataUuid }: {
   html: string
   message?: { html: string; markdown: string; answer: boolean; className?: string; actionsHtml: string }
   afterContent?: ReactNode
@@ -263,6 +263,7 @@ export function InlineVisualizationHtml({ html, fragments = [], className, sessi
   className: string
   sessionId: string
   onOpenExternal?: (url: string) => void
+  dataUuid?: string
 }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -275,13 +276,13 @@ export function InlineVisualizationHtml({ html, fragments = [], className, sessi
   }, [html, message?.html, fragments, onOpenExternal, sessionId])
   if (message) {
     const actions = unwrapMsgActionsHtml(message.actionsHtml, message.markdown)
-    return createElement('div', { key: sessionId, ref, className },
+    return createElement('div', { key: sessionId, ref, className, ...(dataUuid ? { 'data-uuid': dataUuid } : {}) },
       createElement(HighlightedHtml, { className: message.className ?? 'msg assistant', html: message.html,
         ...{ 'data-md': message.markdown, 'data-nav-answer': message.answer ? 'true' : undefined } }),
       afterContent,
       actions ? createElement(RawHtml, { className: 'msg-actions', ...actions.attrs, html: actions.innerHtml }) : null)
   }
-  return createElement(HighlightedHtml, { key: sessionId, ref, className, html })
+  return createElement(HighlightedHtml, { key: sessionId, ref, className, html, ...(dataUuid ? { 'data-uuid': dataUuid } : {}) })
 }
 
 /**

@@ -36,9 +36,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRuntimeRead, SessionRuntimeSnapshot } from '../../contracts/session-runtime';
 import type {
   SessionSearchArchiveScope,
+  SessionSearchBackend,
   SessionSearchCancelResponse,
+  SessionSearchHighlightSpan,
   SessionSearchHit,
   SessionSearchHitRole,
+  SessionSearchIndexState,
+  SessionSearchIndexStatus,
   SessionSearchRequest,
   SessionSearchResponse,
 } from '../../contracts/session-search';
@@ -4268,35 +4272,50 @@ export class SessionService {
 
   /**
    * Full-text search across local persisted main-session transcripts via the
-   * engine's ripgrep-accelerated `engine/searchSessions` RPC.
+   * engine's `engine/searchSessions` RPC.
    */
   async searchSessions(request: SessionSearchRequest): Promise<SessionSearchResponse> {
     const query = typeof request.query === 'string' ? request.query.trim() : '';
-    if (!query) return { items: [], hasMore: false };
-    const limit = Math.max(1, Math.min(100, Math.floor(typeof request.limit === 'number' && Number.isFinite(request.limit) ? request.limit : 25)));
+    if (!query) return { items: [], hasMore: false, complete: true, backend: 'scan', indexState: 'none' };
+    const limit = Math.max(1, Math.min(50, Math.floor(typeof request.limit === 'number' && Number.isFinite(request.limit) ? request.limit : 20)));
     const archiveScope: SessionSearchArchiveScope = request.archiveScope === 'all' || request.archiveScope === 'archived'
       ? request.archiveScope
       : 'active';
     const workspaceId = typeof request.workspaceId === 'string' && request.workspaceId.trim() ? request.workspaceId.trim() : undefined;
-    const projectRoot = typeof request.projectRoot === 'string' && request.projectRoot.trim() ? request.projectRoot.trim() : undefined;
-    if (projectRoot?.startsWith('ssh://')) return { items: [], hasMore: false };
+    const projectRoot = typeof request.projectRoot === 'string' && request.projectRoot.trim()
+      ? request.projectRoot.trim()
+      : (typeof request.workdir === 'string' && request.workdir.trim() ? request.workdir.trim() : undefined);
 
+    const explicitPaths = Array.isArray(request.workspacePaths)
+      ? request.workspacePaths.filter(p => typeof p === 'string' && p.trim()).map(p => p.trim())
+      : [];
     const scoped = (workspaceId || projectRoot)
       ? this.deps.workspaces?.localSearchCwdsForScope({ workspaceId, projectRoot })
       : null;
-    if (scoped?.isRemoteOnly) return { items: [], hasMore: false };
-    const filterCwds = scoped && scoped.cwds.length > 0 && scoped.cwds.length <= 64
-      ? scoped.cwds
-      : (projectRoot && !scoped ? [projectRoot] : undefined);
+    const filterCwds = explicitPaths.length > 0
+      ? explicitPaths.slice(0, 64)
+      : (scoped && scoped.cwds.length > 0 && scoped.cwds.length <= 64
+        ? scoped.cwds
+        : (projectRoot ? [projectRoot] : undefined));
     // Over-fetch modestly when host-level visibility or workspace filters apply
     // so catalog exclusions do not under-fill the requested page.
-    const engineLimit = Math.min(100, (workspaceId || projectRoot) ? Math.max(limit * 2, 40) : limit);
+    const engineLimit = Math.min(50, (workspaceId || projectRoot) ? Math.max(limit * 2, 30) : limit);
     const params: Record<string, Json> = {
       query,
       limit: engineLimit,
+      ...(typeof request.cursor === 'string' && request.cursor.trim() ? { cursor: request.cursor.trim() } : {}),
       ...(archiveScope === 'all' ? { includeArchived: true } : {}),
       ...(archiveScope === 'archived' ? { archivedOnly: true } : {}),
-      ...(filterCwds && filterCwds.length > 0 ? { cwds: filterCwds } : {}),
+      ...(filterCwds && filterCwds.length > 0 ? { workspacePaths: filterCwds } : {}),
+      ...(Array.isArray(request.roles) && request.roles.length > 0 ? { roles: request.roles } : {}),
+      ...(typeof request.sinceMs === 'number' && Number.isFinite(request.sinceMs) ? { sinceMs: Math.floor(request.sinceMs) } : {}),
+      ...(typeof request.untilMs === 'number' && Number.isFinite(request.untilMs) ? { untilMs: Math.floor(request.untilMs) } : {}),
+      ...(typeof request.maxHitsPerSession === 'number' && Number.isFinite(request.maxHitsPerSession)
+        ? { maxHitsPerSession: Math.max(1, Math.min(3, Math.floor(request.maxHitsPerSession))) }
+        : {}),
+      ...(typeof request.budgetMs === 'number' && Number.isFinite(request.budgetMs)
+        ? { budgetMs: Math.max(50, Math.min(5000, Math.floor(request.budgetMs))) }
+        : {}),
       ...(typeof request.operationId === 'string' && request.operationId.trim() ? { operationId: request.operationId.trim() } : {}),
     };
 
@@ -4310,42 +4329,79 @@ export class SessionService {
     } catch (error) {
       const msg = errorMessage(error);
       if (msg.includes('session_search_cancelled')) {
-        return { items: [], hasMore: false, cancelled: true };
+        return { items: [], hasMore: false, complete: false, cancelled: true };
       }
       throw error;
     }
 
     const rawItems = Array.isArray(reply.items) ? reply.items : [];
     const engineHasMore = reply.hasMore === true;
+    const validRoles = new Set<SessionSearchHitRole>([
+      'title', 'user', 'assistant', 'tool_result', 'tool', 'summary', 'thinking', 'tool_use', 'subagent',
+    ]);
     const validRaw: Array<{
       id: string;
       thread: Record<string, Json>;
       role: SessionSearchHitRole;
       snippet: string;
+      highlightSpans?: SessionSearchHighlightSpan[];
       matches: number;
+      turnId?: string;
       messageUuid?: string;
+      matchedAt?: number;
+      isArchived: boolean;
+      subagentId?: string;
+      subagentTitle?: string;
     }> = [];
     for (const entry of rawItems) {
       const record = object(entry);
       const thread = record ? object(record.thread) : undefined;
       const id = typeof thread?.id === 'string' ? thread.id : '';
       if (!record || !thread || !id) continue;
-      this.noteArchivedState(id, thread.archived);
+      const isArchived = record.isArchived === true || thread.archived === true;
+      this.noteArchivedState(id, isArchived);
       if (!this.isCatalogVisible(id) || this.deleted.has(id) || this.isSideTask(id)) continue;
-      if (archiveScope === 'active' && thread.archived === true) continue;
-      if (archiveScope === 'archived' && thread.archived !== true) continue;
+      if (archiveScope === 'active' && isArchived) continue;
+      if (archiveScope === 'archived' && !isArchived) continue;
       const rawRole = typeof record.role === 'string' ? record.role : 'assistant';
-      const role: SessionSearchHitRole = rawRole === 'user' || rawRole === 'assistant' || rawRole === 'tool' || rawRole === 'summary'
-        ? rawRole
+      const normalizedRole = rawRole === 'tool' ? 'tool_result' : rawRole;
+      const role: SessionSearchHitRole = validRoles.has(normalizedRole as SessionSearchHitRole)
+        ? normalizedRole as SessionSearchHitRole
         : 'assistant';
       const snippet = typeof record.snippet === 'string' ? record.snippet : '';
+      const highlightSpans = Array.isArray(record.highlightSpans)
+        ? record.highlightSpans
+          .map(span => object(span))
+          .filter((span): span is Record<string, Json> =>
+            !!span && typeof span.start === 'number' && typeof span.end === 'number' && span.end > span.start)
+          .map(span => ({ start: Math.floor(span.start as number), end: Math.floor(span.end as number) }))
+        : undefined;
       const matches = typeof record.matches === 'number' && Number.isFinite(record.matches) && record.matches > 0
         ? Math.floor(record.matches)
         : 1;
+      const turnId = typeof record.turnId === 'string' && record.turnId.trim() ? record.turnId.trim() : undefined;
       const messageUuid = typeof record.messageUuid === 'string' && record.messageUuid.trim()
         ? record.messageUuid.trim()
         : undefined;
-      validRaw.push({ id, thread, role, snippet, matches, ...(messageUuid ? { messageUuid } : {}) });
+      const matchedAt = typeof record.matchedAt === 'number' && Number.isFinite(record.matchedAt)
+        ? Math.floor(record.matchedAt)
+        : undefined;
+      const subagentId = typeof record.subagentId === 'string' && record.subagentId.trim() ? record.subagentId.trim() : undefined;
+      const subagentTitle = typeof record.subagentTitle === 'string' && record.subagentTitle.trim() ? record.subagentTitle.trim() : undefined;
+      validRaw.push({
+        id,
+        thread,
+        role,
+        snippet,
+        ...(highlightSpans && highlightSpans.length > 0 ? { highlightSpans } : {}),
+        matches,
+        ...(turnId ? { turnId } : {}),
+        ...(messageUuid ? { messageUuid } : {}),
+        ...(matchedAt !== undefined ? { matchedAt } : {}),
+        isArchived,
+        ...(subagentId ? { subagentId } : {}),
+        ...(subagentTitle ? { subagentTitle } : {}),
+      });
     }
 
     const decorated = this.decorateSessionRows(validRaw.map(item => item.thread));
@@ -4360,10 +4416,11 @@ export class SessionService {
       } else if (normalizedFilterRoot) {
         const rowRoot = typeof session.projectRoot === 'string' ? session.projectRoot.replace(/[\\/]+$/, '').toLowerCase() : '';
         const rowWorkdir = typeof session.workdir === 'string' ? session.workdir.replace(/[\\/]+$/, '').toLowerCase() : '';
-        const matchesRoot = rowRoot === normalizedFilterRoot
-          || rowWorkdir === normalizedFilterRoot
-          || rowWorkdir.startsWith(normalizedFilterRoot + '/')
-          || rowWorkdir.startsWith(normalizedFilterRoot + '\\');
+        const rowCwd = typeof session.cwd === 'string' ? session.cwd.replace(/[\\/]+$/, '').toLowerCase() : '';
+        const matchesRoot = [rowRoot, rowWorkdir, rowCwd].some(candidate =>
+          candidate === normalizedFilterRoot
+          || candidate.startsWith(normalizedFilterRoot + '/')
+          || candidate.startsWith(normalizedFilterRoot + '\\'));
         if (!matchesRoot) continue;
       }
       if (items.length >= limit) {
@@ -4374,11 +4431,59 @@ export class SessionService {
         session: session as Record<string, unknown>,
         role: raw.role,
         snippet: raw.snippet,
+        ...(raw.highlightSpans ? { highlightSpans: raw.highlightSpans } : {}),
         matches: raw.matches,
+        ...(raw.turnId ? { turnId: raw.turnId } : {}),
         ...(raw.messageUuid ? { messageUuid: raw.messageUuid } : {}),
+        ...(raw.matchedAt !== undefined ? { matchedAt: raw.matchedAt } : {}),
+        isArchived: raw.isArchived,
+        ...(raw.subagentId ? { subagentId: raw.subagentId } : {}),
+        ...(raw.subagentTitle ? { subagentTitle: raw.subagentTitle } : {}),
       });
     }
-    return { items, hasMore: engineHasMore || filteredOverflow };
+    const backend: SessionSearchBackend = reply.backend === 'fts5' || reply.backend === 'hybrid' ? reply.backend : 'scan';
+    const indexState: SessionSearchIndexState = reply.indexState === 'building'
+      || reply.indexState === 'ready'
+      || reply.indexState === 'rebuilding'
+      || reply.indexState === 'degraded'
+      ? reply.indexState
+      : 'none';
+    const nextCursor = typeof reply.nextCursor === 'string' && reply.nextCursor.trim() ? reply.nextCursor.trim() : undefined;
+    const elapsedMs = typeof reply.elapsedMs === 'number' && Number.isFinite(reply.elapsedMs) ? Math.floor(reply.elapsedMs) : undefined;
+    return {
+      items,
+      hasMore: engineHasMore || filteredOverflow,
+      ...(nextCursor && !filteredOverflow ? { nextCursor } : {}),
+      complete: reply.complete !== false,
+      backend,
+      indexState,
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    };
+  }
+
+  /** Read the current local full-text search index health and progress. */
+  async searchIndexStatus(): Promise<SessionSearchIndexStatus> {
+    const client = await this.client();
+    const reply = wire(await client.requestWithTimeout('engine/searchIndexStatus', {}, 5_000, {
+      priority: 'interactive',
+      source: 'thread_catalog',
+    })) as Record<string, Json>;
+    const backend: SessionSearchBackend = reply.backend === 'fts5' || reply.backend === 'hybrid' ? reply.backend : 'scan';
+    const state: SessionSearchIndexState = reply.state === 'building'
+      || reply.state === 'ready'
+      || reply.state === 'rebuilding'
+      || reply.state === 'degraded'
+      ? reply.state
+      : 'none';
+    return {
+      backend,
+      state,
+      indexedSessions: typeof reply.indexedSessions === 'number' && Number.isFinite(reply.indexedSessions) ? Math.floor(reply.indexedSessions) : 0,
+      totalSessions: typeof reply.totalSessions === 'number' && Number.isFinite(reply.totalSessions) ? Math.floor(reply.totalSessions) : 0,
+      pendingDirty: typeof reply.pendingDirty === 'number' && Number.isFinite(reply.pendingDirty) ? Math.floor(reply.pendingDirty) : 0,
+      ...(typeof reply.lastUpdatedAt === 'number' && Number.isFinite(reply.lastUpdatedAt) ? { lastUpdatedAt: Math.floor(reply.lastUpdatedAt) } : {}),
+      ...(typeof reply.lastError === 'string' && reply.lastError ? { lastError: reply.lastError } : {}),
+    };
   }
 
   /** Cancel an in-flight `session:search` operation by caller-assigned id. */
@@ -4777,7 +4882,7 @@ export class SessionService {
    * context and must never become a prerequisite for a bounded page.
    */
   async historyPage(rendererId: string, options: {
-    cursor?: string; limit?: number; itemsView?: string; sortDirection?: string;
+    cursor?: string; aroundTurnId?: string; limit?: number; itemsView?: string; sortDirection?: string;
   } = {}): Promise<Json> {
     this.assertWorkflowThread(rendererId);
     const client = await this.client();
@@ -4785,6 +4890,7 @@ export class SessionService {
     const params = {
       threadId: rendererId,
       ...(options.cursor ? { cursor: options.cursor } : {}),
+      ...(options.aroundTurnId ? { aroundTurnId: options.aroundTurnId } : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
       ...(options.itemsView ? { itemsView: options.itemsView } : {}),
       ...(options.sortDirection ? { sortDirection: options.sortDirection } : {}),

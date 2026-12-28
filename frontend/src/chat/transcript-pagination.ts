@@ -50,6 +50,7 @@ export interface PaginationApi {
   session: {
     historyPage: (sessionId: string, opts?: {
       cursor?: string | null
+      aroundTurnId?: string | null
       limit?: number
       itemsView?: string
       sortDirection?: string
@@ -216,6 +217,50 @@ export async function loadOlderTurnsPage(
     reply,
     shells: turnShells,
     pagination: paginationFrom(reply, current.oldestLoadedTurnId),
+  }
+}
+
+/**
+ * Load a local turn window centered around `aroundTurnId` without walking
+ * preceding pages sequentially. Used by cross-session search deep jump.
+ */
+export async function loadAroundTurnPage(
+  api: PaginationApi,
+  sessionId: string,
+  aroundTurnId: string,
+  requestedLimit = 12,
+): Promise<FirstPaintResult | null> {
+  const target = aroundTurnId.trim()
+  if (!target || typeof api?.session?.historyPage !== 'function') return null
+  let limit = Math.max(1, Math.min(20, Math.floor(requestedLimit)))
+  let reply: TranscriptPageReply
+  for (;;) {
+    try {
+      reply = await api.session.historyPage(sessionId, {
+        aroundTurnId: target,
+        limit,
+        itemsView: 'full',
+        sortDirection: 'desc',
+      })
+      break
+    } catch (error) {
+      if (!String((error as { message?: unknown })?.message ?? '').includes(OVERSIZED_ITEM_ERROR)) throw error
+      if (limit > 1) { limit = Math.max(1, Math.floor(limit / 2)); continue }
+      reply = await api.session.historyPage(sessionId, {
+        aroundTurnId: target,
+        limit: 1,
+        itemsView: 'summary',
+        sortDirection: 'desc',
+      })
+      break
+    }
+  }
+  const turnShells = shells(reply)
+  return {
+    rows: rows(reply),
+    reply,
+    shells: turnShells,
+    pagination: paginationFrom(reply, null),
   }
 }
 

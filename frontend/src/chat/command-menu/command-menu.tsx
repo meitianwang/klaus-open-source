@@ -38,7 +38,7 @@ import {
   rankLocations,
   rankSessions,
   shouldRunContentSearch,
-  splitLiteralHighlight,
+  splitHighlightSpans,
   splitSessionGroups,
   type CommandMenuArchiveScope,
   type CommandMenuCommand,
@@ -122,8 +122,16 @@ function HighlightedTitle({ title, query }: { title: string; query: string }) {
   )
 }
 
-function HighlightedSnippet({ snippet, query }: { snippet: string; query: string }) {
-  const parts = useMemo(() => splitLiteralHighlight(snippet, query), [snippet, query])
+function HighlightedSnippet({
+  snippet,
+  spans,
+  query,
+}: {
+  snippet: string
+  spans?: CommandMenuContentHit['highlightSpans']
+  query: string
+}) {
+  const parts = useMemo(() => splitHighlightSpans(snippet, spans, query), [snippet, spans, query])
   return (
     <>
       {parts.map((part, index) => part.hit
@@ -134,9 +142,13 @@ function HighlightedSnippet({ snippet, query }: { snippet: string; query: string
 }
 
 function roleLabelKey(role: CommandMenuContentHit['role']): CommandMenuExtKey {
+  if (role === 'title') return 'cm_role_title'
   if (role === 'user') return 'cm_role_user'
-  if (role === 'tool') return 'cm_role_tool'
+  if (role === 'tool_result' || role === 'tool') return 'cm_role_tool'
   if (role === 'summary') return 'cm_role_summary'
+  if (role === 'thinking') return 'cm_role_thinking'
+  if (role === 'tool_use') return 'cm_role_tool_use'
+  if (role === 'subagent') return 'cm_role_subagent'
   return 'cm_role_assistant'
 }
 
@@ -157,8 +169,11 @@ export function CommandMenu({
   const [workspaceScope, setWorkspaceScope] = useState<CommandMenuWorkspaceScope>(initialWorkspaceScope)
   const [contentHits, setContentHits] = useState<CommandMenuContentHit[]>([])
   const [contentLoading, setContentLoading] = useState(false)
+  const [contentLoadingMore, setContentLoadingMore] = useState(false)
   const [contentError, setContentError] = useState<string | null>(null)
   const [contentHasMore, setContentHasMore] = useState(false)
+  const [contentNextCursor, setContentNextCursor] = useState<string | null>(null)
+  const [contentComplete, setContentComplete] = useState(true)
   const [retryNonce, setRetryNonce] = useState(0)
   const searchSeqRef = useRef(0)
   const activeOpIdRef = useRef<string | null>(null)
@@ -178,8 +193,11 @@ export function CommandMenu({
       cancelActiveSearch()
       setContentHits(prev => (prev.length === 0 ? prev : []))
       setContentLoading(false)
+      setContentLoadingMore(false)
       setContentError(null)
       setContentHasMore(false)
+      setContentNextCursor(null)
+      setContentComplete(true)
       setArchiveScope(initialArchiveScope)
       setWorkspaceScope(initialWorkspaceScope)
     }
@@ -207,7 +225,6 @@ export function CommandMenu({
 
   const trimmed = query.trim()
   const plan = chatSearchPlan(mode, chatSearchIntent, query)
-  const searching = plan !== null && trimmed.length > 0
   const contentSearchActive = shouldRunContentSearch(mode, chatSearchIntent, query, archiveScope, effectiveWorkspaceScope)
   const showFilterBar = open && mode === 'root' && (
     chatSearchIntent || trimmed.length > 0 || archiveScope !== 'active' || effectiveWorkspaceScope !== 'all'
@@ -371,12 +388,18 @@ export function CommandMenu({
     if (!open || !contentSearchActive || typeof deps.searchSessions !== 'function') {
       setContentHits(prev => (prev.length === 0 ? prev : []))
       setContentLoading(false)
+      setContentLoadingMore(false)
       setContentError(null)
       setContentHasMore(false)
+      setContentNextCursor(null)
+      setContentComplete(true)
       return
     }
     setContentLoading(true)
+    setContentLoadingMore(false)
     setContentError(null)
+    setContentNextCursor(null)
+    setContentComplete(true)
     const delayMs = deps.searchDebounceMs ?? 160
     const timer = window.setTimeout(() => {
       if (seq !== searchSeqRef.current) return
@@ -384,7 +407,7 @@ export function CommandMenu({
       activeOpIdRef.current = opId
       const req: SessionSearchRequest = {
         query: trimmed,
-        limit: 25,
+        limit: 20,
         archiveScope,
         operationId: opId,
         ...(effectiveWorkspaceScope === 'current' && currentScope?.workspaceId ? { workspaceId: currentScope.workspaceId } : {}),
@@ -410,17 +433,27 @@ export function CommandMenu({
               sessionId: id,
               title: rawTitle,
               projectLabel,
-              archived: raw.archived === true,
+              archived: item.isArchived === true || raw.archived === true,
               role: item.role,
               snippet: item.snippet,
+              ...(item.highlightSpans?.length ? { highlightSpans: item.highlightSpans } : {}),
               matches: item.matches,
+              ...(item.turnId ? { turnId: item.turnId } : {}),
               ...(item.messageUuid ? { messageUuid: item.messageUuid } : {}),
+              ...(item.matchedAt !== undefined ? { matchedAt: item.matchedAt } : {}),
+              ...(item.subagentId ? { subagentId: item.subagentId } : {}),
+              ...(item.subagentTitle ? { subagentTitle: item.subagentTitle } : {}),
+              ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+              ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+              searchQuery: trimmed,
               updatedAt,
               rawSession: raw,
             }
           }).filter(hit => Boolean(hit.sessionId))
           setContentHits(mapped)
           setContentHasMore(res.hasMore === true)
+          setContentNextCursor(typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null)
+          setContentComplete(res.complete !== false)
           setContentError(null)
           setContentLoading(false)
         })
@@ -429,6 +462,8 @@ export function CommandMenu({
           if (activeOpIdRef.current === opId) activeOpIdRef.current = null
           setContentHits(prev => (prev.length === 0 ? prev : []))
           setContentHasMore(false)
+          setContentNextCursor(null)
+          setContentComplete(true)
           setContentError(err instanceof Error && err.message ? err.message : teRef.current('cm_search_error'))
           setContentLoading(false)
         })
@@ -463,7 +498,7 @@ export function CommandMenu({
         ...groups.recent.map(r => ({ kind: 'session' as const, session: r.session, fragments: r.fragments })),
       ]
       if (chatRows.length > 0 || trimmed.length === 0) {
-        out.push({ key: 'chats', label: t('command_menu_chats_group'), loading: searching && !contentSearchActive ? true : undefined, rows: chatRows })
+        out.push({ key: 'chats', label: t('command_menu_chats_group'), rows: chatRows })
       }
     } else if (trimmed.length === 0 && !chatSearchIntent && archiveScope !== 'archived') {
       // Plain root, empty query: recent chats capped at seven.
@@ -502,7 +537,7 @@ export function CommandMenu({
       })
     }
     return out
-  }, [mode, trimmed, chatSearchIntent, archiveScope, ranked, rankedLocations, scopedSessions, quickActions, subViewOptions, plan, searching, contentSearchActive, contentHits, contentLoading, contentError, fileResults, filesLoading, t, te])
+  }, [mode, trimmed, chatSearchIntent, archiveScope, ranked, rankedLocations, scopedSessions, quickActions, subViewOptions, plan, contentSearchActive, contentHits, contentLoading, contentError, fileResults, filesLoading, t, te])
 
   const rows = useMemo(() => flattenRows(sections), [sections])
 
@@ -794,7 +829,7 @@ export function CommandMenu({
                         </span>
                       </span>
                       <span className={styles['cm-content-snippet']} data-cm-snippet="1">
-                        <HighlightedSnippet snippet={hit.snippet} query={trimmed} />
+                        <HighlightedSnippet snippet={hit.snippet} spans={hit.highlightSpans} query={trimmed} />
                       </span>
                     </button>
                   )
@@ -908,9 +943,85 @@ export function CommandMenu({
                   </button>
                 )
               })}
-              {section.key === 'contentHits' && contentHasMore && section.rows.length > 0 ? (
+              {section.key === 'contentHits' && (!contentComplete || contentHasMore) && section.rows.length > 0 ? (
                 <div className={styles['cm-more-hint']} data-cm-has-more="1">
-                  {te('cm_search_has_more', { count: section.rows.length })}
+                  <span>
+                    {!contentComplete
+                      ? te('cm_search_budget_partial')
+                      : te('cm_search_has_more', { count: section.rows.length })}
+                  </span>
+                  {contentNextCursor && typeof deps.searchSessions === 'function' ? (
+                    <button
+                      type="button"
+                      className={styles['cm-load-more-btn']}
+                      disabled={contentLoadingMore}
+                      onClick={() => {
+                        const seq = searchSeqRef.current
+                        const cursor = contentNextCursor
+                        if (!cursor || contentLoadingMore) return
+                        setContentLoadingMore(true)
+                        const opId = `cm-more-${Date.now().toString(36)}-${seq}`
+                        activeOpIdRef.current = opId
+                        void deps.searchSessions!({
+                          query: trimmed,
+                          limit: 20,
+                          cursor,
+                          archiveScope,
+                          operationId: opId,
+                          ...(effectiveWorkspaceScope === 'current' && currentScope?.workspaceId ? { workspaceId: currentScope.workspaceId } : {}),
+                          ...(effectiveWorkspaceScope === 'current' && !currentScope?.workspaceId && currentScope?.projectRoot ? { projectRoot: currentScope.projectRoot } : {}),
+                        })
+                          .then((res) => {
+                            if (seq !== searchSeqRef.current) return
+                            if (activeOpIdRef.current === opId) activeOpIdRef.current = null
+                            if (!res.cancelled) {
+                              const nextMapped: CommandMenuContentHit[] = (res.items ?? []).map((item) => {
+                                const raw = (item.session ?? {}) as Record<string, unknown>
+                                const id = typeof raw.id === 'string' ? raw.id : ''
+                                const rawTitle = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : tRef.current('new_chat')
+                                const projectLabel = deps.projectLabelForSession
+                                  ? deps.projectLabelForSession(raw)
+                                  : (typeof raw.projectLabel === 'string' ? raw.projectLabel : null)
+                                const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : (typeof raw.createdAt === 'number' ? raw.createdAt : 0)
+                                return {
+                                  sessionId: id,
+                                  title: rawTitle,
+                                  projectLabel,
+                                  archived: item.isArchived === true || raw.archived === true,
+                                  role: item.role,
+                                  snippet: item.snippet,
+                                  ...(item.highlightSpans?.length ? { highlightSpans: item.highlightSpans } : {}),
+                                  matches: item.matches,
+                                  ...(item.turnId ? { turnId: item.turnId } : {}),
+                                  ...(item.messageUuid ? { messageUuid: item.messageUuid } : {}),
+                                  ...(item.matchedAt !== undefined ? { matchedAt: item.matchedAt } : {}),
+                                  ...(item.subagentId ? { subagentId: item.subagentId } : {}),
+                                  ...(item.subagentTitle ? { subagentTitle: item.subagentTitle } : {}),
+                                  ...(item.deviceId ? { deviceId: item.deviceId } : {}),
+                                  ...(item.deviceName ? { deviceName: item.deviceName } : {}),
+                                  searchQuery: trimmed,
+                                  updatedAt,
+                                  rawSession: raw,
+                                }
+                              }).filter(hit => Boolean(hit.sessionId))
+                              setContentHits(prev => {
+                                const seen = new Set(prev.map(h => `${h.sessionId}:${h.messageUuid ?? ''}:${h.turnId ?? ''}`))
+                                return [...prev, ...nextMapped.filter(h => !seen.has(`${h.sessionId}:${h.messageUuid ?? ''}:${h.turnId ?? ''}`))]
+                              })
+                              setContentHasMore(res.hasMore === true)
+                              setContentNextCursor(typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null)
+                              setContentComplete(res.complete !== false)
+                            }
+                            setContentLoadingMore(false)
+                          })
+                          .catch(() => {
+                            if (seq === searchSeqRef.current) setContentLoadingMore(false)
+                          })
+                      }}
+                    >
+                      {te('cm_search_load_more')}
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </section>
