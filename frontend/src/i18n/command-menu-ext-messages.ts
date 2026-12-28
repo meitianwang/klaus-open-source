@@ -85,6 +85,8 @@ export const COMMAND_MENU_EXT_COPY = {
     cm_search_budget_partial: 'Search budget reached — refine your query to narrow results',
     cm_search_load_more: 'Load more results',
     cm_search_min_hint: 'Type at least 3 characters to search inside message content',
+    cm_search_index_building: 'Indexing ({indexed}/{total})…',
+    cm_search_index_degraded: 'Fallback scan',
   },
   zh: {
     // Sections
@@ -169,6 +171,8 @@ export const COMMAND_MENU_EXT_COPY = {
     cm_search_budget_partial: '已达单次搜索耗时上限，可输入更精确关键词缩小范围',
     cm_search_load_more: '加载更多结果',
     cm_search_min_hint: '继续输入即可搜索跨会话消息正文',
+    cm_search_index_building: '正在建立索引（{indexed}/{total}）…',
+    cm_search_index_degraded: '扫描模式',
   },
 } as const
 
