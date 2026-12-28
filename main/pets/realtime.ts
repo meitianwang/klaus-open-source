@@ -250,6 +250,23 @@ export class DesktopPetRealtime {
     await this.deps.request('session/realtimeAppendAudio', { sessionId: call.engineId!, requestId: call.requestId, audioBase64: value.audio });
     return null;
   }
+  /** Push live session instructions or voice speed updates mid-call without reconnecting. */
+  async updateSession(sessionPatch: Record<string, unknown>): Promise<boolean> {
+    const call = this.call;
+    if (!call || !call.ready || !call.engineId) return false;
+    try {
+      if (call.websocket) {
+        await this.deps.request('session/realtimeUpdate', {
+          sessionId: call.engineId,
+          requestId: call.requestId,
+          session: sessionPatch as Record<string, string | number | boolean | null>,
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
   private transcript(item: PetVoiceTranscript): boolean {
     const index = this.value.transcript.findIndex(previous => previous.id === item.id);
     if (index < 0 && this.call?.finalTranscriptIds.has(item.id)) return false;

@@ -90,7 +90,7 @@ function main() {
     ...subscribedChannelsIn(path.join(BRIDGE, 'klaus-api.ts')),
     ...subscribedChannelsIn(path.join(BRIDGE, 'pet-api.ts')),
     ...subscribedChannelsIn(path.join(BRIDGE, 'voice-chat-api.ts')),
-    ...[...subscribedChannelsIn(path.join(BRIDGE, 'quick-input-api.ts'))].filter(c => c === 'screen-companion:realtime-event'),
+    ...[...subscribedChannelsIn(path.join(BRIDGE, 'quick-input-api.ts'))].filter(c => c === 'screen-companion:realtime-event' || c === 'screen-companion:realtime-session-update'),
   ])].sort();
   const commandMap = {
     summary: { invokeDeclared: invokeChannels.length, pushDeclared: pushChannels.length },
@@ -154,7 +154,7 @@ function main() {
     bundle: 'bridge/quick-input-api.ts',
     invoke: [...qi].filter((c) => invokeSet.has(c)).sort(),
     // Focus activates this window; state pushes live companion status/receipts; voice & realtime events return only to their operation owner.
-    push: [...qi].filter((c) => c === 'quick-input:focus' || c === 'quick-input:state' || c === 'quick-input:virtual-key' || c === 'voice:session:event' || c === 'screen-companion:realtime-event').sort(),
+    push: [...qi].filter((c) => c === 'quick-input:focus' || c === 'quick-input:state' || c === 'quick-input:virtual-key' || c === 'quick-input:companion-gesture' || c === 'voice:session:event' || c === 'screen-companion:realtime-event' || c === 'screen-companion:realtime-session-update').sort(),
   });
 
   // --- canvas ---------------------------------------------------------------
@@ -302,7 +302,7 @@ function main() {
       }
     }
     for (const channel of role.push) {
-      const known = pushChannels.includes(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state' || channel === 'quick-input:virtual-key';
+      const known = pushChannels.includes(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state' || channel === 'quick-input:virtual-key' || channel === 'quick-input:companion-gesture';
       if (!known) {
         problems.push(`${role.role}: push channel '${channel}' is not a registered push channel`);
       }

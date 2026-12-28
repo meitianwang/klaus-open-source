@@ -1435,6 +1435,10 @@ expose('klaus', {
         call('computer-use:history:clear-completed'),
       diagnosticsGet: () =>
         call('computer-use:diagnostics:get'),
+      clearHourlyStats: () =>
+        call('computer-use:hourly-stats:clear'),
+      resetOnboardingAndTcc: () =>
+        call('computer-use:reset-onboarding-tcc'),
       diagnosticsOpenDir: () =>
         call('computer-use:diagnostics:open-dir'),
       archiveList: () =>
@@ -1445,6 +1449,10 @@ expose('klaus', {
         call('computer-use:shortcuts:conflicts'),
       applySafeShortcut: (slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string) =>
         call('computer-use:shortcuts:apply-safe', { slot, accelerator }),
+      borrowShortcut: (source: 'raycast' | 'alfred' | 'spotlight' | 'claude') =>
+        call('computer-use:shortcuts:borrow', { source }),
+      restoreShortcut: (source?: 'raycast' | 'alfred' | 'spotlight' | 'claude') =>
+        call('computer-use:shortcuts:restore', source ? { source } : {}),
       openCompanion: () =>
         call('computer-use:open-companion'),
       companionRealtimeAvailability: () =>
@@ -2286,8 +2294,8 @@ expose('klaus', {
     // 全局快速输入窗提交：主窗收到后新建会话并直接发送该段文本。
     quickInputSubmit: (cb: (payload: { text: string; submissionId?: string }) => void | Promise<void>): Unsubscribe =>
       subscribe('quick-input:submit', (payload: { text: string; submissionId?: string }) => cb(payload)),
-    trayOpenSettings: (cb: () => void): Unsubscribe =>
-      subscribe('tray:open-settings', () => cb()),
+    trayOpenSettings: (cb: (payload?: { tab?: string; openOnboarding?: boolean }) => void): Unsubscribe =>
+      subscribe('tray:open-settings', (payload?: { tab?: string; openOnboarding?: boolean }) => cb(payload)),
     deepLinkOpenSession: (cb: (payload: { sessionId: string }) => void): Unsubscribe =>
       subscribe('deep-link:open-session', (payload: { sessionId: string }) => cb(payload)),
     deepLinkOpenFiles: (cb: (payload: { files: string[] }) => void | Promise<void>): Unsubscribe =>

@@ -316,7 +316,7 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
   const f = fixture(), registry = new ChannelRegistry();
   let clearedSessions: Array<string | undefined> = [];
   registerComputerUseSettingsHandlers(registry, f.service, undefined, undefined, sessionId => { clearedSessions.push(sessionId); return 2; });
-  strict.equal(registry.size(), 34); const router = new IpcRouter({ registry, roles: RoleTable.load() });
+  strict.equal(registry.size(), 38); const router = new IpcRouter({ registry, roles: RoleTable.load() });
   strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:get', [])).ok, true);
   const speedRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'slow' }]);
   strict.equal(speedRes.ok, true);

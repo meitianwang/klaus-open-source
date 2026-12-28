@@ -9,7 +9,7 @@ import type { QuotaGuardDecision } from '../../services/computer-use/quota-guard
 import type { TaskNoteItem } from '../../services/computer-use/task-notes';
 import type { ComputerUseDiagnosticsSnapshot } from '../../services/computer-use/diagnostics-trace';
 import type { ArchivedSessionSummary } from '../../services/computer-use/session-archive';
-import type { ShortcutState } from '../../app/shortcuts';
+import type { ShortcutBorrowSource, ShortcutState } from '../../app/shortcuts';
 import type { QuickInputTurnReceipt } from '../../app/quick-input';
 import type { Json } from '../contract';
 import { ChannelRegistry } from '../registry';
@@ -44,11 +44,15 @@ export interface ComputerUseCompanionControlHandlers {
   taskNotesRemove?(noteId: string): { ok: boolean };
   clearCompletedHistory?(): { ok: true; removedNotes: number; keptNotes: number; removedLedgerEntries: number; keptLedgerEntries: number; prunedArchiveSessions: number };
   diagnosticsGet?(): ComputerUseDiagnosticsSnapshot;
+  clearHourlyStats?(): { ok: true; clearedBuckets: number };
+  resetOnboardingAndTcc?(): Promise<{ ok: boolean; resetServices: string[]; error?: string }>;
   diagnosticsOpenDir?(): Promise<{ ok: boolean; path?: string; error?: string }>;
   archiveList?(): ArchivedSessionSummary[];
   archivePickDir?(): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
   shortcutConflicts?(): ShortcutState[];
   applySafeShortcut?(slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string): Promise<{ ok: boolean; state?: ShortcutState; error?: string }>;
+  borrowShortcut?(source: ShortcutBorrowSource): Promise<{ ok: boolean; error?: string }>;
+  restoreShortcut?(source?: ShortcutBorrowSource): Promise<{ ok: boolean; restored: ShortcutBorrowSource[] }>;
   openCompanion?(): Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -185,6 +189,18 @@ export function registerComputerUseSettingsHandlers(
       if (!companion?.diagnosticsGet) return { available: false } as unknown as Json;
       return companion.diagnosticsGet() as unknown as Json;
     },
+    'computer-use:hourly-stats:clear': () => {
+      if (!companion?.clearHourlyStats) return { ok: true, clearedBuckets: 0 } as unknown as Json;
+      return companion.clearHourlyStats() as unknown as Json;
+    },
+    'computer-use:reset-onboarding-tcc': async () => {
+      await service.setWorkspaceOptions({ companionOnboardingCompleted: false });
+      companion?.onWorkspaceOptionsUpdated?.();
+      if (!companion?.resetOnboardingAndTcc) {
+        return { ok: true, resetServices: [] } as unknown as Json;
+      }
+      return await companion.resetOnboardingAndTcc() as unknown as Json;
+    },
     'computer-use:diagnostics:open-dir': async () => {
       if (!companion?.diagnosticsOpenDir) return { ok: false, error: 'Diagnostics folder is unavailable' } as unknown as Json;
       return await companion.diagnosticsOpenDir() as unknown as Json;
@@ -210,6 +226,24 @@ export function registerComputerUseSettingsHandlers(
       const accelerator = typeof row.accelerator === 'string' ? row.accelerator.trim() : '';
       if (!accelerator || !companion?.applySafeShortcut) return { ok: false, error: 'Shortcut update is unavailable' } as unknown as Json;
       return await companion.applySafeShortcut(slot, accelerator) as unknown as Json;
+    },
+    'computer-use:shortcuts:borrow': async context => {
+      const payload = arg0(context.args);
+      const row = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const src = row.source;
+      if (src !== 'raycast' && src !== 'alfred' && src !== 'spotlight' && src !== 'claude') {
+        return { ok: false, error: 'Unsupported shortcut source' } as unknown as Json;
+      }
+      if (!companion?.borrowShortcut) return { ok: false, error: 'Shortcut borrow is unavailable' } as unknown as Json;
+      return await companion.borrowShortcut(src) as unknown as Json;
+    },
+    'computer-use:shortcuts:restore': async context => {
+      const payload = arg0(context.args);
+      const row = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const src = row.source;
+      const validSource = src === 'raycast' || src === 'alfred' || src === 'spotlight' || src === 'claude' ? src : undefined;
+      if (!companion?.restoreShortcut) return { ok: false, restored: [] } as unknown as Json;
+      return await companion.restoreShortcut(validSource) as unknown as Json;
     },
     'computer-use:open-companion': async () => {
       if (!companion?.openCompanion) return { ok: false, error: 'Quick input companion is unavailable' } as unknown as Json;

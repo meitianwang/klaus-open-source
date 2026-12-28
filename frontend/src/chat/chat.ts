@@ -106,7 +106,7 @@ import { createElement } from 'react'
 import { activateGoalShortcut, isGoalShortcut, withGoalShortcut } from './composer/goal-shortcut'
 import { executionModeSurfaceEligible, goalSurfaceControlsAvailable, goalSurfaceEligible, planSurfaceEligible, removeSideWorkflowControls } from './composer/workflow-surface'
 import { mapCaretAroundToken, placeholderCount, shiftPositionAfterRemoval } from './composer/slash-placeholder'
-import { closeSettings, openModelSettings, toggleSettings, openSettings } from '../pages/settings/shell'
+import { closeSettings, handleTrayOpenSettings, openModelSettings, toggleSettings, openSettings } from '../pages/settings/shell'
 import { openTeamIssueDeepLink, restoreCollaborationRoute } from '../pages/team-collaboration/project-navigation'
 import { queueFriendInvite } from '../pages/friends/invite'
 import { getFriendsFeatureEnabled, initFriendsSidebarGate } from '../pages/friends/feature-enabled'
@@ -22228,7 +22228,9 @@ inputEl.addEventListener('paste', handleMainComposerPaste)
 
 // Tray events
 klausApi.on.trayNewChat?.(() => newChat())
-klausApi.on.trayOpenSettings?.(() => { if (!document.getElementById('settings-view')?.classList.contains('active')) toggleSettings() })
+klausApi.on.trayOpenSettings?.(payload => {
+  handleTrayOpenSettings(payload)
+})
 klausApi.on.deepLinkOpenSession?.(async ({ sessionId }: { sessionId?: string }) => {
   if (!sessionId) return
   const owner = findBotByHomeSessionId(sessionId)

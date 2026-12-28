@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 928,
-    "pushDeclared": 107
+    "invokeDeclared": 933,
+    "pushDeclared": 108
   },
   "rows": [
     {
@@ -845,6 +845,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:hourly-stats:clear",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:ledger:clear",
       "kind": "invoke"
     },
@@ -877,6 +881,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:reset-onboarding-tcc",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:resume-turn",
       "kind": "invoke"
     },
@@ -889,7 +897,15 @@
       "kind": "invoke"
     },
     {
+      "channel": "computer-use:shortcuts:borrow",
+      "kind": "invoke"
+    },
+    {
       "channel": "computer-use:shortcuts:conflicts",
+      "kind": "invoke"
+    },
+    {
+      "channel": "computer-use:shortcuts:restore",
       "kind": "invoke"
     },
     {
@@ -2398,6 +2414,10 @@
     },
     {
       "channel": "runtime:extensions",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:append-review-audio",
       "kind": "invoke"
     },
     {
@@ -4058,6 +4078,10 @@
     },
     {
       "channel": "screen-companion:realtime-event",
+      "kind": "push"
+    },
+    {
+      "channel": "screen-companion:realtime-session-update",
       "kind": "push"
     },
     {

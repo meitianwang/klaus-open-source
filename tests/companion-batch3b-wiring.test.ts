@@ -144,7 +144,7 @@ h.test('R2-13 & R2-NEW-06: permission overlay computes dynamic arrow bounds, ren
   const settings = { x: 120, y: 110, width: 720, height: 640 };
   const arrowA = computePermissionArrowBounds(display, { x: 1060, y: 44 }, settings, 'screenRecording');
   const arrowB = computePermissionArrowBounds(display, { x: 1060, y: 44 }, settings, 'microphone');
-  strict.equal(arrowA.x, 816, 'arrow anchors beside live System Settings right edge');
+  strict.equal(arrowA.x, 852, 'arrow anchors strictly outside live System Settings right edge (840 + 12)');
   strict.ok(arrowB.y > arrowA.y, 'arrow vertical anchor shifts per focused permission row');
   strict.equal(parsePermissionCompanionNav('klaus-perm-guide://drag-app'), 'drag-app');
   strict.equal(parsePermissionCompanionNav('klaus-perm-guide://reveal-app'), 'reveal-app');

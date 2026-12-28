@@ -107,6 +107,7 @@ export class ComputerUseSessionArchive {
   private readonly now: () => number;
   private readonly log?: (message: string) => void;
   private readonly videoRecorder?: SessionArchiveVideoRecorder;
+  private readonly resolveFps?: () => number;
   private config: SessionArchiveConfig;
   private frameSequence = new Map<string, number>();
   private lastTouchedMs = new Map<string, number>();
@@ -117,9 +118,11 @@ export class ComputerUseSessionArchive {
     now?: () => number;
     log?: (message: string) => void;
     videoRecorder?: SessionArchiveVideoRecorder;
+    resolveFps?: () => number;
   }) {
     this.defaultDir = join(configRoot, 'computer-use-archives');
     this.videoRecorder = options?.videoRecorder;
+    this.resolveFps = options?.resolveFps;
     this.now = options?.now ?? (() => Date.now());
     this.log = options?.log;
     this.config = clampConfig(this.defaultDir, options?.initialConfig);
@@ -178,9 +181,33 @@ export class ComputerUseSessionArchive {
 
     try {
       const bytes = Buffer.from(input.imageBase64, 'base64');
+      this.lastTouchedMs.set(sanitizeSegment(input.sessionId), this.now());
+      // When a hardware video segment recorder is active, stream directly to MP4
+      // instead of scattering per-frame JPEG files across disk.
+      if (this.videoRecorder) {
+        appendPrivateJsonLine(dir, timelinePath, `${JSON.stringify({
+          kind: 'frame',
+          at,
+          seq,
+          turnId: input.turnId,
+          source: input.source,
+          videoSegment: true,
+          width: input.width,
+          height: input.height,
+          bytes: bytes.length,
+          redactedWindowCount: input.redactedWindowCount ?? 0,
+        })}\n`, 4 * 1024 * 1024);
+        if (this.activeVideoSessionId === input.sessionId) {
+          void this.appendVideoFrame(input.sessionId);
+        } else if (!this.activeVideoSessionId) {
+          void this.startVideoSegment(input.sessionId).then(path => {
+            if (path) void this.appendVideoFrame(input.sessionId);
+          });
+        }
+        return { saved: true, redacted: false };
+      }
       writeFileSync(filePath, bytes, { mode: 0o600 });
       ensurePrivateFileMode(filePath);
-      this.lastTouchedMs.set(sanitizeSegment(input.sessionId), this.now());
       appendPrivateJsonLine(dir, timelinePath, `${JSON.stringify({
         kind: 'frame',
         at,
@@ -193,16 +220,6 @@ export class ComputerUseSessionArchive {
         bytes: bytes.length,
         redactedWindowCount: input.redactedWindowCount ?? 0,
       })}\n`, 4 * 1024 * 1024);
-      // Drive the hardware-encoded MP4 review segment from the live frame archive path.
-      if (this.videoRecorder) {
-        if (this.activeVideoSessionId === input.sessionId) {
-          void this.appendVideoFrame(input.sessionId);
-        } else if (!this.activeVideoSessionId) {
-          void this.startVideoSegment(input.sessionId).then(path => {
-            if (path) void this.appendVideoFrame(input.sessionId);
-          });
-        }
-      }
       return { saved: true, redacted: false, filePath };
     } catch (error) {
       this.log?.(`session-archive write failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -242,10 +259,12 @@ export class ComputerUseSessionArchive {
     ensurePrivateDirectory(dir);
     const outputPath = join(dir, `review-${this.now()}.mp4`);
     try {
+      const configuredFps = this.resolveFps ? this.resolveFps() : undefined;
+      const effectiveFps = Math.max(1, Math.min(30, Math.round(options?.fps ?? configuredFps ?? 5)));
       await this.videoRecorder.start(outputPath, {
         width: options?.width ?? 960,
         height: options?.height ?? 540,
-        fps: options?.fps ?? 5,
+        fps: effectiveFps,
       });
       this.activeVideoSessionId = sessionId;
       this.lastTouchedMs.set(safeSession, this.now());

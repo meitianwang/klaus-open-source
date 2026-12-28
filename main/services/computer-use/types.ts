@@ -83,6 +83,7 @@ export interface NativeRequest {
     | 'releaseAxAssertions'
     | 'setCursorIsolation'
     | 'setVirtualInputRouting'
+    | 'setCompanionGestureTap'
     | 'startReviewRecording'
     | 'appendReviewFrame'
     | 'appendReviewAudio'

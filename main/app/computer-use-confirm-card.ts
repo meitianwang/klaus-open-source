@@ -36,11 +36,20 @@ export interface ComputerUseConfirmCardDependencies {
   language(): string | undefined;
   log(message: string): void;
   onDecision(requestId: string, decision: InPlaceConfirmDecision, method: InPlaceConfirmMethod): void;
+  /** Called when the cursor enters or leaves an active pacing countdown ring so the host pauses/resumes timeout. */
+  onHoverPauseChange?(requestId: string, paused: boolean): void;
   /**
    * Returns true when the companion quick-input / voice confirmation surface
    * holds focus. Prevents blur auto-deny while the user opens voice confirmation.
    */
   isVoiceConfirmSurfaceFocused?(): boolean;
+}
+
+export function isPointInsideRect(
+  point: { x: number; y: number },
+  rect: { x: number; y: number; width: number; height: number },
+): boolean {
+  return point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
 }
 
 export interface ConfirmCardKeyInput {
@@ -336,6 +345,9 @@ export class ComputerUseConfirmCard {
   private window?: BrowserWindow;
   private activeRequestId?: string;
   private activeMode: 'confirm' | 'pacing' | 'guardian' = 'confirm';
+  private activeBounds?: { x: number; y: number; width: number; height: number };
+  private hoverPoller?: NodeJS.Timeout;
+  private hoverPaused = false;
   private destroyed = false;
   private blurTimer?: NodeJS.Timeout;
   private deferredBlurRequestId?: string;
@@ -372,12 +384,13 @@ export class ComputerUseConfirmCard {
       const win = this.ensureWindow();
       this.activeRequestId = card.requestId;
       this.activeMode = card.mode ?? 'confirm';
-      win.setBounds({
+      this.activeBounds = {
         x: Math.round(card.bounds.x),
         y: Math.round(card.bounds.y),
         width: Math.max(120, Math.round(card.bounds.width)),
         height: Math.max(72, Math.round(card.bounds.height)),
-      });
+      };
+      win.setBounds(this.activeBounds);
       const html = confirmCardHtml(card, resolveLanguage(this.deps.language()));
       void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(error => {
         this.deps.log(`confirm card render failed: ${String(error)}`);
@@ -385,6 +398,7 @@ export class ComputerUseConfirmCard {
       // Non-focus-stealing panel: never hijack foreground focus from the target app.
       win.showInactive();
       this.bindScopedKeyShortcuts();
+      this.startPacingHoverPoller();
     } catch (error) {
       this.deps.log(`confirm card present failed: ${String(error)}`);
       this.deps.onDecision(card.requestId, 'deny', 'aborted');
@@ -405,8 +419,10 @@ export class ComputerUseConfirmCard {
   dismiss(requestId: string): void {
     if (this.activeRequestId && this.activeRequestId !== requestId) return;
     this.clearBlurGrace();
+    this.stopPacingHoverPoller();
     this.unbindScopedKeyShortcuts();
     this.activeRequestId = undefined;
+    this.activeBounds = undefined;
     const win = this.window;
     if (!win || win.isDestroyed()) return;
     try { if (win.isVisible()) win.hide(); } catch { /* already hidden */ }
@@ -415,15 +431,50 @@ export class ComputerUseConfirmCard {
   destroy(): void {
     this.destroyed = true;
     this.clearBlurGrace();
+    this.stopPacingHoverPoller();
     this.unbindScopedKeyShortcuts();
     const pendingId = this.activeRequestId;
     this.activeRequestId = undefined;
+    this.activeBounds = undefined;
     if (pendingId) this.deps.onDecision(pendingId, 'deny', 'aborted');
     const win = this.window;
     this.window = undefined;
     if (win && !win.isDestroyed()) {
       try { win.destroy(); } catch { /* already gone */ }
     }
+  }
+
+  private startPacingHoverPoller(): void {
+    this.stopPacingHoverPoller();
+    if (this.activeMode !== 'pacing' || !this.deps.onHoverPauseChange) return;
+    this.hoverPaused = false;
+    this.hoverPoller = setInterval(() => {
+      const reqId = this.activeRequestId;
+      const bounds = this.activeBounds;
+      if (!reqId || !bounds || !this.window || this.window.isDestroyed() || !this.window.isVisible()) {
+        this.stopPacingHoverPoller();
+        return;
+      }
+      try {
+        const pt = screen.getCursorScreenPoint();
+        const over = isPointInsideRect(pt, bounds);
+        if (over !== this.hoverPaused) {
+          this.hoverPaused = over;
+          this.deps.onHoverPauseChange?.(reqId, over);
+        }
+      } catch {
+        /* ignore cursor query error */
+      }
+    }, 60);
+    this.hoverPoller.unref?.();
+  }
+
+  private stopPacingHoverPoller(): void {
+    if (this.hoverPoller) {
+      clearInterval(this.hoverPoller);
+      this.hoverPoller = undefined;
+    }
+    this.hoverPaused = false;
   }
 
   private shortcutsBound = false;

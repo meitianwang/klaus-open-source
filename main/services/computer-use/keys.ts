@@ -83,6 +83,57 @@ export function isSymbolicHotkeyChord(normalizedKey: string): { symbolic: boolea
   return description ? { symbolic: true, description } : { symbolic: false };
 }
 
+export interface MacosSymbolicHotkeyEntry {
+  id: number;
+  name: string;
+  description: string;
+}
+
+/**
+ * Complete 34-entry macOS CGS Symbolic HotKey catalog exposed to Screen Companion
+ * via `desktop_press_key("symbolic:<name>")` when symbolic hotkeys are enabled.
+ */
+export const MACOS_SYMBOLIC_HOTKEYS: readonly MacosSymbolicHotkeyEntry[] = [
+  { id: 7, name: 'focus_menu_bar', description: 'Move focus to the menu bar' },
+  { id: 8, name: 'focus_dock', description: 'Move focus to the Dock' },
+  { id: 9, name: 'focus_active_window', description: 'Move focus to active or next window' },
+  { id: 10, name: 'focus_toolbar', description: 'Move focus to the window toolbar' },
+  { id: 11, name: 'focus_floating_window', description: 'Move focus to the floating window' },
+  { id: 12, name: 'keyboard_access', description: 'Turn keyboard access on or off' },
+  { id: 15, name: 'zoom_toggle', description: 'Turn screen zoom on or off' },
+  { id: 17, name: 'zoom_in', description: 'Zoom in screen' },
+  { id: 19, name: 'zoom_out', description: 'Zoom out screen' },
+  { id: 21, name: 'invert_colors', description: 'Invert display colors' },
+  { id: 25, name: 'contrast_increase', description: 'Increase display contrast' },
+  { id: 26, name: 'contrast_decrease', description: 'Decrease display contrast' },
+  { id: 27, name: 'focus_next_window', description: 'Move focus to next window in active app' },
+  { id: 28, name: 'screenshot_full', description: 'Save picture of screen as a file' },
+  { id: 29, name: 'screenshot_full_clipboard', description: 'Copy picture of screen to clipboard' },
+  { id: 30, name: 'screenshot_selection', description: 'Save picture of selected area as a file' },
+  { id: 31, name: 'screenshot_selection_clipboard', description: 'Copy picture of selected area to clipboard' },
+  { id: 32, name: 'mission_control', description: 'Open Mission Control' },
+  { id: 33, name: 'app_windows', description: 'Show all windows of the active application' },
+  { id: 36, name: 'show_desktop', description: 'Reveal Desktop' },
+  { id: 52, name: 'dock_autohide', description: 'Toggle Dock hiding' },
+  { id: 57, name: 'focus_status_menus', description: 'Move focus to status menus' },
+  { id: 59, name: 'voiceover_toggle', description: 'Turn VoiceOver on or off' },
+  { id: 60, name: 'input_source_previous', description: 'Select the previous input source' },
+  { id: 61, name: 'input_source_next', description: 'Select the next input source' },
+  { id: 64, name: 'spotlight', description: 'Show Spotlight search' },
+  { id: 65, name: 'finder_search', description: 'Show Finder search window' },
+  { id: 79, name: 'space_left', description: 'Move left a Space' },
+  { id: 81, name: 'space_right', description: 'Move right a Space' },
+  { id: 118, name: 'desktop_1', description: 'Switch to Desktop 1' },
+  { id: 119, name: 'desktop_2', description: 'Switch to Desktop 2' },
+  { id: 160, name: 'launchpad', description: 'Show Launchpad' },
+  { id: 163, name: 'notification_center', description: 'Show Notification Center' },
+  { id: 184, name: 'screenshot_options', description: 'Show screenshot and recording options' },
+] as const;
+
+export function formatSymbolicHotkeysPromptLine(): string {
+  return MACOS_SYMBOLIC_HOTKEYS.map(entry => `\`symbolic:${entry.name}\` (#${entry.id})`).join(', ');
+}
+
 /**
  * Split literal text into chunks for Unicode keyboard posting while keeping
  * surrogate pairs intact and preventing consecutive-space runs from being

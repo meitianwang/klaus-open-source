@@ -14,6 +14,7 @@ import {
   sessionSpecMode, sessionWorkdir, sourceTierSelections, validThinkingLevel,
 } from './session-store';
 import type { Json } from '../ipc/contract';
+import { formatSymbolicHotkeysPromptLine } from './computer-use/keys';
 import { object, string } from './service-types';
 import { dynamicToolFunctionNames } from '../sessions/dynamic-tools';
 import { resolveAdvisorTarget, resolveOrchestratorTarget, resolveOrchestratorFallbackToMain, resolveFeatureTargets, resolveSessionProvider, type ProviderResolution, type SessionProviderDeps } from './session-provider';
@@ -401,7 +402,7 @@ export const SCREEN_COMPANION_BASE_PROMPT = [
   '- Each desktop observation includes a `[frame_telemetry]` header with `Date/Time`, `Monotonic time`, `Frame time`, `Round-trip time`, `Held modifiers`, and `Confirmed commands`.',
   '- On multi-monitor setups, check `[displays]`, `[display_focus_changed]`, and any attached `[multi_display_thumbnail]` overview strip (the active pointer display is outlined in red): use `view_mode="active_display"` or an explicit `display_id` to inspect a target monitor at full resolution. Coordinates always map to the current frame\'s stated bounds.',
   '- When a batch or action stops because the pointer switched displays, wait for a fresh observation before sending further coordinates; all held modifiers are released automatically.',
-  '- To trigger macOS system shortcuts when symbolic hotkeys are enabled, pass `symbolic:<name>` (for example `symbolic:mission_control`, `symbolic:spotlight`, `symbolic:show_desktop`) to `desktop_press_key`.',
+  `- To trigger macOS system shortcuts when symbolic hotkeys are enabled, pass \`symbolic:<name>\` to \`desktop_press_key\`. All 34 supported symbolic hotkeys: ${formatSymbolicHotkeysPromptLine()}.`,
   '- To answer what the user\'s mouse is pointing at, read the rendered live cursor directly from the frame.',
   '',
   '## Visual Guides, Hand-Drawn Ink & Floating Canvases',

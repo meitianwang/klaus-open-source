@@ -7,7 +7,7 @@ import type { Json } from '../ipc/contract';
 import type { ChannelRegistry } from '../ipc/registry';
 import { registerComputerUseSettingsHandlers } from '../ipc/handlers/computer-use';
 import { registerRecordingHandlers } from '../ipc/handlers/recording';
-import { NativeComputerUse, type ComputerUseHelperCommand, type VirtualInputKeyEvent } from '../native/computer-use';
+import { NativeComputerUse, type CompanionGestureEvent, type ComputerUseHelperCommand, type VirtualInputKeyEvent } from '../native/computer-use';
 import { ComputerUseAudioRecorder } from '../services/computer-use/audio';
 import { ComputerUsePolicyService, computerUseSafetyForbidden } from '../services/computer-use/policy';
 import { ComputerUseAppDetails } from '../services/computer-use/app-details';
@@ -122,6 +122,10 @@ export interface ComputerUseRuntimeDependencies {
   /** Optional host hooks for global shortcut diagnostics, archive directory picker, and summoning Quick Input. */
   shortcutConflicts?(): ShortcutState[];
   applySafeShortcut?(slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string): Promise<{ ok: boolean; state?: ShortcutState; error?: string }>;
+  borrowShortcut?(source: 'raycast' | 'alfred' | 'spotlight' | 'claude'): Promise<{ ok: boolean; error?: string }>;
+  restoreShortcut?(source?: 'raycast' | 'alfred' | 'spotlight' | 'claude'): Promise<{ ok: boolean; restored: Array<'raycast' | 'alfred' | 'spotlight' | 'claude'> }>;
+  resetOnboardingAndTcc?(): Promise<{ ok: boolean; resetServices: string[]; error?: string }>;
+  onWorkspaceOptionsChanged?(): void;
   pickArchiveDirectory?(): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
   openCompanion?(): Promise<{ ok: boolean; error?: string }>;
   /** Interrupt a running session turn when Stop is triggered from Screen Companion before tool calls begin. */
@@ -132,6 +136,8 @@ export interface ComputerUseRuntimeDependencies {
   getSessionContextPercent?(sessionId: string): Promise<number | undefined>;
   /** Routed physical keystrokes captured by VirtualInputRouter while focus-locked companion control is active. */
   onVirtualKey?(event: VirtualInputKeyEvent): void;
+  /** Native hotkey PTT hold & double-tap gestures captured by the resident helper CGEventTap. */
+  onCompanionGesture?(event: CompanionGestureEvent): void;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -159,6 +165,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     command: deps.command,
     autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
     onVirtualKey: event => { deps.onVirtualKey?.(event); },
+    onCompanionGesture: event => { deps.onCompanionGesture?.(event); },
   });
   // The native queue applies auto-unlock when an input job actually enters. A
   // separate task backend keeps that decision permanently false for friend work.
@@ -213,6 +220,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }
   const sessionArchive = new ComputerUseSessionArchive(deps.configRoot, {
     log: message => deps.log('computer-use-archive', message),
+    resolveFps: () => policy.get().companionCaptureFps,
     videoRecorder: process.platform === 'darwin'
       ? {
           start: (outputPath, opts) => native.request({
@@ -429,6 +437,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       click: current.softYieldClickMs,
     });
     syncCompanionVeil();
+    if (process.platform === 'darwin' && native.availability().available) {
+      void native.request({
+        resourceId: 'companion-gesture-tap',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: 'setCompanionGestureTap',
+        args: { enabled: current.companionEnabled },
+      }, AbortSignal.timeout(1500)).catch(() => {});
+    }
     if (current.diagnosticsHudEnabled) diagnosticsHud.update(diagnostics.snapshot());
     else diagnosticsHud.hide();
   };
@@ -581,6 +599,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     isVoiceConfirmSurfaceFocused: () => deps.isSelfCompanionFocused?.() === true,
     onDecision: (requestId, decision, method) => {
       confirmCoordinator.respond(requestId, decision, method);
+    },
+    onHoverPauseChange: (requestId, paused) => {
+      confirmCoordinator.setHoverPaused(requestId, paused);
     },
   });
   confirmCoordinator = new InPlaceConfirmCoordinator({
@@ -1411,6 +1432,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         report(Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession)));
       }
       report(deps.enabledChanged(new AbortController().signal));
+      deps.onWorkspaceOptionsChanged?.();
       deps.onControlStateChange?.();
     },
     taskNotesList: sessionId => taskNotes.list(sessionId),
@@ -1448,6 +1470,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       ...diagnostics.snapshot(),
       hourlyInputStats: taskLedger.getHourlyStats(24),
     }),
+    clearHourlyStats: () => {
+      const before = taskLedger.getHourlyStats(24).length;
+      taskLedger.clearHourlyStats();
+      return { ok: true, clearedBuckets: before };
+    },
+    resetOnboardingAndTcc: () => deps.resetOnboardingAndTcc
+      ? deps.resetOnboardingAndTcc()
+      : Promise.resolve({ ok: true, resetServices: [] }),
     diagnosticsOpenDir: async () => {
       try {
         const dir = diagnostics.directory();
@@ -1463,6 +1493,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     applySafeShortcut: (slot, accelerator) => deps.applySafeShortcut
       ? deps.applySafeShortcut(slot, accelerator)
       : Promise.resolve({ ok: false, error: 'Shortcut update is unavailable' }),
+    borrowShortcut: source => deps.borrowShortcut
+      ? deps.borrowShortcut(source)
+      : Promise.resolve({ ok: false, error: 'Shortcut borrow is unavailable' }),
+    restoreShortcut: source => deps.restoreShortcut
+      ? deps.restoreShortcut(source)
+      : Promise.resolve({ ok: true, restored: [] }),
     openCompanion: () => {
       if (!policy.get().companionEnabled) {
         return Promise.resolve({ ok: false, error: 'Screen Companion is disabled' });
@@ -1642,6 +1678,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (sessionId && activeCompanionSessionId !== sessionId) return;
       activeCompanionSessionId = undefined;
       deps.onControlStateChange?.();
+    },
+    async setCompanionGestureTap(enabled: boolean): Promise<boolean> {
+      if (process.platform !== 'darwin' || !native.availability().available) return false;
+      try {
+        await native.request({
+          resourceId: 'companion-gesture-tap',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: 1,
+          method: 'setCompanionGestureTap',
+          args: { enabled },
+        }, AbortSignal.timeout(1500));
+        return true;
+      } catch {
+        return false;
+      }
     },
     async captureAppshot(sourceId?: string, signal = new AbortController().signal, applicationToken?: string, soundEnabled = true) {
       if (closing) throw new Error('Application capture is shutting down');

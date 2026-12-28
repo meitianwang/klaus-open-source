@@ -1165,6 +1165,7 @@ export class ComputerUseConnector {
             ...(viewMode ? { viewMode } : {}),
             ...(settings.companionAllowModelSeeUi ? { includeHostUi: true } : {}),
             ...(nextThumbEpoch === 1 || nextThumbEpoch % 2 === 1 ? { includeThumbnailStrip: true } : {}),
+            captureFps: settings.companionCaptureFps,
             includeCursor,
           };
           const captureStartedMs = performance.now();
@@ -1892,6 +1893,7 @@ export class ComputerUseConnector {
                       observeAfter: observeAfter && !owner.desktopClosed,
                       settleMs: POST_ACTION_SETTLE_MS,
                       imageDetail,
+                      captureFps: this.deps.policy.get().companionCaptureFps,
                       includeCursor,
                       ...(batchConfirmedAtMs !== undefined ? { confirmedByUser: true, confirmedAtMs: batchConfirmedAtMs } : {}),
                     }, lease.signal), 'batchExecute result');
@@ -2184,6 +2186,7 @@ export class ComputerUseConnector {
               }
               const postDesktopArgs: Row = {
                 ...(imageDetail !== 'standard' ? { imageDetail } : {}),
+                captureFps: this.deps.policy.get().companionCaptureFps,
                 includeCursor,
               };
               const postState = desktopSnapshot(nativeBatchObservation ?? await invoke('desktopState', postDesktopArgs, lease.signal));
@@ -2793,7 +2796,11 @@ export class ComputerUseConnector {
             check();
             let postState: DesktopSnapshot | undefined;
             try {
-              const rawState = await invoke('desktopState', { imageDetail: openImageDetail, includeCursor }, lease.signal);
+              const rawState = await invoke('desktopState', {
+                imageDetail: openImageDetail,
+                captureFps: this.deps.policy.get().companionCaptureFps,
+                includeCursor,
+              }, lease.signal);
               check();
               postState = desktopSnapshot(rawState);
             } catch (captureErr) {

@@ -603,6 +603,48 @@
       margin: 2px 0;
     }
     .qi-receipt-card[hidden] { display: none; }
+    /* Dual-activity stacked glass platter tray below the top island */
+    .qi-activity-platter {
+      width: 100%;
+      max-width: 460px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      -webkit-app-region: no-drag;
+      transform-origin: top center;
+      animation: qi-origami-fold 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .qi-activity-platter[hidden] { display: none; }
+    .qi-activity-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 12px;
+      border-radius: 13px;
+      border: 1px solid var(--qi-border);
+      background: var(--qi-bg);
+      box-shadow: var(--qi-shadow), var(--qi-highlight);
+      backdrop-filter: blur(22px) saturate(180%);
+      -webkit-backdrop-filter: blur(22px) saturate(180%);
+      font-size: 12px;
+      color: var(--qi-text);
+    }
+    .qi-activity-row.is-secondary {
+      opacity: 0.86;
+      transform: scale(0.97);
+      padding: 5px 11px;
+      font-size: 11px;
+    }
+    .qi-activity-dot {
+      width: 7px; height: 7px; border-radius: 999px; flex: none;
+      background: #2563eb;
+      box-shadow: 0 0 8px rgba(37, 99, 235, 0.65);
+    }
+    .qi-activity-row[data-tone="voice"] .qi-activity-dot { background: #10b981; box-shadow: 0 0 8px rgba(16, 185, 129, 0.65); }
+    .qi-activity-row[data-tone="paused"] .qi-activity-dot { background: #f59e0b; box-shadow: 0 0 8px rgba(245, 158, 11, 0.65); }
+    .qi-activity-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+    .qi-activity-meta { font-size: 11px; color: var(--qi-muted); white-space: nowrap; }
     .qi-receipt-head {
       display: flex;
       align-items: center;
@@ -808,6 +850,20 @@
 
     <!-- Detached non-blocking inline notice pill -->
     <div id="qi-notice" class="qi-notice" role="status" aria-live="polite" hidden></div>
+
+    <!-- Stacked dual-activity glass platter tray (active control + voice/guide parallel status) -->
+    <div id="qi-activity-platter" class="qi-activity-platter" data-activity-platter="true" hidden>
+      <div id="qi-activity-primary" class="qi-activity-row" data-tone="control" hidden>
+        <span class="qi-activity-dot" aria-hidden="true"></span>
+        <span id="qi-activity-primary-label" class="qi-activity-label"></span>
+        <span id="qi-activity-primary-meta" class="qi-activity-meta"></span>
+      </div>
+      <div id="qi-activity-secondary" class="qi-activity-row is-secondary" data-tone="voice" hidden>
+        <span class="qi-activity-dot" aria-hidden="true"></span>
+        <span id="qi-activity-secondary-label" class="qi-activity-label"></span>
+        <span id="qi-activity-secondary-meta" class="qi-activity-meta"></span>
+      </div>
+    </div>
 
     <!-- Detached bottom slide-out completion receipt card -->
     <div id="qi-receipt" class="qi-receipt-card" hidden>

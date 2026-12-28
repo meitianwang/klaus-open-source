@@ -50,10 +50,11 @@ export function computePermissionArrowBounds(
   const rowOffset = focusedKind === 'accessibility' ? 168 : focusedKind === 'microphone' ? 212 : 126;
   if (settingsBounds && settingsBounds.width > 120 && settingsBounds.height > 120) {
     const rightEdge = settingsBounds.x + settingsBounds.width;
-    const x = Math.min(
-      displayBounds.x + displayBounds.width - width - 12,
-      Math.max(displayBounds.x + 12, Math.round(rightEdge - 24)),
-    );
+    const displayRight = displayBounds.x + displayBounds.width;
+    const fitsRight = rightEdge + 12 + width <= displayRight - 12;
+    const x = fitsRight
+      ? Math.round(rightEdge + 12)
+      : Math.max(displayBounds.x + 12, Math.round(settingsBounds.x - width - 12));
     const y = Math.min(
       displayBounds.y + displayBounds.height - height - 12,
       Math.max(displayBounds.y + 32, Math.round(settingsBounds.y + Math.min(rowOffset, settingsBounds.height * 0.52))),
@@ -138,6 +139,21 @@ export function permissionTransitionVeilHtml(
     ${cutoutSvg}
     <div class="perm-banner">${escapeHtml(zh ? `请在「系统设置」中开启 ${focusLabel} 权限` : `Enable ${focusLabel} in System Settings`)}</div>
   </div>
+  <script>
+    window.__klausUpdateCutout = function(rect) {
+      var maskRect = document.querySelector('#settings-spotlight-mask rect[fill="black"]');
+      var strokeRect = document.querySelector('.perm-cutout-svg > rect[fill="none"]');
+      if (!rect || !maskRect || !strokeRect) return;
+      maskRect.setAttribute('x', String(rect.x));
+      maskRect.setAttribute('y', String(rect.y));
+      maskRect.setAttribute('width', String(rect.width));
+      maskRect.setAttribute('height', String(rect.height));
+      strokeRect.setAttribute('x', String(rect.x));
+      strokeRect.setAttribute('y', String(rect.y));
+      strokeRect.setAttribute('width', String(rect.width));
+      strokeRect.setAttribute('height', String(rect.height));
+    };
+  </script>
 </body>
 </html>`;
 }
@@ -324,11 +340,27 @@ export function permissionCompanionHtml(snapshot: PermissionChecklistSnapshot): 
   <script>
     (function () {
       var chip = document.getElementById('klaus-drag-app-chip');
-      if (!chip) return;
-      chip.addEventListener('dragstart', function (ev) {
-        ev.preventDefault();
-        window.location.href = 'klaus-perm-guide://drag-app';
-      });
+      if (chip) {
+        chip.addEventListener('dragstart', function (ev) {
+          ev.preventDefault();
+          window.location.href = 'klaus-perm-guide://drag-app';
+        });
+      }
+      window.__klausUpdatePermissionGuide = function (state) {
+        if (!state || typeof state !== 'object') return;
+        var zh = state.language === 'zh';
+        ['screenRecording', 'accessibility', 'microphone'].forEach(function (key) {
+          var row = document.querySelector('.perm-row[data-perm="' + key + '"]');
+          if (!row) return;
+          var granted = state[key] === 'granted';
+          row.setAttribute('data-status', String(state[key] || 'unknown'));
+          row.classList.toggle('is-granted', granted);
+          var check = row.querySelector('.perm-check');
+          if (check) check.textContent = granted ? '✓' : '○';
+          var badge = row.querySelector('.perm-badge');
+          if (badge) badge.textContent = granted ? (zh ? '已授权' : 'Ready') : (zh ? '待开启' : 'Pending');
+        });
+      };
     })();
   </script>
 </body>
@@ -371,7 +403,9 @@ function createDragAppIcon(): Electron.NativeImage {
  */
 export class PermissionCompanionOverlay {
   private window: BrowserWindow | undefined;
+  private cardLoaded = false;
   private veilWindows = new Map<number, BrowserWindow>();
+  private veilLoadedIds = new Set<number>();
   private arrowWindow: BrowserWindow | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private eventUnsubs: Array<() => void> = [];
@@ -462,17 +496,31 @@ export class PermissionCompanionOverlay {
             ...(process.platform === 'darwin'
               ? { type: 'panel' as const, vibrancy: 'under-window' as const, visualEffectState: 'active' as const }
               : {}),
-            webPreferences: { javascript: false, contextIsolation: true, sandbox: true, nodeIntegration: false },
+            webPreferences: { javascript: true, contextIsolation: true, sandbox: true, nodeIntegration: false },
           });
           configureClickThroughOverlay(veil, msg => this.deps.log?.(msg));
           veil.setAlwaysOnTop(true, 'floating');
+          veil.webContents.on('will-navigate', (ev, url) => {
+            if (!url.startsWith('data:text/html')) ev.preventDefault();
+          });
           this.veilWindows.set(disp.id, veil);
         }
         veil.setBounds(disp.bounds);
         const cutout = settingsBounds && disp.bounds.x <= settingsBounds.x + settingsBounds.width && settingsBounds.x <= disp.bounds.x + disp.bounds.width
           ? settingsBounds
           : null;
-        void veil.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionTransitionVeilHtml(language, focusedKind, cutout, disp.bounds))}`).catch(() => {});
+        if (!this.veilLoadedIds.has(disp.id)) {
+          this.veilLoadedIds.add(disp.id);
+          void veil.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionTransitionVeilHtml(language, focusedKind, cutout, disp.bounds))}`).catch(() => {});
+        } else if (cutout) {
+          const relCutout = {
+            x: Math.max(0, Math.round(cutout.x - disp.bounds.x) - 10),
+            y: Math.max(0, Math.round(cutout.y - disp.bounds.y) - 10),
+            width: Math.max(120, Math.round(cutout.width) + 20),
+            height: Math.max(120, Math.round(cutout.height) + 20),
+          };
+          void veil.webContents.executeJavaScript(`window.__klausUpdateCutout && window.__klausUpdateCutout(${JSON.stringify(relCutout)})`, true).catch(() => {});
+        }
         veil.showInactive();
       }
       for (const [id, veil] of this.veilWindows.entries()) {
@@ -535,6 +583,16 @@ export class PermissionCompanionOverlay {
         this.arrowWindow.setBounds(
           computePermissionArrowBounds(display.bounds, { x: cardBounds.x, y: cardBounds.y }, settingsBounds, this.focusedKind),
         );
+        const veil = this.veilWindows.get(display.id);
+        if (veil && !veil.isDestroyed() && this.veilLoadedIds.has(display.id)) {
+          const relCutout = {
+            x: Math.max(0, Math.round(settingsBounds.x - display.bounds.x) - 10),
+            y: Math.max(0, Math.round(settingsBounds.y - display.bounds.y) - 10),
+            width: Math.max(120, Math.round(settingsBounds.width) + 20),
+            height: Math.max(120, Math.round(settingsBounds.height) + 20),
+          };
+          void veil.webContents.executeJavaScript(`window.__klausUpdateCutout && window.__klausUpdateCutout(${JSON.stringify(relCutout)})`, true).catch(() => {});
+        }
       }
       this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language(), appBundlePath: resolveAppBundlePath() });
     }).catch(() => {});
@@ -635,6 +693,7 @@ export class PermissionCompanionOverlay {
     });
     win.on('closed', () => {
       this.stopPolling();
+      this.cardLoaded = false;
       if (this.window === win) this.window = undefined;
     });
     this.window = win;
@@ -642,8 +701,23 @@ export class PermissionCompanionOverlay {
   }
 
   private render(win: BrowserWindow, snapshot: PermissionChecklistSnapshot): void {
+    if (this.cardLoaded) {
+      const payload = {
+        screenRecording: snapshot.screenRecording,
+        accessibility: snapshot.accessibility,
+        microphone: snapshot.microphone,
+        language: snapshot.language,
+      };
+      void win.webContents.executeJavaScript(
+        `window.__klausUpdatePermissionGuide && window.__klausUpdatePermissionGuide(${JSON.stringify(payload)})`,
+        true,
+      ).catch(() => {});
+      return;
+    }
+    this.cardLoaded = true;
     const html = permissionCompanionHtml(snapshot);
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(err => {
+      this.cardLoaded = false;
       this.deps.log?.(`permission-companion render failed: ${err instanceof Error ? err.message : String(err)}`);
     });
   }

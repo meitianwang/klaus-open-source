@@ -4,6 +4,19 @@ import type { ComputerUseDiagnosticsSnapshot } from '../services/computer-use/di
 export const DIAGNOSTICS_HUD_WINDOW_TITLE = 'Klaus Computer Use Diagnostics';
 export const DIAGNOSTICS_OPEN_LOGS_URL = 'https://klaus-diag.invalid/open-drawing-logs';
 
+/**
+ * Interactive hit zone for the diagnostics HUD header/action link (`绘图日志` / `Logs`).
+ * Keeps the rest of the HUD fully click-through while letting the user click the link.
+ */
+export function isCursorOverHudInteractiveRegion(
+  cursor: { x: number; y: number },
+  winBounds: { x: number; y: number; width: number; height: number },
+): boolean {
+  const relX = cursor.x - winBounds.x;
+  const relY = cursor.y - winBounds.y;
+  return relX >= winBounds.width - 140 && relX <= winBounds.width && relY >= 0 && relY <= 38;
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -113,6 +126,8 @@ export class ComputerUseDiagnosticsHud {
   private destroyed = false;
   private lastHtml = '';
   private lastDiagnosticsDir = '';
+  private hoverPoller: NodeJS.Timeout | undefined;
+  private mouseInteractive = false;
 
   constructor(private readonly deps: { language(): 'zh' | 'en'; log?(message: string): void; onOpenDrawingLogs?: () => void }) {}
 
@@ -174,9 +189,11 @@ export class ComputerUseDiagnosticsHud {
       ).catch(() => {});
     }
     if (!win.isVisible()) win.showInactive();
+    this.startHoverPoller();
   }
 
   hide(): void {
+    this.stopHoverPoller();
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
     }
@@ -184,10 +201,45 @@ export class ComputerUseDiagnosticsHud {
 
   destroy(): void {
     this.destroyed = true;
+    this.stopHoverPoller();
     if (this.window && !this.window.isDestroyed()) {
       try { this.window.destroy(); } catch { /* ignore */ }
     }
     this.window = undefined;
+  }
+
+  private startHoverPoller(): void {
+    if (this.hoverPoller) return;
+    this.hoverPoller = setInterval(() => {
+      const win = this.window;
+      if (!win || win.isDestroyed() || !win.isVisible()) {
+        this.stopHoverPoller();
+        return;
+      }
+      try {
+        const cursor = screen.getCursorScreenPoint();
+        const bounds = win.getBounds();
+        const overInteractive = isCursorOverHudInteractiveRegion(cursor, bounds);
+        if (overInteractive !== this.mouseInteractive) {
+          this.mouseInteractive = overInteractive;
+          win.setIgnoreMouseEvents(!overInteractive, { forward: true });
+        }
+      } catch {
+        /* ignore cursor query error */
+      }
+    }, 80);
+    this.hoverPoller.unref?.();
+  }
+
+  private stopHoverPoller(): void {
+    if (this.hoverPoller) {
+      clearInterval(this.hoverPoller);
+      this.hoverPoller = undefined;
+    }
+    if (this.mouseInteractive && this.window && !this.window.isDestroyed()) {
+      try { this.window.setIgnoreMouseEvents(true, { forward: true }); } catch { /* ignore */ }
+    }
+    this.mouseInteractive = false;
   }
 
   private ensureWindow(): BrowserWindow {

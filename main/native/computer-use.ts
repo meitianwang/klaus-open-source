@@ -12,6 +12,34 @@ export interface VirtualInputKeyEvent {
   isRepeat: boolean;
   atMs: number;
 }
+export interface CompanionGestureEvent {
+  kind: 'ptt-start' | 'ptt-end' | 'double-tap';
+  atMs: number;
+}
+
+export const PERSISTENT_SESSION_METHODS: readonly string[] = [
+  'resolve',
+  'listApps',
+  'activate',
+  'state',
+  'appshot',
+  'action',
+  'desktopState',
+  'desktopAction',
+  'batchExecute',
+  'triggerSymbolicHotKey',
+  'axState',
+  'releaseAxAssertions',
+  'setCursorIsolation',
+  'setVirtualInputRouting',
+  'setCompanionGestureTap',
+  'startReviewRecording',
+  'appendReviewFrame',
+  'appendReviewAudio',
+  'stopReviewRecording',
+  'systemSettingsWindowBounds',
+  'foregroundWindow',
+];
 interface Queued {
   request: NativeRequest | (Omit<NativeRequest, 'method'> & { method: 'capabilities' | 'loginPasswordPresence' | 'promptLoginPassword' | 'deleteLoginPassword' }); signal: AbortSignal;
   resolve(value: unknown): void; reject(error: Error): void; abort(): void;
@@ -50,6 +78,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     timeoutMs?: number;
     autoUnlockEnabled?(): boolean;
     onVirtualKey?(event: VirtualInputKeyEvent): void;
+    onCompanionGesture?(event: CompanionGestureEvent): void;
   }) {}
   readonly loginPassword: ComputerUsePasswordStore = {
     available: () => this.passwordSupported && !this.closing,
@@ -270,6 +299,19 @@ export class NativeComputerUse implements ComputerUseBackend {
             }
           } catch { /* fall through */ }
         }
+        if (line.includes('"event":"companionGesture"') || line.includes('"event": "companionGesture"')) {
+          try {
+            const parsed = object(JSON.parse(line), 'companionGesture event');
+            const kind = parsed.kind;
+            if (parsed.event === 'companionGesture' && (kind === 'ptt-start' || kind === 'ptt-end' || kind === 'double-tap')) {
+              this.options.onCompanionGesture?.({
+                kind,
+                atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
+              });
+              continue;
+            }
+          } catch { /* fall through */ }
+        }
         const cb = session.onLine;
         if (cb) {
           session.onLine = undefined;
@@ -394,26 +436,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     if (Buffer.byteLength(payload) > 256 * 1024) { item.reject(new Error('Computer Use native input exceeds its byte limit')); this.pump(); return; }
     if (
       this.persistentSessionSupported
-      && [
-        'resolve',
-        'listApps',
-        'activate',
-        'state',
-        'appshot',
-        'action',
-        'desktopState',
-        'desktopAction',
-        'batchExecute',
-        'triggerSymbolicHotKey',
-        'axState',
-        'releaseAxAssertions',
-        'setCursorIsolation',
-        'setVirtualInputRouting',
-        'startReviewRecording',
-        'appendReviewFrame',
-        'stopReviewRecording',
-        'foregroundWindow',
-      ].includes(item.request.method)
+      && PERSISTENT_SESSION_METHODS.includes(item.request.method)
     ) {
       this.runOnPersistent(item, payload, command);
       return;

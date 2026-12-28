@@ -175,10 +175,16 @@ expose('klausQuickInput', {
     call('screen-companion:realtime-control', payload),
   realtimeAudio: (payload: { requestId: string; generation: number; audio: string }) =>
     call('screen-companion:realtime-audio', payload),
+  appendReviewAudio: (payload: { sessionId?: string; pcm16Base64: string; sampleRate: number; channels: number; direction?: 'uplink' | 'downlink' }) =>
+    call('screen-companion:append-review-audio', payload),
   onRealtimeEvent: (cb: (event: unknown) => void) => subscribe('screen-companion:realtime-event', cb),
+  onRealtimeSessionUpdate: (cb: (payload: { session: Record<string, unknown> }) => void) =>
+    subscribe('screen-companion:realtime-session-update', cb),
   // Soft-yield user-busy signaling and background virtual keystroke routing while focus-locked.
   setUserBusy: (payload: { composing?: boolean; menuOpen?: boolean }) =>
     call('screen-companion:set-user-busy', payload),
   onVirtualKey: (cb: (event: { keyCode: number; text: string; modifiers: string[]; isRepeat: boolean; atMs: number }) => void) =>
     subscribe('quick-input:virtual-key', cb),
+  onCompanionGesture: (cb: (event: { kind: 'ptt-start' | 'ptt-end' | 'double-tap'; atMs: number }) => void) =>
+    subscribe('quick-input:companion-gesture', cb),
 })

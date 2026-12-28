@@ -6,8 +6,8 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 928,
-    "registeredPush": 107,
+    "registeredInvoke": 933,
+    "registeredPush": 108,
     "roles": 16
   },
   "pushChannels": [
@@ -97,6 +97,7 @@
     "remote-desktop:status",
     "run-preview:changed",
     "screen-companion:realtime-event",
+    "screen-companion:realtime-session-update",
     "session:recovery-state",
     "session:unread-changed",
     "settings:browser-use:changed",
@@ -352,6 +353,7 @@
         "computer-use:diagnostics:open-dir",
         "computer-use:fast-command",
         "computer-use:history:clear-completed",
+        "computer-use:hourly-stats:clear",
         "computer-use:ledger:clear",
         "computer-use:ledger:list",
         "computer-use:ledger:undo",
@@ -360,9 +362,12 @@
         "computer-use:record:discard",
         "computer-use:record:status",
         "computer-use:record:stop",
+        "computer-use:reset-onboarding-tcc",
         "computer-use:resume-turn",
         "computer-use:shortcuts:apply-safe",
+        "computer-use:shortcuts:borrow",
         "computer-use:shortcuts:conflicts",
+        "computer-use:shortcuts:restore",
         "computer-use:stop-turn",
         "computer-use:task-notes:list",
         "computer-use:task-notes:remove",
@@ -1200,6 +1205,7 @@
         "quick-input:language",
         "quick-input:set-form",
         "quick-input:submit",
+        "screen-companion:append-review-audio",
         "screen-companion:end-realtime",
         "screen-companion:negotiate-realtime",
         "screen-companion:realtime-audio",
@@ -1216,10 +1222,12 @@
         "voice:transcribe"
       ],
       "push": [
+        "quick-input:companion-gesture",
         "quick-input:focus",
         "quick-input:state",
         "quick-input:virtual-key",
         "screen-companion:realtime-event",
+        "screen-companion:realtime-session-update",
         "voice:session:event"
       ]
     },

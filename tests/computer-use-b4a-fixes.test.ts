@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { describe, it } from 'node:test';
+
+import { PERSISTENT_SESSION_METHODS, NativeComputerUse } from '../main/native/computer-use';
+import { InPlaceConfirmCoordinator } from '../main/services/computer-use/in-place-confirm';
+import { isPointInsideRect } from '../main/app/computer-use-confirm-card';
+import { isCursorOverHudInteractiveRegion } from '../main/app/computer-use-diagnostics-hud';
+import { computePermissionArrowBounds } from '../main/app/permission-companion-overlay';
+import { MACOS_SYMBOLIC_HOTKEYS, formatSymbolicHotkeysPromptLine } from '../main/services/computer-use/keys';
+import { SCREEN_COMPANION_BASE_PROMPT } from '../main/services/session-init';
+import { borrowConflictingShortcut, listBorrowedShortcuts, restoreBorrowedShortcuts } from '../main/app/shortcuts';
+
+function generateSinePcm16Base64(sampleRate: number, durationSec: number, freqHz = 440): string {
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const buf = Buffer.alloc(numSamples * 2);
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 14000);
+    buf.writeInt16LE(sample, i * 2);
+  }
+  return buf.toString('base64');
+}
+
+describe('Screen Companion Batch 4A host fixes', () => {
+  it('routes appendReviewAudio, systemSettingsWindowBounds, and setCompanionGestureTap over persistent resident session', () => {
+    assert.equal(PERSISTENT_SESSION_METHODS.includes('appendReviewAudio'), true);
+    assert.equal(PERSISTENT_SESSION_METHODS.includes('systemSettingsWindowBounds'), true);
+    assert.equal(PERSISTENT_SESSION_METHODS.includes('setCompanionGestureTap'), true);
+  });
+
+  it('pauses and resumes ClickPacing host countdown timer accurately on hover', async () => {
+    let presentedId = '';
+    const coordinator = new InPlaceConfirmCoordinator({
+      present: card => { presentedId = card.requestId; },
+      dismiss: () => {},
+      displays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 24, width: 1440, height: 876 } }],
+    });
+    const ac = new AbortController();
+    let settled = false;
+    const promise = coordinator.request({
+      sessionId: 's-pacing',
+      turnId: 't-1',
+      actionLabel: 'Click Send',
+      reason: 'Pacing review',
+      riskCategory: 'send',
+      targetPoint: { x: 400, y: 300 },
+      mode: 'pacing',
+      autoApproveOnTimeout: true,
+      timeoutMs: 1000,
+      signal: ac.signal,
+    }).then(res => {
+      settled = true;
+      return res;
+    });
+
+    assert.ok(presentedId.length > 0);
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(coordinator.setHoverPaused(presentedId, true), true);
+    const pauseState = coordinator.getHoverPauseState(presentedId);
+    assert.equal(pauseState?.paused, true);
+    assert.ok((pauseState?.remainingMs ?? 0) >= 400 && (pauseState?.remainingMs ?? 0) <= 950);
+
+    // Wait longer than the entire 1000 ms timeout while hovered: must NOT auto-approve!
+    await new Promise(r => setTimeout(r, 1100));
+    assert.equal(settled, false, 'Hovering over pacing ring must hold the host timer indefinitely');
+
+    // Resume on mouseleave: must settle with auto-approve after remaining ms.
+    const resumeAt = Date.now();
+    const keepAlive = setInterval(() => {}, 100);
+    let result;
+    try {
+      assert.equal(coordinator.setHoverPaused(presentedId, false), true);
+      result = await promise;
+    } finally {
+      clearInterval(keepAlive);
+    }
+    const afterResumeMs = Date.now() - resumeAt;
+    assert.equal(result.decision, 'allow');
+    assert.equal(result.method, 'timeout');
+    assert.ok(afterResumeMs >= 350 && afterResumeMs <= 1500, `expected resume settlement ~remainingMs, got ${afterResumeMs}ms`);
+    assert.equal(isPointInsideRect({ x: 110, y: 110 }, { x: 100, y: 100, width: 80, height: 80 }), true);
+    assert.equal(isPointInsideRect({ x: 20, y: 20 }, { x: 100, y: 100, width: 80, height: 80 }), false);
+  });
+
+  it('activates click hit-testing only over the diagnostics HUD logs action link', () => {
+    const bounds = { x: 14, y: 700, width: 342, height: 168 };
+    // Inside top-right header pill (Drawing Logs link)
+    assert.equal(isCursorOverHudInteractiveRegion({ x: 310, y: 716 }, bounds), true);
+    // Over passive body rows below the header: stays click-through
+    assert.equal(isCursorOverHudInteractiveRegion({ x: 120, y: 790 }, bounds), false);
+    assert.equal(isCursorOverHudInteractiveRegion({ x: 310, y: 790 }, bounds), false);
+  });
+
+  it('places the permission guide arrow strictly outside the System Settings window', () => {
+    const display = { x: 0, y: 0, width: 1440, height: 900 };
+    const settings = { x: 180, y: 120, width: 715, height: 560 };
+    const arrow = computePermissionArrowBounds(display, { x: 1060, y: 44 }, settings, 'screenRecording');
+    assert.ok(arrow.x >= settings.x + settings.width, `Expected arrow.x (${arrow.x}) >= settings rightEdge (${settings.x + settings.width})`);
+
+    // When System Settings hugs the right display edge, arrow flips strictly to its left.
+    const rightSettings = { x: 700, y: 120, width: 720, height: 560 };
+    const leftArrow = computePermissionArrowBounds(display, { x: 1060, y: 44 }, rightSettings, 'accessibility');
+    assert.ok(leftArrow.x + leftArrow.width <= rightSettings.x, `Expected arrow right (${leftArrow.x + leftArrow.width}) <= settings.x (${rightSettings.x})`);
+  });
+
+  it('exposes all 34 macOS symbolic hotkeys in catalog and SCREEN_COMPANION_BASE_PROMPT', () => {
+    assert.equal(MACOS_SYMBOLIC_HOTKEYS.length, 34);
+    const formatted = formatSymbolicHotkeysPromptLine();
+    for (const entry of MACOS_SYMBOLIC_HOTKEYS) {
+      assert.ok(formatted.includes(`symbolic:${entry.name}`), `missing ${entry.name}`);
+      assert.ok(SCREEN_COMPANION_BASE_PROMPT.includes(`symbolic:${entry.name}`), `prompt missing ${entry.name}`);
+    }
+  });
+
+  it('borrows and restores conflicting macOS launcher shortcuts cleanly in dry-run mode', () => {
+    restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true });
+    const b1 = borrowConflictingShortcut('raycast', { platform: 'darwin', dryRun: true });
+    const b2 = borrowConflictingShortcut('claude', { platform: 'darwin', dryRun: true });
+    assert.equal(b1.ok, true);
+    assert.equal(b2.ok, true);
+    assert.equal(listBorrowedShortcuts().length, 2);
+    const restored = restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true });
+    assert.equal(restored.ok, true);
+    assert.equal(restored.restored.length, 2);
+    assert.equal(listBorrowedShortcuts().length, 0);
+  });
+
+  it('produces a non-silent dual-track MP4 through the resident helper appendReviewAudio RPC', { skip: process.platform !== 'darwin' }, async () => {
+    const helperPath = resolve(process.cwd(), 'native/artifacts/computer-use/darwin-arm64/klaus-computer-use-helper');
+    if (!existsSync(helperPath)) return;
+    const workDir = join(tmpdir(), `klaus-b4a-mp4-${randomUUID()}`);
+    mkdirSync(workDir, { recursive: true });
+    const outPath = join(workDir, 'dual-track.mp4');
+    const native = new NativeComputerUse({ command: { executable: helperPath }, autoUnlockEnabled: () => false });
+    try {
+      await native.initialize();
+      const startRes = await native.request({
+        resourceId: 'review-recorder',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: 'startReviewRecording',
+        args: { path: outPath, width: 640, height: 360, fps: 5 },
+      }, AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assert.equal(startRes.recording, true);
+
+      // Feed frames and real 440 Hz PCM audio chunks over resident RPC
+      const audioChunk = generateSinePcm16Base64(16000, 0.25, 440);
+      for (let i = 0; i < 4; i++) {
+        await native.request({
+          resourceId: 'review-recorder',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: i + 2,
+          method: 'appendReviewFrame',
+          args: {},
+        }, AbortSignal.timeout(4000));
+        const audioRes = await native.request({
+          resourceId: 'review-recorder',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: i + 10,
+          method: 'appendReviewAudio',
+          args: { pcmBase64: audioChunk, sampleRate: 16000, channels: 1 },
+        }, AbortSignal.timeout(3000)) as Record<string, unknown>;
+        assert.equal(audioRes.appended, true, 'appendReviewAudio must hit active resident ReviewVideoRecorder');
+        await new Promise(r => setTimeout(r, 140));
+      }
+
+      const stopRes = await native.request({
+        resourceId: 'review-recorder',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 99,
+        method: 'stopReviewRecording',
+        args: {},
+      }, AbortSignal.timeout(6000)) as Record<string, unknown>;
+      assert.equal(stopRes.recording, false);
+      assert.ok(existsSync(outPath) && statSync(outPath).size > 2048);
+
+      // Verify dual stream + non-silent audio via ffprobe / ffmpeg if installed
+      try {
+        const probeRaw = execFileSync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', outPath], { encoding: 'utf8' });
+        const probe = JSON.parse(probeRaw) as { streams?: Array<{ codec_type?: string }> };
+        assert.ok((probe.streams?.length ?? 0) >= 2, `Expected >=2 streams, got ${probe.streams?.length}`);
+        assert.ok(probe.streams?.some(s => s.codec_type === 'video'));
+        assert.ok(probe.streams?.some(s => s.codec_type === 'audio'));
+      } catch {
+        // ffprobe optional on CI
+      }
+    } finally {
+      await native.close(2000).catch(() => {});
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});

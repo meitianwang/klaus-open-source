@@ -19,11 +19,128 @@ export interface ShortcutConflictInfo {
   suggestions: string[];
 }
 
+export type ShortcutBorrowSource = 'raycast' | 'alfred' | 'spotlight' | 'claude';
+
+export interface BorrowedShortcutRecord {
+  source: ShortcutBorrowSource;
+  domain: string;
+  key: string;
+  previousValue: string | null;
+  borrowedAtMs: number;
+}
+
+const borrowedShortcuts = new Map<ShortcutBorrowSource, BorrowedShortcutRecord>();
+
+export function listBorrowedShortcuts(): BorrowedShortcutRecord[] {
+  return [...borrowedShortcuts.values()];
+}
+
+const BORROW_TARGETS: Record<ShortcutBorrowSource, { domain: string; key: string; disableArgs: string[] }> = {
+  raycast: { domain: 'com.raycast.macos', key: 'raycastGlobalHotkey', disableArgs: ['-string', ''] },
+  alfred: { domain: 'com.runningwithcrayons.Alfred-Preferences', key: 'hotkey.default', disableArgs: ['-string', ''] },
+  spotlight: { domain: 'com.apple.symbolichotkeys', key: 'AppleSymbolicHotKeys', disableArgs: [] },
+  claude: { domain: 'com.anthropic.claudefordesktop', key: 'quickEntryShortcut', disableArgs: ['-string', ''] },
+};
+
+/**
+ * Temporarily borrow a conflicting macOS launcher hotkey while Screen Companion
+ * holds it, saving the prior preference so it can be restored cleanly on exit
+ * or when the user clicks Restore. Never touches system keychain or user data.
+ */
+export function borrowConflictingShortcut(
+  source: ShortcutBorrowSource,
+  options?: { platform?: NodeJS.Platform; dryRun?: boolean },
+): { ok: boolean; record?: BorrowedShortcutRecord; error?: string } {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'darwin') {
+    return { ok: false, error: 'Shortcut borrowing is only supported on macOS.' };
+  }
+  const target = BORROW_TARGETS[source];
+  if (!target) return { ok: false, error: `Unknown shortcut source: ${source}` };
+  let previousValue: string | null = null;
+  if (!options?.dryRun) {
+    try {
+      previousValue = execFileSync('defaults', ['read', target.domain, target.key], {
+        timeout: 400,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      previousValue = null;
+    }
+    try {
+      if (source === 'spotlight') {
+        execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled false', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+          timeout: 400,
+          stdio: 'ignore',
+        });
+      } else if (target.disableArgs.length > 0) {
+        execFileSync('defaults', ['write', target.domain, target.key, ...target.disableArgs], {
+          timeout: 400,
+          stdio: 'ignore',
+        });
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  const record: BorrowedShortcutRecord = {
+    source,
+    domain: target.domain,
+    key: target.key,
+    previousValue,
+    borrowedAtMs: Date.now(),
+  };
+  borrowedShortcuts.set(source, record);
+  return { ok: true, record };
+}
+
+/**
+ * Restore one or all borrowed conflicting shortcuts back to their prior values.
+ */
+export function restoreBorrowedShortcuts(
+  source?: ShortcutBorrowSource,
+  options?: { platform?: NodeJS.Platform; dryRun?: boolean },
+): { ok: boolean; restored: ShortcutBorrowSource[] } {
+  const platform = options?.platform ?? process.platform;
+  const targets = source ? [borrowedShortcuts.get(source)].filter((r): r is BorrowedShortcutRecord => Boolean(r)) : [...borrowedShortcuts.values()];
+  const restored: ShortcutBorrowSource[] = [];
+  for (const rec of targets) {
+    if (platform === 'darwin' && !options?.dryRun) {
+      try {
+        if (rec.source === 'spotlight') {
+          execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled true', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+            timeout: 400,
+            stdio: 'ignore',
+          });
+        } else if (rec.previousValue !== null) {
+          execFileSync('defaults', ['write', rec.domain, rec.key, '-string', rec.previousValue], {
+            timeout: 400,
+            stdio: 'ignore',
+          });
+        } else {
+          execFileSync('defaults', ['delete', rec.domain, rec.key], {
+            timeout: 400,
+            stdio: 'ignore',
+          });
+        }
+      } catch {
+        // Best-effort restore when preference domain was removed or reset externally.
+      }
+    }
+    borrowedShortcuts.delete(rec.source);
+    restored.push(rec.source);
+  }
+  return { ok: true, restored };
+}
+
 export function detectRunningConflictingLaunchers(platform: NodeJS.Platform = process.platform): string[] {
   if (platform !== 'darwin') return [];
   const candidates: Array<{ name: string; pattern: string }> = [
     { name: 'Raycast', pattern: 'Raycast' },
     { name: 'Alfred', pattern: 'Alfred' },
+    { name: 'Claude', pattern: 'Claude' },
+    { name: 'Spotlight', pattern: 'Spotlight' },
   ];
   const found: string[] = [];
   for (const item of candidates) {
@@ -92,7 +209,9 @@ export function diagnoseShortcutConflict(
     if (norm === 'control+space' || norm === 'ctrl+space' || norm === 'alt+space' || norm === 'option+space' || norm === 'control+alt+space') {
       const isOptionSpace = norm === 'alt+space' || norm === 'option+space';
       const detectedLaunchers = isOptionSpace ? detectRunningConflictingLaunchers(platform) : [];
-      const launcherTag = detectedLaunchers.length ? detectedLaunchers.join(' / ') : 'Raycast / Alfred';
+      const launcherTag = detectedLaunchers.length
+        ? `${detectedLaunchers.join(' / ')} (e.g. Raycast / Alfred)`
+        : 'Raycast / Alfred';
       return {
         source: 'input_source',
         ...(detectedLaunchers.length ? { detectedLaunchers } : {}),

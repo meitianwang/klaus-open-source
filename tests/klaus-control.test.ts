@@ -332,7 +332,10 @@ void (async () => {
       // and `gemini-auth:models` on the `geminiAuth` control surface.
       // 928 adds `screen-companion:set-user-busy`, the owner Screen Companion
       // soft-yield user composing/menu busy state transport in CONTROL_EXCLUSIONS.
-      assert.equal(channels.size, 928);
+      // 933 adds `screen-companion:append-review-audio`, `computer-use:hourly-stats:clear`,
+      // `computer-use:reset-onboarding-tcc`, `computer-use:shortcuts:borrow`, and
+      // `computer-use:shortcuts:restore` in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 933);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

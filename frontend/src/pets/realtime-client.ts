@@ -27,6 +27,8 @@ export interface RealtimeVoiceOptions {
   outputLevel?(value: number): void;
   outputBands?(value: number[]): void;
   outputBins?(bins: Uint8Array): void;
+  /** Live WebRTC uplink/downlink PCM16 chunks (16 kHz mono base64) for dual-track review recording. */
+  onReviewAudioChunk?(chunk: { pcm16Base64: string; sampleRate: number; channels: number; direction: 'uplink' | 'downlink' }): void;
   onSpeechStarted?(): void;
   onTimings?(timings: RealtimeConnectTimings): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
@@ -72,6 +74,8 @@ interface Call {
   playbackAnalyser?: AnalyserNode;
   playbackTime?: number;
   playbackSources?: Set<AudioBufferSourceNode>;
+  reviewUplinkTap?: { close: () => void };
+  reviewDownlinkTap?: { close: () => void };
   bargeInMuted?: boolean;
   transportMode: 'webrtc' | 'websocket';
   startedAtMs: number;
@@ -563,7 +567,107 @@ export class PetRealtimeClient {
     })().finally(() => { if (call.refreshingInput === refreshing) call.refreshingInput = undefined; });
     call.refreshingInput = refreshing; return refreshing;
   }
+  private startWebrtcReviewTap(call: Call, stream: MediaStream, direction: 'uplink' | 'downlink'): void {
+    const sink = this.options.onReviewAudioChunk;
+    if (!sink || typeof AudioContext === 'undefined' || call.transportMode !== 'webrtc') return;
+    if (direction === 'uplink') {
+      call.reviewUplinkTap?.close();
+      call.reviewUplinkTap = undefined;
+    } else {
+      call.reviewDownlinkTap?.close();
+      call.reviewDownlinkTap = undefined;
+    }
+    let closed = false;
+    let ctx: AudioContext | undefined;
+    let source: MediaStreamAudioSourceNode | undefined;
+    let worklet: AudioWorkletNode | undefined;
+    let processor: ScriptProcessorNode | undefined;
+    let zeroGain: GainNode | undefined;
+    const emitSamples = (samples: Float32Array) => {
+      if (closed || !this.current(call) || this.value.phase !== 'active') return;
+      if (direction === 'uplink' && this.value.microphoneMuted) return;
+      if (direction === 'downlink' && this.value.speakerMuted) return;
+      const pcm = new Int16Array(samples.length);
+      for (let i = 0; i < samples.length; i++) {
+        const clamped = Math.max(-1, Math.min(1, samples[i]!));
+        pcm[i] = clamped < 0 ? clamped * 32768 : clamped * 32767;
+      }
+      const bytes = new Uint8Array(pcm.buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      sink({ pcm16Base64: btoa(binary), sampleRate: CAPTURE_RATE, channels: 1, direction });
+    };
+    const handle = {
+      close: () => {
+        if (closed) return;
+        closed = true;
+        if (worklet) { worklet.port.onmessage = null; try { worklet.disconnect(); } catch {} }
+        if (processor) { processor.onaudioprocess = null; try { processor.disconnect(); } catch {} }
+        try { source?.disconnect(); } catch {}
+        try { zeroGain?.disconnect(); } catch {}
+        void ctx?.close().catch(() => {});
+      },
+    };
+    if (direction === 'uplink') call.reviewUplinkTap = handle;
+    else call.reviewDownlinkTap = handle;
+
+    void (async () => {
+      try {
+        ctx = new AudioContext({ sampleRate: CAPTURE_RATE });
+        if (closed || !this.current(call)) { handle.close(); return; }
+        source = ctx.createMediaStreamSource(stream);
+        zeroGain = ctx.createGain();
+        zeroGain.gain.value = 0;
+        zeroGain.connect(ctx.destination);
+        if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+          await ctx.audioWorklet.addModule(captureWorkletUrl());
+          if (closed || !this.current(call)) { handle.close(); return; }
+          worklet = new AudioWorkletNode(ctx, 'klaus-live-voice-capture');
+          // Batch 2 worklet frames (3200 samples = 200ms @ 16kHz) to keep IPC lightweight.
+          let pending = new Float32Array(0);
+          worklet.port.onmessage = (event: MessageEvent) => {
+            const samples = (event.data as { samples?: Float32Array } | undefined)?.samples;
+            if (!samples?.length) return;
+            const merged = new Float32Array(pending.length + samples.length);
+            merged.set(pending);
+            merged.set(samples, pending.length);
+            if (merged.length >= CAPTURE_FRAME * 2) {
+              emitSamples(merged);
+              pending = new Float32Array(0);
+            } else {
+              pending = merged;
+            }
+          };
+          source.connect(worklet);
+          worklet.connect(zeroGain);
+        } else if (typeof ctx.createScriptProcessor === 'function') {
+          processor = ctx.createScriptProcessor(4096, 1, 1);
+          processor.onaudioprocess = event => {
+            const input = event.inputBuffer.getChannelData(0);
+            if (input?.length) emitSamples(input);
+          };
+          source.connect(processor);
+          processor.connect(zeroGain);
+        }
+        if (ctx.state === 'suspended') await ctx.resume();
+      } catch {
+        handle.close();
+      }
+    })();
+  }
+  /** Push live session.update parameters over an open WebRTC data channel without reconnecting. */
+  sendSessionUpdate(sessionPatch: Record<string, unknown>): boolean {
+    const call = this.call;
+    if (!call || !this.current(call) || call.channel?.readyState !== 'open') return false;
+    try {
+      call.channel.send(JSON.stringify({ type: 'session.update', session: sessionPatch }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
   private meter(call: Call): void {
+    if (call.stream) this.startWebrtcReviewTap(call, call.stream, 'uplink');
     if (!call.stream || typeof AudioContext === 'undefined' || (!this.options.level && !this.options.inputBins)) return;
     const context = new AudioContext(), analyser = context.createAnalyser(); call.context = context; analyser.fftSize = 256; context.createMediaStreamSource(call.stream).connect(analyser);
     const bytes = new Uint8Array(analyser.fftSize);
@@ -580,6 +684,7 @@ export class PetRealtimeClient {
     }; frame();
   }
   private outputMeter(call: Call, stream: MediaStream): void {
+    this.startWebrtcReviewTap(call, stream, 'downlink');
     if (typeof AudioContext === 'undefined' || (!this.options.outputLevel && !this.options.outputBins)) return;
     if (call.outputFrame !== undefined) cancelAnimationFrame(call.outputFrame);
     void call.outputContext?.close();
@@ -680,6 +785,8 @@ export class PetRealtimeClient {
     call.detachDevices?.(); call.detachDevices = undefined;
     clearTimeout(call.timer); clearTimeout(call.disconnectTimer); if (call.frame !== undefined) cancelAnimationFrame(call.frame);
     if (call.outputFrame !== undefined) cancelAnimationFrame(call.outputFrame);
+    call.reviewUplinkTap?.close(); call.reviewUplinkTap = undefined;
+    call.reviewDownlinkTap?.close(); call.reviewDownlinkTap = undefined;
     void call.outputContext?.close(); this.options.outputLevel?.(0);
     if (call.captureNode) { call.captureNode.port.onmessage = null; try { call.captureNode.disconnect(); } catch { /* already detached */ } call.captureNode = undefined; }
     call.captureSource?.disconnect(); call.captureSource = undefined;

@@ -87,6 +87,13 @@ const muteCueBtn = document.getElementById('qi-btn-mute-cue') as HTMLButtonEleme
 const waveformEl = document.getElementById('qi-waveform') as HTMLElement | null
 const waveBars = waveformEl ? Array.from(waveformEl.querySelectorAll<HTMLElement>('.qi-wave-bar')) : []
 const receiptEl = document.getElementById('qi-receipt') as HTMLElement | null
+const activityPlatterEl = document.getElementById('qi-activity-platter') as HTMLElement | null
+const activityPrimaryEl = document.getElementById('qi-activity-primary') as HTMLElement | null
+const activityPrimaryLabelEl = document.getElementById('qi-activity-primary-label') as HTMLElement | null
+const activityPrimaryMetaEl = document.getElementById('qi-activity-primary-meta') as HTMLElement | null
+const activitySecondaryEl = document.getElementById('qi-activity-secondary') as HTMLElement | null
+const activitySecondaryLabelEl = document.getElementById('qi-activity-secondary-label') as HTMLElement | null
+const activitySecondaryMetaEl = document.getElementById('qi-activity-secondary-meta') as HTMLElement | null
 const receiptSummaryEl = document.getElementById('qi-receipt-summary') as HTMLElement | null
 const receiptAnswerEl = document.getElementById('qi-receipt-answer') as HTMLElement | null
 const receiptStepsEl = document.getElementById('qi-receipt-steps') as HTMLElement | null
@@ -437,6 +444,12 @@ let lastRealtimeNoiseFloor = 12
 const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endRealtime && api?.realtimeControl
   ? new PetRealtimeClient({
       enablePeerReservation: true,
+      onReviewAudioChunk: chunk => {
+        void api?.appendReviewAudio?.({
+          ...chunk,
+          sessionId: companionState.sessionId,
+        }).catch(() => {})
+      },
       transport: {
         state: () => api.realtimeState(),
         negotiate: value => api.negotiateRealtime(value),
@@ -639,6 +652,56 @@ function renderCompanion() {
         : voiceHeaderState === 'speaking'
           ? copy.realtimeSpeaking
           : copy.listening
+  }
+  if (activityPlatterEl && activityPrimaryEl && activitySecondaryEl) {
+    const items: Array<{ label: string; meta: string; tone: 'control' | 'voice' | 'paused' }> = []
+    if (active) {
+      const controlLabel = companionState.activeStepLabel
+        || (companionState.appName
+          ? (lang === 'zh' ? `控屏中 · ${companionState.appName}` : `Controlling · ${companionState.appName}`)
+          : (status === 'paused' ? (lang === 'zh' ? '已暂停控屏' : 'Control paused') : (lang === 'zh' ? '控屏执行中' : 'Controlling screen')))
+      items.push({
+        label: controlLabel,
+        meta: status === 'paused' ? (lang === 'zh' ? '暂停' : 'Paused') : (lang === 'zh' ? '进行中' : 'Active'),
+        tone: status === 'paused' ? 'paused' : 'control',
+      })
+    }
+    if (realtimeLive) {
+      items.push({
+        label: voiceHeaderState === 'speaking'
+          ? (lang === 'zh' ? '全双工语音播报中' : 'Speaking live')
+          : voiceHeaderState === 'muted'
+            ? (lang === 'zh' ? '语音已静音' : 'Voice muted')
+            : (lang === 'zh' ? '全双工语音聆听中' : 'Listening live'),
+        meta: lang === 'zh' ? '语音' : 'Voice',
+        tone: 'voice',
+      })
+    }
+    if ((companionState.guideCount ?? 0) > 0 && items.length < 2) {
+      items.push({
+        label: lang === 'zh' ? `屏幕标注 (${companionState.guideCount} 组)` : `Screen guides (${companionState.guideCount})`,
+        meta: lang === 'zh' ? '标注' : 'Guide',
+        tone: 'control',
+      })
+    }
+    const showPlatter = items.length >= 2 || (active && islandForm === 'expanded')
+    activityPlatterEl.hidden = !showPlatter
+    if (showPlatter && items[0]) {
+      activityPrimaryEl.hidden = false
+      activityPrimaryEl.dataset.tone = items[0].tone
+      if (activityPrimaryLabelEl) activityPrimaryLabelEl.textContent = items[0].label
+      if (activityPrimaryMetaEl) activityPrimaryMetaEl.textContent = items[0].meta
+    } else {
+      activityPrimaryEl.hidden = true
+    }
+    if (showPlatter && items[1]) {
+      activitySecondaryEl.hidden = false
+      activitySecondaryEl.dataset.tone = items[1].tone
+      if (activitySecondaryLabelEl) activitySecondaryLabelEl.textContent = items[1].label
+      if (activitySecondaryMetaEl) activitySecondaryMetaEl.textContent = items[1].meta
+    } else {
+      activitySecondaryEl.hidden = true
+    }
   }
   if (micBtn) {
     if (realtimeLive) {
@@ -1799,6 +1862,37 @@ api?.onVirtualKey?.((ev: { keyCode: number; text: string; modifiers: string[]; i
     pushUserBusyState({ composing: true })
     if (isRealtimeActive() && realtimeState.activity === 'speaking') {
       void realtimeClient?.interrupt().catch(() => {})
+    }
+  }
+})
+
+// Live session.update hot-push from host when workspace options (speed, language, prompt) change mid-call.
+api?.onRealtimeSessionUpdate?.((sessionPatch: Record<string, unknown>) => {
+  if (sessionPatch && typeof sessionPatch === 'object') {
+    realtimeClient?.sendSessionUpdate(sessionPatch)
+  }
+})
+
+// Native hotkey PTT hold & double-tap gestures from the resident helper CGEventTap.
+api?.onCompanionGesture?.((ev: { gesture: 'ptt-start' | 'ptt-end' | 'double-tap'; atMs: number }) => {
+  if (!ev || typeof ev !== 'object') return
+  if (ev.gesture === 'ptt-start') {
+    preferTextMode = false
+    setIslandForm('expanded', { focusInput: false })
+    if (isRealtimeActive()) {
+      void realtimeClient?.microphone(false).catch(() => {})
+    } else if (realtimeClient) {
+      void startVoice()
+    }
+  } else if (ev.gesture === 'ptt-end') {
+    if (isRealtimeActive() && !realtimeState.microphoneMuted) {
+      void realtimeClient?.microphone(true).catch(() => {})
+    }
+  } else if (ev.gesture === 'double-tap') {
+    if (islandForm === 'expanded' && !isRealtimeActive()) {
+      setIslandForm('compact')
+    } else {
+      setIslandForm('expanded', { focusInput: true })
     }
   }
 })

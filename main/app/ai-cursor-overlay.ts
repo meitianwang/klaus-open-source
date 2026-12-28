@@ -181,6 +181,13 @@ export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
     width: 100%; height: 100%; overflow: hidden; background: transparent;
     pointer-events: none; user-select: none; -webkit-user-select: none;
   }
+  #ai-cursor-anchor {
+    position: fixed; left: 0; top: 0;
+    width: ${AI_CURSOR_WINDOW_SIZE}px; height: ${AI_CURSOR_WINDOW_SIZE}px;
+    will-change: transform;
+    pointer-events: none;
+    overflow: visible;
+  }
   svg.ai-cursor-svg { width: 100%; height: 100%; display: block; overflow: visible; }
   .cursor-halo {
     fill: ${accent}; opacity: 0.22;
@@ -215,6 +222,7 @@ export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
 </style>
 </head>
 <body>
+  <div id="ai-cursor-anchor" data-fullscreen-layer="true">
   <svg id="ai-cursor-svg" class="ai-cursor-svg" data-phase="${state.phase}" data-style="${style}" data-ripple-id="${state.rippleId}" viewBox="0 0 ${AI_CURSOR_WINDOW_SIZE} ${AI_CURSOR_WINDOW_SIZE}" width="${AI_CURSOR_WINDOW_SIZE}" height="${AI_CURSOR_WINDOW_SIZE}" xmlns="http://www.w3.org/2000/svg">
     <circle id="cursor-halo" class="cursor-halo" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="${style === 'clickEffects' ? 11 : 9}" />
     <circle id="cursor-ripple" class="${rippleClass}" data-ripple-id="${state.rippleId}" cx="${AI_CURSOR_HOTSPOT_OFFSET_X}" cy="${AI_CURSOR_HOTSPOT_OFFSET_Y}" r="7" fill="none" stroke="${accent}" stroke-width="2.5" />
@@ -223,7 +231,14 @@ export function aiCursorOverlayHtml(state: AiCursorRenderState): string {
       ${cursorBodySvg(style, accent)}
     </g>
   </svg>
+  </div>
   <script>
+    window.__klausMoveCursor = function(relX, relY) {
+      var anchor = document.getElementById('ai-cursor-anchor');
+      if (anchor) {
+        anchor.style.transform = 'translate3d(' + Math.round(relX) + 'px,' + Math.round(relY) + 'px,0)';
+      }
+    };
     window.__klausSetCursor = function(phase, button, rippleId, tiltDeg) {
       var accent = button === 'right' ? '#d97706' : phase === 'dragging' ? '#16a34a' : '#2563eb';
       var svg = document.getElementById('ai-cursor-svg');
@@ -276,10 +291,12 @@ export class AiCursorOverlay {
   private windowReady = false;
   private destroyed = false;
   private position?: { x: number; y: number };
+  private displayBounds: { x: number; y: number; width: number; height: number } = { x: 0, y: 0, width: 1440, height: 900 };
   private activeStyle: AiCursorStyle = 'companion';
   private rippleCounter = 0;
   private lastVisualKey = '';
   private pendingVisualState?: AiCursorRenderState;
+  private pendingPosition?: { relX: number; relY: number };
   private moveTimer?: NodeJS.Timeout;
   private hideTimer?: NodeJS.Timeout;
 
@@ -475,10 +492,28 @@ export class AiCursorOverlay {
     try {
       const desiredStyle = this.style;
       if (desiredStyle !== this.activeStyle) this.setStyle(desiredStyle);
-      const win = this.ensureWindow();
+      const targetDisplay = (() => {
+        try {
+          return screen.getDisplayNearestPoint({ x: Math.round(tip.x), y: Math.round(tip.y) }).bounds;
+        } catch {
+          return this.displayBounds;
+        }
+      })();
+      const win = this.ensureWindow(targetDisplay);
+      if (
+        targetDisplay.x !== this.displayBounds.x
+        || targetDisplay.y !== this.displayBounds.y
+        || targetDisplay.width !== this.displayBounds.width
+        || targetDisplay.height !== this.displayBounds.height
+      ) {
+        this.displayBounds = { ...targetDisplay };
+        win.setBounds(this.displayBounds);
+      }
       this.position = { ...tip };
-      const bounds = computeCursorWindowBounds(tip);
-      win.setBounds(bounds);
+      const localBounds = computeCursorWindowBounds(tip);
+      const relX = localBounds.x - this.displayBounds.x;
+      const relY = localBounds.y - this.displayBounds.y;
+      this.applyPosition(win, relX, relY);
       if (phase === 'clicking') this.rippleCounter++;
       const state: AiCursorRenderState = { phase, button, rippleId: this.rippleCounter, style: this.activeStyle, tiltDeg };
       const visualKey = `${state.phase}:${state.button ?? ''}:${state.rippleId}:${state.style}:${Math.round(tiltDeg)}`;
@@ -490,6 +525,15 @@ export class AiCursorOverlay {
     } catch (error) {
       this.deps.log(`ai cursor overlay render failed: ${String(error)}`);
     }
+  }
+
+  private applyPosition(win: BrowserWindow, relX: number, relY: number): void {
+    if (!this.windowReady) {
+      this.pendingPosition = { relX, relY };
+      return;
+    }
+    const script = `window.__klausMoveCursor && window.__klausMoveCursor(${Math.round(relX)}, ${Math.round(relY)})`;
+    void win.webContents.executeJavaScript(script, true).catch(() => {});
   }
 
   private applyVisualState(win: BrowserWindow, state: AiCursorRenderState): void {
@@ -512,12 +556,22 @@ export class AiCursorOverlay {
     if (this.hideTimer) { clearTimeout(this.hideTimer); this.hideTimer = undefined; }
   }
 
-  private ensureWindow(): BrowserWindow {
+  private ensureWindow(initialDisplay?: { x: number; y: number; width: number; height: number }): BrowserWindow {
     if (this.window && !this.window.isDestroyed()) return this.window;
+    const bounds = initialDisplay ?? (() => {
+      try {
+        return screen.getPrimaryDisplay().bounds;
+      } catch {
+        return { x: 0, y: 0, width: 1440, height: 900 };
+      }
+    })();
+    this.displayBounds = { ...bounds };
     const win = new BrowserWindow({
       title: AI_CURSOR_WINDOW_TITLE,
-      width: AI_CURSOR_WINDOW_SIZE,
-      height: AI_CURSOR_WINDOW_SIZE,
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(AI_CURSOR_WINDOW_SIZE, Math.round(bounds.width)),
+      height: Math.max(AI_CURSOR_WINDOW_SIZE, Math.round(bounds.height)),
       show: false,
       frame: false,
       transparent: true,
@@ -530,6 +584,7 @@ export class AiCursorOverlay {
       hasShadow: false,
       focusable: false,
       alwaysOnTop: true,
+      enableLargerThanScreen: true,
       backgroundColor: '#00000000',
       ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
       webPreferences: {
@@ -551,6 +606,9 @@ export class AiCursorOverlay {
     win.webContents.on('did-finish-load', () => {
       if (this.destroyed || win.isDestroyed() || this.window !== win) return;
       this.windowReady = true;
+      const pendingPos = this.pendingPosition;
+      this.pendingPosition = undefined;
+      if (pendingPos) this.applyPosition(win, pendingPos.relX, pendingPos.relY);
       const pending = this.pendingVisualState;
       this.pendingVisualState = undefined;
       if (pending) this.applyVisualState(win, pending);

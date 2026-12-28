@@ -183,7 +183,7 @@ function parseCompanionSettings(value: any): CompanionSettings {
         : 'balanced',
     companionBlossomBrightenMs: typeof value.companionBlossomBrightenMs === 'number' ? Math.round(value.companionBlossomBrightenMs) : 220,
     companionBlossomDimMs: typeof value.companionBlossomDimMs === 'number' ? Math.round(value.companionBlossomDimMs) : 480,
-    companionWaveformFallSpeed: typeof value.companionWaveformFallSpeed === 'number' ? Math.round(value.companionWaveformFallSpeed * 100) / 100 : 0.72,
+    companionWaveformFallSpeed: typeof value.companionWaveformFallSpeed === 'number' ? Math.round(value.companionWaveformFallSpeed * 100) / 100 : 0.32,
     companionVoiceSpeed: typeof value.companionVoiceSpeed === 'number' ? Math.round(value.companionVoiceSpeed * 100) / 100 : 1.0,
     companionNotesAlwaysOnTop: value.companionNotesAlwaysOnTop !== false,
     companionOnboardingCompleted: value.companionOnboardingCompleted === true,
@@ -249,7 +249,21 @@ export function ScreenCompanionSettingsTab() {
   const [companionNotesAlwaysOnTop, setCompanionNotesAlwaysOnTop] = useState(true)
   const [companionOnboardingCompleted, setCompanionOnboardingCompleted] = useState(false)
   const [companionAllowModelSeeUi, setCompanionAllowModelSeeUi] = useState(false)
-  const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [onboardingOpen, setOnboardingOpen] = useState(() => {
+    if (typeof window !== 'undefined' && (window as any).__klausPendingCompanionOnboarding) {
+      delete (window as any).__klausPendingCompanionOnboarding
+      return true
+    }
+    return false
+  })
+  useEffect(() => {
+    const onOpenOnboarding = () => {
+      if (typeof window !== 'undefined') delete (window as any).__klausPendingCompanionOnboarding
+      setOnboardingOpen(true)
+    }
+    window.addEventListener('klaus:open-companion-onboarding', onOpenOnboarding)
+    return () => window.removeEventListener('klaus:open-companion-onboarding', onOpenOnboarding)
+  }, [])
   const [customRules, setCustomRules] = useState('')
   const [savedCustomRules, setSavedCustomRules] = useState('')
   const [rulesSaving, setRulesSaving] = useState(false)
@@ -1004,11 +1018,34 @@ export function ScreenCompanionSettingsTab() {
     <section aria-labelledby="screen-companion-visual-surface-title" className={styles.section}>
       <div className={styles.sectionHeader}>
         <h2 id="screen-companion-visual-surface-title">{isZh ? '蒙版浮层、AI 光标与让权静默期' : 'Ambient Veil, AI Cursor & Yield Timing'}</h2>
-        <StorageButton id="screen-companion-launch-onboarding" onClick={() => setOnboardingOpen(true)}>
-          {companionOnboardingCompleted
-            ? (isZh ? '复练 4 步交互教程' : 'Replay 4-Step Practice')
-            : (isZh ? '开始 4 步交互练习' : 'Launch 4-Step Practice')}
-        </StorageButton>
+        <div className={styles.queueActions}>
+          <StorageButton id="screen-companion-launch-onboarding" onClick={() => setOnboardingOpen(true)}>
+            {companionOnboardingCompleted
+              ? (isZh ? '复练 4 步交互教程' : 'Replay 4-Step Practice')
+              : (isZh ? '开始 4 步交互练习' : 'Launch 4-Step Practice')}
+          </StorageButton>
+          <StorageButton
+            id="screen-companion-reset-onboarding"
+            disabled={workspaceSaving}
+            onClick={() => {
+              void updateWorkspaceOptions({ companionOnboardingCompleted: false })
+              setOnboardingOpen(true)
+            }}
+          >
+            {isZh ? '重置新手练习' : 'Reset Onboarding'}
+          </StorageButton>
+          <StorageButton
+            id="screen-companion-reset-tcc"
+            disabled={workspaceSaving}
+            onClick={async () => {
+              await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
+              setCompanionOnboardingCompleted(false)
+              setOnboardingOpen(true)
+            }}
+          >
+            {isZh ? '重置引导与系统权限' : 'Reset Onboarding & TCC'}
+          </StorageButton>
+        </div>
       </div>
       <div className={styles.card}>
         <div className={styles.speedRow}>
@@ -1112,7 +1149,11 @@ export function ScreenCompanionSettingsTab() {
         <div className={`${styles.speedRow} ${styles.prefDivider}`}>
           <div className={styles.speedCopy}>
             <strong>{isZh ? '12 维波形灵敏度与语音语速' : '12-Band Waveform & Voice Speed'}</strong>
-            <p className={styles.speedDesc}>{isZh ? `当前语速 ${companionVoiceSpeed.toFixed(2)}× · 画面质量 ${companionCaptureQuality}` : `Voice ${companionVoiceSpeed.toFixed(2)}× · Capture ${companionCaptureQuality}`}</p>
+            <p className={styles.speedDesc}>
+              {isZh
+                ? `当前语速 ${companionVoiceSpeed.toFixed(2)}× · 画面质量 ${companionCaptureQuality === 'fast' ? '疾速' : companionCaptureQuality === 'original' ? '高清' : '标准'}`
+                : `Voice ${companionVoiceSpeed.toFixed(2)}× · Capture ${companionCaptureQuality}`}
+            </p>
           </div>
           <div className={styles.queueActions}>
             {WAVEFORM_PRESETS.map(preset => (
@@ -1124,7 +1165,10 @@ export function ScreenCompanionSettingsTab() {
                 disabled={workspaceSaving}
                 onClick={() => void updateWorkspaceOptions({ companionWaveformPreset: preset })}
               >
-                {preset}
+                {preset === 'calm' ? (isZh ? '舒缓' : 'Calm')
+                  : preset === 'balanced' ? (isZh ? '均衡' : 'Balanced')
+                    : preset === 'reactive' ? (isZh ? '灵敏' : 'Reactive')
+                      : (isZh ? '鲜活' : 'Vivid')}
               </button>
             ))}
             {CAPTURE_QUALITIES.map(q => (
@@ -1281,14 +1325,15 @@ export function ScreenCompanionSettingsTab() {
           </div>
           <div className={styles.queueActions}>
             <StorageButton
-              id="screen-companion-reset-onboarding"
+              id="screen-companion-clear-hourly-stats"
               disabled={workspaceSaving}
-              onClick={() => {
-                void updateWorkspaceOptions({ companionOnboardingCompleted: false })
-                setOnboardingOpen(true)
+              onClick={async () => {
+                await (window as any).klaus?.settings?.computerUse?.clearHourlyStats?.()
+                const fresh = await (window as any).klaus?.settings?.computerUse?.diagnosticsGet?.()
+                if (fresh && alive.current) setDiagnostics(fresh)
               }}
             >
-              {isZh ? '重置新手练习' : 'Reset Onboarding'}
+              {isZh ? '清空统计' : 'Clear Stats'}
             </StorageButton>
           </div>
         </div>

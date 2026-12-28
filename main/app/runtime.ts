@@ -3,6 +3,7 @@ import { autoUpdater, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, 
 import { VoiceChatPresentationRuntime } from './voice-chat-presentation';
 import { createPowerSaveRuntime } from './power-save-runtime';
 import { createDisplayMetricsCoordinator } from './display-metrics';
+import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { createSystemPathOpener } from './system-path-opener.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -213,7 +214,7 @@ import { DesktopPetResponder } from '../pets/respond';
 import { BUILT_IN_PETS } from '../../contracts/desktop-pet-builtins';
 import { QuickInputRuntime, type QuickInputPositionOffset } from './quick-input';
 import { QuickInputDelivery, type QuickInputSubmission } from './quick-input-delivery';
-import { DesktopShortcuts, type ShortcutState } from './shortcuts';
+import { DesktopShortcuts, borrowConflictingShortcut, restoreBorrowedShortcuts, type ShortcutState } from './shortcuts';
 import { PermissionCompanionOverlay } from './permission-companion-overlay';
 import { ClipboardFiles, type FileClipboardItem } from '../services/clipboard-files';
 import { SystemPermissions } from '../services/system-permissions';
@@ -3817,6 +3818,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onVirtualKey: event => {
       broadcaster.emit('quick-input:virtual-key', event as unknown as Json);
     },
+    onCompanionGesture: event => {
+      broadcaster.emit('quick-input:companion-gesture', event as unknown as Json);
+    },
     enabledChanged: async signal => {
       mcpRevision++;
       await refreshBoundHostCapabilities('computer-use', state.bindings());
@@ -3854,6 +3858,47 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
+    },
+    borrowShortcut: async source => {
+      const result = borrowConflictingShortcut(source);
+      if (result.ok) shortcuts?.apply('screenCompanion');
+      return { ok: result.ok, ...(result.error ? { error: result.error } : {}) };
+    },
+    restoreShortcut: async source => {
+      const result = restoreBorrowedShortcuts(source);
+      shortcuts?.apply('screenCompanion');
+      return result;
+    },
+    resetOnboardingAndTcc: async () => {
+      const resetServices: string[] = [];
+      if (process.platform === 'darwin') {
+        const bundleId = process.env.KLAUS_BUNDLE_ID || 'com.klaus.desktop';
+        for (const svc of ['ScreenCapture', 'Accessibility', 'Microphone']) {
+          try {
+            await new Promise<void>(resolve => {
+              execFile('tccutil', ['reset', svc, bundleId], { timeout: 2000 }, () => resolve());
+            });
+            resetServices.push(svc);
+          } catch { /* best-effort */ }
+        }
+      }
+      return { ok: true, resetServices };
+    },
+    onWorkspaceOptionsChanged: () => {
+      const cuSettings = computerUse?.policy.get();
+      if (!cuSettings) return;
+      const instructions = buildCompanionRealtimeInstructions({
+        appName: cachedCompanionForeground?.value?.appName,
+        windowTitle: cachedCompanionForeground?.value?.windowTitle,
+        language: menuChinese() ? 'zh' : 'en',
+        voiceSpeed: cuSettings.companionVoiceSpeed,
+      });
+      const sessionPatch: Record<string, unknown> = {
+        ...(instructions ? { instructions } : {}),
+        speed: cuSettings.companionVoiceSpeed,
+      };
+      void companionRealtime?.updateSession(sessionPatch).catch(() => {});
+      broadcaster.emit('screen-companion:realtime-session-update', sessionPatch as unknown as Json);
     },
     pickArchiveDirectory: async () => {
       const picked = await dialog.showOpenDialog(focusedMainWindow(), {
@@ -4220,10 +4265,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     checkPermissions: readCorePermissions,
     getSystemSettingsBounds: () => computerUse?.querySystemSettingsBounds() ?? Promise.resolve(undefined),
+    onAllGranted: () => {
+      permissionCompanion?.hide();
+      void quickInputRef?.show().catch(() => {});
+    },
     onRestart: () => { void restartForPermissions(lastPermissionRestartSessionId); },
     log: message => log.write('permission-companion', message),
   });
   early.add(() => permissionCompanion?.destroy());
+  early.add(() => { restoreBorrowedShortcuts(); });
   early.add(() => systemPermissions.close());
   registerAuxiliaryHandlers(registry, { quickInput, clipboard: clipboardFiles, textClipboard: clipboard,
     permissions: systemPermissions, restartForPermissions: async sessionId => {
@@ -4883,6 +4933,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       ...(typeof payload?.composing === 'boolean' ? { composing: payload.composing } : {}),
       ...(typeof payload?.menuOpen === 'boolean' ? { menuOpen: payload.menuOpen } : {}),
     });
+    return { ok: true };
+  }, 'screen-companion-realtime');
+  registry.register('screen-companion:append-review-audio', async context => {
+    const payload = object(context.args[0]);
+    const pcm16Base64 = typeof payload?.pcm16Base64 === 'string' ? payload.pcm16Base64 : '';
+    if (!pcm16Base64 || pcm16Base64.length > 512 * 1024) return { ok: false };
+    const targetSessionId = typeof payload?.sessionId === 'string' && payload.sessionId.trim()
+      ? payload.sessionId.trim()
+      : (lastCompanionSessionId ?? 'companion');
+    const sampleRate = typeof payload?.sampleRate === 'number' && Number.isFinite(payload.sampleRate) ? payload.sampleRate : 16000;
+    const channels = typeof payload?.channels === 'number' && Number.isFinite(payload.channels) ? payload.channels : 1;
+    await computerUse?.appendReviewAudio(targetSessionId, pcm16Base64, { sampleRate, channels }).catch(() => {});
     return { ok: true };
   }, 'screen-companion-realtime');
   companionRealtime = new DesktopPetRealtime({

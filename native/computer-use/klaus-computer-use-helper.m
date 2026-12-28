@@ -1259,8 +1259,8 @@ static NSMutableDictionary *Describe(AXUIElementRef element, NSString *path, NSU
     node[@"actions"] = actions; CGRect rect = ElementBounds(element); if (rect.size.width > 0 && rect.size.height > 0) node[@"bounds"] = Rectangle(rect);
     return node;
 }
-static void Walk(AXUIElementRef element, NSString *path, NSUInteger depth, NSMutableArray *nodes, NSUInteger *textBudget, BOOL *truncated) {
-    if (nodes.count >= 800 || depth > 16 || *textBudget > 80000 || [path componentsSeparatedByString:@"."].count > 36) { *truncated = YES; return; }
+static void WalkWithLimit(AXUIElementRef element, NSString *path, NSUInteger depth, NSMutableArray *nodes, NSUInteger *textBudget, BOOL *truncated, NSUInteger maxNodes, NSUInteger maxTextBudget) {
+    if (nodes.count >= maxNodes || depth > 16 || *textBudget > maxTextBudget || [path componentsSeparatedByString:@"."].count > 36) { *truncated = YES; return; }
     NSMutableDictionary *node = Describe(element, path, depth); NSArray *children = Children(element, kAXChildrenAttribute);
     // Chromium nests a web document in several unlabeled one-child AXGroups.
     // They retain their native path, but do not consume semantic tree depth.
@@ -1268,14 +1268,17 @@ static void Walk(AXUIElementRef element, NSString *path, NSUInteger depth, NSMut
         && !Text(node[@"title"]).length && !Text(node[@"label"]).length && !Text(node[@"identifier"]).length
         && !Text(node[@"description"]).length && !Text(node[@"value"]).length
         && ![node[@"actions"] count];
-    if (wrapper) { Walk((__bridge AXUIElementRef)children.firstObject, [path stringByAppendingString:@".0"], depth, nodes, textBudget, truncated); return; }
+    if (wrapper) { WalkWithLimit((__bridge AXUIElementRef)children.firstObject, [path stringByAppendingString:@".0"], depth, nodes, textBudget, truncated, maxNodes, maxTextBudget); return; }
     node[@"index"] = [NSString stringWithFormat:@"%lu", (unsigned long)nodes.count];
     for (id value in node.allValues) if ([value isKindOfClass:NSString.class]) *textBudget += [value length];
     [nodes addObject:node]; if ([node[@"role"] isEqualToString:@"AXButton"]) return;
     for (NSUInteger i = 0; i < children.count; i++) if (IsElement(children[i])) {
-        if (nodes.count >= 500) { *truncated = YES; break; }
-        Walk((__bridge AXUIElementRef)children[i], [path stringByAppendingFormat:@".%lu", (unsigned long)i], depth + 1, nodes, textBudget, truncated);
+        if (nodes.count >= maxNodes) { *truncated = YES; break; }
+        WalkWithLimit((__bridge AXUIElementRef)children[i], [path stringByAppendingFormat:@".%lu", (unsigned long)i], depth + 1, nodes, textBudget, truncated, maxNodes, maxTextBudget);
     }
+}
+static void Walk(AXUIElementRef element, NSString *path, NSUInteger depth, NSMutableArray *nodes, NSUInteger *textBudget, BOOL *truncated) {
+    WalkWithLimit(element, path, depth, nodes, textBudget, truncated, 500, 80000);
 }
 
 // Lossy quality and long-edge budgets for observation frames: keeps repeated
@@ -1627,6 +1630,7 @@ static const double ShareableContentCacheTtlSec = 2.0;
 @property(nonatomic) double latestFrameAtMs;
 @property(nonatomic) double lastUsedAt;
 @property(nonatomic) BOOL liveMode;
+@property(nonatomic) NSInteger targetFps;
 @property(nonatomic) BOOL active;
 @property(nonatomic) NSError *streamError;
 @end
@@ -1710,12 +1714,14 @@ static const double ShareableContentCacheTtlSec = 2.0;
         [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     }
 }
-- (BOOL)ensureRunningForDisplay:(SCDisplay *)display excludingWindows:(NSArray<SCWindow *> *)excluded targetWidth:(NSUInteger)w targetHeight:(NSUInteger)h liveMode:(BOOL)live {
+- (BOOL)ensureRunningForDisplay:(SCDisplay *)display excludingWindows:(NSArray<SCWindow *> *)excluded targetWidth:(NSUInteger)w targetHeight:(NSUInteger)h liveMode:(BOOL)live captureFps:(NSInteger)captureFps {
     NSUInteger clampedW = w < 64 ? 64 : (w > 3840 ? 3840 : w);
     NSUInteger clampedH = h < 64 ? 64 : (h > 2160 ? 2160 : h);
+    NSInteger clampedFps = captureFps >= 1 && captureFps <= 30 ? captureFps : (live ? 15 : 2);
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
             && self.targetWidth == clampedW && self.targetHeight == clampedH
+            && self.targetFps == clampedFps
             && fabs(self.frame.size.width - display.frame.size.width) < 1.0
             && fabs(self.frame.size.height - display.frame.size.height) < 1.0) {
             self.lastUsedAt = CFAbsoluteTimeGetCurrent();
@@ -1730,7 +1736,7 @@ static const double ShareableContentCacheTtlSec = 2.0;
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     config.showsCursor = NO;
     config.queueDepth = 3;
-    config.minimumFrameInterval = live ? CMTimeMake(1, 15) : CMTimeMake(1, 2);
+    config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
     config.capturesAudio = NO;
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
     NSError *outputError = nil;
@@ -1743,6 +1749,7 @@ static const double ShareableContentCacheTtlSec = 2.0;
         self.targetWidth = clampedW;
         self.targetHeight = clampedH;
         self.liveMode = live;
+        self.targetFps = clampedFps;
         self.streamError = nil;
         self.frameSequence = 0;
         self.lastUsedAt = CFAbsoluteTimeGetCurrent();
@@ -1817,6 +1824,7 @@ static NSString *ActiveDisplayTopologySignature(void) {
                      targetHeight:(double)capH
                       waitAfterMs:(double)waitAfterMs
                          liveMode:(BOOL)live
+                       captureFps:(NSInteger)captureFps
                      usedResident:(BOOL *)usedResidentOut
                     frameSequence:(uint64_t *)seqOut
                        frameAgeMs:(double *)ageOut {
@@ -1829,18 +1837,18 @@ static NSString *ActiveDisplayTopologySignature(void) {
     NSUInteger w = (NSUInteger)fmax(64.0, fmin(2560.0, round(capW)));
     NSUInteger h = (NSUInteger)fmax(64.0, fmin(1600.0, round(capH)));
     BOOL hadWarmStream = entry.active && entry.frameSequence > 0;
-    if (![entry ensureRunningForDisplay:display excludingWindows:excluded targetWidth:w targetHeight:h liveMode:live]) {
+    if (![entry ensureRunningForDisplay:display excludingWindows:excluded targetWidth:w targetHeight:h liveMode:live captureFps:captureFps]) {
         if (usedResidentOut) *usedResidentOut = NO;
         return NULL;
     }
     if (waitAfterMs > 0) {
-        double deadline = CFAbsoluteTimeGetCurrent() + 0.18;
+        double deadline = CFAbsoluteTimeGetCurrent() + 0.015;
         while (CFAbsoluteTimeGetCurrent() < deadline) {
             uint64_t s = 0; double ts = 0;
             CVPixelBufferRef probe = [entry copyLatestPixelBufferWithSequence:&s timestampMs:&ts];
             if (probe) CVPixelBufferRelease(probe);
             if (ts >= waitAfterMs) break;
-            Pause(0.012);
+            Pause(0.005);
         }
     }
     uint64_t seq = 0;
@@ -1994,8 +2002,57 @@ static void AcquireAxEnablementAssertion(pid_t pid, AXUIElementRef appRef) {
     EnsureAxObserverForPid(pid, appRef);
 }
 
+static BOOL IsVoiceOverActive(void) {
+    Boolean exists = false;
+    Boolean active = CFPreferencesGetAppBooleanValue(CFSTR("voiceOverOnOffKey"), CFSTR("com.apple.universalaccess"), &exists);
+    return exists && active;
+}
+
+static NSDictionary *AppSpecificAxProfile(NSString *bundleId) {
+    if ([bundleId isEqualToString:@"company.thebrowser.Browser"]) {
+        return @{@"family": @"arc", @"requiresEnhancedUI": @YES, @"tabContainer": @"AXOutline", @"webContentRole": @"AXWebArea"};
+    }
+    if ([bundleId isEqualToString:@"company.thebrowser.dia"]) {
+        return @{@"family": @"dia", @"requiresEnhancedUI": @YES, @"tabContainer": @"AXTabGroup", @"webContentRole": @"AXWebArea"};
+    }
+    if ([bundleId isEqualToString:@"com.spotify.client"]) {
+        return @{@"family": @"spotify", @"requiresEnhancedUI": @YES, @"webContentRole": @"AXWebArea", @"playerControls": @[@"Play", @"Pause", @"Next", @"Previous"]};
+    }
+    if ([bundleId isEqualToString:@"com.microsoft.Excel"]) {
+        return @{@"family": @"excel", @"requiresEnhancedUI": @NO, @"gridRole": @"AXTable", @"formulaBarRole": @"AXTextArea"};
+    }
+    return @{@"family": @"standard", @"requiresEnhancedUI": @NO};
+}
+
+static NSString *ExtractWebAreaMarkdown(NSArray<NSDictionary *> *nodes) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSUInteger charCount = 0;
+    for (NSDictionary *n in nodes) {
+        if (charCount > 4000) break;
+        NSString *role = Text(n[@"role"]);
+        NSString *md = Text(n[@"markdown"]);
+        if (md.length) {
+            [lines addObject:md];
+            charCount += md.length + 1;
+            continue;
+        }
+        NSString *text = Text(n[@"value"]).length ? Text(n[@"value"]) : (Text(n[@"title"]).length ? Text(n[@"title"]) : Text(n[@"label"]));
+        if (!text.length) continue;
+        if ([role isEqualToString:@"AXHeading"]) {
+            NSString *line = [NSString stringWithFormat:@"## %@", text];
+            [lines addObject:line];
+            charCount += line.length + 1;
+        } else if ([role isEqualToString:@"AXStaticText"] || [role isEqualToString:@"AXButton"]) {
+            [lines addObject:text];
+            charCount += text.length + 1;
+        }
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 static NSUInteger ReleaseAllAxEnablementAssertions(void) {
     NSUInteger released = 0;
+    BOOL voiceOverOn = IsVoiceOverActive();
     if (ActiveAxAssertionPids) {
         for (NSNumber *pidKey in ActiveAxAssertionPids.allKeys) {
             NSInteger mode = [ActiveAxAssertionPids[pidKey] integerValue];
@@ -2005,7 +2062,8 @@ static NSUInteger ReleaseAllAxEnablementAssertions(void) {
                 if (appRef) {
                     AXUIElementSetMessagingTimeout(appRef, 0.15);
                     if (mode & 1) AXUIElementSetAttributeValue(appRef, CFSTR("AXManualAccessibility"), kCFBooleanFalse);
-                    if (mode & 2) AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
+                    // Preserve AXEnhancedUserInterface if VoiceOver is running so we never disrupt assistive technology.
+                    if ((mode & 2) && !voiceOverOn) AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
                     CFRelease(appRef);
                     released++;
                 }
@@ -2059,13 +2117,14 @@ static NSArray<NSDictionary *> *CompressAxTreeNodes(NSArray<NSDictionary *> *raw
     NSUInteger rawCount = rawNodes.count;
     NSMutableArray<NSMutableDictionary *> *stage = [NSMutableArray arrayWithCapacity:rawCount];
     NSSet<NSString *> *decorativeRoles = [NSSet setWithArray:@[
-        @"AXScrollBar", @"AXSplitter", @"AXRuler", @"AXGrowArea", @"AXValueIndicator",
+        @"AXScrollBar", @"AXSplitter", @"AXSeparator", @"AXRuler", @"AXGrowArea", @"AXValueIndicator",
         @"AXMatte", @"AXHandle", @"AXListMarker", @"AXRelevanceIndicator", @"AXBusyIndicator",
     ]];
     NSSet<NSString *> *containerRoles = [NSSet setWithArray:@[
         @"AXGroup", @"AXGenericElement", @"AXUnknown", @"AXLayoutArea", @"AXSplitGroup",
-        @"AXScrollArea", @"AXToolbar", @"AXWebArea", @"AXSection", @"AXList",
+        @"AXScrollArea", @"AXToolbar", @"AXWebArea", @"AXSection", @"AXList", @"AXListItem",
         @"AXTable", @"AXOutline", @"AXColumn", @"AXBrowser", @"AXMenuBar", @"AXMenu",
+        @"AXHeading", @"AXLandmarkRegion", @"AXLandmarkMain", @"AXLandmarkNavigation",
     ]];
     NSString *prevStaticText = nil;
     NSString *prevNodeText = nil;
@@ -2076,7 +2135,6 @@ static NSArray<NSDictionary *> *CompressAxTreeNodes(NSArray<NSDictionary *> *raw
         rawBytes += rawJson.length;
         NSString *role = Text(raw[@"role"]);
         NSArray *actions = [raw[@"actions"] isKindOfClass:NSArray.class] ? raw[@"actions"] : @[];
-        BOOL interactive = IsInteractiveAxRole(role) || actions.count > 0;
         // Step 7: strip decorative scrollbars/splitters/rulers/markers/unlabeled images/separators.
         if ([decorativeRoles containsObject:role] && !actions.count) continue;
         NSString *title = [Text(raw[@"title"]) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -2107,28 +2165,46 @@ static NSArray<NSDictionary *> *CompressAxTreeNodes(NSArray<NSDictionary *> *raw
             double bw = [bounds[@"width"] doubleValue], bh = [bounds[@"height"] doubleValue];
             if (bw <= 1.0 || bh <= 1.0) continue;
         }
-        // Step 2: prune empty structural containers and unlabeled non-interactive wrappers.
-        if ([containerRoles containsObject:role] && !effectiveInteractive && !title.length && !label.length && !hasMeaningfulDesc && !val.length) {
-            continue;
+        // Step 2: prune empty structural containers and unlabeled non-interactive wrappers;
+        // on dense web trees (>300 nodes), also prune non-interactive generic region/group wrappers.
+        if ([containerRoles containsObject:role] && !effectiveInteractive) {
+            if (!title.length && !label.length && !hasMeaningfulDesc && !val.length) continue;
+            if (rawCount >= 300 && ([role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXGenericElement"] || [role isEqualToString:@"AXHeading"] || [role isEqualToString:@"AXSection"] || [role isEqualToString:@"AXLandmarkRegion"])) {
+                continue;
+            }
         }
-        // Step 4: deduplicate & merge adjacent static text siblings under the same parent path.
+        // Step 4: hoist child AXStaticText into preceding parent AXLink/AXButton/AXHeading and merge adjacent static text.
         NSString *sig = val.length ? val : (title.length ? title : (label.length ? label : (hasMeaningfulDesc ? desc : @"")));
         if ([role isEqualToString:@"AXStaticText"]) {
             if (!sig.length) continue;
+            NSMutableDictionary *prevOut = stage.lastObject;
+            NSString *prevPath = prevOut ? Text(prevOut[@"path"]) : @"";
+            NSString *curPath = Text(raw[@"path"]);
+            NSString *prevRole = prevOut ? Text(prevOut[@"role"]) : @"";
+            if (prevOut && prevPath.length && [curPath hasPrefix:[prevPath stringByAppendingString:@"."]]
+                && ([prevRole isEqualToString:@"AXLink"] || [prevRole isEqualToString:@"AXButton"] || [prevRole isEqualToString:@"AXMenuItem"] || [prevRole isEqualToString:@"AXHeading"])) {
+                if (!Text(prevOut[@"title"]).length && !Text(prevOut[@"value"]).length) {
+                    prevOut[@"title"] = sig;
+                }
+                prevNodeText = sig;
+                continue;
+            }
             if ((prevStaticText && [prevStaticText isEqualToString:sig]) || (prevNodeText && [prevNodeText isEqualToString:sig])) continue;
             // Also skip static text that is a strict substring of the immediately preceding link/button label.
             if (prevNodeText && prevNodeText.length >= sig.length && [prevNodeText rangeOfString:sig].location != NSNotFound) continue;
-            NSMutableDictionary *prevOut = stage.lastObject;
             if (prevOut && [prevOut[@"role"] isEqualToString:@"AXStaticText"]) {
-                NSString *prevPath = Text(prevOut[@"path"]);
-                NSString *curPath = Text(raw[@"path"]);
                 NSRange prevDot = [prevPath rangeOfString:@"." options:NSBackwardsSearch];
                 NSRange curDot = [curPath rangeOfString:@"." options:NSBackwardsSearch];
                 NSString *prevParent = prevDot.location != NSNotFound ? [prevPath substringToIndex:prevDot.location] : prevPath;
                 NSString *curParent = curDot.location != NSNotFound ? [curPath substringToIndex:curDot.location] : curPath;
+                NSRange prevGrand = [prevParent rangeOfString:@"." options:NSBackwardsSearch];
+                NSRange curGrand = [curParent rangeOfString:@"." options:NSBackwardsSearch];
+                NSString *prevAncestor = prevGrand.location != NSNotFound ? [prevParent substringToIndex:prevGrand.location] : prevParent;
+                NSString *curAncestor = curGrand.location != NSNotFound ? [curParent substringToIndex:curGrand.location] : curParent;
                 NSString *prevVal = Text(prevOut[@"value"]).length ? Text(prevOut[@"value"]) : Text(prevOut[@"title"]);
-                if ([prevParent isEqualToString:curParent] && prevVal.length + sig.length + 1 <= 160) {
-                    NSString *merged = [NSString stringWithFormat:@"%@ %@", prevVal, sig];
+                if (([prevParent isEqualToString:curParent] || (rawCount >= 300 && [prevAncestor isEqualToString:curAncestor]))
+                    && prevVal.length + sig.length + 3 <= 220) {
+                    NSString *merged = [NSString stringWithFormat:@"%@ · %@", prevVal, sig];
                     if (prevOut[@"value"]) prevOut[@"value"] = merged;
                     else prevOut[@"title"] = merged;
                     prevStaticText = merged;
@@ -2142,18 +2218,24 @@ static NSArray<NSDictionary *> *CompressAxTreeNodes(NSArray<NSDictionary *> *raw
         }
         if (sig.length) prevNodeText = sig;
         NSMutableDictionary *copy = [NSMutableDictionary dictionary];
-        copy[@"index"] = raw[@"index"] ?: @"0";
-        copy[@"path"] = raw[@"path"] ?: @"";
-        copy[@"depth"] = raw[@"depth"] ?: @0;
+        if (rawCount < 300) {
+            copy[@"index"] = raw[@"index"] ?: @"0";
+            copy[@"path"] = raw[@"path"] ?: @"";
+            copy[@"depth"] = raw[@"depth"] ?: @0;
+            if (actions.count) copy[@"actions"] = actions;
+        } else {
+            // Dense web trees (>300 nodes): keep compact path + only active actions to maximize byte compression.
+            copy[@"path"] = raw[@"path"] ?: @"";
+            if (!hasOnlyPassiveActions && actions.count) copy[@"actions"] = actions;
+        }
         if ([raw[@"settable"] boolValue]) copy[@"settable"] = @YES;
-        if (actions.count) copy[@"actions"] = actions;
         if (role.length) copy[@"role"] = role;
         if (title.length) copy[@"title"] = title;
         if (label.length && ![label isEqualToString:title]) copy[@"label"] = label;
-        if (desc.length && ![desc isEqualToString:title] && ![desc isEqualToString:label]) copy[@"description"] = desc;
+        if (hasMeaningfulDesc && ![desc isEqualToString:title] && ![desc isEqualToString:label]) copy[@"description"] = desc;
         if (val.length && ![val isEqualToString:title]) copy[@"value"] = val;
-        if (ident.length && interactive) copy[@"identifier"] = ident;
-        if (bounds) copy[@"bounds"] = bounds;
+        if (ident.length && effectiveInteractive && rawCount < 300) copy[@"identifier"] = ident;
+        if (bounds && (effectiveInteractive || rawCount < 300)) copy[@"bounds"] = bounds;
         if (raw[@"enabled"] != nil && ![raw[@"enabled"] boolValue]) copy[@"enabled"] = @NO;
         if ([raw[@"focused"] boolValue]) copy[@"focused"] = @YES;
         // Step 5 & 6: fold link URL as compact Markdown [text](url) with shortened tracking params.
@@ -2426,6 +2508,105 @@ static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
     return @{@"enabled": @(VirtualInputRoutingEnabled), @"tapActive": @(VirtualInputTap != NULL)};
 }
 
+static CFMachPortRef CompanionGestureTap = NULL;
+static CFRunLoopSourceRef CompanionGestureSource = NULL;
+static BOOL CompanionGestureTapEnabled = NO;
+static BOOL CompanionOptionSpaceDown = NO;
+static BOOL CompanionPttActive = NO;
+static double CompanionOptionSpaceDownAt = 0.0;
+static double CompanionLastTapUpAt = 0.0;
+static dispatch_source_t CompanionPttTimer = NULL;
+
+static CGEventRef CompanionGestureTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
+    (void)proxy;
+    (void)context;
+    if (!CompanionGestureTapEnabled) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (CompanionGestureTap) CGEventTapEnable(CompanionGestureTap, true);
+        return event;
+    }
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0x4b4c4155) return event;
+    int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
+    BOOL altOnly = (flags & kCGEventFlagMaskAlternate) != 0
+        && (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift)) == 0;
+    if (type == kCGEventKeyDown && keyCode == 49 && altOnly) {
+        BOOL isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+        if (!isRepeat && !CompanionOptionSpaceDown) {
+            CompanionOptionSpaceDown = YES;
+            CompanionPttActive = NO;
+            CompanionOptionSpaceDownAt = CFAbsoluteTimeGetCurrent();
+            if (CompanionPttTimer) { dispatch_source_cancel(CompanionPttTimer); CompanionPttTimer = NULL; }
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(320 * NSEC_PER_MSEC)), DISPATCH_TIME_FOREVER, 20 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(timer, ^{
+                if (CompanionOptionSpaceDown && !CompanionPttActive && CompanionGestureTapEnabled) {
+                    CompanionPttActive = YES;
+                    WriteFramedJson(@{@"event": @"companionGesture", @"gesture": @"ptt-start", @"atMs": @(NowMs())});
+                }
+            });
+            CompanionPttTimer = timer;
+            dispatch_resume(timer);
+        }
+    } else if (type == kCGEventKeyUp && keyCode == 49 && CompanionOptionSpaceDown) {
+        CompanionOptionSpaceDown = NO;
+        if (CompanionPttTimer) { dispatch_source_cancel(CompanionPttTimer); CompanionPttTimer = NULL; }
+        double now = CFAbsoluteTimeGetCurrent();
+        if (CompanionPttActive) {
+            CompanionPttActive = NO;
+            CompanionLastTapUpAt = 0.0;
+            WriteFramedJson(@{@"event": @"companionGesture", @"gesture": @"ptt-end", @"atMs": @(NowMs())});
+        } else if (now - CompanionOptionSpaceDownAt < 0.32) {
+            if (CompanionLastTapUpAt > 0.0 && (now - CompanionLastTapUpAt) < 0.32) {
+                CompanionLastTapUpAt = 0.0;
+                WriteFramedJson(@{@"event": @"companionGesture", @"gesture": @"double-tap", @"atMs": @(NowMs())});
+            } else {
+                CompanionLastTapUpAt = now;
+            }
+        }
+    }
+    return event;
+}
+
+static NSDictionary *SetCompanionGestureTapRpc(NSDictionary *args) {
+    BOOL enable = [args[@"enabled"] isKindOfClass:NSNumber.class] && [args[@"enabled"] boolValue];
+    if (enable == CompanionGestureTapEnabled) {
+        return @{@"enabled": @(CompanionGestureTapEnabled), @"tapActive": @(CompanionGestureTap != NULL)};
+    }
+    if (enable) {
+        if (!CompanionGestureTap) {
+            CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+            CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly, mask, CompanionGestureTapCallback, NULL);
+            if (!tap) {
+                return @{@"enabled": @NO, @"tapActive": @NO, @"reason": @"event_tap_unavailable"};
+            }
+            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            CompanionGestureTap = tap;
+            CompanionGestureSource = src;
+        }
+        CompanionGestureTapEnabled = YES;
+    } else {
+        CompanionGestureTapEnabled = NO;
+        CompanionOptionSpaceDown = NO;
+        CompanionPttActive = NO;
+        if (CompanionPttTimer) { dispatch_source_cancel(CompanionPttTimer); CompanionPttTimer = NULL; }
+        if (CompanionGestureTap) {
+            CGEventTapEnable(CompanionGestureTap, false);
+            if (CompanionGestureSource) {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), CompanionGestureSource, kCFRunLoopCommonModes);
+                CFRelease(CompanionGestureSource);
+                CompanionGestureSource = NULL;
+            }
+            CFMachPortInvalidate(CompanionGestureTap);
+            CFRelease(CompanionGestureTap);
+            CompanionGestureTap = NULL;
+        }
+    }
+    return @{@"enabled": @(CompanionGestureTapEnabled), @"tapActive": @(CompanionGestureTap != NULL)};
+}
+
 static double QueryHidPointerAcceleration(void) {
     double accel = -1.0;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
@@ -2484,6 +2665,28 @@ static BOOL TryPostIoHidClick(CGPoint point, NSString *button, NSInteger clickCo
         if (c + 1 < clickCount) Pause(0.035);
     }
     return YES;
+}
+
+static BOOL TryPostIoHidScroll(CGPoint point, int32_t deltaY, int32_t deltaX) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (service == IO_OBJECT_NULL) return NO;
+    io_connect_t connect = IO_OBJECT_NULL;
+    kern_return_t openKr = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect);
+    IOObjectRelease(service);
+    if (openKr != KERN_SUCCESS || connect == IO_OBJECT_NULL) return NO;
+    IOGPoint loc;
+    loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
+    loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
+    NXEventData ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.scrollWheel.deltaAxis1 = deltaY;
+    ev.scrollWheel.deltaAxis2 = deltaX;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    kern_return_t postKr = IOHIDPostEvent(connect, NX_SCROLLWHEELMOVED, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
+#pragma clang diagnostic pop
+    IOServiceClose(connect);
+    return postKr == KERN_SUCCESS;
 }
 
 static BOOL TryPostIoHidDrag(CGPoint from, CGPoint to) {
@@ -3338,11 +3541,14 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             double capW = fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX * 1.5));
             double capH = fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY * 1.5));
             CGImageRef dispImage = NULL;
+            NSInteger captureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
+                ? (NSInteger)Numeric(args[@"captureFps"], 1, 30)
+                : (liveMode ? 15 : 5);
             if (useResident && DisplayPool) {
                 BOOL residentHit = NO;
                 uint64_t seq = 0;
                 double age = 0;
-                dispImage = [DisplayPool copyImageForDisplay:display excludingWindows:excludedOverlays targetWidth:capW targetHeight:capH waitAfterMs:waitAfterMs liveMode:liveMode usedResident:&residentHit frameSequence:&seq frameAgeMs:&age];
+                dispImage = [DisplayPool copyImageForDisplay:display excludingWindows:excludedOverlays targetWidth:capW targetHeight:capH waitAfterMs:waitAfterMs liveMode:liveMode captureFps:captureFps usedResident:&residentHit frameSequence:&seq frameAgeMs:&age];
                 if (dispImage) {
                     if (residentHit) usedResidentAny = YES;
                     if (seq > latestFrameSeq) latestFrameSeq = seq;
@@ -3481,6 +3687,8 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"frameSequence": @(latestFrameSeq),
         @"frameAgeMs": @(round(latestFrameAgeMs * 10.0) / 10.0),
         @"captureMs": @(round((NowMs() - captureStartedMs) * 10.0) / 10.0),
+        @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 30) : (liveMode ? 15 : 5)),
+        @"videoToolboxAvailable": @(ProbeVideoToolboxHardware()),
     } mutableCopy];
     if (pointerDisplayId) {
         uint32_t currentDispId = [pointerDisplayId unsignedIntValue];
@@ -4480,6 +4688,23 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                     DesktopAction(dArgs);
                 }
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
+            } else if (([kind isEqualToString:@"scroll"] || [kind isEqualToString:@"desktop_scroll"])
+                       && ([pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"iohid"] || [pointerBackend isEqualToString:@"auto"])
+                       && step[@"x"] && step[@"y"]) {
+                CGPoint pt = CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]);
+                int32_t dy = step[@"scroll_y"] ? [step[@"scroll_y"] intValue] : (step[@"delta_y"] ? [step[@"delta_y"] intValue] : -3);
+                int32_t dx = step[@"scroll_x"] ? [step[@"scroll_x"] intValue] : (step[@"delta_x"] ? [step[@"delta_x"] intValue] : 0);
+                if (TryPostIoHidScroll(pt, dy, dx)) {
+                    usedIoHidBackend = YES;
+                    PostedAt = NowMs(); ActionStarted = YES;
+                } else {
+                    NSMutableDictionary *dArgs = [step mutableCopy];
+                    dArgs[@"name"] = @"scroll";
+                    dArgs[@"pointerSpeed"] = speed;
+                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
+                    DesktopAction(dArgs);
+                }
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
             } else if (([kind isEqualToString:@"drag"] || [kind isEqualToString:@"desktop_drag"])
                        && ([pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"auto"])
                        && step[@"from_x"] && step[@"from_y"] && step[@"to_x"] && step[@"to_y"]) {
@@ -4561,6 +4786,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         } mutableCopy];
         if (args[@"viewMode"]) obsArgs[@"viewMode"] = args[@"viewMode"];
         if (args[@"displayId"]) obsArgs[@"displayId"] = args[@"displayId"];
+        if (args[@"captureFps"]) obsArgs[@"captureFps"] = args[@"captureFps"];
         out[@"observation"] = DesktopState(obsArgs);
     }
     return out;
@@ -4619,8 +4845,11 @@ static NSDictionary *AxState(NSDictionary *args) {
         NSMutableArray *rawNodes = [NSMutableArray array];
         NSUInteger budget = 0;
         BOOL truncated = NO;
+        NSUInteger maxRawNodes = [args[@"maxRawNodes"] isKindOfClass:NSNumber.class]
+            ? (NSUInteger)Numeric(args[@"maxRawNodes"], 100, 4000)
+            : 1600;
         if (IsElement(focusedWin)) {
-            Walk((__bridge AXUIElementRef)focusedWin, @"w0", 0, rawNodes, &budget, &truncated);
+            WalkWithLimit((__bridge AXUIElementRef)focusedWin, @"w0", 0, rawNodes, &budget, &truncated, maxRawNodes, 240000);
         }
         if (includeMenubar) {
             id menubar = CopyAttribute(appRef, kAXMenuBarAttribute);
@@ -4637,16 +4866,20 @@ static NSDictionary *AxState(NSDictionary *args) {
             AxRevisionCacheByPid[@(target.processIdentifier)] = enriched;
         }
         obs = AxObserversByPid[@(target.processIdentifier)];
+        NSString *webMarkdown = ExtractWebAreaMarkdown(compressed);
         return @{
             @"pid": @(target.processIdentifier),
             @"bundleId": target.bundleIdentifier ?: @"",
             @"appName": target.localizedName ?: @"",
+            @"voiceOverActive": @(IsVoiceOverActive()),
+            @"appAxProfile": AppSpecificAxProfile(target.bundleIdentifier ?: @""),
             @"axRevision": @(rev),
             @"observerActive": @(obs != nil),
             @"observerEventCount": @(obs ? obs.changeCount : 0),
             @"axCompression": stats ?: @{},
             @"axDiff": diff ?: @{},
             @"elements": compressed,
+            @"webMarkdown": webMarkdown ?: @"",
             @"treeTruncated": @(truncated),
         };
     } @finally {
@@ -5652,6 +5885,7 @@ static void RunSessionLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"releaseAxAssertions"]) result = ReleaseAxAssertions();
                         else if ([method isEqualToString:@"setCursorIsolation"]) result = SetCursorIsolationRpc(args);
                         else if ([method isEqualToString:@"setVirtualInputRouting"]) result = SetVirtualInputRoutingRpc(args);
+                        else if ([method isEqualToString:@"setCompanionGestureTap"]) result = SetCompanionGestureTapRpc(args);
                         else if ([method isEqualToString:@"startReviewRecording"]) result = StartReviewRecordingRpc(args);
                         else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
                         else if ([method isEqualToString:@"appendReviewAudio"]) result = AppendReviewAudioRpc(args);
@@ -5686,6 +5920,7 @@ static void RunSessionLoop(NSData *leftover) {
         ReleaseAllAxEnablementAssertions();
         SetSystemCursorIsolated(NO);
         SetVirtualInputRoutingRpc(@{@"enabled": @NO});
+        SetCompanionGestureTapRpc(@{@"enabled": @NO});
         RunningSessionLoop = NO;
     }
 }

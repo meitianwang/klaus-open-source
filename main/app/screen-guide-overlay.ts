@@ -535,8 +535,14 @@ export function screenGuideOverlayHtml(
   .guide-platter-body strong { font-weight: 700; color: #0b1220; }
   .guide-inline-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.9em; padding: 1px 5px; border-radius: 5px;
-    background: rgba(15, 23, 42, 0.09); color: #1d4ed8;
+    font-size: 0.9em; padding: 1px 6px; border-radius: 5px;
+    white-space: nowrap;
+    background: rgba(15, 23, 42, 0.1); color: #1d4ed8;
+    border: 1px solid rgba(29, 78, 216, 0.22);
+  }
+  .guide-tag .guide-inline-code {
+    background: rgba(255, 255, 255, 0.16); color: #e0f2fe;
+    border-color: rgba(186, 230, 253, 0.34);
   }
   canvas.guide-ink-canvas {
     position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; z-index: 2;
@@ -687,6 +693,7 @@ export function screenGuideOverlayHtml(
             origLeft = parseFloat(el.style.left) || 0;
             origTop = parseFloat(el.style.top) || 0;
             el.classList.add('is-dragging');
+            window.location.href = 'https://klaus-guide.invalid/drag-start/';
             try { el.setPointerCapture(ev.pointerId); } catch (_) {}
           });
           el.addEventListener('pointermove', function(ev) {
@@ -696,7 +703,7 @@ export function screenGuideOverlayHtml(
             el.style.left = (origLeft + dx) + 'px';
             el.style.top = (origTop + dy) + 'px';
           });
-          el.addEventListener('pointerup', function(ev) {
+          function finishDrag(ev) {
             if (!dragging) return;
             dragging = false;
             el.classList.remove('is-dragging');
@@ -705,8 +712,13 @@ export function screenGuideOverlayHtml(
             if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
               var id = el.getAttribute('data-guide-id') || '';
               if (id) window.location.href = '${MOVE_PLATTER_ACTION_PREFIX}' + encodeURIComponent(id) + '?dx=' + dx + '&dy=' + dy;
+              else window.location.href = 'https://klaus-guide.invalid/drag-end/';
+            } else {
+              window.location.href = 'https://klaus-guide.invalid/drag-end/';
             }
-          });
+          }
+          el.addEventListener('pointerup', finishDrag);
+          el.addEventListener('pointercancel', finishDrag);
         })(platters[p]);
       }
     })();
@@ -761,6 +773,7 @@ export class ScreenGuideOverlay {
   private readonly dismissRegions = new Map<string, { groupBounds: Bounds; pillBounds: Bounds }>();
   private readonly platterRegions = new Map<number, Bounds[]>();
   private readonly platterInteractive = new Map<number, boolean>();
+  private readonly draggingDisplays = new Set<number>();
   private hoverPollTimer?: NodeJS.Timeout;
   private destroyed = false;
   private topologyBound = false;
@@ -913,9 +926,22 @@ export class ScreenGuideOverlay {
       configureClickThroughOverlay(window, message => this.deps.log(message));
       applyOverlayCaptureProtection(window, message => this.deps.log(message));
       window.webContents.on('will-navigate', (event, url) => {
+        if (url.startsWith('https://klaus-guide.invalid/drag-start/')) {
+          event.preventDefault();
+          this.draggingDisplays.add(display.id);
+          this.platterInteractive.set(display.id, true);
+          window?.setIgnoreMouseEvents(false);
+          return;
+        }
+        if (url.startsWith('https://klaus-guide.invalid/drag-end/')) {
+          event.preventDefault();
+          this.draggingDisplays.delete(display.id);
+          return;
+        }
         const moved = parseGuideMoveNavigation(url);
         if (!moved) return;
         event.preventDefault();
+        this.draggingDisplays.delete(display.id);
         this.deps.onMovePlatter?.(moved.id, moved.dx, moved.dy);
       });
       window.on('closed', () => {
@@ -1003,7 +1029,7 @@ export class ScreenGuideOverlay {
         for (const [displayId, boxes] of this.platterRegions.entries()) {
           const win = this.windows.get(displayId);
           if (!win || win.isDestroyed()) continue;
-          const overPlatter = boxes.some(b =>
+          const overPlatter = this.draggingDisplays.has(displayId) || boxes.some(b =>
             pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height,
           );
           if (this.platterInteractive.get(displayId) !== overPlatter) {
