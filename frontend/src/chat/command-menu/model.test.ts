@@ -5,9 +5,11 @@ import { describe, expect, test } from 'bun:test'
 import { matchFragments, matchScore } from './matcher'
 import {
   CHATS_MAX_RESULTS,
+  DEFAULT_EXTENDED_SCOPE,
   QUICK_ACTION_IDS,
   RECENT_GROUP_LIMIT,
   buildCommandMenuLocations,
+  buildSearchRoles,
   chatSearchPlan,
   filterCommands,
   filterOptions,
@@ -15,6 +17,7 @@ import {
   flattenRows,
   isImportQuery,
   isSubViewMode,
+  parseInlineScopeQuery,
   rankLocations,
   rankSessions,
   rowSearchScore,
@@ -354,5 +357,27 @@ describe('cross-session content search helpers', () => {
       },
     ]
     expect(flattenRows(sections).map(r => r.kind)).toEqual(['contentHit'])
+  })
+
+  test('parseInlineScopeQuery and buildSearchRoles handle inline prefixes and toggle switches cleanly', () => {
+    expect(parseInlineScopeQuery('in:thinking deadlock')).toEqual({
+      query: 'deadlock',
+      roles: ['thinking'],
+    })
+    expect(parseInlineScopeQuery('IN:TOOL in:subagent connection pool')).toEqual({
+      query: 'connection pool',
+      roles: ['tool_use', 'subagent'],
+    })
+    expect(parseInlineScopeQuery('plain query')).toEqual({
+      query: 'plain query',
+      roles: [],
+    })
+    expect(buildSearchRoles(DEFAULT_EXTENDED_SCOPE, [])).toBeUndefined()
+    expect(buildSearchRoles({ thinking: true, toolUse: false, subagent: true }, [])).toEqual([
+      'title', 'user', 'assistant', 'tool_result', 'summary', 'thinking', 'subagent',
+    ])
+    expect(buildSearchRoles({ thinking: true, toolUse: true, subagent: true }, ['subagent'])).toEqual([
+      'subagent',
+    ])
   })
 })

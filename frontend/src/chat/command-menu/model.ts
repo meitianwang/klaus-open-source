@@ -36,6 +36,68 @@ export interface CommandMenuSession {
 
 export type CommandMenuArchiveScope = 'active' | 'all' | 'archived'
 export type CommandMenuWorkspaceScope = 'all' | 'current'
+export type CommandMenuDeviceScope = 'all' | 'local'
+
+export interface CommandMenuExtendedScope {
+  thinking: boolean
+  toolUse: boolean
+  subagent: boolean
+}
+
+export const DEFAULT_EXTENDED_SCOPE: CommandMenuExtendedScope = {
+  thinking: false,
+  toolUse: false,
+  subagent: false,
+}
+
+const DEFAULT_BASE_ROLES: SessionSearchHitRole[] = ['title', 'user', 'assistant', 'tool_result', 'summary']
+
+const INLINE_SCOPE_PREFIX_MAP: Record<string, SessionSearchHitRole> = {
+  'in:thinking': 'thinking',
+  'in:tool': 'tool_use',
+  'in:tool_use': 'tool_use',
+  'in:subagent': 'subagent',
+}
+
+/**
+ * Parse optional inline scope prefixes (`in:thinking`, `in:tool`, `in:subagent`)
+ * out of a raw search input without mutating literal query text elsewhere.
+ */
+export function parseInlineScopeQuery(raw: string): { query: string; roles: SessionSearchHitRole[] } {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean)
+  const roles: SessionSearchHitRole[] = []
+  const kept: string[] = []
+  for (const token of tokens) {
+    const mapped = INLINE_SCOPE_PREFIX_MAP[token.toLowerCase()]
+    if (mapped) {
+      if (!roles.includes(mapped)) roles.push(mapped)
+    } else {
+      kept.push(token)
+    }
+  }
+  return { query: kept.join(' '), roles }
+}
+
+/**
+ * Combine toggle-pill extended scope and inline `in:*` prefixes into the RPC `roles` array.
+ * Returns `undefined` when only the default base roles are active (lets engine use its default).
+ */
+export function buildSearchRoles(
+  extended: CommandMenuExtendedScope,
+  inlineRoles: readonly SessionSearchHitRole[] = [],
+): SessionSearchHitRole[] | undefined {
+  if (inlineRoles.length > 0) {
+    return [...inlineRoles]
+  }
+  if (!extended.thinking && !extended.toolUse && !extended.subagent) {
+    return undefined
+  }
+  const roles: SessionSearchHitRole[] = [...DEFAULT_BASE_ROLES]
+  if (extended.thinking) roles.push('thinking')
+  if (extended.toolUse) roles.push('tool_use')
+  if (extended.subagent) roles.push('subagent')
+  return roles
+}
 
 export interface CommandMenuScopeContext {
   workspaceId?: string

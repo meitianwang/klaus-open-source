@@ -285,8 +285,77 @@
   align-items: center;
   gap: 5px;
   font-size: 11px;
-  color: var(--fg-muted);
+  color: var(--fg-tertiary);
   white-space: nowrap;
+}
+
+.cm-device-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--theme-accent, #2563eb);
+  background: color-mix(in srgb, var(--theme-accent, #2563eb) 11%, transparent);
+}
+
+.cm-subagent-badge {
+  flex: 0 0 auto;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-secondary);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+
+.cm-remote-banner {
+  margin: 0 8px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.cm-remote-banner-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cm-remote-banner-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.cm-remote-banner-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg-tertiary);
 }
 
 /* Content match rows */

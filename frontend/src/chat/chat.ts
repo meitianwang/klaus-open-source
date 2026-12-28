@@ -9126,7 +9126,7 @@ function commandMenuCurrentScope(): { workspaceId?: string; projectRoot?: string
   return { projectRoot: rawRoot, label: project?.name || fallbackName }
 }
 
-async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boolean; turnId?: string; messageUuid?: string; searchQuery?: string; rawSession?: Record<string, unknown> }) {
+async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boolean; turnId?: string; messageUuid?: string; subagentId?: string; searchQuery?: string; rawSession?: Record<string, unknown> }) {
   const id = typeof hit?.sessionId === 'string' ? hit.sessionId : ''
   if (!id) return
   const sequence = ++scheduledJumpSequence
@@ -9143,7 +9143,14 @@ async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boo
     void listArchivedSessions()
   }
   await switchSession(id)
-  if ((!hit.messageUuid && !hit.turnId) || window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+  if (hit.subagentId) {
+    const { openSubagentSearchJump } = await import('./transcript/search-jump')
+    if (window.currentSessionId !== id || sequence !== scheduledJumpSequence) return
+    void openSubagentSearchJump(hit.subagentId, hit.messageUuid, hit.searchQuery)
+    return
+  }
+  if (!hit.messageUuid && !hit.turnId) return
   const hasMessage = hit.messageUuid
     ? Boolean(getSessionStream(id).history?.some((row: any) => row?.uuid === hit.messageUuid))
     : false
@@ -9174,7 +9181,7 @@ async function openCommandMenuSearchHit(hit: { sessionId: string; archived?: boo
   })),
   currentScope: () => commandMenuCurrentScope(),
   projectLabelForSession: (raw: Record<string, unknown>) => commandMenuProjectLabel(raw as unknown as SessionInfo),
-  openSearchHit: (hit: { sessionId: string; archived?: boolean; messageUuid?: string; rawSession?: Record<string, unknown> }) => openCommandMenuSearchHit(hit),
+  openSearchHit: (hit: { sessionId: string; archived?: boolean; turnId?: string; messageUuid?: string; subagentId?: string; searchQuery?: string; rawSession?: Record<string, unknown> }) => openCommandMenuSearchHit(hit),
   newChat: () => { newChat() },
   openFolder: () => { void pickAndRegisterProjectWorkdir() },
 }
