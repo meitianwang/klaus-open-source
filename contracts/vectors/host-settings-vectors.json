@@ -43,7 +43,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": false,
@@ -87,7 +91,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -131,7 +139,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -175,7 +187,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -224,7 +240,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -268,7 +288,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -312,7 +336,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -356,7 +384,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       },
       {
         "enabled": true,
@@ -403,7 +435,11 @@
         "companionWaveformPreset": "balanced",
         "companionNotesAlwaysOnTop": true,
         "companionAllowModelSeeUi": false,
-        "companionOnboardingCompleted": false
+        "companionOnboardingCompleted": false,
+        "companionBlossomBrightenMs": 220,
+        "companionBlossomDimMs": 480,
+        "companionWaveformFallSpeed": 0.32,
+        "companionCaptureFps": 5
       }
     ],
     "mutations": [
@@ -450,7 +486,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.enabled": "0"
@@ -499,7 +539,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.enabled": "1"
@@ -553,7 +597,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.allowed_apps": "[\"Notes\",\"Mail\"]",
@@ -603,7 +651,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.pointer_speed": "medium"
@@ -652,7 +704,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.yield_on_input": "0"
@@ -704,7 +760,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "feature_models.computer_use_fast": "antigravity:gemini-2.5-flash",
@@ -755,7 +815,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.quota_guard_enabled": "1",
@@ -806,7 +870,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.custom_rules": "Stay inside the active tab.",
@@ -856,7 +924,11 @@
           "companionWaveformPreset": "balanced",
           "companionNotesAlwaysOnTop": true,
           "companionAllowModelSeeUi": false,
-          "companionOnboardingCompleted": false
+          "companionOnboardingCompleted": false,
+          "companionBlossomBrightenMs": 220,
+          "companionBlossomDimMs": 480,
+          "companionWaveformFallSpeed": 0.32,
+          "companionCaptureFps": 5
         },
         "kv": {
           "computer_use.custom_rules": "",

@@ -363,7 +363,8 @@ h.test('P0-4: validates & renders line, polyline, arc, platter, hex colors, entr
   strict.equal(service.list().length, 4, 'persistent annotations must not expire after 30s');
 
   const html = screenGuideOverlayHtml(displays[0]!.bounds, service.list(), now);
-  strict.equal(html.includes('<script>'), false);
+  strict.ok(html.includes('id="guide-ink-canvas"'), 'includes destination-out raster canvas for ink & eraser');
+  strict.ok(html.includes('destination-out'), 'eraser uses true transparent destination-out compositing');
   strict.ok(html.includes('class="guide-platter"'), 'renders frosted glass platter');
   strict.ok(html.includes('backdrop-filter'), 'platter uses frosted backdrop filter');
   strict.ok(html.includes('<line class="guide-stroke-draw" pathLength="100"'), 'renders animated line');
@@ -965,9 +966,9 @@ h.test('P0-5-B & P0-5-C: confirm card key gate blocks Cmd/Alt/Ctrl/Shift+Tab & E
   strict.equal(classifyConfirmCardKeyInput({ type: 'keyDown', key: 'Enter' }), null, 'Bare Enter must NOT allow');
   strict.equal(classifyConfirmCardKeyInput({ type: 'keyUp', key: 'Tab' }), null);
 
-  // Blur tolerance: focusing companion voice surface does not auto-deny; external blur denies.
+  // Non-focusable confirm cards never steal focus and never auto-deny on window blur.
   strict.equal(shouldDenyConfirmOnBlur(true), false);
-  strict.equal(shouldDenyConfirmOnBlur(false), true);
+  strict.equal(shouldDenyConfirmOnBlur(false), false);
 
   // Post-confirm re-check: if guardInteraction becomes blocked during the confirm await, zero native input is sent.
   const policyDir = mkdtempSync(join(temporary, 'p05-recheck-'));

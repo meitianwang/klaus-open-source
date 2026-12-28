@@ -55,6 +55,10 @@ const COMPANION_VOICE_SPEED = 'computer_use.companion_voice_speed';
 const COMPANION_NOTES_ALWAYS_ON_TOP = 'computer_use.companion_notes_always_on_top';
 const COMPANION_ONBOARDING_COMPLETED = 'computer_use.companion_onboarding_completed';
 const COMPANION_ALLOW_MODEL_SEE_UI = 'computer_use.companion_allow_model_see_ui';
+const COMPANION_BLOSSOM_BRIGHTEN_MS = 'computer_use.companion_blossom_brighten_ms';
+const COMPANION_BLOSSOM_DIM_MS = 'computer_use.companion_blossom_dim_ms';
+const COMPANION_WAVEFORM_FALL_SPEED = 'computer_use.companion_waveform_fall_speed';
+const COMPANION_CAPTURE_FPS = 'computer_use.companion_capture_fps';
 
 export type CompanionModelSpeed = 'fast' | 'balanced' | 'deliberate';
 export const DEFAULT_COMPANION_MODEL_SPEED: CompanionModelSpeed = 'fast';
@@ -167,6 +171,14 @@ export interface ComputerUseSettings {
   companionOnboardingCompleted: boolean;
   /** Opt-in: allow model observation screenshots to include companion overlay UI (default false). */
   companionAllowModelSeeUi: boolean;
+  /** Blossom shader brighten ramp duration in ms (50..1000, default 220). */
+  companionBlossomBrightenMs: number;
+  /** Blossom shader dim ramp duration in ms (100..2000, default 480). */
+  companionBlossomDimMs: number;
+  /** 12-band FFT waveform fall/decay speed (0.05..1.0, default 0.32). */
+  companionWaveformFallSpeed: number;
+  /** Target capture / review frame rate in FPS (1..15, default 5). */
+  companionCaptureFps: number;
 }
 export interface ComputerUseApp {
   input: string;
@@ -614,6 +626,14 @@ export class ComputerUsePolicyService {
       companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
       companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
       companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
+      companionBlossomBrightenMs: readClampedInt(db, COMPANION_BLOSSOM_BRIGHTEN_MS, 220, 50, 1000),
+      companionBlossomDimMs: readClampedInt(db, COMPANION_BLOSSOM_DIM_MS, 480, 100, 2000),
+      companionWaveformFallSpeed: (() => {
+        const raw = read(db, COMPANION_WAVEFORM_FALL_SPEED);
+        const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+        return Number.isFinite(parsed) ? Math.max(0.05, Math.min(1.0, Math.round(parsed * 100) / 100)) : 0.32;
+      })(),
+      companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 5, 1, 15),
     };
   }
   get(): ComputerUseSettings { return withSettingsDb(this.deps.configRoot, db => this.settings(db)); }
@@ -739,6 +759,14 @@ export class ComputerUsePolicyService {
         companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
         companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
         companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
+        companionBlossomBrightenMs: readClampedInt(db, COMPANION_BLOSSOM_BRIGHTEN_MS, 220, 50, 1000),
+        companionBlossomDimMs: readClampedInt(db, COMPANION_BLOSSOM_DIM_MS, 480, 100, 2000),
+        companionWaveformFallSpeed: (() => {
+          const raw = read(db, COMPANION_WAVEFORM_FALL_SPEED);
+          const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+          return Number.isFinite(parsed) ? Math.max(0.05, Math.min(1.0, Math.round(parsed * 100) / 100)) : 0.32;
+        })(),
+        companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 5, 1, 15),
       };
     });
   }
@@ -1081,6 +1109,18 @@ export class ComputerUsePolicyService {
         if (typeof value.companionNotesAlwaysOnTop === 'boolean') write(db, COMPANION_NOTES_ALWAYS_ON_TOP, value.companionNotesAlwaysOnTop ? '1' : '0');
         if (typeof value.companionOnboardingCompleted === 'boolean') write(db, COMPANION_ONBOARDING_COMPLETED, value.companionOnboardingCompleted ? '1' : '0');
         if (typeof value.companionAllowModelSeeUi === 'boolean') write(db, COMPANION_ALLOW_MODEL_SEE_UI, value.companionAllowModelSeeUi ? '1' : '0');
+        if (typeof value.companionBlossomBrightenMs === 'number' && Number.isFinite(value.companionBlossomBrightenMs)) {
+          write(db, COMPANION_BLOSSOM_BRIGHTEN_MS, String(Math.max(50, Math.min(1000, Math.round(value.companionBlossomBrightenMs)))));
+        }
+        if (typeof value.companionBlossomDimMs === 'number' && Number.isFinite(value.companionBlossomDimMs)) {
+          write(db, COMPANION_BLOSSOM_DIM_MS, String(Math.max(100, Math.min(2000, Math.round(value.companionBlossomDimMs)))));
+        }
+        if (typeof value.companionWaveformFallSpeed === 'number' && Number.isFinite(value.companionWaveformFallSpeed)) {
+          write(db, COMPANION_WAVEFORM_FALL_SPEED, String(Math.max(0.05, Math.min(1.0, Math.round(value.companionWaveformFallSpeed * 100) / 100))));
+        }
+        if (typeof value.companionCaptureFps === 'number' && Number.isFinite(value.companionCaptureFps)) {
+          write(db, COMPANION_CAPTURE_FPS, String(Math.max(1, Math.min(15, Math.round(value.companionCaptureFps)))));
+        }
         return this.settings(db);
       }));
       return { ok: true, settings };

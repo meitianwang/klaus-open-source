@@ -1,9 +1,18 @@
-import { app, BrowserWindow, powerMonitor, screen } from 'electron';
+import { app, BrowserWindow, nativeImage, powerMonitor, screen, shell } from 'electron';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
 
 export const PERMISSION_COMPANION_WINDOW_TITLE = 'Klaus Permission Guide';
 export const PERMISSION_VEIL_WINDOW_TITLE = 'Klaus Permission Veil';
 export const PERMISSION_ARROW_WINDOW_TITLE = 'Klaus Permission Arrow';
+
+export interface RectBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export interface PermissionChecklistSnapshot {
   screenRecording: 'granted' | 'denied' | 'unknown';
@@ -11,15 +20,89 @@ export interface PermissionChecklistSnapshot {
   microphone: 'granted' | 'denied' | 'unknown';
   focusedKind?: string;
   language: 'zh' | 'en';
+  appBundlePath?: string;
 }
 
-export function permissionTransitionVeilHtml(language: 'zh' | 'en', focusedKind?: string): string {
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function resolveAppBundlePath(execPath: string = process.execPath): string {
+  const idx = execPath.indexOf('.app/');
+  if (idx > 0) return execPath.slice(0, idx + 4);
+  if (existsSync('/Applications/Klaus.app')) return '/Applications/Klaus.app';
+  return resolve(dirname(execPath));
+}
+
+export function computePermissionArrowBounds(
+  displayBounds: RectBounds,
+  cardOrigin: { x: number; y: number },
+  settingsBounds?: RectBounds | null,
+  focusedKind?: string,
+): RectBounds {
+  const width = 188;
+  const height = 38;
+  const rowOffset = focusedKind === 'accessibility' ? 168 : focusedKind === 'microphone' ? 212 : 126;
+  if (settingsBounds && settingsBounds.width > 120 && settingsBounds.height > 120) {
+    const rightEdge = settingsBounds.x + settingsBounds.width;
+    const x = Math.min(
+      displayBounds.x + displayBounds.width - width - 12,
+      Math.max(displayBounds.x + 12, Math.round(rightEdge - 24)),
+    );
+    const y = Math.min(
+      displayBounds.y + displayBounds.height - height - 12,
+      Math.max(displayBounds.y + 32, Math.round(settingsBounds.y + Math.min(rowOffset, settingsBounds.height * 0.52))),
+    );
+    return { x, y, width, height };
+  }
+  return {
+    x: Math.max(displayBounds.x + 12, Math.round(cardOrigin.x - width - 12)),
+    y: Math.max(displayBounds.y + 36, Math.round(cardOrigin.y + (focusedKind === 'accessibility' ? 132 : focusedKind === 'microphone' ? 176 : 92))),
+    width,
+    height,
+  };
+}
+
+export function permissionTransitionVeilHtml(
+  language: 'zh' | 'en',
+  focusedKind?: string,
+  cutout?: RectBounds | null,
+  displayBounds?: RectBounds,
+): string {
   const zh = language === 'zh';
   const focusLabel = focusedKind === 'accessibility'
     ? (zh ? '辅助功能' : 'Accessibility')
     : focusedKind === 'microphone'
       ? (zh ? '麦克风' : 'Microphone')
       : (zh ? '录屏与系统录音' : 'Screen Recording');
+  const w = Math.max(320, Math.round(displayBounds?.width ?? 1440));
+  const h = Math.max(240, Math.round(displayBounds?.height ?? 900));
+  const relCutout = cutout
+    ? {
+        x: Math.max(0, Math.round(cutout.x - (displayBounds?.x ?? 0)) - 10),
+        y: Math.max(0, Math.round(cutout.y - (displayBounds?.y ?? 0)) - 10),
+        width: Math.max(120, Math.round(cutout.width) + 20),
+        height: Math.max(120, Math.round(cutout.height) + 20),
+      }
+    : null;
+  const cutoutSvg = relCutout
+    ? `<svg class="perm-cutout-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-replicant-cutout="true">
+        <defs>
+          <mask id="settings-spotlight-mask">
+            <rect x="0" y="0" width="${w}" height="${h}" fill="white" />
+            <rect x="${relCutout.x}" y="${relCutout.y}" width="${relCutout.width}" height="${relCutout.height}" rx="18" ry="18" fill="black" />
+          </mask>
+        </defs>
+        <rect x="0" y="0" width="${w}" height="${h}" fill="rgba(15, 23, 42, 0.22)" mask="url(#settings-spotlight-mask)" />
+        <rect x="${relCutout.x}" y="${relCutout.y}" width="${relCutout.width}" height="${relCutout.height}" rx="18" ry="18" fill="none" stroke="rgba(96, 165, 250, 0.72)" stroke-width="2" />
+      </svg>`
+    : '';
+
   return `<!doctype html>
 <html lang="${zh ? 'zh-CN' : 'en'}">
 <head>
@@ -32,66 +115,62 @@ export function permissionTransitionVeilHtml(language: 'zh' | 'en', focusedKind?
   }
   .perm-veil {
     position: fixed; inset: 0;
-    background: radial-gradient(circle at 38% 42%, rgba(37, 99, 235, 0.08) 0%, rgba(15, 23, 42, 0.34) 100%);
-    backdrop-filter: blur(8px) saturate(135%); -webkit-backdrop-filter: blur(8px) saturate(135%);
-    animation: perm-veil-in 260ms ease-out forwards;
+    background: ${relCutout ? 'transparent' : 'radial-gradient(circle at 38% 42%, rgba(56, 189, 248, 0.06) 0%, rgba(15, 23, 42, 0.22) 100%)'};
+    backdrop-filter: ${relCutout ? 'none' : 'blur(4px) saturate(118%)'};
+    -webkit-backdrop-filter: ${relCutout ? 'none' : 'blur(4px) saturate(118%)'};
+    display: flex; align-items: flex-start; justify-content: center; padding-top: 28px;
   }
-  .perm-veil-ribbon {
-    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+  .perm-cutout-svg { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .perm-banner {
+    position: relative; z-index: 2;
     padding: 8px 16px; border-radius: 999px;
-    background: rgba(15, 23, 42, 0.78); color: #f8fafc; font-size: 12px; font-weight: 600;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    background: rgba(24, 28, 38, 0.78);
+    border: 1px solid rgba(147, 197, 253, 0.42);
+    color: #f8fafc; font-size: 12px; font-weight: 500;
+    backdrop-filter: blur(22px) saturate(160%);
+    -webkit-backdrop-filter: blur(22px) saturate(160%);
+    box-shadow: 0 12px 32px rgba(2, 6, 23, 0.34);
   }
-  @keyframes perm-veil-in { from { opacity: 0; } to { opacity: 1; } }
 </style>
 </head>
 <body>
-  <div class="perm-veil" data-permission-veil="true" data-focused="${escapeHtml(focusedKind ?? 'screenRecording')}">
-    <div class="perm-veil-ribbon">${escapeHtml(zh ? `正在等待开启「${focusLabel}」权限… 授权后自动淡出恢复` : `Waiting for ${focusLabel} permission… Resumes automatically once granted`)}</div>
+  <div class="perm-veil" data-permission-veil="true" data-vibrancy="under-window">
+    ${cutoutSvg}
+    <div class="perm-banner">${escapeHtml(zh ? `请在「系统设置」中开启 ${focusLabel} 权限` : `Enable ${focusLabel} in System Settings`)}</div>
   </div>
 </body>
 </html>`;
 }
 
-export function permissionArrowHtml(language: 'zh' | 'en'): string {
+export function permissionArrowHtml(language: 'zh' | 'en', focusedKind?: string): string {
   const zh = language === 'zh';
+  const suffix = focusedKind === 'accessibility'
+    ? (zh ? '辅助功能' : 'Accessibility')
+    : focusedKind === 'microphone'
+      ? (zh ? '麦克风' : 'Microphone')
+      : (zh ? '录屏权限' : 'Screen Recording');
   return `<!doctype html>
 <html lang="${zh ? 'zh-CN' : 'en'}">
 <head>
 <meta charset="utf-8" />
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body {
-    width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none;
-    display: flex; align-items: center; justify-content: center;
-  }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; pointer-events: none; display: flex; align-items: center; justify-content: center; }
   .arrow-chip {
     display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
-    background: rgba(37, 99, 235, 0.94); color: #ffffff; font-size: 12px; font-weight: 700;
-    box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
-    animation: arrow-nudge 1.2s ease-in-out infinite;
+    background: rgba(37, 99, 235, 0.94); color: #ffffff;
+    font: 600 12px/1 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    box-shadow: 0 8px 22px rgba(37, 99, 235, 0.42);
+    animation: perm-nudge 1.4s ease-in-out infinite;
+    white-space: nowrap;
   }
-  @keyframes arrow-nudge {
-    0%, 100% { transform: translateX(0); }
-    50% { transform: translateX(-8px); }
-  }
+  @keyframes perm-nudge { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(-6px); } }
 </style>
 </head>
 <body>
-  <div class="arrow-chip" data-permission-arrow="true">&larr; ${escapeHtml(zh ? '在这里勾选 Klaus' : 'Enable Klaus here')}</div>
+  <div class="arrow-chip" data-permission-arrow="true" data-focused-kind="${escapeHtml(focusedKind ?? 'screenRecording')}">&larr; ${escapeHtml(zh ? `勾选 Klaus（${suffix}）` : `Enable Klaus (${suffix})`)}</div>
 </body>
 </html>`;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 export function allCorePermissionsGranted(snapshot: Pick<PermissionChecklistSnapshot, 'screenRecording' | 'accessibility' | 'microphone'>): boolean {
@@ -100,9 +179,11 @@ export function allCorePermissionsGranted(snapshot: Pick<PermissionChecklistSnap
     && snapshot.microphone === 'granted';
 }
 
-export function parsePermissionCompanionNav(url: string): 'restart' | 'close' | null {
+export function parsePermissionCompanionNav(url: string): 'restart' | 'close' | 'drag-app' | 'reveal-app' | null {
   if (url.startsWith('klaus-perm-guide://restart')) return 'restart';
   if (url.startsWith('klaus-perm-guide://close')) return 'close';
+  if (url.startsWith('klaus-perm-guide://drag-app')) return 'drag-app';
+  if (url.startsWith('klaus-perm-guide://reveal-app')) return 'reveal-app';
   return null;
 }
 
@@ -145,85 +226,111 @@ export function permissionCompanionHtml(snapshot: PermissionChecklistSnapshot): 
 
   const restartLabel = zh ? '重启并恢复会话' : 'Restart & Resume';
   const closeLabel = zh ? '关闭' : 'Close';
-  return `<!DOCTYPE html>
+  return `<!doctype html>
 <html lang="${zh ? 'zh-CN' : 'en'}">
 <head>
-<meta charset="utf-8">
+<meta charset="utf-8" />
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    user-select: none; -webkit-user-select: none;
+  }
   .card {
-    margin: 8px;
-    padding: 14px 16px;
-    border-radius: 14px;
-    background: rgba(24, 25, 28, 0.94);
+    width: 100%; height: 100%;
+    border-radius: 16px;
+    background: rgba(24, 27, 36, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    backdrop-filter: blur(28px) saturate(185%);
+    -webkit-backdrop-filter: blur(28px) saturate(185%);
+    box-shadow: 0 20px 52px rgba(2, 6, 23, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.22);
     color: #f4f4f5;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    padding: 15px 16px 14px;
+    display: flex; flex-direction: column; gap: 10px;
   }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .title { font-size: 13px; font-weight: 600; }
-  .arrow-hint { font-size: 11px; color: #93c5fd; }
-  .subtitle { font-size: 12px; color: rgba(244, 244, 245, 0.72); line-height: 1.4; }
-  .list { display: flex; flex-direction: column; gap: 6px; }
+  .arrow-hint {
+    font-size: 11px; color: #93c5fd;
+    background: rgba(59, 130, 246, 0.18);
+    border: 1px solid rgba(96, 165, 250, 0.4);
+    border-radius: 999px; padding: 2px 8px;
+  }
+  .subtitle { font-size: 11.5px; color: rgba(244, 244, 245, 0.78); line-height: 1.4; }
+  .list { display: flex; flex-direction: column; gap: 7px; flex: 1; }
   .perm-row {
     display: flex; align-items: center; gap: 9px;
-    padding: 7px 9px; border-radius: 9px;
-    background: rgba(255, 255, 255, 0.05);
+    padding: 8px 10px; border-radius: 10px;
+    background: rgba(255, 255, 255, 0.07);
     border: 1px solid transparent;
   }
-  .perm-row.is-focused { border-color: rgba(96, 165, 250, 0.65); background: rgba(59, 130, 246, 0.14); }
+  .perm-row.is-focused { border-color: rgba(96, 165, 250, 0.7); background: rgba(59, 130, 246, 0.16); }
   .perm-row.is-granted .perm-check { color: #34d399; font-weight: 700; }
   .perm-check { width: 16px; text-align: center; font-size: 13px; color: rgba(244, 244, 245, 0.48); }
   .perm-copy { flex: 1; min-width: 0; }
   .perm-label { font-size: 12px; font-weight: 500; }
-  .perm-hint { font-size: 11px; color: rgba(244, 244, 245, 0.56); }
-  .perm-badge { font-size: 11px; color: rgba(244, 244, 245, 0.7); white-space: nowrap; }
+  .perm-hint { font-size: 11px; color: rgba(244, 244, 245, 0.6); }
+  .perm-badge { font-size: 11px; color: rgba(244, 244, 245, 0.75); white-space: nowrap; }
   .perm-row.is-granted .perm-badge { color: #34d399; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 2px; }
   .btn {
     display: inline-flex; align-items: center; justify-content: center;
     height: 28px; padding: 0 12px; border-radius: 8px;
     font-size: 12px; font-weight: 500; text-decoration: none;
-    border: 1px solid rgba(255, 255, 255, 0.16); color: #f4f4f5;
-    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18); color: #f4f4f5;
+    background: rgba(255, 255, 255, 0.09);
   }
   .btn.primary { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
   .drag-app-chip {
     display: flex; align-items: center; gap: 10px;
     padding: 8px 10px; border-radius: 10px;
-    background: linear-gradient(135deg, rgba(59, 130, 246, 0.18), rgba(147, 51, 234, 0.14));
-    border: 1px dashed rgba(147, 197, 253, 0.55);
+    background: linear-gradient(135deg, rgba(59, 130, 246, 0.22), rgba(147, 51, 234, 0.16));
+    border: 1px dashed rgba(147, 197, 253, 0.65);
+    color: inherit; text-decoration: none; cursor: grab;
   }
+  .drag-app-chip:active { cursor: grabbing; }
   .drag-app-icon {
     width: 28px; height: 28px; border-radius: 7px; flex: none;
     background: linear-gradient(135deg, #2563eb, #6366f1); color: #ffffff;
     display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 14px;
     box-shadow: 0 4px 12px rgba(37, 99, 235, 0.36);
   }
-  .drag-app-copy { flex: 1; min-width: 0; font-size: 11px; color: rgba(244, 244, 245, 0.85); line-height: 1.35; }
+  .drag-app-copy { flex: 1; min-width: 0; font-size: 11px; color: rgba(244, 244, 245, 0.9); line-height: 1.35; }
+  .drag-app-tag {
+    font-size: 10px; font-weight: 600; color: #bfdbfe;
+    background: rgba(37, 99, 235, 0.3); border-radius: 6px; padding: 2px 6px; white-space: nowrap;
+  }
 </style>
 </head>
 <body>
-  <div class="card" role="dialog" aria-label="${escapeHtml(title)}">
+  <div class="card" role="dialog" aria-label="${escapeHtml(title)}" data-vibrancy="under-window">
     <div class="head">
       <div class="title">${escapeHtml(title)}</div>
       <div class="arrow-hint">← ${zh ? '系统设置' : 'System Settings'}</div>
     </div>
     <div class="subtitle">${escapeHtml(subtitle)}</div>
-    <div class="drag-app-chip" data-draggable-app="true">
+    <a class="drag-app-chip" id="klaus-drag-app-chip" draggable="true" data-draggable-app="true" href="klaus-perm-guide://reveal-app">
       <span class="drag-app-icon" aria-hidden="true">K</span>
-      <div class="drag-app-copy">${escapeHtml(zh ? '列表里若未出现 Klaus，可从「应用程序」拖入 Klaus.app 或点「+」添加' : 'If Klaus is not listed, drag Klaus.app from Applications or click “+”')}</div>
-    </div>
+      <div class="drag-app-copy">${escapeHtml(zh ? '拖拽此处 Klaus.app 到系统设置列表，或点击定位安装包' : 'Drag Klaus.app from here into System Settings, or click to reveal')}</div>
+      <span class="drag-app-tag">${escapeHtml(zh ? '可拖拽' : 'Drag')}</span>
+    </a>
     <div class="list">${rows}</div>
     <div class="actions">
       <a class="btn" href="klaus-perm-guide://close">${escapeHtml(closeLabel)}</a>
       <a class="btn primary" href="klaus-perm-guide://restart">${escapeHtml(restartLabel)}</a>
     </div>
   </div>
+  <script>
+    (function () {
+      var chip = document.getElementById('klaus-drag-app-chip');
+      if (!chip) return;
+      chip.addEventListener('dragstart', function (ev) {
+        ev.preventDefault();
+        window.location.href = 'klaus-perm-guide://drag-app';
+      });
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -237,17 +344,34 @@ export interface PermissionCompanionDependencies {
   language(): 'zh' | 'en';
   onRestart(): void;
   onAllGranted?(): void;
+  getSystemSettingsBounds?(): Promise<RectBounds | null | undefined>;
   log?(message: string): void;
 }
 
+function createDragAppIcon(): Electron.NativeImage {
+  const w = 32;
+  const h = 32;
+  const buf = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      buf[i] = 235;
+      buf[i + 1] = 99;
+      buf[i + 2] = 37;
+      buf[i + 3] = 240;
+    }
+  }
+  return nativeImage.createFromBitmap(buf, { width: w, height: h, scaleFactor: 2 });
+}
+
 /**
- * Permission transition companion: full-screen soft-blur veil + pointing arrow
- * + liquid-glass checklist card shown beside macOS System Settings while the
- * user grants Screen Recording / Accessibility / Microphone permissions.
+ * Permission transition companion: multi-display vibrancy veil with live
+ * System Settings spotlight cutout + dynamically anchored pointing arrow
+ * + draggable Klaus.app liquid-glass checklist card.
  */
 export class PermissionCompanionOverlay {
   private window: BrowserWindow | undefined;
-  private veilWindow: BrowserWindow | undefined;
+  private veilWindows = new Map<number, BrowserWindow>();
   private arrowWindow: BrowserWindow | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private eventUnsubs: Array<() => void> = [];
@@ -264,17 +388,20 @@ export class PermissionCompanionOverlay {
       this.hide();
       return false;
     }
+    const settingsBounds = await this.deps.getSystemSettingsBounds?.().catch(() => null) ?? null;
     const win = this.ensureWindow();
-    const display = screen.getPrimaryDisplay();
+    const display = settingsBounds
+      ? screen.getDisplayMatching(settingsBounds)
+      : screen.getPrimaryDisplay();
     const area = display.workArea;
-    const width = 348;
-    const height = 336;
+    const width = 352;
+    const height = 342;
     const x = Math.round(area.x + area.width - width - 20);
     const y = Math.round(area.y + 44);
     win.setBounds({ x, y, width, height });
     const lang = this.deps.language();
-    this.showVeilAndArrow(display.bounds, { x, y }, lang, this.focusedKind);
-    this.render(win, { ...perms, focusedKind: this.focusedKind, language: lang });
+    this.showVeilsAndArrow(display.bounds, { x, y }, lang, this.focusedKind, settingsBounds);
+    this.render(win, { ...perms, focusedKind: this.focusedKind, language: lang, appBundlePath: resolveAppBundlePath() });
     win.showInactive();
     this.startPolling();
     return true;
@@ -283,63 +410,85 @@ export class PermissionCompanionOverlay {
   hide(): void {
     this.stopPolling();
     if (this.window && !this.window.isDestroyed()) this.window.hide();
-    if (this.veilWindow && !this.veilWindow.isDestroyed()) this.veilWindow.hide();
+    for (const veil of this.veilWindows.values()) {
+      if (!veil.isDestroyed()) veil.hide();
+    }
     if (this.arrowWindow && !this.arrowWindow.isDestroyed()) this.arrowWindow.hide();
   }
 
   destroy(): void {
     this.destroyed = true;
     this.stopPolling();
-    for (const win of [this.window, this.veilWindow, this.arrowWindow]) {
+    for (const win of [this.window, ...this.veilWindows.values(), this.arrowWindow]) {
       if (win && !win.isDestroyed()) {
         try { win.destroy(); } catch { /* ignore */ }
       }
     }
     this.window = undefined;
-    this.veilWindow = undefined;
+    this.veilWindows.clear();
     this.arrowWindow = undefined;
   }
 
-  private showVeilAndArrow(
-    displayBounds: { x: number; y: number; width: number; height: number },
+  private showVeilsAndArrow(
+    primaryBounds: RectBounds,
     cardOrigin: { x: number; y: number },
     language: 'zh' | 'en',
     focusedKind?: string,
+    settingsBounds?: RectBounds | null,
   ): void {
     try {
-      if (!this.veilWindow || this.veilWindow.isDestroyed()) {
-        const veil = new BrowserWindow({
-          title: PERMISSION_VEIL_WINDOW_TITLE,
-          x: displayBounds.x,
-          y: displayBounds.y,
-          width: displayBounds.width,
-          height: displayBounds.height,
-          show: false,
-          frame: false,
-          transparent: true,
-          resizable: false,
-          movable: false,
-          focusable: false,
-          skipTaskbar: true,
-          hasShadow: false,
-          alwaysOnTop: true,
-          backgroundColor: '#00000000',
-          ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
-          webPreferences: { javascript: false, contextIsolation: true, sandbox: true, nodeIntegration: false },
-        });
-        configureClickThroughOverlay(veil, msg => this.deps.log?.(msg));
-        veil.setAlwaysOnTop(true, 'floating');
-        this.veilWindow = veil;
+      const displays = screen.getAllDisplays();
+      const activeIds = new Set<number>();
+      for (const disp of displays) {
+        activeIds.add(disp.id);
+        let veil = this.veilWindows.get(disp.id);
+        if (!veil || veil.isDestroyed()) {
+          veil = new BrowserWindow({
+            title: PERMISSION_VEIL_WINDOW_TITLE,
+            x: disp.bounds.x,
+            y: disp.bounds.y,
+            width: disp.bounds.width,
+            height: disp.bounds.height,
+            show: false,
+            frame: false,
+            transparent: true,
+            resizable: false,
+            movable: false,
+            focusable: false,
+            skipTaskbar: true,
+            hasShadow: false,
+            alwaysOnTop: true,
+            backgroundColor: '#00000000',
+            ...(process.platform === 'darwin'
+              ? { type: 'panel' as const, vibrancy: 'under-window' as const, visualEffectState: 'active' as const }
+              : {}),
+            webPreferences: { javascript: false, contextIsolation: true, sandbox: true, nodeIntegration: false },
+          });
+          configureClickThroughOverlay(veil, msg => this.deps.log?.(msg));
+          veil.setAlwaysOnTop(true, 'floating');
+          this.veilWindows.set(disp.id, veil);
+        }
+        veil.setBounds(disp.bounds);
+        const cutout = settingsBounds && disp.bounds.x <= settingsBounds.x + settingsBounds.width && settingsBounds.x <= disp.bounds.x + disp.bounds.width
+          ? settingsBounds
+          : null;
+        void veil.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionTransitionVeilHtml(language, focusedKind, cutout, disp.bounds))}`).catch(() => {});
+        veil.showInactive();
       }
-      this.veilWindow.setBounds(displayBounds);
-      void this.veilWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionTransitionVeilHtml(language, focusedKind))}`).catch(() => {});
-      this.veilWindow.showInactive();
+      for (const [id, veil] of this.veilWindows.entries()) {
+        if (!activeIds.has(id)) {
+          if (!veil.isDestroyed()) {
+            try { veil.destroy(); } catch { /* ignore */ }
+          }
+          this.veilWindows.delete(id);
+        }
+      }
 
       if (!this.arrowWindow || this.arrowWindow.isDestroyed()) {
         const arrow = new BrowserWindow({
           title: PERMISSION_ARROW_WINDOW_TITLE,
-          width: 176,
-          height: 36,
+          width: 188,
+          height: 38,
           show: false,
           frame: false,
           transparent: true,
@@ -356,13 +505,9 @@ export class PermissionCompanionOverlay {
         configureClickThroughOverlay(arrow, msg => this.deps.log?.(msg));
         this.arrowWindow = arrow;
       }
-      this.arrowWindow.setBounds({
-        x: Math.max(displayBounds.x + 12, cardOrigin.x - 188),
-        y: cardOrigin.y + 68,
-        width: 176,
-        height: 36,
-      });
-      void this.arrowWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionArrowHtml(language))}`).catch(() => {});
+      const arrowBounds = computePermissionArrowBounds(primaryBounds, cardOrigin, settingsBounds, focusedKind);
+      this.arrowWindow.setBounds(arrowBounds);
+      void this.arrowWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(permissionArrowHtml(language, focusedKind))}`).catch(() => {});
       this.arrowWindow.showInactive();
     } catch (err) {
       this.deps.log?.(`permission veil/arrow render failed: ${String(err)}`);
@@ -374,14 +519,24 @@ export class PermissionCompanionOverlay {
       this.stopPolling();
       return;
     }
-    void this.deps.checkPermissions().then(perms => {
+    void Promise.all([
+      this.deps.checkPermissions(),
+      this.deps.getSystemSettingsBounds?.().catch(() => null) ?? Promise.resolve(null),
+    ]).then(([perms, settingsBounds]) => {
       if (this.destroyed || !this.window || this.window.isDestroyed()) return;
       if (allCorePermissionsGranted(perms)) {
         this.hide();
         this.deps.onAllGranted?.();
         return;
       }
-      this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language() });
+      if (settingsBounds && this.arrowWindow && !this.arrowWindow.isDestroyed()) {
+        const display = screen.getDisplayMatching(settingsBounds);
+        const cardBounds = this.window.getBounds();
+        this.arrowWindow.setBounds(
+          computePermissionArrowBounds(display.bounds, { x: cardBounds.x, y: cardBounds.y }, settingsBounds, this.focusedKind),
+        );
+      }
+      this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language(), appBundlePath: resolveAppBundlePath() });
     }).catch(() => {});
   }
 
@@ -392,12 +547,21 @@ export class PermissionCompanionOverlay {
     }
     if (this.eventUnsubs.length === 0) {
       const onTrigger = () => this.refreshNow();
+      const onLock = () => {
+        for (const veil of this.veilWindows.values()) {
+          if (!veil.isDestroyed()) veil.hide();
+        }
+      };
       try {
+        powerMonitor?.on?.('lock-screen', onLock);
         powerMonitor?.on?.('unlock-screen', onTrigger);
+        powerMonitor?.on?.('user-did-become-active', onTrigger);
         powerMonitor?.on?.('resume', onTrigger);
         app?.on?.('browser-window-focus', onTrigger);
         this.eventUnsubs.push(() => {
+          try { powerMonitor?.off?.('lock-screen', onLock); } catch { /* ignore */ }
           try { powerMonitor?.off?.('unlock-screen', onTrigger); } catch { /* ignore */ }
+          try { powerMonitor?.off?.('user-did-become-active', onTrigger); } catch { /* ignore */ }
           try { powerMonitor?.off?.('resume', onTrigger); } catch { /* ignore */ }
           try { app?.off?.('browser-window-focus', onTrigger); } catch { /* ignore */ }
         });
@@ -421,8 +585,8 @@ export class PermissionCompanionOverlay {
     if (this.window && !this.window.isDestroyed()) return this.window;
     const win = new BrowserWindow({
       title: PERMISSION_COMPANION_WINDOW_TITLE,
-      width: 336,
-      height: 278,
+      width: 352,
+      height: 342,
       frame: false,
       transparent: true,
       resizable: false,
@@ -431,11 +595,14 @@ export class PermissionCompanionOverlay {
       skipTaskbar: true,
       hasShadow: false,
       show: false,
+      ...(process.platform === 'darwin'
+        ? { vibrancy: 'under-window' as const, visualEffectState: 'active' as const }
+        : {}),
       webPreferences: {
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
-        javascript: false,
+        javascript: true,
       },
     });
     win.setAlwaysOnTop(true, 'screen-saver');
@@ -452,6 +619,15 @@ export class PermissionCompanionOverlay {
         else if (action === 'restart') {
           this.hide();
           this.deps.onRestart();
+        } else if (action === 'drag-app') {
+          const appPath = resolveAppBundlePath();
+          try {
+            win.webContents.startDrag({ file: appPath, icon: createDragAppIcon() });
+          } catch {
+            shell.showItemInFolder(appPath);
+          }
+        } else if (action === 'reveal-app') {
+          shell.showItemInFolder(resolveAppBundlePath());
         }
       } else if (!url.startsWith('data:text/html')) {
         event.preventDefault();

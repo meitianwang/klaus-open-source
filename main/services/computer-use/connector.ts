@@ -210,8 +210,8 @@ const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
 const noteTools = new Set(['write_task_note', 'read_task_notes']);
 export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 1000;
-const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait']);
-const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait']);
+const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
+const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
 const MODIFIER_TOKENS = new Set(['cmd', 'command', 'super', 'meta', 'ctrl', 'control', 'alt', 'option', 'shift', 'fn']);
 function extractChordModifiers(key?: string): string[] {
   if (!key) return [];
@@ -330,6 +330,12 @@ function validateBatchSteps(mode: 'ax' | 'desktop', stepsValue: unknown): Valida
       const waitMs = number(row.duration_ms, `batch_actions.steps[${index}].duration_ms`, 1, BATCH_WAIT_MAX_MS, true);
       return { index, action, raw: row, waitMs };
     }
+    if (action === 'confirm') {
+      const waitMs = row.duration_ms === undefined
+        ? 3500
+        : number(row.duration_ms, `batch_actions.steps[${index}].duration_ms`, 500, 15000, true);
+      return { index, action, raw: row, waitMs };
+    }
     const stepArgs: Row = {};
     for (const [k, v] of Object.entries(row)) {
       if (k !== 'action') stepArgs[k] = v;
@@ -347,6 +353,9 @@ function summarizeBatchStepPayload(
 ): { summary: string; redactedInput: boolean } {
   if (action === 'wait') {
     return { summary: `wait(${String(raw.duration_ms ?? 0)}ms)`, redactedInput: false };
+  }
+  if (action === 'confirm') {
+    return { summary: `confirm(${String(raw.duration_ms ?? 3500)}ms)`, redactedInput: false };
   }
   if (
     action === 'type_text' || action === 'set_value' || action === 'paste'
@@ -717,6 +726,7 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     ...(typeof row.captureMs === 'number' && Number.isFinite(row.captureMs) ? { captureMs: row.captureMs } : {}),
     ...(typeof row.displayChanged === 'boolean' ? { displayChanged: row.displayChanged } : {}),
     ...(typeof row.previousPointerDisplayId === 'number' && Number.isSafeInteger(row.previousPointerDisplayId) ? { previousPointerDisplayId: row.previousPointerDisplayId } : {}),
+    ...(typeof row.selectedText === 'string' && row.selectedText.trim() ? { selectedText: row.selectedText.slice(0, 1000) } : {}),
     ...(row.thumbnailStrip && typeof row.thumbnailStrip === 'object' && !Array.isArray(row.thumbnailStrip)
       && typeof (row.thumbnailStrip as Row).data === 'string' && typeof (row.thumbnailStrip as Row).width === 'number'
       && typeof (row.thumbnailStrip as Row).height === 'number'
@@ -1336,6 +1346,12 @@ export class ComputerUseConnector {
             const redactedNotice = state.redactedWindowCount && state.redactedWindowCount > 0
               ? `\n[privacy_redaction] ${state.redactedWindowCount} protected window(s) were masked in this desktop screenshot.`
               : '';
+            const selectedTextNotice = state.selectedText
+              ? `\n[selected_text] ${state.selectedText}`
+              : '';
+            const displaySwitchResumeNotice = state.displayChanged === true
+              ? '\n[display_switch_resume] Display changed; re-verify target coordinates from this fresh observation before continuing and do not replay prior clicks.'
+              : '';
             let visualFastTrackResult: VisualScreeningResult | undefined;
             let visualFastTrackPrefix = '';
             if (
@@ -1420,7 +1436,7 @@ export class ComputerUseConnector {
               : '';
             const content: Array<Row> = [{
               type: 'text',
-              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${thumbnailNote}${secureInputNotice}${redactedNotice}${omittedNote}${axFallbackNotice}`,
+              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${thumbnailNote}${secureInputNotice}${redactedNotice}${selectedTextNotice}${displaySwitchResumeNotice}${omittedNote}${axFallbackNotice}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
@@ -1514,6 +1530,8 @@ export class ComputerUseConnector {
                 reason: desktopRisk.reason,
                 riskCategory: desktopRisk.category,
                 targetPoint,
+                mode: desktopRisk.category === 'explicit' ? 'confirm' : 'guardian',
+                guardianState: desktopRisk.category === 'explicit' ? undefined : 'blocked',
                 signal: lease.signal,
               });
               if (decision.decision !== 'allow') {
@@ -1788,6 +1806,8 @@ export class ComputerUseConnector {
                     reason: stepRisk.reason,
                     riskCategory: stepRisk.category,
                     targetPoint,
+                    mode: stepRisk.category === 'explicit' ? 'confirm' : 'guardian',
+                    guardianState: stepRisk.category === 'explicit' ? undefined : 'blocked',
                     signal: lease.signal,
                   });
                   if (decision.decision !== 'allow') {
@@ -1894,9 +1914,9 @@ export class ComputerUseConnector {
                       } else if (batchResult.displayChanged === true) {
                         stopReason = 'focus_changed';
                         stoppedAtIndex = i;
-                        extraNotice = typeof batchResult.notice === 'string' && batchResult.notice
+                        extraNotice = `${typeof batchResult.notice === 'string' && batchResult.notice
                           ? batchResult.notice
-                          : 'The pointer changed displays. Wait for a fresh picture.';
+                          : 'The pointer changed displays. Wait for a fresh picture.'}\n[display_switch_resume] Re-observe before retrying any pending step; do not replay previous click coordinates.`;
                         executed.push({ index: i, action: step.action, status: 'stopped', summary: summarized.summary, durationMs: avgDur, stopReason });
                         emitStepLedger(step.action, i, 'cancelled', avgDur, summarized.summary, summarized.redactedInput, appSelector);
                         owner.desktop = undefined;
@@ -1971,6 +1991,47 @@ export class ComputerUseConnector {
                     emitStepLedger(step.action, i, stopReason === 'yield_paused' ? 'paused' : 'cancelled', performance.now() - stepStarted, summarized.summary, false, appSelector);
                     ledgerMeta.skipParentLedger = true;
                     break;
+                  }
+                  const dur = Math.round(performance.now() - stepStarted);
+                  executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                  emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  continue;
+                }
+                if (step.action === 'confirm') {
+                  if (this.deps.requestInPlaceConfirm) {
+                    const rawX = typeof step.raw.x === 'number' && Number.isFinite(step.raw.x)
+                      ? step.raw.x
+                      : pinned.virtualBounds.x + pinned.virtualBounds.width / 2;
+                    const rawY = typeof step.raw.y === 'number' && Number.isFinite(step.raw.y)
+                      ? step.raw.y
+                      : pinned.virtualBounds.y + pinned.virtualBounds.height / 2;
+                    const pacingDecision = await this.deps.requestInPlaceConfirm({
+                      sessionId: context.sessionId,
+                      turnId,
+                      actionLabel: typeof step.raw.confirm_reason === 'string' && step.raw.confirm_reason.trim()
+                        ? step.raw.confirm_reason.trim().slice(0, 60)
+                        : 'Confirm next step',
+                      reason: typeof step.raw.confirm_reason === 'string' && step.raw.confirm_reason.trim()
+                        ? step.raw.confirm_reason.trim()
+                        : 'Review upcoming action before continuing',
+                      riskCategory: 'explicit',
+                      targetPoint: { x: rawX, y: rawY, space: pointerSpace },
+                      timeoutMs: step.waitMs ?? 3500,
+                      mode: 'pacing',
+                      autoApproveOnTimeout: step.raw.auto_approve !== false,
+                      signal: lease.signal,
+                    });
+                    if (pacingDecision.decision !== 'allow') {
+                      stopReason = 'cancelled';
+                      stoppedAtIndex = i;
+                      extraNotice = `Pacing confirmation cancelled (${pacingDecision.method}).`;
+                      executed.push({ index: i, action: step.action, status: 'stopped', summary: summarized.summary, durationMs: Math.round(performance.now() - stepStarted), stopReason });
+                      emitStepLedger(step.action, i, 'cancelled', performance.now() - stepStarted, summarized.summary, false, appSelector);
+                      ledgerMeta.skipParentLedger = true;
+                      break;
+                    }
+                    owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
                   }
                   const dur = Math.round(performance.now() - stepStarted);
                   executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });

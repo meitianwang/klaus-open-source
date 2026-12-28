@@ -63,6 +63,7 @@ export interface DesktopSnapshot {
   captureMs?: number;
   displayChanged?: boolean;
   previousPointerDisplayId?: number;
+  selectedText?: string;
   thumbnailStrip?: { data: string; mimeType: 'image/jpeg'; width: number; height: number; activeDisplayId?: number };
 }
 export interface NativeRequest {
@@ -84,7 +85,9 @@ export interface NativeRequest {
     | 'setVirtualInputRouting'
     | 'startReviewRecording'
     | 'appendReviewFrame'
+    | 'appendReviewAudio'
     | 'stopReviewRecording'
+    | 'systemSettingsWindowBounds'
     | 'foregroundWindow';
   args: Row;
 }

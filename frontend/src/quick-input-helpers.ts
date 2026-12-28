@@ -447,6 +447,7 @@ export function extract12BandLogSpectrum(
     preset?: CompanionWaveformPreset;
     prevBands?: readonly number[];
     noiseFloor?: number;
+    fallSpeed?: number;
   },
 ): { bands: number[]; nextNoiseFloor: number } {
   const bandCount = 12;
@@ -487,7 +488,12 @@ export function extract12BandLogSpectrum(
     const normalized = Math.min(1, (cleaned / 180) * agcScale * tuning.gain);
     const shaped = Math.pow(normalized, 0.85);
     const prior = prev && Number.isFinite(prev[b]) ? prev[b]! : 0.16;
-    const smoothed = prior * tuning.smooth + shaped * (1 - tuning.smooth);
+    const fallAlpha = options?.fallSpeed !== undefined && Number.isFinite(options.fallSpeed)
+      ? Math.max(0.05, Math.min(1, options.fallSpeed))
+      : 1 - tuning.smooth;
+    const smoothed = shaped >= prior
+      ? prior * tuning.smooth + shaped * (1 - tuning.smooth)
+      : Math.max(shaped, prior - fallAlpha * (prior - shaped));
     bands.push(Math.round(Math.max(0.14, Math.min(1, smoothed)) * 100) / 100);
   }
   return { bands, nextNoiseFloor: Math.round(floor * 10) / 10 };
@@ -550,18 +556,169 @@ export function formatQuickInputSubmitError(
 }
 
 export type CompanionVoiceCueKind = 'start' | 'end' | 'confirm' | 'pause' | 'complete';
+export type CompanionAudioAssetKey = CompanionVoiceCueKind | 'deadAir';
+
+let sharedCueAudioCtx: AudioContext | null = null;
+const registeredAudioAssetUrls = new Map<CompanionAudioAssetKey, string>();
+const decodedAudioBuffers = new Map<CompanionAudioAssetKey, AudioBuffer>();
+const decodingAudioPromises = new Map<CompanionAudioAssetKey, Promise<AudioBuffer | null>>();
+let activeDeadAirSource: AudioBufferSourceNode | null = null;
+let activeDeadAirGain: GainNode | null = null;
+
+function getSharedCueAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedCueAudioCtx && sharedCueAudioCtx.state !== 'closed') {
+    if (sharedCueAudioCtx.state === 'suspended') {
+      void sharedCueAudioCtx.resume().catch(() => {});
+    }
+    return sharedCueAudioCtx;
+  }
+  const AudioCtx = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
+    ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedCueAudioCtx = new AudioCtx();
+    return sharedCueAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function decodeDataUrlBytes(url: string): ArrayBuffer | null {
+  const commaIdx = url.indexOf(',');
+  if (commaIdx < 0) return null;
+  const b64 = url.slice(commaIdx + 1);
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  } catch {
+    return null;
+  }
+}
+
+async function decodeRegisteredAsset(ctx: AudioContext, key: CompanionAudioAssetKey): Promise<AudioBuffer | null> {
+  const cached = decodedAudioBuffers.get(key);
+  if (cached) return cached;
+  const inflight = decodingAudioPromises.get(key);
+  if (inflight) return inflight;
+  const url = registeredAudioAssetUrls.get(key);
+  if (!url || typeof ctx.decodeAudioData !== 'function') return null;
+  const task = (async () => {
+    try {
+      const arrayBuf = url.startsWith('data:')
+        ? decodeDataUrlBytes(url)
+        : await fetch(url).then(res => res.arrayBuffer());
+      if (!arrayBuf) return null;
+      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      decodedAudioBuffers.set(key, decoded);
+      return decoded;
+    } catch {
+      return null;
+    } finally {
+      decodingAudioPromises.delete(key);
+    }
+  })();
+  decodingAudioPromises.set(key, task);
+  return task;
+}
+
+/** Register pre-bundled 48 kHz studio audio assets (earcons + dead-air ambient bed). */
+export function registerCompanionAudioAssets(assets: Partial<Record<CompanionAudioAssetKey, string>>): void {
+  for (const [key, url] of Object.entries(assets) as Array<[CompanionAudioAssetKey, string | undefined]>) {
+    if (typeof url === 'string' && url.length > 0) {
+      registeredAudioAssetUrls.set(key, url);
+    }
+  }
+}
+
+/** Start a soft, low-gain looping ambient bed during dead-air thinking/waiting gaps. */
+export function startDeadAirAmbient(muted: boolean): boolean {
+  if (muted) {
+    stopDeadAirAmbient();
+    return false;
+  }
+  if (activeDeadAirSource) return true;
+  const ctx = getSharedCueAudioContext();
+  if (!ctx) return false;
+  const startWithBuffer = (buf: AudioBuffer) => {
+    if (activeDeadAirSource) return;
+    try {
+      const src = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      src.buffer = buf;
+      src.loop = true;
+      gain.gain.value = 0.035;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start();
+      activeDeadAirSource = src;
+      activeDeadAirGain = gain;
+    } catch { /* ignore */ }
+  };
+  const ready = decodedAudioBuffers.get('deadAir');
+  if (ready) {
+    startWithBuffer(ready);
+    return true;
+  }
+  void decodeRegisteredAsset(ctx, 'deadAir').then(buf => {
+    if (buf) startWithBuffer(buf);
+  });
+  return registeredAudioAssetUrls.has('deadAir');
+}
+
+/** Stop any active dead-air ambient bed cleanly. */
+export function stopDeadAirAmbient(): void {
+  if (activeDeadAirSource) {
+    try { activeDeadAirSource.stop(); } catch { /* ignore */ }
+    try { activeDeadAirSource.disconnect(); } catch { /* ignore */ }
+    activeDeadAirSource = null;
+  }
+  if (activeDeadAirGain) {
+    try { activeDeadAirGain.disconnect(); } catch { /* ignore */ }
+    activeDeadAirGain = null;
+  }
+}
 
 /**
- * Synthesize a clean 48 kHz studio multi-harmonic AudioBuffer earcon (soft warm
- * chord with Hann attack and exponential decay) unless muted or unsupported.
+ * Play a 48 kHz studio audio earcon through one shared AudioContext, preferring
+ * the pre-bundled .m4a asset and falling back to multi-harmonic synthesis when
+ * running in a headless unit test environment without decodeAudioData.
  */
 export function playVoiceCue(kind: CompanionVoiceCueKind, muted: boolean): boolean {
   if (muted || typeof window === 'undefined') return false;
-  const AudioCtx = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
-    ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return false;
+  const ctx = getSharedCueAudioContext();
+  if (!ctx) return false;
+  const decoded = decodedAudioBuffers.get(kind);
+  if (decoded) {
+    try {
+      const source = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      gain.gain.value = 0.42;
+      source.buffer = decoded;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start();
+      return true;
+    } catch { /* fall through to synth */ }
+  }
+  if (registeredAudioAssetUrls.has(kind)) {
+    void decodeRegisteredAsset(ctx, kind).then(buf => {
+      if (!buf) return;
+      try {
+        const source = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        gain.gain.value = 0.42;
+        source.buffer = buf;
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.start();
+      } catch { /* ignore */ }
+    });
+    return true;
+  }
   try {
-    const ctx = new AudioCtx();
     const sampleRate = Math.max(24000, Math.min(96000, ctx.sampleRate || 48000));
     const recipe: Record<CompanionVoiceCueKind, { freqs: number[]; durationSec: number; peak: number; glide?: number }> = {
       start: { freqs: [523.25, 659.25, 783.99], durationSec: 0.14, peak: 0.055, glide: 1.06 },
@@ -594,7 +751,6 @@ export function playVoiceCue(kind: CompanionVoiceCueKind, muted: boolean): boole
     source.buffer = buffer;
     source.connect(ctx.destination);
     source.start();
-    source.onended = () => { void ctx.close().catch(() => {}); };
     return true;
   } catch {
     return false;

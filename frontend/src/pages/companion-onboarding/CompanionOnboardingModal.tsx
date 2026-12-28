@@ -20,31 +20,31 @@ interface PracticeStepMeta {
 const PRACTICE_STEPS: readonly PracticeStepMeta[] = [
   {
     id: 1,
-    titleZh: '1. 双击 Esc 急停演练',
-    titleEn: '1. Double-Esc Emergency Stop Drill',
-    subtitleZh: '在 0.8 秒内连续按下两次 Esc，立即体验零延迟急停并收回鼠标控制权。',
-    subtitleEn: 'Press Esc twice within 0.8s to experience instant emergency stop and reclaim control.',
+    titleZh: '1. 报销单批量填表沙盒（expenseForm）',
+    titleEn: '1. Expense Form Batch Sandbox (expenseForm)',
+    subtitleZh: '体验单次批量连打填充商户、金额与分类，并在提交前暂停等待确认（双击 Esc 可随时急停）。',
+    subtitleEn: 'Experience single-batch form fill (merchant, amount, category) pausing before submit (Double-Esc stops anytime).',
   },
   {
     id: 2,
-    titleZh: '2. 报销单批量填表沙盒',
-    titleEn: '2. Expense Report Batch Fill Sandbox',
-    subtitleZh: '体验 Screen Companion 用单次批量动作填好商户、金额与分类并在提交前停住等待确认。',
-    subtitleEn: 'Preview single-batch form filling (merchant, amount, category) that pauses before final submit.',
+    titleZh: '2. 日历会议邀请与原位审阅（scheduleMeeting）',
+    titleEn: '2. Schedule Meeting & In-Place Review (scheduleMeeting)',
+    subtitleZh: '对外发送会议邀请触发原位倒计时审阅或风控确认卡，点击 / Tab 确认或语音放行。',
+    subtitleEn: 'External invites trigger an in-place pacing ring or guardian card — click, press Tab, or say allow.',
   },
   {
     id: 3,
-    titleZh: '3. 日历会议邀请与原位审阅',
-    titleEn: '3. Calendar Invite & In-Place Review',
-    subtitleZh: '发送对外邀请属于高风险动作，确认原位倒计时审阅或点击放行后才会执行。',
-    subtitleEn: 'Sending external invites is gated by an in-place confirmation review before execution.',
+    titleZh: '3. 播客音轨剪辑沙盒（podcastTrim）',
+    titleEn: '3. Podcast Timeline Trim Sandbox (podcastTrim)',
+    subtitleZh: '拖拽入点/出点裁剪静音片段，感受虚拟光标平滑轨迹与柔性让权（你一动鼠标 AI 自动暂停）。',
+    subtitleEn: 'Trim intro/outro silence on an interactive timeline with smooth AI cursor trajectory and soft-yield.',
   },
   {
     id: 4,
-    titleZh: '4. 重复文件清理与语音复盘',
-    titleEn: '4. Duplicate Cleanup & Voice Recap',
-    subtitleZh: '勾选需要保留的版本、清理冗余副本，并预览完成回执卡片与撤销入口。',
-    subtitleEn: 'Select items to clean up safely and preview the compact completion receipt with undo.',
+    titleZh: '4. 重复文件清理与折纸回执（removeDuplicates）',
+    titleEn: '4. Duplicate Cleanup & Origami Receipt (removeDuplicates)',
+    subtitleZh: '安全清理重复副本，核验完成回执卡片、操作明细与一键撤销入口。',
+    subtitleEn: 'Safely remove duplicate copies and inspect the completion receipt with step details and undo.',
   },
 ]
 
@@ -66,6 +66,9 @@ export default function CompanionOnboardingModal({
   const [step2Done, setStep2Done] = useState(false)
 
   const [inviteApproved, setInviteApproved] = useState(false)
+  const [trimStartSec, setTrimStartSec] = useState(12)
+  const [trimEndSec, setTrimEndSec] = useState(48)
+  const [trimDone, setTrimDone] = useState(false)
   const [duplicateIds, setDuplicateIds] = useState<string[]>(['report-final.pdf', 'report-final (1).pdf', 'report-final (2).pdf'])
   const [step4Done, setStep4Done] = useState(false)
 
@@ -91,9 +94,9 @@ export default function CompanionOnboardingModal({
 
   const currentMeta = PRACTICE_STEPS[step - 1] ?? PRACTICE_STEPS[0]!
   const canProceed =
-    (step === 1 && step1Done)
-    || (step === 2 && step2Done)
-    || (step === 3 && inviteApproved)
+    (step === 1 && (step1Done || step2Done))
+    || (step === 2 && inviteApproved)
+    || (step === 3 && trimDone)
     || (step === 4 && step4Done)
 
   const handleSimulateBatchFill = () => {
@@ -170,34 +173,7 @@ export default function CompanionOnboardingModal({
         {step === 1 && (
           <div
             data-onboarding-step="1"
-            style={{
-              padding: 16,
-              borderRadius: 12,
-              border: '1px solid rgba(148,163,184,0.25)',
-              background: step1Done ? 'rgba(16,185,129,0.1)' : 'rgba(15,23,42,0.04)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              alignItems: 'center',
-              textAlign: 'center',
-            }}
-          >
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              {step1Done
-                ? (isZh ? '✓ 急停触发成功！控屏会立即冻结并归还焦点。' : '✓ Emergency stop triggered! Control halts immediately.')
-                : (isZh ? `请快速按两次 Esc（已按 ${escCount}/2）` : `Press Esc twice quickly (${escCount}/2)`)}
-            </div>
-            {!step1Done && (
-              <StorageButton onClick={() => { setEscCount(2); setStep1Done(true) }}>
-                {isZh ? '点击模拟双击 Esc' : 'Simulate Double-Esc'}
-              </StorageButton>
-            )}
-          </div>
-        )}
-
-        {step === 2 && (
-          <div
-            data-onboarding-step="2"
+            data-sandbox-exercise="expenseForm"
             style={{
               padding: 14,
               borderRadius: 12,
@@ -221,22 +197,23 @@ export default function CompanionOnboardingModal({
                 <input value={category} onChange={e => setCategory(e.target.value)} placeholder={isZh ? '分类' : 'Category'} />
               </label>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-              <span style={{ fontSize: 12, opacity: 0.75 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 4 }}>
+              <span style={{ fontSize: 12, opacity: 0.78 }}>
                 {step2Done
-                  ? (isZh ? '✓ 1 次 batch_actions 填完 3 项，等待确认后再提交' : '✓ 3 fields filled in 1 batch_actions call; paused before submit')
-                  : (isZh ? '点击下方演示单批连打效果' : 'Run the single-batch simulation below')}
+                  ? (isZh ? '✓ 1 次 batch_actions 填完 3 项（双击 Esc 演练：' + escCount + '/2）' : '✓ 3 fields filled in 1 batch (Double-Esc ' + escCount + '/2)')
+                  : (isZh ? '点击演示单批填表，或按两次 Esc 演练急停' : 'Run single-batch fill or press Esc twice to drill stop')}
               </span>
-              <StorageButton onClick={handleSimulateBatchFill}>
+              <StorageButton onClick={() => { handleSimulateBatchFill(); setStep1Done(true) }}>
                 {isZh ? '运行单批填表' : 'Run Batch Fill'}
               </StorageButton>
             </div>
           </div>
         )}
 
-        {step === 3 && (
+        {step === 2 && (
           <div
-            data-onboarding-step="3"
+            data-onboarding-step="2"
+            data-sandbox-exercise="scheduleMeeting"
             style={{
               padding: 14,
               borderRadius: 12,
@@ -252,14 +229,55 @@ export default function CompanionOnboardingModal({
             </div>
             <div style={{ fontSize: 12, opacity: 0.8 }}>
               {isZh
-                ? '风险门控：外部邮件/日程发送前会自动弹出原位倒计时审阅环或审批卡。'
-                : 'Risk Gate: External sends always pause for in-place review ring or approval card.'}
+                ? '风险门控：外部邮件/日程发送前自动弹出原位倒计时审阅环或确认卡，点击 / Tab / 语音放行。'
+                : 'Risk Gate: External sends pause for an in-place pacing ring or guardian card (Click / Tab / Voice).'}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <StorageButton onClick={() => setInviteApproved(true)} disabled={inviteApproved}>
                 {inviteApproved
                   ? (isZh ? '✓ 已放行发送' : '✓ Approved & Sent')
                   : (isZh ? '放行此操作 (Tab / 点击)' : 'Approve Action (Tab / Click)')}
+              </StorageButton>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div
+            data-onboarding-step="3"
+            data-sandbox-exercise="podcastTrim"
+            style={{
+              padding: 14,
+              borderRadius: 12,
+              border: '1px solid rgba(14,165,233,0.35)',
+              background: 'rgba(14,165,233,0.06)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 13, fontWeight: 600 }}>
+              {isZh ? `播客音轨剪辑：00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')}（总长 60s）` : `Podcast Audio Track: 00:${String(trimStartSec).padStart(2, '0')} — 00:${String(trimEndSec).padStart(2, '0')} (60s)`}
+            </div>
+            <div style={{ position: 'relative', height: 34, borderRadius: 8, background: 'rgba(15,23,42,0.12)', overflow: 'hidden', display: 'flex', alignItems: 'center', gap: 2, padding: '0 6px' }}>
+              {Array.from({ length: 30 }).map((_, idx) => {
+                const sec = idx * 2
+                const inRange = sec >= trimStartSec && sec <= trimEndSec
+                const h = 8 + ((idx * 17) % 18)
+                return <span key={idx} style={{ flex: 1, height: h, borderRadius: 2, background: inRange ? '#0ea5e9' : 'rgba(148,163,184,0.45)' }} />
+              })}
+            </div>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 12 }}>
+              <label style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>{isZh ? '入点' : 'In'}</span>
+                <input type="range" min={0} max={28} value={trimStartSec} onChange={e => { setTrimStartSec(Number(e.target.value)); setTrimDone(true) }} />
+              </label>
+              <label style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>{isZh ? '出点' : 'Out'}</span>
+                <input type="range" min={32} max={60} value={trimEndSec} onChange={e => { setTrimEndSec(Number(e.target.value)); setTrimDone(true) }} />
+              </label>
+              <StorageButton onClick={() => { setTrimStartSec(8); setTrimEndSec(52); setTrimDone(true) }}>
+                {trimDone ? (isZh ? '✓ 已裁剪静音' : '✓ Trimmed') : (isZh ? '自动裁剪静音' : 'Auto-Trim Silence')}
               </StorageButton>
             </div>
           </div>

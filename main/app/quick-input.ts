@@ -54,6 +54,10 @@ export type QuickInputCompanionState = {
   companionSoundCue?: boolean;
   companionTtsSummary?: boolean;
   companionFocusLock?: boolean;
+  companionWaveformPreset?: 'calm' | 'balanced' | 'reactive' | 'vivid';
+  companionBlossomBrightenMs?: number;
+  companionBlossomDimMs?: number;
+  companionWaveformFallSpeed?: number;
   summonShortcut?: string;
   stopShortcut?: string;
   preferredForm?: QuickInputGlassForm;
@@ -470,11 +474,20 @@ export class QuickInputRuntime {
       if (owner.attached) void this.detach(owner).catch(error => this.deps.log(errorText(error)));
     });
     window.on('moved', () => {
-      if (owner.destroyed || this.settingBounds || !window.isVisible() || !this.deps.savePositionOffset) return;
+      if (owner.destroyed || this.settingBounds || !window.isVisible()) return;
       try {
         const bounds = window.getBounds();
         const area = this.deps.workArea();
-        this.deps.savePositionOffset(this.lastMode, extractQuickInputOffset(area, bounds));
+        const offset = extractQuickInputOffset(area, bounds);
+        // Magnetic top-edge snap: when dragged near the top edge, smoothly snap to left/center/right anchor.
+        if (offset.anchor && Math.abs(bounds.y - (area.y + 12)) <= 28) {
+          const snapped = computeQuickInputBounds(area, { width: bounds.width, height: bounds.height }, this.lastMode, offset);
+          if (Math.abs(snapped.x - bounds.x) <= 36 && (snapped.x !== bounds.x || snapped.y !== bounds.y)) {
+            this.settingBounds = true;
+            try { window.setBounds(snapped, true); } finally { this.settingBounds = false; }
+          }
+        }
+        this.deps.savePositionOffset?.(this.lastMode, offset);
       } catch {
         // Ignore transient bounds query errors during display transitions.
       }

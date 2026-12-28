@@ -72,8 +72,10 @@ h.test('screen guide supports 11 ink tools, 11 typography tiers, icon tokens, an
   assert.ok(showRes);
   assert.equal(service.list().length, 2);
   const rendered = screenGuideOverlayHtml({ x: 0, y: 0, width: 1440, height: 900 }, service.list(), Date.now());
-  assert.ok(!rendered.includes('<script'), 'screen guide HTML must remain script-free');
-  assert.ok(rendered.includes('data-ink-tool="pen5"'));
+  assert.ok(rendered.includes('id="guide-ink-canvas"'), 'includes destination-out raster canvas');
+  assert.ok(rendered.includes('destination-out'), 'eraser uses transparent destination-out compositing');
+  assert.ok(rendered.includes('"tool":"pen5"'));
+  assert.ok(rendered.includes('<strong>Continue</strong>'), 'Markdown bold in platter is parsed');
   assert.ok(rendered.includes('data-draggable="true"'));
   assert.ok(rendered.includes('<svg'));
   assert.ok(renderGuideRichText('[[icon:check]] Done').includes('<svg'));
@@ -97,7 +99,7 @@ h.test('desktop canvas windows support frosted cards, ink rendering, and 32-wind
   });
   assert.ok(html.includes('Design Callout'));
   assert.ok(html.includes('klaus-canvas-close://canvas-1'));
-  assert.ok(!html.includes('<script'));
+  assert.ok(html.includes('destination-out'), 'canvas supports transparent destination-out erasure');
 });
 
 h.test('AI cursor supports 5 visual styles and quadratic Bezier island departure path', () => {

@@ -683,11 +683,65 @@ static void RestoreVerifiedAppFocus(NSRunningApplication *target) {
         return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == target.processIdentifier;
     }, 0.5);
 }
+static NSString *FocusedSelectedTextForPid(pid_t pid) {
+    if (pid <= 0 || !AXIsProcessTrusted()) return nil;
+    AXUIElementRef appRef = AXUIElementCreateApplication(pid);
+    if (!appRef) return nil;
+    CFTypeRef focusedRef = NULL;
+    NSString *selected = nil;
+    if (AXUIElementCopyAttributeValue(appRef, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess && focusedRef) {
+        if (CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
+            CFTypeRef textRef = NULL;
+            if (AXUIElementCopyAttributeValue((AXUIElementRef)focusedRef, kAXSelectedTextAttribute, &textRef) == kAXErrorSuccess && textRef) {
+                if (CFGetTypeID(textRef) == CFStringGetTypeID()) {
+                    NSString *str = [(__bridge NSString *)textRef stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                    if (str.length > 0) {
+                        selected = str.length > 512 ? [str substringToIndex:512] : str;
+                    }
+                }
+                CFRelease(textRef);
+            }
+        }
+        CFRelease(focusedRef);
+    }
+    CFRelease(appRef);
+    return selected;
+}
+static NSDictionary *SystemSettingsWindowBoundsInfo(void) {
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] != 0) continue;
+        pid_t ownerPid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        NSRunningApplication *app = ownerPid > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:ownerPid] : nil;
+        NSString *bundleId = app.bundleIdentifier ?: @"";
+        NSString *ownerName = [info[(__bridge NSString *)kCGWindowOwnerName] isKindOfClass:NSString.class]
+            ? info[(__bridge NSString *)kCGWindowOwnerName] : @"";
+        BOOL isSettings = [bundleId isEqualToString:@"com.apple.systempreferences"]
+            || [ownerName isEqualToString:@"System Settings"]
+            || [ownerName isEqualToString:@"System Preferences"]
+            || [ownerName isEqualToString:@"系统设置"];
+        if (!isSettings) continue;
+        CGRect frame = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+        if (frame.size.width < 120 || frame.size.height < 120) continue;
+        return @{
+            @"found": @YES,
+            @"pid": @(ownerPid),
+            @"windowId": @([info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]),
+            @"bounds": Rectangle(frame),
+        };
+    }
+    return @{@"found": @NO};
+}
 static NSDictionary *ForegroundWindowInfo(void) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!front || front.processIdentifier <= 0) return @{};
     NSMutableDictionary *result = [@{@"pid": @(front.processIdentifier)} mutableCopy];
     if (front.bundleIdentifier.length) result[@"bundleId"] = front.bundleIdentifier;
+    NSString *selectedText = FocusedSelectedTextForPid(front.processIdentifier);
+    if (selectedText.length) result[@"selectedText"] = selectedText;
     NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID));
@@ -2464,18 +2518,86 @@ static BOOL ProbeVideoToolboxHardware(void) {
 @interface ReviewVideoRecorder : NSObject
 @property(nonatomic) AVAssetWriter *writer;
 @property(nonatomic) AVAssetWriterInput *videoInput;
+@property(nonatomic) AVAssetWriterInput *audioInput;
 @property(nonatomic) AVAssetWriterInputPixelBufferAdaptor *adaptor;
 @property(nonatomic) NSString *outputPath;
+@property(nonatomic) NSString *audioCodecName;
 @property(nonatomic) NSInteger width;
 @property(nonatomic) NSInteger height;
 @property(nonatomic) NSInteger fps;
 @property(nonatomic) int64_t frameCount;
+@property(nonatomic) int64_t audioSampleCount;
+@property(nonatomic) double audioSampleRate;
+@property(nonatomic) int audioChannels;
 @property(nonatomic) double startedAtMs;
 @property(nonatomic) BOOL recording;
 @property(nonatomic) BOOL hardwareAccelerated;
 @end
 
 @implementation ReviewVideoRecorder
+- (BOOL)appendPcm16Bytes:(const void *)bytes byteLength:(NSUInteger)byteLength sampleRate:(double)sampleRate channels:(int)channels {
+    if (!self.recording || !self.audioInput || !bytes || byteLength < 2) return NO;
+    double rate = sampleRate >= 8000.0 ? sampleRate : self.audioSampleRate;
+    int ch = channels >= 1 && channels <= 2 ? channels : self.audioChannels;
+    NSUInteger bytesPerFrame = (NSUInteger)(2 * ch);
+    NSUInteger numFrames = byteLength / bytesPerFrame;
+    if (numFrames == 0) return NO;
+    int waitCycles = 0;
+    while (!self.audioInput.isReadyForMoreMediaData && waitCycles < 20) {
+        [NSThread sleepForTimeInterval:0.005];
+        waitCycles++;
+    }
+    if (!self.audioInput.isReadyForMoreMediaData) return NO;
+
+    AudioStreamBasicDescription asbd;
+    memset(&asbd, 0, sizeof(asbd));
+    asbd.mSampleRate = rate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    asbd.mFramesPerPacket = 1;
+    asbd.mChannelsPerFrame = (UInt32)ch;
+    asbd.mBitsPerChannel = 16;
+    asbd.mBytesPerPacket = (UInt32)bytesPerFrame;
+    asbd.mBytesPerFrame = (UInt32)bytesPerFrame;
+
+    CMAudioFormatDescriptionRef fmt = NULL;
+    if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &fmt) != noErr || !fmt) {
+        return NO;
+    }
+
+    size_t copyLen = numFrames * bytesPerFrame;
+    void *copyBuf = malloc(copyLen);
+    if (!copyBuf) { CFRelease(fmt); return NO; }
+    memcpy(copyBuf, bytes, copyLen);
+
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault, copyBuf, copyLen, kCFAllocatorMalloc, NULL, 0, copyLen, 0, &blockBuf);
+    if (status != kCMBlockBufferNoErr || !blockBuf) {
+        free(copyBuf);
+        CFRelease(fmt);
+        return NO;
+    }
+
+    CMTime pts = CMTimeMake(self.audioSampleCount, (int32_t)llround(rate));
+    CMSampleTimingInfo timing;
+    timing.duration = CMTimeMake(1, (int32_t)llround(rate));
+    timing.presentationTimeStamp = pts;
+    timing.decodeTimeStamp = kCMTimeInvalid;
+
+    CMSampleBufferRef sampleBuf = NULL;
+    status = CMSampleBufferCreateReady(
+        kCFAllocatorDefault, blockBuf, fmt, (CMItemCount)numFrames, 1, &timing, 0, NULL, &sampleBuf);
+    CFRelease(blockBuf);
+    CFRelease(fmt);
+    if (status != noErr || !sampleBuf) return NO;
+
+    BOOL ok = [self.audioInput appendSampleBuffer:sampleBuf];
+    CFRelease(sampleBuf);
+    if (ok) self.audioSampleCount += (int64_t)numFrames;
+    return ok;
+}
+
 - (NSDictionary *)startAtPath:(NSString *)path width:(NSInteger)w height:(NSInteger)h fps:(NSInteger)fps {
     if (self.recording) [self stop];
     NSInteger evenW = (w < 64 ? 64 : (w > 1920 ? 1920 : w)) & ~1;
@@ -2506,16 +2628,65 @@ static BOOL ProbeVideoToolboxHardware(void) {
     AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:pbAttrs];
     if (![writer canAddInput:input]) Fail(@"Review MP4 writer rejected H.264 video input");
     [writer addInput:input];
+
+    // Attach real audio track: prefer Opus in MP4 if supported by AVAssetWriter, fallback to AAC-LC 48kHz.
+    AVAssetWriterInput *audioInput = nil;
+    NSString *audioCodecName = @"none";
+    double audioRate = 48000.0;
+    int audioChannels = 1;
+    NSArray<NSDictionary *> *audioCandidates = @[
+        @{
+            @"name": @"opus",
+            @"settings": @{
+                AVFormatIDKey: @(kAudioFormatOpus),
+                AVSampleRateKey: @(audioRate),
+                AVNumberOfChannelsKey: @(audioChannels),
+                AVEncoderBitRateKey: @(48000),
+            },
+        },
+        @{
+            @"name": @"aac",
+            @"settings": @{
+                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: @(audioRate),
+                AVNumberOfChannelsKey: @(audioChannels),
+                AVEncoderBitRateKey: @(64000),
+            },
+        },
+    ];
+    for (NSDictionary *cand in audioCandidates) {
+        @try {
+            NSDictionary *audioSettings = cand[@"settings"];
+            if ([writer canApplyOutputSettings:audioSettings forMediaType:AVMediaTypeAudio]) {
+                AVAssetWriterInput *candidateInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+                candidateInput.expectsMediaDataInRealTime = YES;
+                if ([writer canAddInput:candidateInput]) {
+                    [writer addInput:candidateInput];
+                    audioInput = candidateInput;
+                    audioCodecName = cand[@"name"];
+                    break;
+                }
+            }
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    }
+
     if (![writer startWriting]) Fail([NSString stringWithFormat:@"Review MP4 writer failed to start: %@", writer.error.localizedDescription ?: @"unknown"]);
     [writer startSessionAtSourceTime:kCMTimeZero];
     self.writer = writer;
     self.videoInput = input;
+    self.audioInput = audioInput;
     self.adaptor = adaptor;
     self.outputPath = path;
+    self.audioCodecName = audioCodecName;
     self.width = evenW;
     self.height = evenH;
     self.fps = clampedFps;
     self.frameCount = 0;
+    self.audioSampleCount = 0;
+    self.audioSampleRate = audioRate;
+    self.audioChannels = audioChannels;
     self.startedAtMs = NowMs();
     self.hardwareAccelerated = ProbeVideoToolboxHardware();
     self.recording = YES;
@@ -2526,6 +2697,8 @@ static BOOL ProbeVideoToolboxHardware(void) {
         @"height": @(evenH),
         @"fps": @(clampedFps),
         @"codec": @"h264",
+        @"audioCodec": audioCodecName,
+        @"audioSampleRate": @(audioRate),
         @"hardwareAccelerated": @(self.hardwareAccelerated),
     };
 }
@@ -2559,8 +2732,28 @@ static BOOL ProbeVideoToolboxHardware(void) {
 }
 - (NSDictionary *)stop {
     if (!self.recording) return @{@"recording": @NO, @"frameCount": @0};
+    // Pad trailing audio silence up to video duration so audio & video streams stay duration-synced.
+    if (self.audioInput && self.frameCount > 0) {
+        double videoSec = (double)self.frameCount / (double)MAX(1, self.fps);
+        int64_t targetSamples = (int64_t)llround(videoSec * self.audioSampleRate);
+        int64_t missing = targetSamples - self.audioSampleCount;
+        if (missing > 0) {
+            int64_t chunkSamples = (int64_t)llround(self.audioSampleRate / 10.0); // 100ms chunks
+            size_t chunkBytes = (size_t)(chunkSamples * 2 * self.audioChannels);
+            void *silence = calloc(1, chunkBytes);
+            if (silence) {
+                while (missing > 0) {
+                    int64_t step = missing < chunkSamples ? missing : chunkSamples;
+                    if (![self appendPcm16Bytes:silence byteLength:(NSUInteger)(step * 2 * self.audioChannels) sampleRate:self.audioSampleRate channels:self.audioChannels]) break;
+                    missing -= step;
+                }
+                free(silence);
+            }
+        }
+    }
     self.recording = NO;
     [self.videoInput markAsFinished];
+    if (self.audioInput) [self.audioInput markAsFinished];
     __block BOOL finished = NO;
     [self.writer finishWritingWithCompletionHandler:^{ finished = YES; }];
     double limit = CFAbsoluteTimeGetCurrent() + 5.0;
@@ -2571,17 +2764,21 @@ static BOOL ProbeVideoToolboxHardware(void) {
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     unsigned long long sizeBytes = [attrs fileSize];
     int64_t frames = self.frameCount;
+    int64_t audioSamples = self.audioSampleCount;
+    NSString *audioCodec = self.audioCodecName ?: @"none";
     double durationMs = fmax(0.0, NowMs() - self.startedAtMs);
     BOOL hw = self.hardwareAccelerated;
     AVAssetWriterStatus status = self.writer.status;
-    self.writer = nil; self.videoInput = nil; self.adaptor = nil;
+    self.writer = nil; self.videoInput = nil; self.audioInput = nil; self.adaptor = nil;
     return @{
         @"recording": @NO,
         @"path": path,
         @"frameCount": @(frames),
+        @"audioSampleCount": @(audioSamples),
         @"sizeBytes": @(sizeBytes),
         @"durationMs": @(llround(durationMs)),
         @"codec": @"h264",
+        @"audioCodec": audioCodec,
         @"hardwareAccelerated": @(hw),
         @"completed": @(status == AVAssetWriterStatusCompleted),
     };
@@ -3340,6 +3537,9 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     if (frontWindowId != kCGNullWindowID) result[@"foregroundWindowId"] = @(frontWindowId);
     if (!CGRectIsNull(frontWindowBounds)) result[@"foregroundWindowBounds"] = Rectangle(frontWindowBounds);
     if (secure[@"pid"]) result[@"secureInputPid"] = secure[@"pid"];
+    NSRunningApplication *frontForSelection = NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSString *desktopSelectedText = frontForSelection ? FocusedSelectedTextForPid(frontForSelection.processIdentifier) : nil;
+    if (desktopSelectedText.length) result[@"selectedText"] = desktopSelectedText;
     return result;
 }
 static id ResolveElement(AXUIElementRef app, id windowRoot, NSDictionary *expected, NSString *windowPath, BOOL checkValue) {
@@ -4499,6 +4699,20 @@ static NSDictionary *AppendReviewFrameRpc(NSDictionary *args) {
     return @{@"appended": @(appended), @"frameCount": @(ActiveReviewRecorder.frameCount)};
 }
 
+static NSDictionary *AppendReviewAudioRpc(NSDictionary *args) {
+    if (!ActiveReviewRecorder || !ActiveReviewRecorder.recording) {
+        return @{@"appended": @NO, @"reason": @"not_recording"};
+    }
+    NSString *b64 = Text(args[@"pcmBase64"]);
+    if (!b64.length) return @{@"appended": @NO, @"reason": @"empty_audio"};
+    NSData *pcm = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!pcm || pcm.length < 2) return @{@"appended": @NO, @"reason": @"invalid_base64"};
+    double rate = args[@"sampleRate"] ? Numeric(args[@"sampleRate"], 8000, 96000) : ActiveReviewRecorder.audioSampleRate;
+    int ch = args[@"channels"] ? (int)Numeric(args[@"channels"], 1, 2) : ActiveReviewRecorder.audioChannels;
+    BOOL ok = [ActiveReviewRecorder appendPcm16Bytes:pcm.bytes byteLength:pcm.length sampleRate:rate channels:ch];
+    return @{@"appended": @(ok), @"audioSampleCount": @(ActiveReviewRecorder.audioSampleCount)};
+}
+
 static NSDictionary *StopReviewRecordingRpc(void) {
     if (!ActiveReviewRecorder) return @{@"recording": @NO, @"frameCount": @0};
     return [ActiveReviewRecorder stop];
@@ -5440,7 +5654,9 @@ static void RunSessionLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"setVirtualInputRouting"]) result = SetVirtualInputRoutingRpc(args);
                         else if ([method isEqualToString:@"startReviewRecording"]) result = StartReviewRecordingRpc(args);
                         else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
+                        else if ([method isEqualToString:@"appendReviewAudio"]) result = AppendReviewAudioRpc(args);
                         else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
+                        else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
                         else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
                         else Fail(@"Unknown Computer Use native method");
                         Check();
@@ -5526,7 +5742,9 @@ int main(void) {
             else if ([method isEqualToString:@"setCursorIsolation"]) result = SetCursorIsolationRpc(args);
             else if ([method isEqualToString:@"startReviewRecording"]) result = StartReviewRecordingRpc(args);
             else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
+            else if ([method isEqualToString:@"appendReviewAudio"]) result = AppendReviewAudioRpc(args);
             else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
+            else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
             else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
             else if ([method isEqualToString:@"recordAudio"]) result = RecordAudio(args, leftover);
             else if ([method isEqualToString:@"watchEscape"]) { WatchEscape(leftover); return 0; }

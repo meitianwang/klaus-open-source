@@ -29,6 +29,7 @@ export interface ComputerUseDiagnosticsSnapshot {
     hitRatePct: number;
   };
   softYieldState: string;
+  virtualInputRoutingActive?: boolean;
   latestGuideMapping?: GuideMappingDiagnostic;
   recentTraces: GuideMappingDiagnostic[];
 }
@@ -53,6 +54,7 @@ export class ComputerUseDiagnosticsCollector {
   private totalFrames = 0;
   private skippedFrames = 0;
   private softYieldState = 'idle';
+  private virtualInputRoutingActive = false;
   private recentTraces: GuideMappingDiagnostic[] = [];
 
   constructor(configRoot: string, options?: { now?: () => number }) {
@@ -116,6 +118,17 @@ export class ComputerUseDiagnosticsCollector {
     this.emit();
   }
 
+  recordVirtualInputRouting(active: boolean): void {
+    if (this.virtualInputRoutingActive === active) return;
+    this.virtualInputRoutingActive = active;
+    this.emit();
+  }
+
+  drawingTracePath(): string {
+    ensurePrivateDirectory(this.diagnosticsDir);
+    return this.tracePath;
+  }
+
   recordDrawingTrace(entry: Omit<GuideMappingDiagnostic, 'at'> & { detail?: Record<string, unknown> }): void {
     const item: GuideMappingDiagnostic = {
       at: new Date(this.now()).toISOString(),
@@ -161,6 +174,7 @@ export class ComputerUseDiagnosticsCollector {
         hitRatePct,
       },
       softYieldState: this.softYieldState,
+      virtualInputRoutingActive: this.virtualInputRoutingActive,
       ...(this.recentTraces.length ? { latestGuideMapping: { ...this.recentTraces[this.recentTraces.length - 1]! } } : {}),
       recentTraces: this.recentTraces.map(item => ({ ...item })),
     };

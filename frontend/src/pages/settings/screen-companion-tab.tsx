@@ -44,7 +44,11 @@ interface CompanionSettings {
   softYieldKeyboardMs: number
   softYieldClickMs: number
   companionCaptureQuality: CompanionCaptureQuality
+  companionCaptureFps: number
   companionWaveformPreset: CompanionWaveformPreset
+  companionBlossomBrightenMs: number
+  companionBlossomDimMs: number
+  companionWaveformFallSpeed: number
   companionVoiceSpeed: number
   companionNotesAlwaysOnTop: boolean
   companionOnboardingCompleted: boolean
@@ -105,11 +109,23 @@ interface ShortcutConflictRow {
   }
 }
 
+interface HourlyInputStatRow {
+  bucketHour: string
+  clicks: number
+  keystrokes: number
+  batches: number
+  screenshots: number
+  yields: number
+  updatedAtMs: number
+}
+
 interface DiagnosticsSnapshotRow {
   foregroundApp?: string
   secureInputActive?: boolean
   frameGate?: { totalFrames: number; skippedFrames: number; hitRatePct: number }
   softYieldState?: string
+  virtualInputRoutingActive?: boolean
+  hourlyInputStats?: HourlyInputStatRow[]
 }
 
 const api = () => (window as any).settingsApi.computerUse
@@ -160,10 +176,14 @@ function parseCompanionSettings(value: any): CompanionSettings {
     softYieldKeyboardMs: typeof value.softYieldKeyboardMs === 'number' ? Math.round(value.softYieldKeyboardMs) : 2500,
     softYieldClickMs: typeof value.softYieldClickMs === 'number' ? Math.round(value.softYieldClickMs) : 1500,
     companionCaptureQuality: value.companionCaptureQuality === 'fast' || value.companionCaptureQuality === 'original' ? value.companionCaptureQuality : 'standard',
+    companionCaptureFps: typeof value.companionCaptureFps === 'number' ? Math.max(1, Math.min(30, Math.round(value.companionCaptureFps))) : 5,
     companionWaveformPreset:
       value.companionWaveformPreset === 'calm' || value.companionWaveformPreset === 'reactive' || value.companionWaveformPreset === 'vivid'
         ? value.companionWaveformPreset
         : 'balanced',
+    companionBlossomBrightenMs: typeof value.companionBlossomBrightenMs === 'number' ? Math.round(value.companionBlossomBrightenMs) : 220,
+    companionBlossomDimMs: typeof value.companionBlossomDimMs === 'number' ? Math.round(value.companionBlossomDimMs) : 480,
+    companionWaveformFallSpeed: typeof value.companionWaveformFallSpeed === 'number' ? Math.round(value.companionWaveformFallSpeed * 100) / 100 : 0.72,
     companionVoiceSpeed: typeof value.companionVoiceSpeed === 'number' ? Math.round(value.companionVoiceSpeed * 100) / 100 : 1.0,
     companionNotesAlwaysOnTop: value.companionNotesAlwaysOnTop !== false,
     companionOnboardingCompleted: value.companionOnboardingCompleted === true,
@@ -220,7 +240,11 @@ export function ScreenCompanionSettingsTab() {
   const [softYieldKeyboardMs, setSoftYieldKeyboardMs] = useState(2500)
   const [softYieldClickMs, setSoftYieldClickMs] = useState(1500)
   const [companionCaptureQuality, setCompanionCaptureQuality] = useState<CompanionCaptureQuality>('standard')
+  const [companionCaptureFps, setCompanionCaptureFps] = useState(5)
   const [companionWaveformPreset, setCompanionWaveformPreset] = useState<CompanionWaveformPreset>('balanced')
+  const [companionBlossomBrightenMs, setCompanionBlossomBrightenMs] = useState(220)
+  const [companionBlossomDimMs, setCompanionBlossomDimMs] = useState(480)
+  const [companionWaveformFallSpeed, setCompanionWaveformFallSpeed] = useState(0.72)
   const [companionVoiceSpeed, setCompanionVoiceSpeed] = useState(1.0)
   const [companionNotesAlwaysOnTop, setCompanionNotesAlwaysOnTop] = useState(true)
   const [companionOnboardingCompleted, setCompanionOnboardingCompleted] = useState(false)
@@ -271,7 +295,11 @@ export function ScreenCompanionSettingsTab() {
     setSoftYieldKeyboardMs(next.softYieldKeyboardMs)
     setSoftYieldClickMs(next.softYieldClickMs)
     setCompanionCaptureQuality(next.companionCaptureQuality)
+    setCompanionCaptureFps(next.companionCaptureFps)
     setCompanionWaveformPreset(next.companionWaveformPreset)
+    setCompanionBlossomBrightenMs(next.companionBlossomBrightenMs)
+    setCompanionBlossomDimMs(next.companionBlossomDimMs)
+    setCompanionWaveformFallSpeed(next.companionWaveformFallSpeed)
     setCompanionVoiceSpeed(next.companionVoiceSpeed)
     setCompanionNotesAlwaysOnTop(next.companionNotesAlwaysOnTop)
     setCompanionOnboardingCompleted(next.companionOnboardingCompleted)
@@ -1146,6 +1174,123 @@ export function ScreenCompanionSettingsTab() {
           >
             <span className={styles.switchThumb} aria-hidden="true" />
           </button>
+        </div>
+
+        <div className={`${styles.speedRow} ${styles.prefDivider}`}>
+          <div className={styles.speedCopy}>
+            <strong>{isZh ? '采集帧率与动效时序（Blossom & 波形回落）' : 'Capture Frame Rate & Blossom Timing'}</strong>
+            <p className={styles.speedDesc}>
+              {isZh
+                ? `帧率 ${companionCaptureFps} fps · 点亮 ${companionBlossomBrightenMs}ms · 衰减 ${companionBlossomDimMs}ms · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
+                : `${companionCaptureFps} fps · Brighten ${companionBlossomBrightenMs}ms · Dim ${companionBlossomDimMs}ms · Fall ${companionWaveformFallSpeed.toFixed(2)}`}
+            </p>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 220 }}>
+            <div className={styles.queueActions}>
+              {([2, 5, 10, 15] as const).map(fpsOpt => (
+                <button
+                  key={fpsOpt}
+                  type="button"
+                  className={styles.speedOption}
+                  aria-checked={companionCaptureFps === fpsOpt}
+                  disabled={workspaceSaving}
+                  onClick={() => void updateWorkspaceOptions({ companionCaptureFps: fpsOpt })}
+                >
+                  {fpsOpt}fps
+                </button>
+              ))}
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <span style={{ width: 62 }}>{isZh ? '点亮速度' : 'Brighten'}</span>
+              <input
+                type="range"
+                min={80}
+                max={800}
+                step={20}
+                value={companionBlossomBrightenMs}
+                disabled={workspaceSaving}
+                onChange={e => setCompanionBlossomBrightenMs(Number(e.target.value))}
+                onMouseUp={e => void updateWorkspaceOptions({ companionBlossomBrightenMs: Number((e.target as HTMLInputElement).value) })}
+              />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <span style={{ width: 62 }}>{isZh ? '衰减时长' : 'Dim'}</span>
+              <input
+                type="range"
+                min={120}
+                max={1400}
+                step={40}
+                value={companionBlossomDimMs}
+                disabled={workspaceSaving}
+                onChange={e => setCompanionBlossomDimMs(Number(e.target.value))}
+                onMouseUp={e => void updateWorkspaceOptions({ companionBlossomDimMs: Number((e.target as HTMLInputElement).value) })}
+              />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <span style={{ width: 62 }}>{isZh ? '波形回落' : 'Fall'}</span>
+              <input
+                type="range"
+                min={0.3}
+                max={0.95}
+                step={0.05}
+                value={companionWaveformFallSpeed}
+                disabled={workspaceSaving}
+                onChange={e => setCompanionWaveformFallSpeed(Number(e.target.value))}
+                onMouseUp={e => void updateWorkspaceOptions({ companionWaveformFallSpeed: Number((e.target as HTMLInputElement).value) })}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-companion-hourly-stats="true">
+          <div className={styles.speedCopy}>
+            <strong>{isZh ? '按小时本地输入统计（点击 / 键盘 / 批执行 / 让权）' : 'Hourly Local Input Statistics (Clicks / Keys / Batches / Yields)'}</strong>
+            <p className={styles.speedDesc}>
+              {(() => {
+                const rows = diagnostics?.hourlyInputStats ?? []
+                const totalClicks = rows.reduce((s, r) => s + r.clicks, 0)
+                const totalKeys = rows.reduce((s, r) => s + r.keystrokes, 0)
+                const totalBatches = rows.reduce((s, r) => s + r.batches, 0)
+                const totalYields = rows.reduce((s, r) => s + r.yields, 0)
+                return isZh
+                  ? `最近 ${rows.length} 小时桶 · 点击 ${totalClicks} · 键入 ${totalKeys} · 批执行 ${totalBatches} · 让权 ${totalYields}`
+                  : `${rows.length} hour buckets · Clicks ${totalClicks} · Keys ${totalKeys} · Batches ${totalBatches} · Yields ${totalYields}`
+              })()}
+            </p>
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 4, height: 34, marginTop: 6 }}>
+              {(diagnostics?.hourlyInputStats?.length
+                ? diagnostics.hourlyInputStats.slice(0, 12).reverse()
+                : [{ bucketHour: 'now', clicks: 0, keystrokes: 0, batches: 0, screenshots: 0, yields: 0, updatedAtMs: 0 }]
+              ).map(bucket => {
+                const total = bucket.clicks + bucket.keystrokes + bucket.batches + bucket.screenshots
+                const maxTotal = Math.max(1, ...(diagnostics?.hourlyInputStats ?? []).map(b => b.clicks + b.keystrokes + b.batches + b.screenshots))
+                const pct = Math.max(14, Math.round((total / maxTotal) * 100))
+                return (
+                  <div
+                    key={bucket.bucketHour}
+                    style={{
+                      width: 14,
+                      height: `${pct}%`,
+                      borderRadius: '4px 4px 2px 2px',
+                      background: bucket.batches > 0 ? 'rgba(14, 165, 233, 0.78)' : 'rgba(16, 185, 129, 0.72)',
+                    }}
+                  />
+                )
+              })}
+            </div>
+          </div>
+          <div className={styles.queueActions}>
+            <StorageButton
+              id="screen-companion-reset-onboarding"
+              disabled={workspaceSaving}
+              onClick={() => {
+                void updateWorkspaceOptions({ companionOnboardingCompleted: false })
+                setOnboardingOpen(true)
+              }}
+            >
+              {isZh ? '重置新手练习' : 'Reset Onboarding'}
+            </StorageButton>
+          </div>
         </div>
 
         <div className={`${styles.speedRow} ${styles.prefDivider}`}>

@@ -254,6 +254,15 @@ export class ComputerUseTaskLedger {
     }));
   }
 
+  getHourlyStats(limit = 24): HourlyInputStatsRecord[] {
+    return this.readHourlyStats(limit);
+  }
+
+  clearHourlyStats(): void {
+    if (this.closed) return;
+    this.db.exec('DELETE FROM cu_hourly_input_stats;');
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

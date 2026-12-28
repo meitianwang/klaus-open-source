@@ -1,4 +1,4 @@
-import { BrowserWindow, screen } from 'electron';
+import { BrowserWindow, globalShortcut, screen } from 'electron';
 import { applyOverlayCaptureProtection, type ComputerUseOverlayLanguage } from './computer-use-overlay';
 import type {
   InPlaceConfirmCardPresentation,
@@ -14,15 +14,21 @@ export const CONFIRM_CARD_DENY_PREFIX = 'https://klaus-confirm.invalid/deny/';
 export const CONFIRM_CARD_COPY = {
   en: {
     badge: 'Confirm action',
+    guardianChecking: 'Guardian reviewing',
+    guardianApproved: 'Guardian approved',
+    guardianBlocked: 'Guardian check',
     allow: 'Allow',
     cancel: 'Cancel',
-    hint: 'Tab confirm · Esc/blur cancels',
+    hint: 'Click / Tab to allow · Voice ok · Esc to cancel',
   },
   zh: {
     badge: '高危操作确认',
+    guardianChecking: '自动风控审查中',
+    guardianApproved: '风控已放行',
+    guardianBlocked: '风控人工确认',
     allow: '允许一次',
     cancel: '取消',
-    hint: 'Tab 确认 · Esc/失焦取消',
+    hint: '点击 / Tab 确认 · 语音可放行 · Esc 取消',
   },
 } as const;
 
@@ -71,9 +77,12 @@ export function classifyConfirmCardKeyInput(input: ConfirmCardKeyInput): 'allow'
   return null;
 }
 
-/** Returns true when a confirmation card blur should auto-deny (fail-closed). */
-export function shouldDenyConfirmOnBlur(isVoiceSurfaceFocused: boolean): boolean {
-  return !isVoiceSurfaceFocused;
+/**
+ * Non-focus-stealing confirmation cards never auto-deny on blur so the user's
+ * foreground application retains focus while reviewing pacing or guardian prompts.
+ */
+export function shouldDenyConfirmOnBlur(_isVoiceSurfaceFocused: boolean): boolean {
+  return false;
 }
 
 function resolveLanguage(value: string | undefined): ComputerUseOverlayLanguage {
@@ -128,6 +137,7 @@ export function pacingReviewRingHtml(
     stroke-dasharray: 163.4; stroke-dashoffset: 0;
     animation: pacing-drain ${durationMs}ms linear forwards;
   }
+  body:hover .ring-progress { animation-play-state: paused; }
   .ring-dot {
     position: absolute; width: 14px; height: 14px; border-radius: 999px;
     background: ${accent}; border: 2.5px solid #ffffff;
@@ -186,6 +196,13 @@ export function confirmCardHtml(
   const allowUrl = `${CONFIRM_CARD_ALLOW_PREFIX}${encodedId}?method=click`;
   const denyUrl = `${CONFIRM_CARD_DENY_PREFIX}${encodedId}?method=cancel`;
   const guardianState = card.mode === 'guardian' ? (card.guardianState ?? 'checking') : undefined;
+  const badgeText = guardianState === 'checking'
+    ? copy.guardianChecking
+    : guardianState === 'approved'
+      ? copy.guardianApproved
+      : guardianState === 'blocked'
+        ? copy.guardianBlocked
+        : copy.badge;
   const accent = guardianState === 'approved'
     ? '#16a34a'
     : guardianState === 'checking'
@@ -261,10 +278,10 @@ export function confirmCardHtml(
 </style>
 </head>
 <body>
-  <div class="card" role="alertdialog" aria-modal="true" data-request-id="${escapeHtml(card.requestId)}" data-risk="${escapeHtml(card.riskCategory)}">
+  <div class="card" role="alertdialog" aria-modal="false" data-mode="${escapeHtml(card.mode ?? 'confirm')}" data-guardian-state="${escapeHtml(guardianState ?? '')}" data-request-id="${escapeHtml(card.requestId)}" data-risk="${escapeHtml(card.riskCategory)}">
     <div class="head">
       <span class="dot"></span>
-      <span class="badge">${escapeHtml(copy.badge)}</span>
+      <span class="badge">${escapeHtml(badgeText)}</span>
       <span class="action">${escapeHtml(card.actionLabel)}</span>
     </div>
     <div class="reason" title="${escapeHtml(card.reason)}">${escapeHtml(card.reason)}</div>
@@ -365,12 +382,9 @@ export class ComputerUseConfirmCard {
       void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(error => {
         this.deps.log(`confirm card render failed: ${String(error)}`);
       });
-      if (this.activeMode === 'pacing') {
-        win.showInactive();
-      } else {
-        win.show();
-        win.focus();
-      }
+      // Non-focus-stealing panel: never hijack foreground focus from the target app.
+      win.showInactive();
+      this.bindScopedKeyShortcuts();
     } catch (error) {
       this.deps.log(`confirm card present failed: ${String(error)}`);
       this.deps.onDecision(card.requestId, 'deny', 'aborted');
@@ -383,24 +397,15 @@ export class ComputerUseConfirmCard {
    * focus moved to the companion bar, leaving the companion bar to any
    * external window immediately fails closed with `blur`.
    */
-  onVoiceSurfaceFocusChanged(focused: boolean): void {
-    if (this.destroyed || focused) return;
-    const reqId = this.deferredBlurRequestId;
-    if (!reqId || this.activeRequestId !== reqId) return;
-    const win = this.window;
-    if (win && !win.isDestroyed() && win.isFocused()) {
-      this.deferredBlurRequestId = undefined;
-      return;
-    }
-    this.clearBlurGrace();
-    this.activeRequestId = undefined;
-    if (win && !win.isDestroyed() && win.isVisible()) win.hide();
-    this.deps.onDecision(reqId, 'deny', 'blur');
+  onVoiceSurfaceFocusChanged(_focused: boolean): void {
+    // Non-focus-stealing panels remain visible across focus changes; only explicit
+    // click, Tab, voice, Esc, or timeout resolves a pending review card.
   }
 
   dismiss(requestId: string): void {
     if (this.activeRequestId && this.activeRequestId !== requestId) return;
     this.clearBlurGrace();
+    this.unbindScopedKeyShortcuts();
     this.activeRequestId = undefined;
     const win = this.window;
     if (!win || win.isDestroyed()) return;
@@ -410,6 +415,7 @@ export class ComputerUseConfirmCard {
   destroy(): void {
     this.destroyed = true;
     this.clearBlurGrace();
+    this.unbindScopedKeyShortcuts();
     const pendingId = this.activeRequestId;
     this.activeRequestId = undefined;
     if (pendingId) this.deps.onDecision(pendingId, 'deny', 'aborted');
@@ -418,6 +424,40 @@ export class ComputerUseConfirmCard {
     if (win && !win.isDestroyed()) {
       try { win.destroy(); } catch { /* already gone */ }
     }
+  }
+
+  private shortcutsBound = false;
+
+  private bindScopedKeyShortcuts(): void {
+    if (this.shortcutsBound || !globalShortcut?.register) return;
+    try {
+      const registeredTab = globalShortcut.register('Tab', () => {
+        const reqId = this.activeRequestId;
+        if (!reqId) return;
+        this.unbindScopedKeyShortcuts();
+        this.activeRequestId = undefined;
+        if (this.window && !this.window.isDestroyed() && this.window.isVisible()) this.window.hide();
+        this.deps.onDecision(reqId, 'allow', 'tab');
+      });
+      const registeredEsc = globalShortcut.register('Escape', () => {
+        const reqId = this.activeRequestId;
+        if (!reqId) return;
+        this.unbindScopedKeyShortcuts();
+        this.activeRequestId = undefined;
+        if (this.window && !this.window.isDestroyed() && this.window.isVisible()) this.window.hide();
+        this.deps.onDecision(reqId, 'deny', 'escape');
+      });
+      this.shortcutsBound = Boolean(registeredTab || registeredEsc);
+    } catch {
+      this.shortcutsBound = false;
+    }
+  }
+
+  private unbindScopedKeyShortcuts(): void {
+    if (!this.shortcutsBound || !globalShortcut?.unregister) return;
+    this.shortcutsBound = false;
+    try { globalShortcut.unregister('Tab'); } catch { /* ignore */ }
+    try { globalShortcut.unregister('Escape'); } catch { /* ignore */ }
   }
 
   private clearBlurGrace(): void {
@@ -444,7 +484,7 @@ export class ComputerUseConfirmCard {
       fullscreenable: false,
       skipTaskbar: true,
       hasShadow: false,
-      focusable: true,
+      focusable: false,
       alwaysOnTop: true,
       backgroundColor: '#00000000',
       ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
@@ -467,6 +507,7 @@ export class ComputerUseConfirmCard {
       event.preventDefault();
       const parsed = parseConfirmCardNavigation(url);
       if (parsed && parsed.requestId === this.activeRequestId) {
+        this.unbindScopedKeyShortcuts();
         this.activeRequestId = undefined;
         if (!win.isDestroyed() && win.isVisible()) win.hide();
         this.deps.onDecision(parsed.requestId, parsed.decision, parsed.method);
@@ -479,34 +520,14 @@ export class ComputerUseConfirmCard {
       const reqId = this.activeRequestId;
       event.preventDefault();
       this.clearBlurGrace();
+      this.unbindScopedKeyShortcuts();
       this.activeRequestId = undefined;
       if (!win.isDestroyed() && win.isVisible()) win.hide();
       this.deps.onDecision(reqId, keyDecision, keyDecision === 'allow' ? 'tab' : 'escape');
     });
-    win.on('blur', () => {
-      const reqId = this.activeRequestId;
-      if (!reqId || this.activeMode === 'pacing') return;
-      if (this.blurTimer) clearTimeout(this.blurTimer);
-      // Wait a brief tick so focusing the companion voice bar registers before
-      // evaluating whether focus left to an external application.
-      this.blurTimer = setTimeout(() => {
-        this.blurTimer = undefined;
-        if (this.destroyed || this.activeRequestId !== reqId) return;
-        if (!win.isDestroyed() && win.isFocused()) return;
-        const voiceFocused = this.deps.isVoiceConfirmSurfaceFocused?.() === true;
-        if (!shouldDenyConfirmOnBlur(voiceFocused)) {
-          this.deferredBlurRequestId = reqId;
-          return;
-        }
-        this.clearBlurGrace();
-        this.activeRequestId = undefined;
-        if (!win.isDestroyed() && win.isVisible()) win.hide();
-        this.deps.onDecision(reqId, 'deny', 'blur');
-      }, 45);
-      this.blurTimer.unref?.();
-    });
     win.on('closed', () => {
       if (this.window === win) this.window = undefined;
+      this.unbindScopedKeyShortcuts();
       const reqId = this.activeRequestId;
       this.activeRequestId = undefined;
       if (reqId) this.deps.onDecision(reqId, 'deny', 'cancel');

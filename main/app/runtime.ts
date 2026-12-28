@@ -4219,6 +4219,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
     },
     checkPermissions: readCorePermissions,
+    getSystemSettingsBounds: () => computerUse?.querySystemSettingsBounds() ?? Promise.resolve(undefined),
     onRestart: () => { void restartForPermissions(lastPermissionRestartSessionId); },
     log: message => log.write('permission-companion', message),
   });
@@ -4940,6 +4941,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!quickInput.ownsWebContents(id)) return;
       broadcaster.emit('screen-companion:realtime-event', event as unknown as Json);
     },
+    onAudioChunk: chunk => {
+      void computerUse?.appendReviewAudio(chunk.sessionId, chunk.pcm16Base64, { sampleRate: chunk.sampleRate, channels: chunk.channels }).catch(() => {});
+    },
     onEngineEvent: event => {
       if (!event.sessionId) return;
       if (event.kind === 'input_audio_buffer.speech_started') {
@@ -4992,7 +4996,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       quickInput.setBackgroundThrottling(!live);
       if (!live) {
         companionVoicePhase = 'idle';
-        computerUse?.setVeilPhase('idle');
+        computerUse?.setCompanionVeilVoicePhase('idle');
         lastSyncedRealtimeContextDigest = '';
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
@@ -5000,7 +5004,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else {
         companionVoicePhase = 'listening';
-        computerUse?.setVeilPhase('listening');
+        computerUse?.setCompanionVeilVoicePhase('listening');
         if (phase === 'active' && !realtimeContextSyncTimer) {
           realtimeContextSyncTimer = setInterval(() => {
             syncCompanionRealtimeContext?.();

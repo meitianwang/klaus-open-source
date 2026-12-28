@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+
 export const SHORTCUTS = {
   main: { setting: 'global_shortcut', default: 'CommandOrControl+Shift+K', does: 'summon or hide the main Klaus window from any app' },
   quickInput: { setting: 'quick_input_shortcut', default: 'CommandOrControl+Shift+Space', does: 'open the Quick Input card and send a new conversation' },
@@ -11,9 +13,28 @@ export type ShortcutConflictSource = 'spotlight' | 'input_source' | 'system_rese
 export interface ShortcutConflictInfo {
   source: ShortcutConflictSource;
   occupiedSlot?: ShortcutSlot;
+  detectedLaunchers?: string[];
   reasonEn: string;
   reasonZh: string;
   suggestions: string[];
+}
+
+export function detectRunningConflictingLaunchers(platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'darwin') return [];
+  const candidates: Array<{ name: string; pattern: string }> = [
+    { name: 'Raycast', pattern: 'Raycast' },
+    { name: 'Alfred', pattern: 'Alfred' },
+  ];
+  const found: string[] = [];
+  for (const item of candidates) {
+    try {
+      execFileSync('pgrep', ['-x', item.pattern], { timeout: 120, stdio: 'ignore' });
+      found.push(item.name);
+    } catch {
+      // Launcher is not running.
+    }
+  }
+  return found;
 }
 export interface ShortcutState {
   slot: ShortcutSlot; setting: string; default: string; does: string;
@@ -70,13 +91,16 @@ export function diagnoseShortcutConflict(
     }
     if (norm === 'control+space' || norm === 'ctrl+space' || norm === 'alt+space' || norm === 'option+space' || norm === 'control+alt+space') {
       const isOptionSpace = norm === 'alt+space' || norm === 'option+space';
+      const detectedLaunchers = isOptionSpace ? detectRunningConflictingLaunchers(platform) : [];
+      const launcherTag = detectedLaunchers.length ? detectedLaunchers.join(' / ') : 'Raycast / Alfred';
       return {
         source: 'input_source',
+        ...(detectedLaunchers.length ? { detectedLaunchers } : {}),
         reasonEn: isOptionSpace
-          ? 'Conflicts with macOS input source switching or third-party launchers (Raycast / Alfred) on ⌥Space. Choose a safe alternative below.'
+          ? `Conflicts with macOS input source switching or running launcher (${launcherTag}) on ⌥Space. Choose a safe alternative below.`
           : 'Conflicts with macOS input source switching (⌃Space / ⌥Space). Choose a safe alternative below.',
         reasonZh: isOptionSpace
-          ? '⌥Space 可能与 macOS 输入法切换或第三方启动器（Raycast / Alfred）冲突，可一键切换下方安全组合。'
+          ? `⌥Space 与 macOS 输入法切换或第三方启动器（${launcherTag}）冲突，可一键切换下方安全组合。`
           : '与 macOS 输入法切换快捷键（⌃Space / ⌥Space）冲突，可一键切换下方安全组合。',
         suggestions,
       };

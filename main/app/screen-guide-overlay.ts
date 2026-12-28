@@ -18,6 +18,7 @@ import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './c
  */
 export const SCREEN_GUIDE_WINDOW_TITLE = 'Klaus Screen Guide';
 const DISMISS_ACTION_PREFIX = 'https://klaus-guide.invalid/dismiss/';
+const MOVE_PLATTER_ACTION_PREFIX = 'https://klaus-guide.invalid/move/';
 
 export interface ScreenGuideOverlayDependencies {
   log(message: string): void;
@@ -68,10 +69,14 @@ const INLINE_ICON_SVG: Record<string, string> = {
   pin: '<svg class="guide-inline-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5.5 2.5h5l-.8 4.2 2.3 2v1.1H8.7v3.7h-1.4V9.8H4V8.7l2.3-2z" fill="currentColor"/></svg>',
 };
 
-/** Safely escape text and expand inline `[[icon:name]]` or `[[sf:name]]` tokens into pure SVG icons. */
+/** Safely escape text, render inline Markdown (`**bold**`, `*italic*`, `` `code` ``), and expand `[[icon:name]]`/`[[sf:name]]` tokens into pure SVG icons. */
 export function renderGuideRichText(text: string): string {
-  const escaped = escapeHtml(text);
-  return escaped.replace(/\[\[(?:icon|sf):([a-zA-Z0-9._-]+)\]\]/g, (_match, rawName: string) => {
+  let html = escapeHtml(text);
+  html = html.replace(/`([^`\n]+)`/g, '<code class="guide-inline-code">$1</code>');
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
+  html = html.replace(/\n/g, '<br />');
+  return html.replace(/\[\[(?:icon|sf):([a-zA-Z0-9._-]+)\]\]/g, (_match, rawName: string) => {
     const key = rawName.toLowerCase();
     return INLINE_ICON_SVG[key] ?? INLINE_ICON_SVG[key.split('.')[0] ?? ''] ?? INLINE_ICON_SVG.sparkle!;
   });
@@ -148,6 +153,21 @@ export function parseGuideDismissNavigation(url: string): string | null {
   }
 }
 
+/** Parse a dragged frosted-platter move sentinel URL into `{ id, dx, dy }`. */
+export function parseGuideMoveNavigation(url: string): { id: string; dx: number; dy: number } | null {
+  if (!url.startsWith(MOVE_PLATTER_ACTION_PREFIX)) return null;
+  const rest = url.slice(MOVE_PLATTER_ACTION_PREFIX.length);
+  const [rawId, query = ''] = rest.split('?');
+  if (!rawId) return null;
+  let id = '';
+  try { id = decodeURIComponent(rawId); } catch { return null; }
+  const params = new URLSearchParams(query);
+  const dx = Number(params.get('dx'));
+  const dy = Number(params.get('dy'));
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+  return { id, dx: Math.round(dx), dy: Math.round(dy) };
+}
+
 /** Partition global DIP annotations onto the displays whose bounds they intersect. */
 export function partitionAnnotationsByDisplay(
   displays: readonly ScreenGuideDisplay[],
@@ -193,8 +213,9 @@ export function computeGroupDismissPills(
   const pillH = 30;
   const placements: GuideDismissPillPlacement[] = [];
   for (const [groupId, info] of groups) {
-    const x = clamp(info.bounds.x + info.bounds.width - pillW, displayBounds.x + 8, displayBounds.x + displayBounds.width - pillW - 8);
-    const y = clamp(info.bounds.y - 6, displayBounds.y + 8, displayBounds.y + displayBounds.height - pillH - 8);
+    // Place the close pill outside the top-right corner so it never overlaps platter body copy.
+    const x = clamp(info.bounds.x + info.bounds.width + 6, displayBounds.x + 8, displayBounds.x + displayBounds.width - pillW - 8);
+    const y = clamp(info.bounds.y - 10, displayBounds.y + 8, displayBounds.y + displayBounds.height - pillH - 8);
     placements.push({
       groupId,
       color: info.color,
@@ -259,6 +280,17 @@ export function screenGuideOverlayHtml(
   const platterParts: string[] = [];
   const svgParts: string[] = [];
   const labelParts: string[] = [];
+  const rasterInkCommands: Array<{
+    tool: ScreenGuideInkTool;
+    color: string;
+    width: number;
+    opacity: number;
+    dash?: number[];
+    linecap: 'round' | 'square';
+    points?: Array<{ x: number; y: number }>;
+    rect?: { x: number; y: number; w: number; h: number; r: number };
+    text?: { x: number; y: number; value: string; size: number; weight: number };
+  }> = [];
 
   for (const item of annotations) {
     const tokens = resolveColorTokens(item.color);
@@ -300,39 +332,52 @@ export function screenGuideOverlayHtml(
       const tool: ScreenGuideInkTool = item.inkTool ?? 'pen';
       const spec = INK_TOOL_RENDER[tool] ?? INK_TOOL_RENDER.pen;
       const strokeWidth = item.strokeWidthPx ?? spec.width;
-      const speedMs = Math.max(120, Math.round(360 / (item.strokeSpeed ?? 1)));
+      const dashNums = spec.dash ? spec.dash.split(/\s+/).map(Number).filter(Number.isFinite) : undefined;
       if (tool === 'bg') {
         const bw = Math.max(12, item.width ?? 160);
         const bh = Math.max(12, item.height ?? 90);
-        svgParts.push(
-          `<g class="guide-item guide-ink-bg${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
-            `<rect x="${num(lx)}" y="${num(ly)}" width="${num(bw)}" height="${num(bh)}" rx="${num(item.radius ?? 14)}" fill="${tokens.stroke}" fill-opacity="${spec.opacity}" />` +
-          `</g>`,
-        );
+        rasterInkCommands.push({
+          tool,
+          color: tokens.stroke,
+          width: strokeWidth,
+          opacity: spec.opacity,
+          linecap: spec.linecap,
+          rect: { x: lx, y: ly, w: bw, h: bh, r: item.radius ?? 14 },
+        });
       } else if (tool === 'text1' && item.label) {
         const typo = item.typography ? TYPOGRAPHY_CSS[item.typography] : TYPOGRAPHY_CSS.title3;
-        svgParts.push(
-          `<g class="guide-item guide-ink-text${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
-            `<text x="${num(lx)}" y="${num(ly)}" fill="${tokens.stroke}" stroke="rgba(255,255,255,0.92)" stroke-width="3.5" paint-order="stroke" font-size="${typo.size}" font-weight="${typo.weight}" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${escapeHtml(item.label)}</text>` +
-          `</g>`,
-        );
+        rasterInkCommands.push({
+          tool,
+          color: tokens.stroke,
+          width: strokeWidth,
+          opacity: spec.opacity,
+          linecap: spec.linecap,
+          text: { x: lx, y: ly, value: item.label, size: typo.size, weight: typo.weight },
+        });
         continue;
       } else if (item.points && item.points.length >= 2) {
-        const pts = item.points.map(pt => `${num(pt.x - displayBounds.x)},${num(pt.y - displayBounds.y)}`).join(' ');
-        const dashAttr = spec.dash ? ` stroke-dasharray="${spec.dash}"` : '';
-        const filterAttr = spec.filter ? ` filter="${spec.filter}"` : '';
-        const inkColor = tool === 'eraser' ? 'rgba(255,255,255,0.92)' : tokens.stroke;
-        const extraClass = tool === 'selection' ? ' guide-ink-selection' : '';
-        svgParts.push(
-          `<g class="guide-item${extraClass}${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="${tool}"${persistentAttr} style="${fadeStyle}">` +
-            (tool !== 'pen4' && tool !== 'selection' && tool !== 'eraser'
-              ? `<polyline class="guide-stroke-halo" pathLength="100" points="${pts}" fill="none" stroke="rgba(255,255,255,0.82)" stroke-width="${num(strokeWidth + 3.2)}" stroke-linecap="${spec.linecap}" stroke-linejoin="round" style="animation-duration:${speedMs}ms;" />`
-              : '') +
-            `<polyline class="${tool === 'selection' ? 'guide-marching-ants' : 'guide-stroke-draw'}" ${tool === 'selection' ? '' : 'pathLength="100" '}points="${pts}" fill="none" stroke="${inkColor}" stroke-width="${num(strokeWidth)}" stroke-opacity="${spec.opacity}" stroke-linecap="${spec.linecap}" stroke-linejoin="round"${dashAttr}${filterAttr} style="${tool === 'selection' ? '' : `animation-duration:${speedMs}ms;`}" />` +
-          `</g>`,
-        );
-        anchorX = item.points[0]!.x - displayBounds.x;
-        anchorY = item.points[0]!.y - displayBounds.y - 10;
+        const localPts = item.points.map(pt => ({ x: pt.x - displayBounds.x, y: pt.y - displayBounds.y }));
+        if (tool === 'selection') {
+          const pts = localPts.map(pt => `${num(pt.x)},${num(pt.y)}`).join(' ');
+          svgParts.push(
+            `<g class="guide-item guide-ink-selection${obscuredClass}" data-guide-id="${escapeHtml(item.id)}" data-guide-group="${gid}" data-ink-tool="selection"${persistentAttr} style="${fadeStyle}">` +
+              `<polyline class="guide-marching-ants" points="${pts}" fill="none" stroke="${tokens.stroke}" stroke-width="${num(strokeWidth)}" stroke-opacity="${spec.opacity}" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5" />` +
+            `</g>`,
+          );
+        } else {
+          // Rasterized on <canvas class="guide-ink-canvas"> so eraser uses true destination-out alpha erasure.
+          rasterInkCommands.push({
+            tool,
+            color: tokens.stroke,
+            width: strokeWidth,
+            opacity: spec.opacity,
+            dash: dashNums,
+            linecap: spec.linecap,
+            points: localPts,
+          });
+        }
+        anchorX = localPts[0]!.x;
+        anchorY = localPts[0]!.y - 10;
       } else if (item.width !== undefined && item.height !== undefined) {
         const rw = Math.max(8, item.width);
         const rh = Math.max(8, item.height);
@@ -473,15 +518,28 @@ export function screenGuideOverlayHtml(
     -webkit-backdrop-filter: blur(22px) saturate(180%);
     box-shadow: 0 14px 36px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.72);
     color: #0f172a;
-    pointer-events: none;
+    pointer-events: auto;
+    cursor: grab;
+    z-index: 4;
     transition: opacity 180ms ease-out;
   }
+  .guide-platter.is-dragging { cursor: grabbing; }
+  .guide-platter[data-draggable="false"] { pointer-events: none; cursor: default; }
   .guide-platter-grip {
     display: block; width: 28px; height: 3.5px; border-radius: 999px;
-    margin: 0 auto 8px; background: rgba(15, 23, 42, 0.22);
+    margin: 0 auto 8px; background: rgba(15, 23, 42, 0.24);
   }
   .guide-platter-body {
-    display: flex; align-items: center; gap: 8px; line-height: 1.38;
+    display: flex; align-items: flex-start; gap: 8px; line-height: 1.42;
+  }
+  .guide-platter-body strong { font-weight: 700; color: #0b1220; }
+  .guide-inline-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.9em; padding: 1px 5px; border-radius: 5px;
+    background: rgba(15, 23, 42, 0.09); color: #1d4ed8;
+  }
+  canvas.guide-ink-canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; z-index: 2;
   }
   .guide-inline-icon {
     display: inline-block; vertical-align: -2px; margin-right: 3px; flex-shrink: 0;
@@ -556,7 +614,7 @@ export function screenGuideOverlayHtml(
 </style>
 </head>
 <body>
-  ${platterParts.join('\n  ')}
+  <canvas id="guide-ink-canvas" class="guide-ink-canvas" data-raster-eraser="destination-out" width="${width}" height="${height}"></canvas>
   <svg class="guide-canvas" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <filter id="guide-ink-glow" x="-30%" y="-30%" width="160%" height="160%">
@@ -566,7 +624,93 @@ export function screenGuideOverlayHtml(
     </defs>
     ${svgParts.join('\n    ')}
   </svg>
+  ${platterParts.join('\n  ')}
   ${labelParts.join('\n  ')}
+  <script data-klaus-guide-runtime="1">
+    (function() {
+      var canvas = document.getElementById('guide-ink-canvas');
+      if (canvas) {
+        var ctx = canvas.getContext('2d');
+        if (ctx) {
+          var dpr = Math.min(2, window.devicePixelRatio || 1);
+          var w = ${width}, h = ${height};
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+          ctx.scale(dpr, dpr);
+          var commands = ${JSON.stringify(rasterInkCommands).replace(/</g, '\\u003c')};
+          for (var i = 0; i < commands.length; i++) {
+            var cmd = commands[i];
+            ctx.save();
+            if (cmd.tool === 'eraser') {
+              ctx.globalCompositeOperation = 'destination-out';
+              ctx.globalAlpha = 1;
+              ctx.strokeStyle = 'rgba(0,0,0,1)';
+            } else {
+              ctx.globalCompositeOperation = 'source-over';
+              ctx.globalAlpha = cmd.opacity;
+              ctx.strokeStyle = cmd.color;
+              ctx.fillStyle = cmd.color;
+            }
+            ctx.lineWidth = cmd.width;
+            ctx.lineCap = cmd.linecap;
+            ctx.lineJoin = 'round';
+            if (cmd.dash && cmd.dash.length) ctx.setLineDash(cmd.dash);
+            if (cmd.tool === 'pen5') { ctx.shadowColor = cmd.color; ctx.shadowBlur = 10; }
+            if (cmd.rect) {
+              ctx.beginPath();
+              ctx.roundRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h, cmd.rect.r);
+              ctx.fill();
+            } else if (cmd.text) {
+              ctx.font = cmd.text.weight + ' ' + cmd.text.size + 'px -apple-system, BlinkMacSystemFont, sans-serif';
+              ctx.lineWidth = 3.5;
+              ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+              ctx.strokeText(cmd.text.value, cmd.text.x, cmd.text.y);
+              ctx.fillText(cmd.text.value, cmd.text.x, cmd.text.y);
+            } else if (cmd.points && cmd.points.length >= 2) {
+              ctx.beginPath();
+              ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
+              for (var j = 1; j < cmd.points.length; j++) ctx.lineTo(cmd.points[j].x, cmd.points[j].y);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+      }
+      var platters = document.querySelectorAll('.guide-platter[data-draggable="true"]');
+      for (var p = 0; p < platters.length; p++) {
+        (function(el) {
+          var dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+          el.addEventListener('pointerdown', function(ev) {
+            dragging = true;
+            startX = ev.screenX;
+            startY = ev.screenY;
+            origLeft = parseFloat(el.style.left) || 0;
+            origTop = parseFloat(el.style.top) || 0;
+            el.classList.add('is-dragging');
+            try { el.setPointerCapture(ev.pointerId); } catch (_) {}
+          });
+          el.addEventListener('pointermove', function(ev) {
+            if (!dragging) return;
+            var dx = ev.screenX - startX;
+            var dy = ev.screenY - startY;
+            el.style.left = (origLeft + dx) + 'px';
+            el.style.top = (origTop + dy) + 'px';
+          });
+          el.addEventListener('pointerup', function(ev) {
+            if (!dragging) return;
+            dragging = false;
+            el.classList.remove('is-dragging');
+            var dx = Math.round(ev.screenX - startX);
+            var dy = Math.round(ev.screenY - startY);
+            if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
+              var id = el.getAttribute('data-guide-id') || '';
+              if (id) window.location.href = '${MOVE_PLATTER_ACTION_PREFIX}' + encodeURIComponent(id) + '?dx=' + dx + '&dy=' + dy;
+            }
+          });
+        })(platters[p]);
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -594,7 +738,7 @@ function guideWindowOptions(bounds: Bounds) {
     backgroundColor: '#00000000',
     ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
     webPreferences: {
-      javascript: false,
+      javascript: true,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -615,6 +759,8 @@ export class ScreenGuideOverlay {
   private readonly windows = new Map<number, BrowserWindow>();
   private readonly dismissWindows = new Map<string, BrowserWindow>();
   private readonly dismissRegions = new Map<string, { groupBounds: Bounds; pillBounds: Bounds }>();
+  private readonly platterRegions = new Map<number, Bounds[]>();
+  private readonly platterInteractive = new Map<number, boolean>();
   private hoverPollTimer?: NodeJS.Timeout;
   private destroyed = false;
   private topologyBound = false;
@@ -691,8 +837,16 @@ export class ScreenGuideOverlay {
 
       for (const display of activeDisplays) {
         const items = byDisplay.get(display.id);
-        if (!items || items.length === 0) continue;
+        if (!items || items.length === 0) {
+          this.platterRegions.delete(display.id);
+          continue;
+        }
         const window = this.ensureWindow(display);
+        const draggableBoxes = items
+          .filter(item => item.shape === 'platter' && item.draggable !== false && !item.obscured)
+          .map(item => annotationVisualBounds(item));
+        if (draggableBoxes.length > 0) this.platterRegions.set(display.id, draggableBoxes);
+        else this.platterRegions.delete(display.id);
         const bounds = {
           x: Math.round(display.bounds.x),
           y: Math.round(display.bounds.y),
@@ -727,7 +881,7 @@ export class ScreenGuideOverlay {
           this.dismissRegions.delete(key);
         }
       }
-      this.ensureHoverPoll(activeDismissKeys.size > 0);
+      this.ensureHoverPoll(activeDismissKeys.size > 0 || this.platterRegions.size > 0);
     } catch (error) {
       this.deps.log(`screen guide overlay render failed: ${String(error)}`);
     }
@@ -758,8 +912,16 @@ export class ScreenGuideOverlay {
       window = new BrowserWindow(guideWindowOptions(display.bounds));
       configureClickThroughOverlay(window, message => this.deps.log(message));
       applyOverlayCaptureProtection(window, message => this.deps.log(message));
+      window.webContents.on('will-navigate', (event, url) => {
+        const moved = parseGuideMoveNavigation(url);
+        if (!moved) return;
+        event.preventDefault();
+        this.deps.onMovePlatter?.(moved.id, moved.dx, moved.dy);
+      });
       window.on('closed', () => {
         if (this.windows.get(display.id) === window) this.windows.delete(display.id);
+        this.platterRegions.delete(display.id);
+        this.platterInteractive.delete(display.id);
       });
       this.windows.set(display.id, window);
     }
@@ -829,12 +991,28 @@ export class ScreenGuideOverlay {
     }
     if (this.hoverPollTimer) return;
     this.hoverPollTimer = setInterval(() => {
-      if (this.destroyed || this.dismissWindows.size === 0) {
+      if (this.destroyed || (this.dismissWindows.size === 0 && this.platterRegions.size === 0)) {
         this.ensureHoverPoll(false);
         return;
       }
       for (const [key, win] of this.dismissWindows.entries()) {
         this.syncDismissPillVisibility(key, win);
+      }
+      try {
+        const pt = screen.getCursorScreenPoint();
+        for (const [displayId, boxes] of this.platterRegions.entries()) {
+          const win = this.windows.get(displayId);
+          if (!win || win.isDestroyed()) continue;
+          const overPlatter = boxes.some(b =>
+            pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height,
+          );
+          if (this.platterInteractive.get(displayId) !== overPlatter) {
+            this.platterInteractive.set(displayId, overPlatter);
+            win.setIgnoreMouseEvents(!overPlatter, overPlatter ? undefined : { forward: true });
+          }
+        }
+      } catch {
+        // Ignore transient cursor query errors on headless environments.
       }
     }, 90);
     this.hoverPollTimer.unref?.();

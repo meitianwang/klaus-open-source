@@ -15,6 +15,7 @@ export interface TaskNoteItem {
   title: string;
   content: string;
   author: 'model' | 'user';
+  done?: boolean;
   wordCount: number;
   createdAt: string;
   updatedAt: string;
@@ -214,6 +215,21 @@ export class ComputerUseTaskNotes {
 
     this.save();
     return { note: { ...saved }, truncated: clamped.truncated };
+  }
+
+  toggleDone(noteId: string, done?: boolean): TaskNoteItem | undefined {
+    const idx = this.notes.findIndex(item => item.id === noteId);
+    if (idx < 0) return undefined;
+    const prev = this.notes[idx]!;
+    const nextDone = typeof done === 'boolean' ? done : !Boolean(prev.done);
+    const updated: TaskNoteItem = {
+      ...prev,
+      done: nextDone,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.notes[idx] = updated;
+    this.save();
+    return { ...updated };
   }
 
   remove(noteId: string): boolean {

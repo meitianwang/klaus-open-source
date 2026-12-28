@@ -83,9 +83,9 @@ export function computeBezierDeparturePath(
   const delayMs = Math.max(8, Math.round(durationMs / steps));
   const midX = (from.x + to.x) / 2;
   const midY = (from.y + to.y) / 2;
-  const arcOffset = Math.min(90, dist * 0.18);
-  const ctrlX = midX + (to.x >= from.x ? -arcOffset * 0.35 : arcOffset * 0.35);
-  const ctrlY = midY - arcOffset * 0.65;
+  const arcOffset = Math.min(120, Math.max(40, dist * 0.28));
+  const ctrlX = midX + (to.x >= from.x ? -arcOffset * 0.42 : arcOffset * 0.42);
+  const ctrlY = midY - arcOffset * 0.78;
   const points: Array<{ x: number; y: number; delayMs: number; tiltDeg: number }> = [];
   let prevX = from.x;
   for (let i = 1; i <= steps; i++) {
@@ -105,36 +105,45 @@ export function computeBezierDeparturePath(
 function cursorBodySvg(style: AiCursorStyle, accent: string): string {
   if (style === 'clickEffects') {
     return `<g id="cursor-body" data-style="clickEffects">
-      <circle cx="0" cy="0" r="4.5" fill="${accent}" fill-opacity="0.85" stroke="#ffffff" stroke-width="1.5" />
+      <circle cx="0" cy="0" r="10.5" fill="none" stroke="#f59e0b" stroke-width="2" stroke-opacity="0.72" />
+      <circle cx="0" cy="0" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.8" />
     </g>`;
   }
   if (style === 'system') {
     return `<g id="cursor-body" data-style="system">
-      <path id="cursor-arrow" d="M 0 0 L 0 21 L 5.4 15.8 L 9.4 24.4 L 12.6 22.8 L 8.6 14.3 L 15.8 14.3 Z"
-        fill="#0b0d12" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round" />
+      <path id="cursor-arrow" d="M 0 0 L 0 20.5 L 5.2 15.6 L 9.0 23.8 L 12.1 22.4 L 8.3 14.2 L 15.2 14.2 Z"
+        fill="#111827" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
     </g>`;
   }
   if (style === 'black') {
     return `<g id="cursor-body" data-style="black">
-      <path id="cursor-arrow" d="M 0 0 L 0 22 L 6 16.5 L 10.6 25.2 L 14 23.4 L 9.4 14.8 L 17 14.8 Z"
-        fill="#050608" stroke="rgba(255,255,255,0.94)" stroke-width="2.2" stroke-linejoin="round" />
-      <circle id="cursor-badge" cx="15" cy="21" r="3.4" fill="${accent}" stroke="#ffffff" stroke-width="1.4" />
+      <path id="cursor-arrow" d="M 0 0 L 17.5 11.2 L 9.8 13.0 L 6.4 21.8 Z"
+        fill="#050608" stroke="#f8fafc" stroke-width="2.1" stroke-linejoin="round" />
+      <rect id="cursor-badge" x="11.5" y="15.5" width="7.2" height="7.2" rx="2" fill="#f59e0b" stroke="#050608" stroke-width="1.2" />
     </g>`;
   }
   if (style === 'cua') {
     return `<g id="cursor-body" data-style="cua">
-      <circle cx="0" cy="0" r="9.5" fill="rgba(15,23,42,0.12)" stroke="${accent}" stroke-width="1.8" stroke-dasharray="4 2.5" />
-      <line x1="-13" y1="0" x2="-4" y2="0" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
-      <line x1="4" y1="0" x2="13" y2="0" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
-      <line x1="0" y1="-13" x2="0" y2="-4" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
-      <line x1="0" y1="4" x2="0" y2="13" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" />
-      <circle id="cursor-badge" cx="0" cy="0" r="2.8" fill="${accent}" stroke="#ffffff" stroke-width="1.2" />
+      <circle cx="0" cy="0" r="10.5" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="2" stroke-dasharray="4 2.5" />
+      <line x1="-14" y1="0" x2="-4.5" y2="0" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+      <line x1="4.5" y1="0" x2="14" y2="0" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+      <line x1="0" y1="-14" x2="0" y2="-4.5" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+      <line x1="0" y1="4.5" x2="0" y2="14" stroke="#10b981" stroke-width="2" stroke-linecap="round" />
+      <circle id="cursor-badge" cx="0" cy="0" r="3.2" fill="#10b981" stroke="#ffffff" stroke-width="1.4" />
     </g>`;
   }
   return `<g id="cursor-body" data-style="companion">
-    <path id="cursor-arrow" d="M 0 0 L 0 21 L 5.6 15.8 L 9.8 24.4 L 13.2 22.8 L 9.0 14.3 L 16.2 14.3 Z"
-      fill="${accent}" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" />
-    <circle id="cursor-badge" cx="15" cy="21" r="4" fill="#ffffff" stroke="${accent}" stroke-width="1.6" />
+    <defs>
+      <linearGradient id="companion-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#06b6d4" />
+        <stop offset="55%" stop-color="${accent}" />
+        <stop offset="100%" stop-color="#6366f1" />
+      </linearGradient>
+    </defs>
+    <path id="cursor-arrow" d="M 0 0 L 1.2 20.8 Q 2.2 21.8 4.0 20.0 L 7.4 16.4 L 11.4 24.0 Q 12.6 24.4 13.8 23.6 Q 14.8 22.8 14.2 21.6 L 10.4 14.4 L 16.8 13.6 Q 18.0 12.6 16.8 11.2 Z"
+      fill="url(#companion-grad)" stroke="#ffffff" stroke-width="2.1" stroke-linejoin="round" />
+    <circle id="cursor-badge" cx="16" cy="21" r="4.6" fill="#ffffff" stroke="#06b6d4" stroke-width="1.8" />
+    <path d="M 16 18.4 L 16.8 20.2 L 18.6 21 L 16.8 21.8 L 16 23.6 L 15.2 21.8 L 13.4 21 L 15.2 20.2 Z" fill="#2563eb" />
   </g>`;
 }
 

@@ -68,6 +68,17 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
   const w = Math.max(120, Math.round(spec.bounds.width));
   const h = Math.max(90, Math.round(spec.bounds.height));
   const svgParts: string[] = [];
+  const rasterInkCommands: Array<{
+    tool: ScreenGuideInkTool;
+    color: string;
+    width: number;
+    opacity: number;
+    dash?: number[];
+    linecap: 'round' | 'square';
+    points?: Array<{ x: number; y: number }>;
+    rect?: { x: number; y: number; w: number; h: number; r: number };
+    text?: { x: number; y: number; value: string; size: number };
+  }> = [];
 
   for (const item of spec.annotations) {
     const stroke = resolveColor(item.color);
@@ -77,23 +88,41 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
       const tool: ScreenGuideInkTool = item.inkTool ?? 'pen';
       const style = INK_TOOL_STROKE_SPEC[tool] ?? INK_TOOL_STROKE_SPEC.pen;
       const sw = item.strokeWidthPx ?? style.width;
+      const dash = style.dash ? style.dash.split(/\s+/).map(Number).filter(Number.isFinite) : undefined;
       if (tool === 'bg') {
-        svgParts.push(
-          `<rect x="${num(lx)}" y="${num(ly)}" width="${num(item.width ?? w)}" height="${num(item.height ?? h)}" rx="14" fill="${stroke}" fill-opacity="${style.opacity}" />`,
-        );
+        rasterInkCommands.push({
+          tool,
+          color: stroke,
+          width: sw,
+          opacity: style.opacity,
+          linecap: style.linecap,
+          rect: { x: lx, y: ly, w: item.width ?? w, h: item.height ?? h, r: item.radius ?? 14 },
+        });
       } else if (tool === 'text1' && item.label) {
-        svgParts.push(
-          `<text x="${num(lx)}" y="${num(ly)}" fill="${stroke}" font-size="${num(Math.max(13, sw * 8))}" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, sans-serif">${escapeHtml(item.label)}</text>`,
-        );
+        rasterInkCommands.push({
+          tool,
+          color: stroke,
+          width: sw,
+          opacity: style.opacity,
+          linecap: style.linecap,
+          text: { x: lx, y: ly, value: item.label, size: Math.max(13, sw * 8) },
+        });
       } else if (item.points && item.points.length >= 2) {
-        const pts = item.points.map(p => `${num(p.x - spec.bounds.x)},${num(p.y - spec.bounds.y)}`).join(' ');
-        const dashAttr = style.dash ? ` stroke-dasharray="${style.dash}"` : '';
-        const filterAttr = style.filter ? ` filter="${style.filter}"` : '';
-        const animClass = tool === 'selection' ? ' class="canvas-marching-ants"' : '';
-        const strokeColor = tool === 'eraser' ? 'rgba(255,255,255,0.88)' : stroke;
-        svgParts.push(
-          `<polyline${animClass} points="${pts}" fill="none" stroke="${strokeColor}" stroke-width="${num(sw)}" stroke-opacity="${style.opacity}" stroke-linecap="${style.linecap}" stroke-linejoin="round"${dashAttr}${filterAttr} />`,
-        );
+        rasterInkCommands.push({
+          tool,
+          color: stroke,
+          width: sw,
+          opacity: style.opacity,
+          dash,
+          linecap: style.linecap,
+          points: item.points.map(p => ({ x: p.x - spec.bounds.x, y: p.y - spec.bounds.y })),
+        });
+        if (tool === 'selection') {
+          const pts = item.points.map(p => `${num(p.x - spec.bounds.x)},${num(p.y - spec.bounds.y)}`).join(' ');
+          svgParts.push(
+            `<polyline class="canvas-marching-ants" points="${pts}" fill="none" stroke="${stroke}" stroke-width="${num(sw)}" stroke-dasharray="7 5" stroke-linecap="round" stroke-linejoin="round" />`,
+          );
+        }
       }
     } else if (item.shape === 'rect') {
       svgParts.push(
@@ -112,14 +141,16 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
     }
     if (item.label && item.shape !== 'ink') {
       svgParts.push(
-        `<text x="${num(lx)}" y="${num(Math.max(18, ly - 8))}" fill="#0f172a" font-size="13" font-weight="600">${escapeHtml(item.label)}</text>`,
+        `<text x="${num(lx)}" y="${num(Math.max(18, ly - 8))}" fill="#f8fafc" stroke="rgba(15,23,42,0.72)" stroke-width="3" paint-order="stroke" font-size="13" font-weight="600">${escapeHtml(item.label)}</text>`,
       );
     }
   }
 
+  // Translucent frosted frame instead of an opaque white block so underlying desktop content stays legible.
   const frostedBg = spec.frosted !== false
-    ? `background:${spec.tint ?? 'rgba(255, 255, 255, 0.72)'};backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);border:1px solid rgba(255,255,255,0.58);box-shadow:0 18px 46px rgba(15,23,42,0.22);`
-    : 'background:transparent;';
+    ? `background:${spec.tint ?? 'rgba(15, 23, 42, 0.16)'};backdrop-filter:blur(12px) saturate(145%);-webkit-backdrop-filter:blur(12px) saturate(145%);border:1px solid rgba(255,255,255,0.34);box-shadow:0 16px 40px rgba(15,23,42,0.28), inset 0 1px 0 rgba(255,255,255,0.28);`
+    : 'background:transparent;border:1px dashed rgba(255,255,255,0.25);';
+  const safeCommandsJson = JSON.stringify(rasterInkCommands).replace(/</g, '\\u003c');
 
   return `<!doctype html>
 <html lang="en">
@@ -136,27 +167,30 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
     ${frostedBg}
   }
   .canvas-header {
-    position: absolute; top: 8px; left: 10px; right: 10px; z-index: 2;
+    position: absolute; top: 8px; left: 10px; right: 10px; z-index: 3;
     display: flex; align-items: center; justify-content: space-between;
     -webkit-app-region: drag;
   }
   .canvas-title {
-    font-size: 11px; font-weight: 600; color: rgba(15, 23, 42, 0.72);
-    padding: 3px 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.65);
+    font-size: 11px; font-weight: 600; color: rgba(248, 250, 252, 0.92);
+    padding: 3px 9px; border-radius: 999px; background: rgba(15, 23, 42, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.16);
   }
   .canvas-close {
     -webkit-app-region: no-drag;
-    width: 22px; height: 22px; border-radius: 999px; border: 1px solid rgba(15,23,42,0.12);
-    background: rgba(255, 255, 255, 0.84); color: #334155; font-size: 13px; line-height: 1;
+    width: 22px; height: 22px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.25);
+    background: rgba(15, 23, 42, 0.62); color: #f8fafc; font-size: 13px; line-height: 1;
     display: flex; align-items: center; justify-content: center; text-decoration: none;
-    opacity: 0.25; transition: opacity 150ms ease, background 150ms ease;
+    opacity: 0.35; transition: opacity 150ms ease, background 150ms ease;
   }
   .canvas-shell:hover .canvas-close, .canvas-close:focus {
-    opacity: 1; background: rgba(239, 68, 68, 0.14); color: #dc2626;
+    opacity: 1; background: rgba(239, 68, 68, 0.9); color: #ffffff;
   }
-  svg.canvas-stage {
-    position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+  canvas.canvas-ink-raster, svg.canvas-stage {
+    position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none;
   }
+  canvas.canvas-ink-raster { z-index: 1; }
+  svg.canvas-stage { z-index: 2; }
   .canvas-marching-ants {
     animation: canvas-ants 700ms linear infinite;
   }
@@ -167,11 +201,12 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
 </style>
 </head>
 <body>
-  <div class="canvas-shell" data-canvas-id="${escapeHtml(spec.id)}">
+  <div class="canvas-shell" data-canvas-id="${escapeHtml(spec.id)}" data-raster-eraser="destination-out">
     <div class="canvas-header">
       ${spec.title ? `<span class="canvas-title">${escapeHtml(spec.title)}</span>` : '<span></span>'}
       <a class="canvas-close" href="klaus-canvas-close://${encodeURIComponent(spec.id)}" aria-label="Close canvas">&times;</a>
     </div>
+    <canvas id="canvas-ink-raster" class="canvas-ink-raster" width="${w}" height="${h}"></canvas>
     <svg class="canvas-stage" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <filter id="canvas-glow" x="-30%" y="-30%" width="160%" height="160%">
@@ -182,6 +217,53 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
       ${svgParts.join('')}
     </svg>
   </div>
+  <script>
+    (function() {
+      var canvas = document.getElementById('canvas-ink-raster');
+      if (!canvas) return;
+      var ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      var dpr = Math.min(2, window.devicePixelRatio || 1);
+      var w = ${w}, h = ${h};
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.scale(dpr, dpr);
+      var commands = ${safeCommandsJson};
+      for (var i = 0; i < commands.length; i++) {
+        var cmd = commands[i];
+        ctx.save();
+        if (cmd.tool === 'eraser') {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = 'rgba(0,0,0,1)';
+        } else {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.globalAlpha = cmd.opacity;
+          ctx.strokeStyle = cmd.color;
+          ctx.fillStyle = cmd.color;
+        }
+        ctx.lineWidth = cmd.width;
+        ctx.lineCap = cmd.linecap;
+        ctx.lineJoin = 'round';
+        if (cmd.dash && cmd.dash.length) ctx.setLineDash(cmd.dash);
+        if (cmd.tool === 'pen5') { ctx.shadowColor = cmd.color; ctx.shadowBlur = 10; }
+        if (cmd.rect) {
+          ctx.beginPath();
+          ctx.roundRect(cmd.rect.x, cmd.rect.y, cmd.rect.w, cmd.rect.h, cmd.rect.r);
+          ctx.fill();
+        } else if (cmd.text) {
+          ctx.font = '600 ' + cmd.text.size + 'px -apple-system, BlinkMacSystemFont, sans-serif';
+          ctx.fillText(cmd.text.value, cmd.text.x, cmd.text.y);
+        } else if (cmd.points && cmd.points.length >= 2 && cmd.tool !== 'selection') {
+          ctx.beginPath();
+          ctx.moveTo(cmd.points[0].x, cmd.points[0].y);
+          for (var j = 1; j < cmd.points.length; j++) ctx.lineTo(cmd.points[j].x, cmd.points[j].y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -232,7 +314,7 @@ export class DesktopCanvasWindowManager {
         backgroundColor: '#00000000',
         ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
         webPreferences: {
-          javascript: false,
+          javascript: true,
           contextIsolation: true,
           sandbox: true,
           nodeIntegration: false,

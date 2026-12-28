@@ -35,7 +35,7 @@ export interface CompanionVeilDependencies {
   log(message: string): void;
 }
 
-const PHASE_PALETTE: Record<Exclude<CompanionVeilPhase, 'idle'>, {
+export const COMPANION_VEIL_PALETTE: Record<Exclude<CompanionVeilPhase, 'idle'>, {
   primary: string;
   secondary: string;
   tertiary: string;
@@ -43,34 +43,36 @@ const PHASE_PALETTE: Record<Exclude<CompanionVeilPhase, 'idle'>, {
   speedSec: number;
 }> = {
   listening: {
-    primary: 'rgba(56, 189, 248, 0.92)',
-    secondary: 'rgba(59, 130, 246, 0.85)',
-    tertiary: 'rgba(129, 140, 248, 0.78)',
-    vignette: 'rgba(37, 99, 235, 0.08)',
-    speedSec: 5.2,
+    primary: 'rgba(6, 182, 212, 0.94)',
+    secondary: 'rgba(59, 130, 246, 0.86)',
+    tertiary: 'rgba(56, 189, 248, 0.82)',
+    vignette: 'rgba(6, 182, 212, 0.09)',
+    speedSec: 5.0,
   },
   controlling: {
-    primary: 'rgba(245, 158, 11, 0.94)',
-    secondary: 'rgba(249, 115, 22, 0.86)',
-    tertiary: 'rgba(56, 189, 248, 0.80)',
-    vignette: 'rgba(245, 158, 11, 0.08)',
+    primary: 'rgba(16, 185, 129, 0.95)',
+    secondary: 'rgba(5, 150, 105, 0.88)',
+    tertiary: 'rgba(52, 211, 153, 0.82)',
+    vignette: 'rgba(16, 185, 129, 0.09)',
     speedSec: 3.4,
   },
   paused: {
-    primary: 'rgba(148, 163, 184, 0.80)',
-    secondary: 'rgba(100, 116, 139, 0.68)',
-    tertiary: 'rgba(96, 165, 250, 0.56)',
-    vignette: 'rgba(15, 23, 42, 0.09)',
-    speedSec: 6.4,
+    primary: 'rgba(245, 158, 11, 0.94)',
+    secondary: 'rgba(217, 119, 6, 0.86)',
+    tertiary: 'rgba(251, 191, 36, 0.80)',
+    vignette: 'rgba(245, 158, 11, 0.09)',
+    speedSec: 6.0,
   },
   guard: {
     primary: 'rgba(239, 68, 68, 0.96)',
     secondary: 'rgba(249, 115, 22, 0.92)',
     tertiary: 'rgba(251, 191, 36, 0.84)',
-    vignette: 'rgba(220, 38, 38, 0.11)',
+    vignette: 'rgba(220, 38, 38, 0.12)',
     speedSec: 2.2,
   },
 };
+
+const PHASE_PALETTE = COMPANION_VEIL_PALETTE;
 
 export function companionScreenVeilHtml(options: {
   phase: CompanionVeilPhase;

@@ -36,7 +36,7 @@ async function bundleIife(entry: string): Promise<string> {
     format: 'iife',
     platform: 'browser',
     target: 'safari15',
-    loader: { '.webp': 'dataurl', '.glsl': 'text' },
+    loader: { '.webp': 'dataurl', '.glsl': 'text', '.m4a': 'dataurl' },
     plugins: [{
       name: 'vite-raw-suffix',
       setup(build) {

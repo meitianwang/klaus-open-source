@@ -231,6 +231,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             method: 'appendReviewFrame',
             args: {},
           }, AbortSignal.timeout(1500)),
+          appendAudio: (pcmBase64, opts) => native.request({
+            resourceId: 'review-recorder',
+            operationId: randomUUID(),
+            generation: 1,
+            sequence: 1,
+            method: 'appendReviewAudio',
+            args: {
+              pcmBase64,
+              sampleRate: opts?.sampleRate ?? 24000,
+              channels: opts?.channels ?? 1,
+            },
+          }, AbortSignal.timeout(1500)),
           stop: () => native.request({
             resourceId: 'review-recorder',
             operationId: randomUUID(),
@@ -290,7 +302,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         taskNotes: rows.map(row => ({
           id: row.id,
           text: row.title ? `${row.title}: ${row.content}` : row.content,
-          done: false,
+          done: Boolean(row.done),
           updatedAtMs: Date.parse(row.updatedAt) || undefined,
         })),
         customRules: current.customRules,
@@ -308,7 +320,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       });
       companionNotesWindow.refresh();
     },
-    onToggleNote: () => {
+    onToggleNote: id => {
+      taskNotes.toggleDone(id);
       companionNotesWindow.refresh();
     },
     onDeleteNote: id => {
@@ -336,15 +349,32 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   };
   let companionVeilVoicePhase: CompanionVeilPhase = 'idle';
+  let guardConfirmActive = false;
+  let cursorDepartedTurn: string | undefined;
   let virtualInputRoutingActive = false;
   let virtualInputRoutingSeq = 0;
+  const resolveIslandOrigin = (): { x: number; y: number } => {
+    try {
+      const displays = screenGuideOverlay.displays();
+      const primary = displays[0];
+      if (primary) {
+        return {
+          x: Math.round(primary.bounds.x + primary.bounds.width / 2),
+          y: Math.round(primary.bounds.y + 38),
+        };
+      }
+    } catch { /* headless fallback */ }
+    return { x: 720, y: 38 };
+  };
   const setVirtualInputRoutingNative = (enabled: boolean): void => {
     if (process.platform !== 'darwin' || !backend.availability().available) {
       virtualInputRoutingActive = false;
+      diagnostics.recordVirtualInputRouting(false);
       return;
     }
     if (virtualInputRoutingActive === enabled) return;
     virtualInputRoutingActive = enabled;
+    diagnostics.recordVirtualInputRouting(enabled);
     const seq = ++virtualInputRoutingSeq;
     void native.request({
       resourceId: 'virtual-input-router',
@@ -367,11 +397,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   };
   const syncCompanionVeil = (): void => {
     const current = policy.get();
-    const phase: CompanionVeilPhase = yieldBarOwner
-      ? 'paused'
-      : overlayOwner
-        ? 'controlling'
-        : companionVeilVoicePhase;
+    const phase: CompanionVeilPhase = guardConfirmActive
+      ? 'guard'
+      : yieldBarOwner
+        ? 'paused'
+        : overlayOwner
+          ? 'controlling'
+          : companionVeilVoicePhase;
     companionVeil.setState({
       phase,
       style: current.companionVeilStyle,
@@ -404,6 +436,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('screen-guide-overlay', message),
     onDisplayTopologyChanged: displays => { screenGuide.reconcileDisplays(displays); },
     onDismissGroup: groupId => { screenGuide.dismissGroup(groupId); },
+    onMovePlatter: (id, dx, dy) => { screenGuide.updatePlatterOffset(id, dx, dy); },
   });
   const syncOcclusionPoll = (): void => {
     const needsGuidePoll = screenGuide.hasWindowAnchoredAnnotations();
@@ -499,7 +532,40 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     displays: () => screenGuideOverlay.displays(),
     convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
     onChange: (annotations, nowMs) => {
-      screenGuideOverlay.render(annotations, nowMs);
+      const overlayAnnotations = annotations.filter(item => !item.canvasId);
+      const canvasGroups = new Map<string, typeof annotations[number][]>();
+      for (const item of annotations) {
+        if (!item.canvasId) continue;
+        const list = canvasGroups.get(item.canvasId) ?? [];
+        list.push(item);
+        canvasGroups.set(item.canvasId, list);
+      }
+      for (const existingId of desktopCanvases.listIds()) {
+        if (!canvasGroups.has(existingId)) desktopCanvases.closeCanvas(existingId);
+      }
+      for (const [canvasId, items] of canvasGroups.entries()) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const it of items) {
+          minX = Math.min(minX, it.x);
+          minY = Math.min(minY, it.y);
+          maxX = Math.max(maxX, it.x + (it.width ?? 260));
+          maxY = Math.max(maxY, it.y + (it.height ?? 160));
+        }
+        const pad = 24;
+        desktopCanvases.upsert({
+          id: canvasId,
+          title: items.find(it => it.label)?.label?.slice(0, 32) ?? `Canvas ${canvasId}`,
+          bounds: {
+            x: Math.round(Number.isFinite(minX) ? minX - pad : 120),
+            y: Math.round(Number.isFinite(minY) ? minY - pad : 120),
+            width: Math.max(220, Math.round((Number.isFinite(maxX - minX) ? maxX - minX : 280) + pad * 2)),
+            height: Math.max(140, Math.round((Number.isFinite(maxY - minY) ? maxY - minY : 180) + pad * 2)),
+          },
+          frosted: true,
+          annotations: items,
+        });
+      }
+      screenGuideOverlay.render(overlayAnnotations, nowMs);
       syncOcclusionPoll();
       deps.onControlStateChange?.();
     },
@@ -518,8 +584,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
   });
   confirmCoordinator = new InPlaceConfirmCoordinator({
-    present: card => confirmCard.present(card),
-    dismiss: requestId => { confirmCard.dismiss(requestId); },
+    present: card => {
+      guardConfirmActive = true;
+      syncCompanionVeil();
+      confirmCard.present(card);
+    },
+    dismiss: requestId => {
+      guardConfirmActive = false;
+      syncCompanionVeil();
+      confirmCard.dismiss(requestId);
+    },
     displays: () => confirmCard.displays(),
     convertPoint: (point, space) => confirmCard.convertPoint(point, space),
     onStateChange: () => { deps.onControlStateChange?.(); },
@@ -583,6 +657,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     onPointerActivity: event => {
       const dip = screenGuideOverlay.convertPoint(event.point, event.space);
+      const turnKey = `${overlayOwner ?? activeCompanionSessionId ?? ''}:${overlayTurn ?? ''}`;
+      if (turnKey !== ':' && cursorDepartedTurn !== turnKey) {
+        cursorDepartedTurn = turnKey;
+        aiCursorOverlay.departFromIsland(resolveIslandOrigin(), event.point, {
+          space: event.space,
+          phase: event.kind === 'click' ? 'clicking' : 'moving',
+          button: event.button ?? 'left',
+        });
+        if (event.kind === 'click') companionVeil.pulseAt(dip, 'click');
+        return;
+      }
       if (event.kind === 'click') {
         aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left' });
         companionVeil.pulseAt(dip, 'click');
@@ -659,7 +744,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const hideOverlayFor = (id: string): void => {
     let changed = false;
     softYield.clearSession(id);
-    if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); aiCursorOverlay.hide(); changed = true; }
+    if (overlayOwner === id) {
+      overlayOwner = undefined;
+      overlayTurn = undefined;
+      cursorDepartedTurn = undefined;
+      overlay.hide();
+      aiCursorOverlay.returnToIsland(resolveIslandOrigin());
+      void sessionArchive.stopVideoSegment(id);
+      changed = true;
+    }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
     if (changed) {
       syncCompanionVeil();
@@ -688,7 +781,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     softYield.clearSession(sessionId);
     softYield.markPictureRequiredAfter(sessionId, Date.now());
     confirmCoordinator.cancelSession(sessionId, 'cancel');
-    aiCursorOverlay.hide();
+    cursorDepartedTurn = undefined;
+    aiCursorOverlay.returnToIsland(resolveIslandOrigin());
     setVirtualInputRoutingNative(false);
     void userYieldWatcher.stop();
     overlay.hide();
@@ -815,7 +909,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   };
   const stopActiveControl = (requestedSessionId?: string): { ok: boolean; stopped: boolean; sessionId?: string; feedback?: string } => {
     const targetSessionId = resolveActiveControlSession(requestedSessionId);
-    const clearedGuides = targetSessionId ? screenGuide.clearSession(targetSessionId) : screenGuide.clearAll();
+    const clearedGuides = targetSessionId
+      ? screenGuide.clearSession(targetSessionId, { preserveInterrupt: true })
+      : screenGuide.clearAll();
     const turnId = targetSessionId
       ? (yieldBarOwner?.sessionId === targetSessionId ? yieldBarOwner.turnId : undefined)
         ?? (overlayOwner === targetSessionId ? overlayTurn : undefined)
@@ -834,7 +930,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (targetSessionId) softYield.clearSession(targetSessionId);
     else softYield.clearAll();
     confirmCoordinator.cancelSession(targetSessionId, 'cancel');
-    aiCursorOverlay.hide();
+    cursorDepartedTurn = undefined;
+    aiCursorOverlay.returnToIsland(resolveIslandOrigin());
+    if (targetSessionId) void sessionArchive.stopVideoSegment(targetSessionId);
     overlayOwner = undefined;
     overlayTurn = undefined;
     yieldBarOwner = undefined;
@@ -870,6 +968,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     companionSoundCue?: boolean;
     companionTtsSummary?: boolean;
     companionFocusLock?: boolean;
+    companionWaveformPreset?: 'calm' | 'balanced' | 'reactive' | 'vivid';
+    companionBlossomBrightenMs?: number;
+    companionBlossomDimMs?: number;
+    companionWaveformFallSpeed?: number;
     lastReceipt?: QuickInputTurnReceipt;
     notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
   } => {
@@ -899,6 +1001,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       companionSoundCue: settingsSnap.companionSoundCue,
       companionTtsSummary: settingsSnap.companionTtsSummary,
       companionFocusLock: settingsSnap.companionFocusLock,
+      companionWaveformPreset: settingsSnap.companionWaveformPreset,
+      companionBlossomBrightenMs: settingsSnap.companionBlossomBrightenMs,
+      companionBlossomDimMs: settingsSnap.companionBlossomDimMs,
+      companionWaveformFallSpeed: settingsSnap.companionWaveformFallSpeed,
       ...(notes.length > 0 ? { notes } : {}),
     };
     const paused = Boolean(
@@ -1338,7 +1444,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         prunedArchiveSessions: archiveResult.removedSessions,
       };
     },
-    diagnosticsGet: () => diagnostics.snapshot(),
+    diagnosticsGet: () => ({
+      ...diagnostics.snapshot(),
+      hourlyInputStats: taskLedger.getHourlyStats(24),
+    }),
     diagnosticsOpenDir: async () => {
       try {
         const dir = diagnostics.directory();
@@ -1426,6 +1535,42 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       companionVeilVoicePhase = phase;
       syncCompanionVeil();
     },
+    setCompanionVeilVoicePhase(phase: CompanionVeilPhase): void {
+      companionVeilVoicePhase = phase;
+      syncCompanionVeil();
+    },
+    appendReviewAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<boolean> {
+      return sessionArchive.appendVideoAudio(sessionId, pcmBase64, options);
+    },
+    hourlyInputStats(hours = 24) {
+      return taskLedger.getHourlyStats(hours);
+    },
+    clearHourlyInputStats(): void {
+      taskLedger.clearHourlyStats();
+    },
+    async querySystemSettingsBounds(): Promise<{ x: number; y: number; width: number; height: number } | undefined> {
+      if (process.platform !== 'darwin' || !backend.availability().available) return undefined;
+      try {
+        const res = await native.request({
+          resourceId: 'permission-guide',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: 1,
+          method: 'systemSettingsWindowBounds',
+          args: {},
+        }, AbortSignal.timeout(1200));
+        if (res && typeof res === 'object' && !Array.isArray(res)) {
+          const row = res as Record<string, unknown>;
+          if (row.found === true && row.bounds && typeof row.bounds === 'object') {
+            const b = row.bounds as Record<string, unknown>;
+            if (typeof b.x === 'number' && typeof b.y === 'number' && typeof b.width === 'number' && typeof b.height === 'number') {
+              return { x: b.x, y: b.y, width: b.width, height: b.height };
+            }
+          }
+        }
+      } catch { /* non-fatal when helper unavailable */ }
+      return undefined;
+    },
     toggleNotesWindow(): boolean {
       return companionNotesWindow.toggle();
     },
@@ -1487,6 +1632,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       lastReceiptsBySession.delete(sessionId);
       latestReceipt = undefined;
       activeCompanionSessionId = sessionId;
+      if (policy.get().reviewRecordingEnabled) {
+        void sessionArchive.startVideoSegment(sessionId);
+      }
       deps.onControlStateChange?.();
     },
     clearCompanionSession(sessionId?: string): void {
@@ -1590,7 +1738,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           // Preserve persistent screen guides across normal turn completion (`done`)
           // until explicitly cleared or dismissed by the user; interrupted/terminal
           // errors still clear everything.
-          screenGuide.clearSession(id, event.type === 'done' ? { preservePersistent: true } : undefined);
+          screenGuide.clearSession(
+            id,
+            event.type === 'done'
+              ? { preservePersistent: true }
+              : event.type === 'interrupted'
+                ? { preserveInterrupt: true }
+                : undefined,
+          );
+          void sessionArchive.stopVideoSegment(id);
           escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
           deps.onControlStateChange?.();
         }

@@ -6,6 +6,12 @@ import { installTabFocusPolicy } from './app/tab-focus-policy'
 import { PetRealtimeClient } from './pets/realtime-client'
 import type { PetLiveVoiceState, PetVoiceEvent } from '../../contracts/desktop-pet-voice'
 import { CompanionOrbController } from './companion-orb'
+import startCueUrl from '../assets/companion-audio/start.m4a'
+import endCueUrl from '../assets/companion-audio/end.m4a'
+import confirmCueUrl from '../assets/companion-audio/confirm.m4a'
+import pauseCueUrl from '../assets/companion-audio/pause.m4a'
+import completeCueUrl from '../assets/companion-audio/complete.m4a'
+import deadAirCueUrl from '../assets/companion-audio/dead-air.m4a'
 import {
   DoubleEscapeTracker,
   QuickInputHistory,
@@ -21,6 +27,7 @@ import {
   playVoiceCue,
   readCompanionInputMode,
   readSoundMuted,
+  registerCompanionAudioAssets,
   resolveAutoVoiceFallback,
   shouldAutoRelistenTier2,
   shouldAutoStartCompanionVoice,
@@ -29,13 +36,25 @@ import {
   shouldDismissReceiptOnVoiceActivity,
   shouldHideOnBlur,
   shouldSpeakBrowserTtsSummary,
+  startDeadAirAmbient,
+  stopDeadAirAmbient,
   writeCompanionInputMode,
   writeSoundMuted,
   type CompanionInputMode,
+  type CompanionWaveformPreset,
   type IslandGlassForm,
   type QuickInputTurnReceipt,
   type VoiceEndpointDecision,
 } from './quick-input-helpers'
+
+registerCompanionAudioAssets({
+  start: startCueUrl,
+  end: endCueUrl,
+  confirm: confirmCueUrl,
+  pause: pauseCueUrl,
+  complete: completeCueUrl,
+  deadAir: deadAirCueUrl,
+})
 
 installTabFocusPolicy()
 
@@ -143,6 +162,10 @@ interface CompanionState {
   companionSoundCue?: boolean
   companionTtsSummary?: boolean
   companionFocusLock?: boolean
+  companionWaveformPreset?: CompanionWaveformPreset
+  companionBlossomBrightenMs?: number
+  companionBlossomDimMs?: number
+  companionWaveformFallSpeed?: number
   summonShortcut?: string
   stopShortcut?: string
   preferredForm?: IslandGlassForm
@@ -493,18 +516,35 @@ const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endR
         realtimeMicLevel = value
         updateLiveWaveforms()
       },
+      inputBins: bins => {
+        if (realtimeState.activity !== 'speaking') {
+          const spec = extract12BandLogSpectrum(bins, {
+            preset: companionState.companionWaveformPreset ?? 'balanced',
+            prevBands: lastRealtimeBands12,
+            noiseFloor: lastRealtimeNoiseFloor,
+            fallSpeed: companionState.companionWaveformFallSpeed,
+          })
+          lastRealtimeBands12 = spec.bands
+          lastRealtimeNoiseFloor = spec.nextNoiseFloor
+          updateLiveWaveforms()
+        }
+      },
       outputLevel: value => {
         realtimeOutputLevel = value
         updateLiveWaveforms()
       },
-      outputBands: bands => {
-        const syntheticBins = bands.flatMap(v => [Math.round(v * 255), Math.round(v * 235), Math.round(v * 215)])
-        const spec = extract12BandLogSpectrum(syntheticBins, {
+      outputBins: bins => {
+        const spec = extract12BandLogSpectrum(bins, {
+          preset: companionState.companionWaveformPreset ?? 'balanced',
           prevBands: lastRealtimeBands12,
           noiseFloor: lastRealtimeNoiseFloor,
+          fallSpeed: companionState.companionWaveformFallSpeed,
         })
         lastRealtimeBands12 = spec.bands
         lastRealtimeNoiseFloor = spec.nextNoiseFloor
+        updateLiveWaveforms()
+      },
+      outputBands: bands => {
         realtimeOutputBands = bands
         updateLiveWaveforms()
       },
@@ -655,6 +695,10 @@ function renderCompanion() {
     const wasVisible = !receiptEl.hidden
     if (showReceipt && receipt) {
       receiptEl.hidden = false
+      if (!wasVisible) {
+        playVoiceCue('complete', cueMuted)
+        stopDeadAirAmbient()
+      }
       receiptSummaryEl.textContent = receipt.stepCount > 0
         ? formatTurnReceiptSummary(receipt, lang)
         : (lang === 'zh' ? '屏幕协作已完成' : 'Screen Companion finished')
@@ -794,6 +838,10 @@ async function refreshCompanionState() {
         companionSoundCue: typeof next.companionSoundCue === 'boolean' ? next.companionSoundCue : companionState.companionSoundCue,
         companionTtsSummary: typeof next.companionTtsSummary === 'boolean' ? next.companionTtsSummary : companionState.companionTtsSummary,
         companionFocusLock: typeof next.companionFocusLock === 'boolean' ? next.companionFocusLock : companionState.companionFocusLock,
+        companionWaveformPreset: next.companionWaveformPreset ?? companionState.companionWaveformPreset,
+        companionBlossomBrightenMs: typeof next.companionBlossomBrightenMs === 'number' ? next.companionBlossomBrightenMs : companionState.companionBlossomBrightenMs,
+        companionBlossomDimMs: typeof next.companionBlossomDimMs === 'number' ? next.companionBlossomDimMs : companionState.companionBlossomDimMs,
+        companionWaveformFallSpeed: typeof next.companionWaveformFallSpeed === 'number' ? next.companionWaveformFallSpeed : companionState.companionWaveformFallSpeed,
         notes: Array.isArray(next.notes) ? next.notes : companionState.notes,
         lastReceipt: next.lastReceipt && typeof next.lastReceipt === 'object' ? next.lastReceipt : companionState.lastReceipt,
       }
@@ -1029,6 +1077,10 @@ function applyCompanionPayload(next: CompanionState | undefined) {
         companionSoundCue: next.companionSoundCue,
         companionTtsSummary: next.companionTtsSummary,
         companionFocusLock: next.companionFocusLock,
+        companionWaveformPreset: next.companionWaveformPreset,
+        companionBlossomBrightenMs: next.companionBlossomBrightenMs,
+        companionBlossomDimMs: next.companionBlossomDimMs,
+        companionWaveformFallSpeed: next.companionWaveformFallSpeed,
         summonShortcut: next.summonShortcut,
         stopShortcut: next.stopShortcut,
         preferredForm: next.preferredForm,
@@ -1043,8 +1095,14 @@ function applyCompanionPayload(next: CompanionState | undefined) {
     lastSubmittedSummary = ''
     if (companionState.status === 'controlling') {
       companionState.lastReceipt = undefined
+      startDeadAirAmbient(cueMuted)
+    } else {
+      stopDeadAirAmbient()
     }
+  } else {
+    stopDeadAirAmbient()
   }
+  syncBlossomShaderState()
   if (companionState.preferredForm && companionState.preferredForm !== islandForm) {
     setIslandForm(companionState.preferredForm, { focusInput: false })
   }
@@ -1549,6 +1607,9 @@ receiptDismissBtn?.addEventListener('click', () => dismissReceipt())
 
 btnPauseResume?.addEventListener('click', () => {
   if (companionState.mode !== 'control-companion') return
+  const pausing = companionState.status !== 'paused'
+  playVoiceCue(pausing ? 'pause' : 'confirm', cueMuted)
+  if (pausing) stopDeadAirAmbient()
   const work = companionState.status === 'paused'
     ? api?.resumeTurn?.(companionState.sessionId)
     : api?.fastCommand?.('pause', companionState.sessionId)
@@ -1741,6 +1802,163 @@ api?.onVirtualKey?.((ev: { keyCode: number; text: string; modifiers: string[]; i
     }
   }
 })
+
+// Real GPU WebGL liquid-glass Blossom + SubmittedInk fragment shader (with 2D fallback)
+// parametrized by companionBlossomBrightenMs and companionBlossomDimMs.
+const blossomCanvas = document.getElementById('qi-blossom-canvas') as HTMLCanvasElement | null
+let blossomIntensity = 0.28
+let blossomTargetIntensity = 0.28
+let blossomSubmitPulse = 0
+let blossomLastMs = performance.now()
+let blossomRaf: number | undefined
+
+function blossomPhaseRgb(): [number, number, number] {
+  if (companionState.mode === 'control-companion') {
+    if (companionState.status === 'paused') return [0.96, 0.62, 0.04]
+    return [0.06, 0.72, 0.51]
+  }
+  if (isRealtimeActive() || state === 'recording') return [0.02, 0.71, 0.83]
+  return [0.23, 0.51, 0.96]
+}
+
+function syncBlossomShaderState() {
+  const active = companionState.mode === 'control-companion' || isRealtimeActive() || state === 'recording'
+  blossomTargetIntensity = active ? 0.88 : 0.28
+}
+
+function triggerSubmittedInkPulse() {
+  blossomSubmitPulse = 1.0
+  playVoiceCue('confirm', cueMuted)
+}
+
+function initBlossomShader() {
+  if (!blossomCanvas) return
+  const gl = blossomCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true })
+    ?? blossomCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: true })
+  if (gl) {
+    const vsSrc = `attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`
+    const fsSrc = `precision mediump float;
+      varying vec2 vUv;
+      uniform float uTime;
+      uniform float uIntensity;
+      uniform float uSubmit;
+      uniform vec3 uColor;
+      void main() {
+        vec2 p = vUv - vec2(0.5);
+        float wave = 0.5 + 0.5 * sin(p.x * 5.2 + uTime * 1.4) * cos(p.y * 4.4 - uTime * 1.1);
+        float edge = smoothstep(0.18, 0.72, length(p * vec2(1.15, 1.65)));
+        float ripple = uSubmit * smoothstep(0.32, 0.0, abs(length(p) - (1.0 - uSubmit) * 0.85));
+        vec3 col = mix(uColor, vec3(0.45, 0.78, 1.0), wave * 0.35) + vec3(0.55, 0.85, 1.0) * ripple;
+        float alpha = (0.04 + edge * 0.14 * uIntensity + ripple * 0.26);
+        gl_FragColor = vec4(col * alpha, alpha);
+      }`
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type)
+      if (!sh) return null
+      gl.shaderSource(sh, src)
+      gl.compileShader(sh)
+      return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null
+    }
+    const vs = compile(gl.VERTEX_SHADER, vsSrc)
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc)
+    const prog = vs && fs ? gl.createProgram() : null
+    if (prog && vs && fs) {
+      gl.attachShader(prog, vs)
+      gl.attachShader(prog, fs)
+      gl.linkProgram(prog)
+      if (gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const buf = gl.createBuffer()
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+        const locPos = gl.getAttribLocation(prog, 'aPos')
+        const locTime = gl.getUniformLocation(prog, 'uTime')
+        const locInt = gl.getUniformLocation(prog, 'uIntensity')
+        const locSub = gl.getUniformLocation(prog, 'uSubmit')
+        const locCol = gl.getUniformLocation(prog, 'uColor')
+        blossomCanvas.dataset.renderer = 'webgl'
+        const renderWebGl = (now: number) => {
+          const dt = Math.max(1, Math.min(100, now - blossomLastMs))
+          blossomLastMs = now
+          const rampMs = blossomTargetIntensity > blossomIntensity
+            ? (companionState.companionBlossomBrightenMs ?? 220)
+            : (companionState.companionBlossomDimMs ?? 480)
+          const step = Math.min(1, dt / Math.max(50, rampMs))
+          blossomIntensity += (blossomTargetIntensity - blossomIntensity) * step
+          blossomSubmitPulse = Math.max(0, blossomSubmitPulse - dt / 420)
+          const [r, g, b] = blossomPhaseRgb()
+          gl.viewport(0, 0, blossomCanvas.width, blossomCanvas.height)
+          gl.clearColor(0, 0, 0, 0)
+          gl.clear(gl.COLOR_BUFFER_BIT)
+          gl.useProgram(prog)
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+          gl.enableVertexAttribArray(locPos)
+          gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0)
+          gl.uniform1f(locTime, now * 0.001)
+          gl.uniform1f(locInt, blossomIntensity)
+          gl.uniform1f(locSub, blossomSubmitPulse)
+          gl.uniform3f(locCol, r, g, b)
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+          blossomRaf = requestAnimationFrame(renderWebGl)
+        }
+        blossomRaf = requestAnimationFrame(renderWebGl)
+        return
+      }
+    }
+  }
+  const ctx2d = blossomCanvas.getContext('2d')
+  if (!ctx2d) return
+  blossomCanvas.dataset.renderer = '2d'
+  const render2d = (now: number) => {
+    const dt = Math.max(1, Math.min(100, now - blossomLastMs))
+    blossomLastMs = now
+    const [r, g, b] = blossomPhaseRgb()
+    const w = blossomCanvas.width
+    const h = blossomCanvas.height
+    ctx2d.clearRect(0, 0, w, h)
+    const grad = ctx2d.createRadialGradient(w * (0.5 + 0.14 * Math.sin(now * 0.0012)), h * 0.5, 10, w * 0.5, h * 0.5, w * 0.6)
+    grad.addColorStop(0, `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${(0.14 * blossomIntensity).toFixed(3)})`)
+    grad.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx2d.fillStyle = grad
+    ctx2d.fillRect(0, 0, w, h)
+    blossomSubmitPulse = Math.max(0, blossomSubmitPulse - dt / 420)
+    blossomRaf = requestAnimationFrame(render2d)
+  }
+  blossomRaf = requestAnimationFrame(render2d)
+}
+
+initBlossomShader()
+input.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && !ev.shiftKey && input.value.trim()) {
+    triggerSubmittedInkPulse()
+  }
+})
+window.addEventListener('beforeunload', () => {
+  if (blossomRaf !== undefined) cancelAnimationFrame(blossomRaf)
+  stopDeadAirAmbient()
+})
+;(window as unknown as Record<string, unknown>).__klausTestApplyQuickInputState = (payload: {
+  language?: 'zh' | 'en'
+  form?: IslandGlassForm
+  companion?: CompanionState
+  voiceRecording?: boolean
+  bands12?: number[]
+  draftText?: string
+}) => {
+  if (payload.language) applyLanguage(payload.language)
+  if (payload.companion) applyCompanionPayload(payload.companion)
+  if (payload.form) setIslandForm(payload.form, { focusInput: false })
+  if (typeof payload.draftText === 'string') input.value = payload.draftText
+  if (payload.voiceRecording && waveformEl) {
+    waveformEl.hidden = false
+    waveformEl.dataset.voice = 'recording'
+    const bars = payload.bands12 ?? [0.28, 0.46, 0.72, 0.91, 0.84, 0.65, 0.78, 0.94, 0.68, 0.52, 0.40, 0.26]
+    waveBars.forEach((bar, i) => {
+      const h = bars[i % bars.length] ?? 0.3
+      bar.style.transform = `scaleY(${h.toFixed(2)})`
+    })
+  }
+  syncBlossomShaderState()
+}
 
 input.addEventListener('keydown', event => {
   if ((state === 'recording' || state === 'starting') && shouldCancelVoiceOnKeydown(event)) {

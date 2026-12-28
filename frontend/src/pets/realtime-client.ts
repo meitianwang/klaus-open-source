@@ -23,8 +23,10 @@ export interface RealtimeVoiceOptions {
   state(value: PetLiveVoiceState): void;
   error(error: Error): void;
   level?(value: number): void;
+  inputBins?(bins: Uint8Array): void;
   outputLevel?(value: number): void;
   outputBands?(value: number[]): void;
+  outputBins?(bins: Uint8Array): void;
   onSpeechStarted?(): void;
   onTimings?(timings: RealtimeConnectTimings): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
@@ -453,7 +455,7 @@ export class PetRealtimeClient {
     gain.connect(context.destination);
     call.playbackTime = context.currentTime;
     call.playbackSources = new Set();
-    if (this.options.outputLevel || this.options.outputBands) {
+    if (this.options.outputLevel || this.options.outputBands || this.options.outputBins) {
       const analyser = context.createAnalyser();
       analyser.fftSize = 256;
       gain.connect(analyser);
@@ -466,10 +468,15 @@ export class PetRealtimeClient {
         for (const byte of bytes) square += ((byte - 128) / 128) ** 2;
         const overall = this.value.speakerMuted ? 0 : Math.sqrt(square / bytes.length);
         this.options.outputLevel?.(overall);
-        if (this.options.outputBands) {
+        if (this.options.outputBands || this.options.outputBins) {
           analyser.getByteFrequencyData(frequencies);
-          const band = (from: number, to: number) => { let sum = 0, count = 0; for (let index = from; index < Math.min(to, frequencies.length); index++) { sum += frequencies[index]! / 255; count++; } return this.value.speakerMuted ? 0 : count ? sum / count : 0; };
-          this.options.outputBands([band(1, 3), band(3, 12), band(12, frequencies.length), overall]);
+          if (this.options.outputBins) {
+            this.options.outputBins(this.value.speakerMuted ? new Uint8Array(frequencies.length) : frequencies);
+          }
+          if (this.options.outputBands) {
+            const band = (from: number, to: number) => { let sum = 0, count = 0; for (let index = from; index < Math.min(to, frequencies.length); index++) { sum += frequencies[index]! / 255; count++; } return this.value.speakerMuted ? 0 : count ? sum / count : 0; };
+            this.options.outputBands([band(1, 3), band(3, 12), band(12, frequencies.length), overall]);
+          }
         }
         call.outputFrame = requestAnimationFrame(frame);
       };
@@ -557,17 +564,23 @@ export class PetRealtimeClient {
     call.refreshingInput = refreshing; return refreshing;
   }
   private meter(call: Call): void {
-    if (!call.stream || typeof AudioContext === 'undefined' || !this.options.level) return;
+    if (!call.stream || typeof AudioContext === 'undefined' || (!this.options.level && !this.options.inputBins)) return;
     const context = new AudioContext(), analyser = context.createAnalyser(); call.context = context; analyser.fftSize = 256; context.createMediaStreamSource(call.stream).connect(analyser);
     const bytes = new Uint8Array(analyser.fftSize);
+    const frequencies = new Uint8Array(analyser.frequencyBinCount);
     const frame = () => {
       if (!this.current(call)) return;
       analyser.getByteTimeDomainData(bytes); let square = 0; for (const byte of bytes) square += ((byte - 128) / 128) ** 2;
-      this.options.level?.(this.value.microphoneMuted ? 0 : Math.sqrt(square / bytes.length)); call.frame = requestAnimationFrame(frame);
+      this.options.level?.(this.value.microphoneMuted ? 0 : Math.sqrt(square / bytes.length));
+      if (this.options.inputBins) {
+        analyser.getByteFrequencyData(frequencies);
+        this.options.inputBins(this.value.microphoneMuted ? new Uint8Array(frequencies.length) : frequencies);
+      }
+      call.frame = requestAnimationFrame(frame);
     }; frame();
   }
   private outputMeter(call: Call, stream: MediaStream): void {
-    if (typeof AudioContext === 'undefined' || !this.options.outputLevel) return;
+    if (typeof AudioContext === 'undefined' || (!this.options.outputLevel && !this.options.outputBins)) return;
     if (call.outputFrame !== undefined) cancelAnimationFrame(call.outputFrame);
     void call.outputContext?.close();
     const context = new AudioContext(), analyser = context.createAnalyser(); call.outputContext = context;
@@ -579,10 +592,15 @@ export class PetRealtimeClient {
       for (const byte of bytes) square += ((byte - 128) / 128) ** 2;
       const overall = this.value.speakerMuted ? 0 : Math.sqrt(square / bytes.length);
       this.options.outputLevel?.(overall);
-      if (this.options.outputBands) {
+      if (this.options.outputBands || this.options.outputBins) {
         analyser.getByteFrequencyData(frequencies);
-        const band = (from: number, to: number) => { let sum = 0, count = 0; for (let index = from; index < Math.min(to, frequencies.length); index++) { sum += frequencies[index]! / 255; count++; } return this.value.speakerMuted ? 0 : count ? sum / count : 0; };
-        this.options.outputBands([band(1, 3), band(3, 12), band(12, frequencies.length), overall]);
+        if (this.options.outputBins) {
+          this.options.outputBins(this.value.speakerMuted ? new Uint8Array(frequencies.length) : frequencies);
+        }
+        if (this.options.outputBands) {
+          const band = (from: number, to: number) => { let sum = 0, count = 0; for (let index = from; index < Math.min(to, frequencies.length); index++) { sum += frequencies[index]! / 255; count++; } return this.value.speakerMuted ? 0 : count ? sum / count : 0; };
+          this.options.outputBands([band(1, 3), band(3, 12), band(12, frequencies.length), overall]);
+        }
       }
       call.outputFrame = requestAnimationFrame(frame);
     }; frame();

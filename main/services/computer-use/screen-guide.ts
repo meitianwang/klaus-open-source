@@ -1007,13 +1007,25 @@ export class ScreenGuideService {
     return { dismissedIds, remainingCount: this.annotations.length };
   }
 
-  /** Consume queued user-dismissal notices for injection into the next model tool response. */
+  /** Consume queued user-dismissal and platter-drag offset notices for injection into the next model tool response. */
   consumeDismissalNotice(sessionId: string): string | undefined {
+    const partsOut: string[] = [];
     const events = this.pendingDismissals.get(sessionId);
-    if (!events || events.length === 0) return undefined;
-    this.pendingDismissals.delete(sessionId);
-    const parts = events.map(ev => `group "${ev.groupId}" (${ev.ids.join(', ')})`);
-    return `${SCREEN_GUIDE_USER_CLEARED_NOTICE} Dismissed ${parts.join('; ')}.`;
+    if (events && events.length > 0) {
+      this.pendingDismissals.delete(sessionId);
+      const parts = events.map(ev => `group "${ev.groupId}" (${ev.ids.join(', ')})`);
+      partsOut.push(`${SCREEN_GUIDE_USER_CLEARED_NOTICE} Dismissed ${parts.join('; ')}.`);
+    }
+    const movedPlatters = this.annotations.filter(
+      entry => entry.sessionId === sessionId && entry.userOffset && (entry.userOffset.x !== 0 || entry.userOffset.y !== 0),
+    );
+    if (movedPlatters.length > 0) {
+      const offsetSummary = movedPlatters
+        .map(entry => `${entry.id}: previous_user_offset_points=(${Math.round(entry.userOffset!.x)}, ${Math.round(entry.userOffset!.y)})`)
+        .join('; ');
+      partsOut.push(`[screen_guide_platter_moved] ${offsetSummary}`);
+    }
+    return partsOut.length > 0 ? partsOut.join('\n') : undefined;
   }
 
   /**
@@ -1140,20 +1152,22 @@ export class ScreenGuideService {
     return this.annotations.some(entry => Boolean(entry.anchorWindow));
   }
 
-  clearSession(sessionId: string, options?: { preservePersistent?: boolean }): number {
+  clearSession(sessionId: string, options?: { preservePersistent?: boolean; preserveInterrupt?: boolean }): number {
     if (this.destroyed) return 0;
     const nowMs = this.now();
     const preservePersistent = options?.preservePersistent === true;
-    if (!preservePersistent) {
+    const preserveInterrupt = options?.preserveInterrupt === true;
+    if (!preservePersistent && !preserveInterrupt) {
       this.pendingDismissals.delete(sessionId);
     }
     let removed = 0;
     for (let i = this.annotations.length - 1; i >= 0; i--) {
       const entry = this.annotations[i]!;
-      if (entry.sessionId === sessionId && (!preservePersistent || !entry.persistent)) {
-        this.annotations.splice(i, 1);
-        removed++;
-      }
+      if (entry.sessionId !== sessionId) continue;
+      if (preservePersistent && entry.persistent) continue;
+      if (preserveInterrupt && entry.preserveOnInterrupt) continue;
+      this.annotations.splice(i, 1);
+      removed++;
     }
     if (removed > 0) {
       this.scheduleNext(nowMs);

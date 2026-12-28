@@ -22,6 +22,7 @@ export interface PetRealtimeDependencies {
   onInterrupt?(sessionId?: string): void;
   onPhaseChange?(phase: PetLiveVoiceState['phase']): void;
   onAfterStopPrewarm?(info: { authMode?: string; modelProviderId?: string }): void;
+  onAudioChunk?(chunk: { sessionId: string; pcm16Base64: string; sampleRate: number; channels: number; direction: 'uplink' | 'downlink' }): void;
   log?(message: string): void;
 }
 interface Call {
@@ -241,6 +242,11 @@ export class DesktopPetRealtime {
     const call = this.active(ownerId, value.requestId, value.generation);
     if (!call.websocket) throw new IpcHandlerError('BAD_REQUEST', 'The realtime transport does not accept window audio');
     if (typeof value.audio !== 'string' || !value.audio || value.audio.length > 256 * 1024) throw new IpcHandlerError('BAD_REQUEST', 'Invalid realtime audio frame');
+    if (call.sessionId) {
+      try {
+        this.deps.onAudioChunk?.({ sessionId: call.sessionId, pcm16Base64: value.audio, sampleRate: 16000, channels: 1, direction: 'uplink' });
+      } catch { /* ignore observer errors */ }
+    }
     await this.deps.request('session/realtimeAppendAudio', { sessionId: call.engineId!, requestId: call.requestId, audioBase64: value.audio });
     return null;
   }
@@ -295,7 +301,14 @@ export class DesktopPetRealtime {
     else if (kind === 'response.done') { call.speechInterruptEligibleUntil = undefined; this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening'; }
     if (call.websocket && kind === 'response.audio.delta') {
       const audio = text(data.delta);
-      if (audio) this.deps.emit(call.ownerId, { type: 'audio', generation: call.generation, audio, ...(text(data.response_id) ? { responseId: text(data.response_id) } : {}) });
+      if (audio) {
+        if (call.sessionId) {
+          try {
+            this.deps.onAudioChunk?.({ sessionId: call.sessionId, pcm16Base64: audio, sampleRate: 24000, channels: 1, direction: 'downlink' });
+          } catch { /* ignore observer errors */ }
+        }
+        this.deps.emit(call.ownerId, { type: 'audio', generation: call.generation, audio, ...(text(data.response_id) ? { responseId: text(data.response_id) } : {}) });
+      }
     }
     if (kind === 'task.queued' || kind === 'task.started') {
       const handoffId = text(data.handoffId), turnId = text(data.turnId);

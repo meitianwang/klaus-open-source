@@ -92,6 +92,7 @@ function directoryStats(dir: string): { sizeBytes: number; latestMs: number; fra
 export interface SessionArchiveVideoRecorder {
   start(outputPath: string, options: { width: number; height: number; fps: number }): Promise<unknown>;
   appendFrame(): Promise<unknown>;
+  appendAudio?(pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<unknown>;
   stop(): Promise<unknown>;
 }
 
@@ -192,6 +193,16 @@ export class ComputerUseSessionArchive {
         bytes: bytes.length,
         redactedWindowCount: input.redactedWindowCount ?? 0,
       })}\n`, 4 * 1024 * 1024);
+      // Drive the hardware-encoded MP4 review segment from the live frame archive path.
+      if (this.videoRecorder) {
+        if (this.activeVideoSessionId === input.sessionId) {
+          void this.appendVideoFrame(input.sessionId);
+        } else if (!this.activeVideoSessionId) {
+          void this.startVideoSegment(input.sessionId).then(path => {
+            if (path) void this.appendVideoFrame(input.sessionId);
+          });
+        }
+      }
       return { saved: true, redacted: false, filePath };
     } catch (error) {
       this.log?.(`session-archive write failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -250,6 +261,17 @@ export class ComputerUseSessionArchive {
     if (!this.config.enabled || !this.videoRecorder || this.activeVideoSessionId !== sessionId) return false;
     try {
       await this.videoRecorder.appendFrame();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Append live PCM16 audio samples to the active MP4 review segment audio track. */
+  async appendVideoAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<boolean> {
+    if (!this.config.enabled || !this.videoRecorder?.appendAudio || this.activeVideoSessionId !== sessionId || !pcmBase64) return false;
+    try {
+      await this.videoRecorder.appendAudio(pcmBase64, options);
       return true;
     } catch {
       return false;

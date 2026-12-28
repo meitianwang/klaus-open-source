@@ -269,6 +269,8 @@
       position: relative;
       width: 100%;
       max-width: 524px;
+      position: relative;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -579,6 +581,27 @@
       from { opacity: 0; transform: perspective(760px) rotateX(-18deg) translateY(-8px) scale(0.97); }
       to { opacity: 1; transform: perspective(760px) rotateX(0deg) translateY(0) scale(1); }
     }
+    .qi-blossom-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      border-radius: inherit;
+      opacity: 0.78;
+      z-index: 0;
+    }
+    .qi-card > :not(.qi-blossom-canvas) {
+      position: relative;
+      z-index: 1;
+    }
+    .qi-receipt-crease {
+      height: 1px;
+      width: 100%;
+      background: linear-gradient(90deg, transparent, rgba(148, 163, 184, 0.38), transparent);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+      margin: 2px 0;
+    }
     .qi-receipt-card[hidden] { display: none; }
     .qi-receipt-head {
       display: flex;
@@ -722,6 +745,7 @@
 
     <!-- 3. Expanded liquid-glass Dynamic Island editor -->
     <div id="qi-card" class="qi-card">
+      <canvas id="qi-blossom-canvas" class="qi-blossom-canvas" width="540" height="160" aria-hidden="true"></canvas>
       <div class="qi-header">
         <div class="qi-header-left">
           <span id="qi-logo" class="qi-logo" data-status="idle" aria-hidden="true">
@@ -804,6 +828,7 @@
           </button>
         </div>
       </div>
+      <div class="qi-receipt-crease" aria-hidden="true"></div>
       <div id="qi-receipt-answer" class="qi-receipt-answer" hidden></div>
       <div id="qi-receipt-steps" class="qi-receipt-steps" hidden></div>
       <div id="qi-receipt-notes-panel" class="qi-receipt-steps" hidden></div>

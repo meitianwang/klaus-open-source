@@ -1229,7 +1229,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "boolean"
         },
         "steps": {
-          "description": "Ordered list of 1 to 16 allowlisted steps. ax allows click, type_text, set_value, select_text, press_key, paste, scroll, wait. desktop allows desktop_click, desktop_move, desktop_scroll, desktop_type_text, desktop_press_key, desktop_paste, wait.",
+          "description": "Ordered list of 1 to 16 allowlisted steps. ax allows click, type_text, set_value, select_text, press_key, paste, scroll, wait, confirm. desktop allows desktop_click, desktop_move, desktop_scroll, desktop_type_text, desktop_press_key, desktop_paste, wait, confirm.",
           "items": {
             "properties": {
               "action": {
@@ -1247,15 +1247,20 @@ export const COMPUTER_USE_TOOLS = [
                   "desktop_type_text",
                   "desktop_press_key",
                   "desktop_paste",
-                  "wait"
+                  "wait",
+                  "confirm"
                 ],
                 "type": "string"
               },
               "duration_ms": {
-                "description": "Wait duration in milliseconds for wait steps (1 to 1000)",
-                "maximum": 1000,
+                "description": "Wait or pacing confirmation duration in milliseconds (1 to 15000)",
+                "maximum": 15000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "auto_approve": {
+                "description": "For confirm pacing steps, auto-approve when the countdown ring finishes unless the user cancels (default true)",
+                "type": "boolean"
               },
               "confirm_reason": {
                 "description": "Optional reason when a batch step performs a sensitive action (delete, send, pay, overwrite) to require in-place confirmation before the batch runs",
