@@ -90,6 +90,10 @@ const SKILL_TEXT_I18N = {
     en: ['Claude API', 'Build apps with the Claude API, Anthropic SDKs, and Agent SDK patterns.'],
     zh: ['Claude API', '使用 Claude API、Anthropic SDK 和 Agent SDK 模式构建应用。'],
   },
+  'claude-setup-guide': {
+    en: ['Claude Setup & Env Check', 'One-click read-only environment check plus step-by-step guide to register, subscribe, and connect Claude in Klaus, covering proxy remote DNS, multi-endpoint egress consistency, IPv6 leak checks, and locale/timezone alignment.'],
+    zh: ['Claude 环境检测与开通指南', '一键只读环境检测与 Claude 注册、手机内购开通及接入 Klaus 全流程实操指南，覆盖代理远端 DNS、多端点出口一致性、IPv6 泄漏检查与语言/时区对齐。'],
+  },
 	  'claude-in-chrome': {
 	    en: ['Chrome Browser Automation', 'Use Chrome browser automation tools for tabs, pages, forms, screenshots, and logs.'],
 	    zh: ['Chrome 浏览器自动化', '使用 Chrome 自动化工具处理标签页、网页、表单、截图和日志。'],
