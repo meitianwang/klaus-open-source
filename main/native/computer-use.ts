@@ -5,6 +5,13 @@ import { deadline, object } from '../services/computer-use/types';
 import type { ComputerUsePasswordStore } from '../services/computer-use/policy';
 
 export interface ComputerUseHelperCommand { executable: string; args?: string[]; env?: NodeJS.ProcessEnv }
+export interface VirtualInputKeyEvent {
+  keyCode: number;
+  text: string;
+  modifiers: string[];
+  isRepeat: boolean;
+  atMs: number;
+}
 interface Queued {
   request: NativeRequest | (Omit<NativeRequest, 'method'> & { method: 'capabilities' | 'loginPasswordPresence' | 'promptLoginPassword' | 'deleteLoginPassword' }); signal: AbortSignal;
   resolve(value: unknown): void; reject(error: Error): void; abort(): void;
@@ -37,7 +44,13 @@ export class NativeComputerUse implements ComputerUseBackend {
   };
   private passwordSequence = 0;
   private readonly passwordResource = randomUUID();
-  constructor(private readonly options: { command?: ComputerUseHelperCommand; platform?: NodeJS.Platform; timeoutMs?: number; autoUnlockEnabled?(): boolean }) {}
+  constructor(private readonly options: {
+    command?: ComputerUseHelperCommand;
+    platform?: NodeJS.Platform;
+    timeoutMs?: number;
+    autoUnlockEnabled?(): boolean;
+    onVirtualKey?(event: VirtualInputKeyEvent): void;
+  }) {}
   readonly loginPassword: ComputerUsePasswordStore = {
     available: () => this.passwordSupported && !this.closing,
     hasPassword: async signal => {
@@ -240,6 +253,23 @@ export class NativeComputerUse implements ComputerUseBackend {
           failSession(new Error('Computer Use persistent session handshake failed'));
           return;
         }
+        // Dispatch asynchronous push events (e.g. VirtualInputRouter physical keystrokes)
+        // before matching synchronous RPC responses so they never collide.
+        if (line.includes('"event":"virtualKey"') || line.includes('"event": "virtualKey"')) {
+          try {
+            const parsed = object(JSON.parse(line), 'virtualKey event');
+            if (parsed.event === 'virtualKey') {
+              this.options.onVirtualKey?.({
+                keyCode: typeof parsed.keyCode === 'number' ? parsed.keyCode : 0,
+                text: typeof parsed.text === 'string' ? parsed.text : '',
+                modifiers: Array.isArray(parsed.modifiers) ? parsed.modifiers.filter((m): m is string => typeof m === 'string') : [],
+                isRepeat: parsed.isRepeat === true,
+                atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
+              });
+              continue;
+            }
+          } catch { /* fall through */ }
+        }
         const cb = session.onLine;
         if (cb) {
           session.onLine = undefined;
@@ -346,6 +376,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     // A desktop button release must stay sendable during the interaction cooldown:
     // it ends synthetic input instead of competing with the user.
     const input = item.request.method === 'action'
+      || item.request.method === 'batchExecute'
       || (item.request.method === 'desktopAction' && item.request.args.name !== 'mouse_up')
       || (item.request.method === 'activate' && item.request.args.inputAction === true);
     const confirmedGrace = item.request.args.confirmedByUser === true
@@ -377,6 +408,7 @@ export class NativeComputerUse implements ComputerUseBackend {
         'axState',
         'releaseAxAssertions',
         'setCursorIsolation',
+        'setVirtualInputRouting',
         'startReviewRecording',
         'appendReviewFrame',
         'stopReviewRecording',

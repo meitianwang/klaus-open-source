@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 927,
+    "registeredInvoke": 928,
     "registeredPush": 107,
     "roles": 16
   },
@@ -1206,6 +1206,7 @@
         "screen-companion:realtime-availability",
         "screen-companion:realtime-control",
         "screen-companion:realtime-state",
+        "screen-companion:set-user-busy",
         "voice:config:get",
         "voice:mic-permission",
         "voice:session:audio",
@@ -1217,6 +1218,7 @@
       "push": [
         "quick-input:focus",
         "quick-input:state",
+        "quick-input:virtual-key",
         "screen-companion:realtime-event",
         "voice:session:event"
       ]

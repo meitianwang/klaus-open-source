@@ -3948,6 +3948,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "screen-companion:realtime-audio": "owner Screen Companion realtime voice PCM audio frame transport",
   "screen-companion:realtime-control": "owner Screen Companion realtime voice mute, interrupt, and speech-boundary control",
   "screen-companion:end-realtime": "owner Screen Companion realtime voice session teardown",
+  "screen-companion:set-user-busy": "owner Screen Companion soft-yield user composing/menu busy state update",
   "settings:computer-history:get": "owner settings tab reads the local observation timeline status",
   "settings:computer-history:set-enabled": "owner settings tab toggles local environment observation",
   "settings:computer-history:pause": "owner settings tab pauses local observation",

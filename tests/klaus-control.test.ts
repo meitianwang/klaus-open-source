@@ -330,7 +330,9 @@ void (async () => {
       // indicator displayed inside the command palette.
       // 927 adds `gemini-auth:status`, `gemini-auth:set-api-key`, `gemini-auth:logout`,
       // and `gemini-auth:models` on the `geminiAuth` control surface.
-      assert.equal(channels.size, 927);
+      // 928 adds `screen-companion:set-user-busy`, the owner Screen Companion
+      // soft-yield user composing/menu busy state transport in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 928);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 927,
+    "invokeDeclared": 928,
     "pushDeclared": 107
   },
   "rows": [
@@ -2422,6 +2422,10 @@
     },
     {
       "channel": "screen-companion:realtime-state",
+      "kind": "invoke"
+    },
+    {
+      "channel": "screen-companion:set-user-busy",
       "kind": "invoke"
     },
     {

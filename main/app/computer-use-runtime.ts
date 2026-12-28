@@ -7,7 +7,7 @@ import type { Json } from '../ipc/contract';
 import type { ChannelRegistry } from '../ipc/registry';
 import { registerComputerUseSettingsHandlers } from '../ipc/handlers/computer-use';
 import { registerRecordingHandlers } from '../ipc/handlers/recording';
-import { NativeComputerUse, type ComputerUseHelperCommand } from '../native/computer-use';
+import { NativeComputerUse, type ComputerUseHelperCommand, type VirtualInputKeyEvent } from '../native/computer-use';
 import { ComputerUseAudioRecorder } from '../services/computer-use/audio';
 import { ComputerUsePolicyService, computerUseSafetyForbidden } from '../services/computer-use/policy';
 import { ComputerUseAppDetails } from '../services/computer-use/app-details';
@@ -130,6 +130,8 @@ export interface ComputerUseRuntimeDependencies {
   onClearCompletedHistory?(protectedSessions: ReadonlySet<string>): Promise<unknown> | void;
   /** Read real context-window usage percentage (0-100) for a companion session (e.g. via `session/contextSnapshot`). */
   getSessionContextPercent?(sessionId: string): Promise<number | undefined>;
+  /** Routed physical keystrokes captured by VirtualInputRouter while focus-locked companion control is active. */
+  onVirtualKey?(event: VirtualInputKeyEvent): void;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -153,7 +155,11 @@ export function shouldShowComputerUseBanner(options: {
 
 /** Computer tools, approval transport and recording share one authenticated task owner. */
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
-  const native: NativeComputerUse = new NativeComputerUse({ command: deps.command, autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled() });
+  const native: NativeComputerUse = new NativeComputerUse({
+    command: deps.command,
+    autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
+    onVirtualKey: event => { deps.onVirtualKey?.(event); },
+  });
   // The native queue applies auto-unlock when an input job actually enters. A
   // separate task backend keeps that decision permanently false for friend work.
   const restrictedNative = new NativeComputerUse({ command: deps.command, autoUnlockEnabled: () => false });
@@ -330,6 +336,35 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   };
   let companionVeilVoicePhase: CompanionVeilPhase = 'idle';
+  let virtualInputRoutingActive = false;
+  let virtualInputRoutingSeq = 0;
+  const setVirtualInputRoutingNative = (enabled: boolean): void => {
+    if (process.platform !== 'darwin' || !backend.availability().available) {
+      virtualInputRoutingActive = false;
+      return;
+    }
+    if (virtualInputRoutingActive === enabled) return;
+    virtualInputRoutingActive = enabled;
+    const seq = ++virtualInputRoutingSeq;
+    void native.request({
+      resourceId: 'virtual-input-router',
+      operationId: randomUUID(),
+      generation: 1,
+      sequence: seq,
+      method: 'setVirtualInputRouting',
+      args: { enabled },
+    }, AbortSignal.timeout(1500)).catch(err => {
+      deps.log('virtual-input-router', `setVirtualInputRouting(${enabled}) failed: ${String(err)}`);
+    });
+  };
+  const syncVirtualInputRouting = (): void => {
+    const want = !closing
+      && Boolean(overlayOwner)
+      && !yieldBarOwner
+      && Boolean(overlayOwner && policy.isCompanionSession(overlayOwner))
+      && policy.get().companionFocusLock === true;
+    setVirtualInputRoutingNative(want);
+  };
   const syncCompanionVeil = (): void => {
     const current = policy.get();
     const phase: CompanionVeilPhase = yieldBarOwner
@@ -535,6 +570,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     fastTrack,
     requestInPlaceConfirm: request => confirmCoordinator.request(request),
     waitIfSoftYielding: (sessionId, signal) => softYield.waitIfYielding(sessionId, signal),
+    isFrameFresh: (sessionId, capturedAtMs) => softYield.isFrameFresh(sessionId, capturedAtMs),
     recentSoftYieldResume: sessionId => softYield.recentResumeGrace(sessionId),
     shouldRestoreTargetFocus: sessionId => {
       const steeredAt = lastCompanionSteerAt.get(sessionId);
@@ -587,14 +623,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;
     syncCompanionVeil();
+    syncVirtualInputRouting();
     if (yieldBarOwner) {
       overlay.hide();
-      const showYieldBar = shouldShowComputerUseBanner({
-        isCompanionSession: policy.isCompanionSession(yieldBarOwner.sessionId),
-        isCompanionIslandVisible: islandVisible,
-      });
-      if (showYieldBar) yieldBar.show();
-      else yieldBar.hide();
+      // Keep the compact yield resume/stop bar visible whenever paused by user intervention
+      // so the user always has an immediate Resume / Stop affordance.
+      yieldBar.show();
       return;
     }
     yieldBar.hide();
@@ -628,6 +662,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); aiCursorOverlay.hide(); changed = true; }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
     if (changed) {
+      syncCompanionVeil();
+      syncVirtualInputRouting();
       deps.onControlStateChange?.();
       scheduleIdleOverlayDisposal();
     }
@@ -650,8 +686,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const paused = connector.pauseTurn(sessionId, turnId, source, message);
     if (!paused) return false;
     softYield.clearSession(sessionId);
+    softYield.markPictureRequiredAfter(sessionId, Date.now());
     confirmCoordinator.cancelSession(sessionId, 'cancel');
     aiCursorOverlay.hide();
+    setVirtualInputRoutingNative(false);
     void userYieldWatcher.stop();
     overlay.hide();
     yieldBarOwner = { sessionId, turnId };
@@ -1060,6 +1098,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
+      syncCompanionVeil();
+      setVirtualInputRoutingNative(false);
       void escapeWatcher.stop();
       void userYieldWatcher.stop();
       deps.onControlStateChange?.();
@@ -1079,6 +1119,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
+      syncCompanionVeil();
+      setVirtualInputRoutingNative(false);
       void lockedUseWatcher.stop();
       void userYieldWatcher.stop();
       deps.onControlStateChange?.();
@@ -1095,7 +1137,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onPhysicalInput: (sessionId, turnId, source) => {
       if (!policy.yieldOnInputEnabled()) return;
       if (confirmCoordinator.pending) return;
-      softYield.recordInput(sessionId, turnId, source);
+      const decision = softYield.recordInput(sessionId, turnId, source);
+      if (decision.outcome !== 'ignored_self_focus') {
+        softYield.markPictureRequiredAfter(sessionId, Date.now());
+      }
     },
     onIdleStop: sessionId => { screenGuide.clearSession(sessionId); hideOverlayFor(sessionId); } });
   const recordingNames = new Set(RECORDING_TOOLS.map(tool => tool.name));
@@ -1390,6 +1435,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     clearCanvases(): void {
       desktopCanvases.clearAll();
     },
+    setUserBusy(next: { composing?: boolean; menuOpen?: boolean }): void {
+      softYield.setUserBusy(next);
+    },
+    setVirtualInputRouting(enabled: boolean): void {
+      setVirtualInputRoutingNative(enabled);
+    },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
       return connector.preemptBatch(sessionId, turnId);
     },
@@ -1548,6 +1599,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     shutdown(): Promise<{ complete: boolean }> {
       if (shutdownFlight) return shutdownFlight;
       closing = true;
+      setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }
       lastCompanionSteerAt.clear();
       const tasks = [releaseAll(), mcp.shutdown()];

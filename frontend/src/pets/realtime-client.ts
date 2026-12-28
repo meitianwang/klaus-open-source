@@ -120,7 +120,8 @@ export class PetRealtimeClient {
   private starting: Promise<PetLiveVoiceState> | undefined;
   private pendingEnd: { requestId: string; generation?: number } | undefined;
   private latestTimings: RealtimeConnectTimings | undefined;
-  private reservedPeer: { peer: RTCPeerConnection; channel: RTCDataChannel; createdAtMs: number } | undefined;
+  private reservedPeer: { peer: RTCPeerConnection; channel: RTCDataChannel; createdAtMs: number; warmSender?: RTCRtpSender; preWarmedIce?: boolean } | undefined;
+  private reservedPeerTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly finalizedTranscriptIds = new Set<string>();
   private readonly authoritativeTranscriptIds = new Set<string>();
   constructor(private readonly options: RealtimeVoiceOptions) {}
@@ -134,7 +135,7 @@ export class PetRealtimeClient {
     }
     return true;
   }
-  /** Pre-allocate a warm RTCPeerConnection + oai-events DataChannel for the next WebRTC call. */
+  /** Pre-allocate a warm RTCPeerConnection + oai-events DataChannel + audio transceiver & local ICE warm-up. */
   reservePeer(): boolean {
     if (this.disposed || this.call) return false;
     if (this.hasReservedPeer()) return true;
@@ -142,20 +143,55 @@ export class PetRealtimeClient {
       const peer = this.options.peer?.() ?? (typeof RTCPeerConnection !== 'undefined' ? new RTCPeerConnection() : undefined);
       if (!peer) return false;
       const channel = peer.createDataChannel('oai-events');
-      this.reservedPeer = { peer, channel, createdAtMs: Date.now() };
+      let warmSender: RTCRtpSender | undefined;
+      let preWarmedIce = false;
+      if (typeof peer.addTransceiver === 'function') {
+        try {
+          const transceiver = peer.addTransceiver('audio', { direction: 'sendrecv' });
+          warmSender = transceiver?.sender;
+          // Kick off local SDP/ICE gathering in the background so STUN/host candidates
+          // are already warm before the user triggers the next call.
+          if (typeof peer.createOffer === 'function' && typeof peer.setLocalDescription === 'function') {
+            preWarmedIce = true;
+            void peer.createOffer()
+              .then(offer => {
+                if (this.reservedPeer?.peer === peer && offer?.sdp && peer.signalingState === 'stable') {
+                  return peer.setLocalDescription(offer);
+                }
+              })
+              .catch(() => {});
+          }
+        } catch { /* minimal mock RTCPeerConnection without full transceiver support */ }
+      }
+      this.reservedPeer = { peer, channel, createdAtMs: Date.now(), warmSender, preWarmedIce };
+      if (this.reservedPeerTimer) clearTimeout(this.reservedPeerTimer);
+      this.reservedPeerTimer = setTimeout(() => {
+        this.reservedPeerTimer = undefined;
+        if (this.reservedPeer?.peer === peer) {
+          this.clearReservedPeer();
+        }
+      }, 45_000);
       return true;
     } catch {
       this.clearReservedPeer();
       return false;
     }
   }
-  private consumeReservedPeer(): { peer: RTCPeerConnection; channel: RTCDataChannel } | undefined {
+  private consumeReservedPeer(): { peer: RTCPeerConnection; channel: RTCDataChannel; warmSender?: RTCRtpSender } | undefined {
     if (!this.hasReservedPeer() || !this.reservedPeer) return undefined;
     const entry = this.reservedPeer;
     this.reservedPeer = undefined;
-    return { peer: entry.peer, channel: entry.channel };
+    if (this.reservedPeerTimer) {
+      clearTimeout(this.reservedPeerTimer);
+      this.reservedPeerTimer = undefined;
+    }
+    return { peer: entry.peer, channel: entry.channel, warmSender: entry.warmSender };
   }
   private clearReservedPeer(): void {
+    if (this.reservedPeerTimer) {
+      clearTimeout(this.reservedPeerTimer);
+      this.reservedPeerTimer = undefined;
+    }
     const entry = this.reservedPeer;
     this.reservedPeer = undefined;
     if (!entry) return;
@@ -289,7 +325,13 @@ export class PetRealtimeClient {
         else if (peer.connectionState === 'failed' || peer.connectionState === 'closed') this.fail(call, new Error('The voice connection failed'));
         else if (peer.connectionState === 'disconnected' && !call.disconnectTimer) call.disconnectTimer = setTimeout(() => this.fail(call, new Error('The voice connection was lost')), 5000);
       };
-      for (const track of stream.getAudioTracks()) call.sender = peer.addTrack(track, stream);
+      const audioTracks = stream.getAudioTracks();
+      if (reserved?.warmSender && typeof reserved.warmSender.replaceTrack === 'function' && audioTracks[0]) {
+        await reserved.warmSender.replaceTrack(audioTracks[0]);
+        call.sender = reserved.warmSender;
+      } else {
+        for (const track of audioTracks) call.sender = peer.addTrack(track, stream);
+      }
       const devices = this.options.devices ?? (typeof navigator === 'undefined' ? undefined : navigator.mediaDevices);
       if (devices?.addEventListener) {
         const signature = async () => (await devices.enumerateDevices()).filter(device => device.kind === 'audioinput').map(device => `${device.deviceId}:${device.groupId}:${device.label}`).sort().join('\0');

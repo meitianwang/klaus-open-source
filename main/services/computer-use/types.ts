@@ -16,7 +16,7 @@ export interface AppSnapshot {
   secureInputPid?: number;
   axRevision?: number;
   axCompression?: { rawNodeCount: number; compressedNodeCount: number; removedCount: number; compressionRatio: number };
-  axDiff?: { revision: number; incremental: boolean; changedCount: number; removedCount: number };
+  axDiff?: { revision: number; incremental: boolean; cacheHit?: boolean; changedCount: number; removedCount: number };
   screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds; lumaGrid?: string };
 }
 export type ComputerUseImageDetail = 'standard' | 'fast' | 'original';
@@ -81,6 +81,7 @@ export interface NativeRequest {
     | 'axState'
     | 'releaseAxAssertions'
     | 'setCursorIsolation'
+    | 'setVirtualInputRouting'
     | 'startReviewRecording'
     | 'appendReviewFrame'
     | 'stopReviewRecording'

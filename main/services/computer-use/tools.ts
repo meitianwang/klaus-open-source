@@ -563,6 +563,11 @@ export const COMPUTER_USE_TOOLS = [
           "default": true,
           "description": "Composite the live system mouse cursor onto the screenshot so pointer-relative questions can identify what the cursor is over (default true)",
           "type": "boolean"
+        },
+        "include_ax_tree": {
+          "default": false,
+          "description": "Attach the compressed incremental accessibility tree summary for the foreground window alongside the desktop frame",
+          "type": "boolean"
         }
       },
       "type": "object"

@@ -158,27 +158,29 @@ h.test('every role invoke channel is a registered invoke channel', async () => {
       assert(registered.has(channel), `${role.role}: invoke '${channel}' is registered`);
     }
     for (const channel of role.push) {
-      // quick-input:focus and quick-input:state are targeted pushes for the
-      // quick-input window alone, deliberately excluded from command-map's
-      // global push rows because the main surface never subscribes to them.
-      const allowed = pushRegistered.has(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state';
+      // quick-input:focus, quick-input:state, and quick-input:virtual-key are
+      // targeted pushes for the quick-input window alone, deliberately excluded
+      // from command-map's global push rows because the main surface never
+      // subscribes to them.
+      const allowed = pushRegistered.has(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state' || channel === 'quick-input:virtual-key';
       assert(allowed, `${role.role}: push '${channel}' is a registered push (or a targeted quick-input push)`);
     }
   }
 });
 
 h.test('the push surface contains the declared global channels and the targeted quick-input pushes', async () => {
-  // The union of role push lists carries two targeted quick-input pushes beyond
-  // the global registry: quick-input:focus (activation) and quick-input:state
-  // (live companion status and completion receipt updates without stealing focus).
+  // The union of role push lists carries three targeted quick-input pushes beyond
+  // the global registry: quick-input:focus (activation), quick-input:state
+  // (live companion status and completion receipt updates without stealing focus),
+  // and quick-input:virtual-key (blind-typed steering keystrokes during focus-locked control).
   const contract = loadContract();
   const union = new Set<string>();
   for (const role of contract.roles) for (const channel of role.push) union.add(channel);
-  assertEqual(union.size, contract.pushChannels.length + 2, 'the union is the registry plus two targeted quick-input pushes');
+  assertEqual(union.size, contract.pushChannels.length + 3, 'the union is the registry plus three targeted quick-input pushes');
   const extra = [...union].filter((c) => !contract.pushChannels.includes(c)).sort();
-  assertDeepEqual(extra, ['quick-input:focus', 'quick-input:state'], 'and the targeted extras are quick-input:focus and quick-input:state');
-  // And both belong to the quick-input role alone.
-  for (const targeted of ['quick-input:focus', 'quick-input:state']) {
+  assertDeepEqual(extra, ['quick-input:focus', 'quick-input:state', 'quick-input:virtual-key'], 'and the targeted extras are quick-input:focus, quick-input:state, and quick-input:virtual-key');
+  // And all three belong to the quick-input role alone.
+  for (const targeted of ['quick-input:focus', 'quick-input:state', 'quick-input:virtual-key']) {
     const roles = contract.roles.filter((r) => r.push.includes(targeted)).map((r) => r.role);
     assertDeepEqual(roles, ['quick-input'], `only the quick-input role may hear ${targeted}`);
   }

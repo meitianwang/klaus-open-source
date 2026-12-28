@@ -74,7 +74,7 @@ interface Owner {
   /** Single-slot cache of the latest full-desktop observation geometry and identity. */
   desktop?: { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number; bounds?: Bounds };
     virtualBounds: Bounds; source: { width: number; height: number }; secureInputActive?: boolean;
-    activeDisplayId?: number; pointerDisplayId?: number };
+    activeDisplayId?: number; pointerDisplayId?: number; capturedAtMs?: number };
   /** Lightweight parallel first-frame observation captured right before a companion turn starts. */
   pendingPreFrame?: {
     capturedAtMs: number;
@@ -115,6 +115,8 @@ interface Owner {
   heldModifiers?: Set<string>;
   /** Number of confirmed commands executed in this session. */
   confirmedCommandCount?: number;
+  /** Low-frequency epoch counter throttling secondary-display thumbnail strip attachment. */
+  thumbnailCaptureEpoch?: number;
 }
 export type UserYieldPauseSource = 'mouse' | 'keyboard' | 'wheel' | 'command';
 export interface ActiveControlSummary {
@@ -184,6 +186,10 @@ export interface ComputerUseDependencies {
   requestInPlaceConfirm?(request: InPlaceConfirmRequest): Promise<InPlaceConfirmResult>;
   /** Optional soft-yield silence barrier: waits until brief physical user input finishes before sending OS input. */
   waitIfSoftYielding?(sessionId: string, signal: AbortSignal): Promise<void>;
+  /** Stale-frame barrier: returns false when user intervention occurred after the last observed frame. */
+  isFrameFresh?(sessionId: string, capturedAtMs: number): boolean;
+  /** Whether in-process native `batchExecute` RPC should be used as the primary desktop batch path (default: darwin). */
+  nativeBatchEnabled?: boolean;
   /** Optional recent soft-yield auto-resume metadata to align Windows native presence floor after pointer quiet periods. */
   recentSoftYieldResume?(sessionId: string): { category: 'pointer' | 'keyboard' | 'click'; resumedAtMs: number } | undefined;
   /** Optional signal indicating companion live steering just delivered guidance and target focus may be restored if Klaus is still frontmost. */
@@ -206,6 +212,24 @@ export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 1000;
 const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait']);
 const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait']);
+const MODIFIER_TOKENS = new Set(['cmd', 'command', 'super', 'meta', 'ctrl', 'control', 'alt', 'option', 'shift', 'fn']);
+function extractChordModifiers(key?: string): string[] {
+  if (!key) return [];
+  return key.toLowerCase().split('+').map(part => part.trim()).filter(part => MODIFIER_TOKENS.has(part));
+}
+function recordHeldModifiers(owner: Owner, mods: string[]): void {
+  if (!mods.length) return;
+  if (!owner.heldModifiers) owner.heldModifiers = new Set();
+  for (const mod of mods) owner.heldModifiers.add(mod);
+}
+function clearHeldModifiers(owner: Owner, mods?: string[]): void {
+  if (!owner.heldModifiers) return;
+  if (!mods || !mods.length) {
+    owner.heldModifiers.clear();
+    return;
+  }
+  for (const mod of mods) owner.heldModifiers.delete(mod);
+}
 const RISKY_SUBMIT_KEYS = new Set(['return', 'enter', 'kp_enter', 'numpadenter', 'space']);
 const RISKY_SUBMIT_LABEL_PATTERN = /^(submit|confirm|send|save|delete|remove|pay|buy|ok|yes|apply|continue|next|提交|确认|发送|保存|删除|支付|确定)$/i;
 
@@ -476,6 +500,7 @@ export function snapshot(value: unknown, expected: AppIdentity): AppSnapshot {
     ? {
         revision: Math.max(0, Math.round(rawAxDiff.revision)),
         incremental: rawAxDiff.incremental === true,
+        ...(rawAxDiff.cacheHit === true ? { cacheHit: true } : {}),
         changedCount: typeof rawAxDiff.changedCount === 'number' ? Math.max(0, Math.round(rawAxDiff.changedCount)) : 0,
         removedCount: typeof rawAxDiff.removedCount === 'number' ? Math.max(0, Math.round(rawAxDiff.removedCount)) : 0,
       }
@@ -1121,12 +1146,15 @@ export class ComputerUseConnector {
             ? Number(settings.companionDisplayId)
             : undefined;
           const effectiveDisplayId = displayId ?? (viewMode === undefined ? configuredDisplayId : undefined);
+          const nextThumbEpoch = (owner.thumbnailCaptureEpoch ?? 0) + 1;
+          owner.thumbnailCaptureEpoch = nextThumbEpoch;
           const desktopArgs: Row = {
             ...(imageDetail !== 'standard' ? { imageDetail } : {}),
             ...(cropFraction ? { cropFraction } : {}),
             ...(effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
             ...(viewMode ? { viewMode } : {}),
             ...(settings.companionAllowModelSeeUi ? { includeHostUi: true } : {}),
+            ...(nextThumbEpoch === 1 || nextThumbEpoch % 2 === 1 ? { includeThumbnailStrip: true } : {}),
             includeCursor,
           };
           const captureStartedMs = performance.now();
@@ -1207,6 +1235,7 @@ export class ComputerUseConnector {
               ...(state.secureInputActive !== undefined ? { secureInputActive: state.secureInputActive } : {}),
               ...(state.activeDisplayId !== undefined ? { activeDisplayId: state.activeDisplayId } : {}),
               ...(state.pointerDisplayId !== undefined ? { pointerDisplayId: state.pointerDisplayId } : {}),
+              capturedAtMs: Date.now(),
             };
             owner.lastCaptureKind = 'desktop';
             this.deps.screenGuide?.updateWindowOcclusion?.(
@@ -1368,12 +1397,36 @@ export class ComputerUseConnector {
             if (prevPointerDisplayId !== undefined && state.pointerDisplayId !== undefined && prevPointerDisplayId !== state.pointerDisplayId) {
               owner.heldModifiers?.clear();
             }
+            let axFallbackNotice = '';
+            let axStatePayload: Row | undefined;
+            if ((visionFallback || args.include_ax_tree === true) && state.app?.pid && process.platform === 'darwin') {
+              try {
+                const rawAx = await invoke('axState', { pid: state.app.pid });
+                if (rawAx && typeof rawAx === 'object' && !Array.isArray(rawAx)) {
+                  axStatePayload = rawAx as Row;
+                  const elements = Array.isArray(axStatePayload.elements) ? axStatePayload.elements as Row[] : [];
+                  const comp = axStatePayload.axCompression && typeof axStatePayload.axCompression === 'object' ? axStatePayload.axCompression as Row : undefined;
+                  const diff = axStatePayload.axDiff && typeof axStatePayload.axDiff === 'object' ? axStatePayload.axDiff as Row : undefined;
+                  const topLines = elements.slice(0, 60).map(el => `[${String(el.ref ?? el.index ?? '')}] ${String(el.role ?? '')} ${String(el.title ?? el.label ?? el.value ?? '')}`.trim()).join('\n');
+                  axFallbackNotice = `\n[ax_state rev=${String(axStatePayload.axRevision ?? 0)}${comp ? ` nodes=${String(comp.compressedNodeCount ?? elements.length)}/${String(comp.rawNodeCount ?? elements.length)} ratio=${String(comp.compressionRatio ?? 1)}` : ''}${diff ? ` incremental=${String(diff.incremental === true)} cacheHit=${String(diff.cacheHit === true)} changed=${String(diff.changedCount ?? 0)}` : ''}]\n${topLines}`;
+                }
+              } catch { /* non-fatal when helper lacks axState */ }
+            }
+            const attachThumbnailStrip = !omitImage
+              && Boolean(state.thumbnailStrip?.data)
+              && (state.displays.length > 1 || state.displayChanged === true);
+            const thumbnailNote = attachThumbnailStrip && state.thumbnailStrip
+              ? `\n[multi_display_thumbnail] Attached secondary overview strip (${state.thumbnailStrip.width}x${state.thumbnailStrip.height}); display #${state.thumbnailStrip.activeDisplayId} (active pointer display) is outlined in red.`
+              : '';
             const content: Array<Row> = [{
               type: 'text',
-              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${secureInputNotice}${redactedNotice}${omittedNote}`,
+              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${thumbnailNote}${secureInputNotice}${redactedNotice}${omittedNote}${axFallbackNotice}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
+            }
+            if (attachThumbnailStrip && state.thumbnailStrip) {
+              content.push({ type: 'image', data: state.thumbnailStrip.data, mimeType: state.thumbnailStrip.mimeType });
             }
             return {
               content,
@@ -1385,6 +1438,8 @@ export class ComputerUseConnector {
                 ...(visionFallback ? { visionFallback: true } : {}),
                 ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
                 ...(state.pointer ? { pointer: state.pointer } : {}),
+                ...(state.thumbnailStrip ? { thumbnailStrip: { width: state.thumbnailStrip.width, height: state.thumbnailStrip.height, activeDisplayId: state.thumbnailStrip.activeDisplayId, attached: attachThumbnailStrip } } : {}),
+                ...(axStatePayload ? { axState: { axRevision: axStatePayload.axRevision, axCompression: axStatePayload.axCompression, axDiff: axStatePayload.axDiff } } : {}),
                 ...(state.secureInputActive ? { secureInputActive: true } : {}),
                 ...(state.redactedWindowCount ? { redactedWindowCount: state.redactedWindowCount } : {}),
                 ...(visualFastTrackMeta ? { fastTrack: visualFastTrackMeta } : {}),
@@ -1438,6 +1493,9 @@ export class ComputerUseConnector {
             // input only proceeds against the exact pinned observation.
             if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
             if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+            if (this.deps.isFrameFresh && !this.deps.isFrameFresh(context.sessionId, pinned.capturedAtMs ?? 0)) {
+              throw new Error('A fresh screenshot is required after user intervention. Call get_desktop_screenshot before acting.');
+            }
             const values = desktopActionValues(name, action, pinned);
             const desktopRisk = classifyHighRiskAction({
               action: name,
@@ -1468,6 +1526,7 @@ export class ComputerUseConnector {
               values.confirmedByUser = true;
               values.confirmedAtMs = Date.now();
               values.restoreTargetFocus = true;
+              owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
             }
             if (values.confirmedByUser !== true && this.deps.shouldRestoreTargetFocus?.(context.sessionId)) {
               values.restoreTargetFocus = true;
@@ -1539,10 +1598,26 @@ export class ComputerUseConnector {
               }
               // Register the hold before the native call: a cancel between posting
               // the press and its response must still find a drag to release.
-              if (action.op === 'start') owner.desktopDrag = { dragging: true, x: Number(values.x), y: Number(values.y) };
+              if (action.op === 'start') {
+                owner.desktopDrag = { dragging: true, x: Number(values.x), y: Number(values.y) };
+                recordHeldModifiers(owner, ['mouse_left']);
+              }
             }
-            enteredNative = true; await native('desktopAction', values); completed = true;
-            if (name === 'desktop_drag_handle') owner.desktopDrag = { dragging: action.op !== 'end', x: Number(values.x), y: Number(values.y) };
+            const actionMods = extractChordModifiers(typeof action.key === 'string' ? action.key : undefined);
+            if (actionMods.length > 0) recordHeldModifiers(owner, actionMods);
+            enteredNative = true;
+            try {
+              await native('desktopAction', values);
+              completed = true;
+            } finally {
+              if (actionMods.length > 0) {
+                clearHeldModifiers(owner, actionMods);
+              }
+            }
+            if (name === 'desktop_drag_handle') {
+              owner.desktopDrag = { dragging: action.op !== 'end', x: Number(values.x), y: Number(values.y) };
+              if (action.op === 'end') clearHeldModifiers(owner, ['mouse_left']);
+            }
             return this.deps.policy.isCompanionSession(context.sessionId)
               ? text(`Applied ${name}.`)
               : text(`Applied ${name}. Call get_desktop_screenshot to observe the result.`);
@@ -1681,8 +1756,12 @@ export class ComputerUseConnector {
             const operation = previous.catch(() => {}).then(async (): Promise<ComputerUseResult> => {
               check();
               await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
+              await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal); check();
               if (owner.desktopClosed) throw new Error(DESKTOP_CLOSED);
               if (owner.desktop !== pinned) throw new Error(DESKTOP_TURN_GATE);
+              if (this.deps.isFrameFresh && !this.deps.isFrameFresh(context.sessionId, pinned.capturedAtMs ?? 0)) {
+                throw new Error('A fresh screenshot is required after user intervention. Call get_desktop_screenshot before acting.');
+              }
 
               const pointerSpace = this.deps.screenGuideCoordinateSpace ?? 'physical';
               let batchConfirmedAtMs: number | undefined;
@@ -1715,6 +1794,7 @@ export class ComputerUseConnector {
                     throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
                   }
                   batchConfirmedAtMs = Date.now();
+                  owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
                 }
                 if (batchConfirmedAtMs !== undefined) {
                   check();
@@ -1724,7 +1804,132 @@ export class ComputerUseConnector {
                 }
               }
 
-              for (let i = 0; i < steps.length; i++) {
+              const NATIVE_BATCH_ACTIONS = new Set([
+                'desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text',
+                'desktop_press_key', 'desktop_paste', 'desktop_drag', 'wait',
+              ]);
+              const hasMidBatchRiskyKey = steps.some((s, idx) =>
+                idx < steps.length - 1 && s.action !== 'wait' && s.validated && isRiskyKeyStep(s.action, s.validated),
+              );
+              const hasSymbolicKeyStep = steps.some(s =>
+                s.action === 'desktop_press_key'
+                && typeof s.validated?.key === 'string'
+                && (s.validated.key.startsWith('symbolic:') || isSymbolicHotkeyChord(s.validated.key).symbolic),
+              );
+              const useNativeBatch = (this.deps.nativeBatchEnabled ?? (process.platform === 'darwin'))
+                && steps.length > 0
+                && !pinned.secureInputActive
+                && !hasMidBatchRiskyKey
+                && !hasSymbolicKeyStep
+                && (!stopOnFocusChange || isCompanion)
+                && steps.every(s => NATIVE_BATCH_ACTIONS.has(s.action));
+
+              let nativeBatchObservation: Row | undefined;
+              let ranNativeBatch = false;
+              if (useNativeBatch) {
+                const preInterrupt = checkMidBatchInterrupt();
+                if (!preInterrupt) {
+                  const nativeSteps: Row[] = [];
+                  for (let i = 0; i < steps.length; i++) {
+                    const step = steps[i]!;
+                    if (step.action === 'wait') {
+                      nativeSteps.push({ action: 'wait', duration_ms: step.waitMs ?? 200 });
+                    } else {
+                      const vals = desktopActionValues(step.action, step.validated!, pinned);
+                      if (step.action === 'desktop_click' && typeof vals.x === 'number' && typeof vals.y === 'number') {
+                        this.deps.onPointerActivity?.({
+                          kind: 'click',
+                          point: { x: vals.x, y: vals.y },
+                          button: (vals.mouse_button as 'left' | 'right' | 'middle' | undefined) ?? 'left',
+                          space: pointerSpace,
+                        });
+                      } else if (step.action === 'desktop_move' && typeof vals.x === 'number' && typeof vals.y === 'number') {
+                        this.deps.onPointerActivity?.({ kind: 'move', point: { x: vals.x, y: vals.y }, space: pointerSpace });
+                      } else if (step.action === 'desktop_drag' && Array.isArray(vals.path) && vals.path.length >= 2) {
+                        const pts = vals.path as Array<{ x: number; y: number }>;
+                        this.deps.onPointerActivity?.({ kind: 'drag', point: pts[0]!, to: pts[pts.length - 1]!, space: pointerSpace });
+                      }
+                      const stepMods = extractChordModifiers(typeof step.validated?.key === 'string' ? step.validated.key : undefined);
+                      if (stepMods.length > 0) recordHeldModifiers(owner, stepMods);
+                      nativeSteps.push({
+                        ...vals,
+                        action: step.action,
+                        ...(step.action === 'desktop_type_text' ? { textEventDelayMs: this.deps.policy.textEventDelayMs(), preventDoubleSpacePeriod: true } : {}),
+                      });
+                    }
+                  }
+                  const nativeStarted = performance.now();
+                  try {
+                    enteredAny = true;
+                    const batchResult = object(await invoke('batchExecute', {
+                      steps: nativeSteps,
+                      pointerBackend: 'auto',
+                      isolateCursor: true,
+                      guardDisplaySwitch: true,
+                      pointerSpeed: this.deps.policy.pointerSpeed(),
+                      clickPacingMs: 35,
+                      textEventDelayMs: this.deps.policy.textEventDelayMs(),
+                      observeAfter: observeAfter && !owner.desktopClosed,
+                      settleMs: POST_ACTION_SETTLE_MS,
+                      imageDetail,
+                      includeCursor,
+                      ...(batchConfirmedAtMs !== undefined ? { confirmedByUser: true, confirmedAtMs: batchConfirmedAtMs } : {}),
+                    }, lease.signal), 'batchExecute result');
+                    if (typeof batchResult.executedCount !== 'number' && !Array.isArray(batchResult.steps)) {
+                      enteredAny = false;
+                      throw new Error('unsupported batchExecute response');
+                    }
+                    ranNativeBatch = true;
+                    clearHeldModifiers(owner);
+                    const rawSteps = Array.isArray(batchResult.steps) ? batchResult.steps as Row[] : [];
+                    const avgDur = Math.max(1, Math.round((performance.now() - nativeStarted) / Math.max(1, rawSteps.length || steps.length)));
+                    for (let i = 0; i < steps.length; i++) {
+                      const step = steps[i]!;
+                      const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
+                      const rawEntry = rawSteps[i];
+                      const ok = rawEntry ? rawEntry.ok === true : (i < Number(batchResult.executedCount ?? 0));
+                      if (ok) {
+                        executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: avgDur });
+                        emitStepLedger(step.action, i, 'completed', avgDur, summarized.summary, summarized.redactedInput, appSelector);
+                      } else if (batchResult.displayChanged === true) {
+                        stopReason = 'focus_changed';
+                        stoppedAtIndex = i;
+                        extraNotice = typeof batchResult.notice === 'string' && batchResult.notice
+                          ? batchResult.notice
+                          : 'The pointer changed displays. Wait for a fresh picture.';
+                        executed.push({ index: i, action: step.action, status: 'stopped', summary: summarized.summary, durationMs: avgDur, stopReason });
+                        emitStepLedger(step.action, i, 'cancelled', avgDur, summarized.summary, summarized.redactedInput, appSelector);
+                        owner.desktop = undefined;
+                        owner.heldModifiers?.clear();
+                        break;
+                      } else {
+                        stopReason = 'error';
+                        stoppedAtIndex = i;
+                        extraNotice = typeof rawEntry?.error === 'string' ? rawEntry.error : 'Native batch execution stopped early.';
+                        executed.push({ index: i, action: step.action, status: 'error', summary: summarized.summary, durationMs: avgDur, stopReason });
+                        emitStepLedger(step.action, i, 'error', avgDur, summarized.summary, summarized.redactedInput, appSelector);
+                        owner.desktop = undefined;
+                        break;
+                      }
+                    }
+                    ledgerMeta.skipParentLedger = true;
+                    if (batchResult.observation && typeof batchResult.observation === 'object' && !Array.isArray(batchResult.observation)) {
+                      nativeBatchObservation = batchResult.observation as Row;
+                    }
+                  } catch (batchErr) {
+                    clearHeldModifiers(owner);
+                    const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+                    // Gracefully fall back to per-step desktopAction when running against
+                    // a platform/mock backend that does not implement native batchExecute.
+                    if (!/Unknown Computer Use native method|not supported|unsupported/i.test(msg)) {
+                      throw batchErr;
+                    }
+                    ranNativeBatch = false;
+                  }
+                }
+              }
+
+              for (let i = 0; !ranNativeBatch && i < steps.length; i++) {
                 const step = steps[i]!;
                 const interrupt = checkMidBatchInterrupt();
                 if (interrupt) {
@@ -1912,7 +2117,7 @@ export class ComputerUseConnector {
                 };
               }
 
-              if (completedCount > 0 && stopReason === 'completed') {
+              if (!nativeBatchObservation && completedCount > 0 && stopReason === 'completed') {
                 await abortableSleep(POST_ACTION_SETTLE_MS, lease.signal);
                 check();
               }
@@ -1920,7 +2125,7 @@ export class ComputerUseConnector {
                 ...(imageDetail !== 'standard' ? { imageDetail } : {}),
                 includeCursor,
               };
-              const postState = desktopSnapshot(await invoke('desktopState', postDesktopArgs, lease.signal));
+              const postState = desktopSnapshot(nativeBatchObservation ?? await invoke('desktopState', postDesktopArgs, lease.signal));
               const postPrivacy = postState.app
                 ? evaluatePrivacyProtection({ ...postState.app, windowTitle: postState.windowTitle ?? postState.app.windowTitle })
                 : undefined;
@@ -1955,6 +2160,7 @@ export class ComputerUseConnector {
                   ...(postState.secureInputActive !== undefined ? { secureInputActive: postState.secureInputActive } : {}),
                   ...(postState.activeDisplayId !== undefined ? { activeDisplayId: postState.activeDisplayId } : {}),
                   ...(postState.pointerDisplayId !== undefined ? { pointerDisplayId: postState.pointerDisplayId } : {}),
+                  capturedAtMs: Date.now(),
                 };
                 owner.lastCaptureKind = 'desktop';
                 if (postState.app) {
@@ -2099,6 +2305,7 @@ export class ComputerUseConnector {
                   throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
                 }
                 axBatchConfirmedAtMs = Date.now();
+                owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
               }
               if (axBatchConfirmedAtMs !== undefined) {
                 check();
@@ -2570,6 +2777,7 @@ export class ComputerUseConnector {
               ...(postState.secureInputActive !== undefined ? { secureInputActive: postState.secureInputActive } : {}),
               ...(postState.activeDisplayId !== undefined ? { activeDisplayId: postState.activeDisplayId } : {}),
               ...(postState.pointerDisplayId !== undefined ? { pointerDisplayId: postState.pointerDisplayId } : {}),
+              capturedAtMs: Date.now(),
             };
             owner.lastCaptureKind = 'desktop';
             const fingerprint = buildFrameFingerprint({
@@ -2745,6 +2953,7 @@ export class ComputerUseConnector {
               values.confirmedByUser = true;
               values.confirmedAtMs = Date.now();
               values.restoreTargetFocus = true;
+              owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
             }
             if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
               values.presenceIdleFloorSec = 0.8;
@@ -2787,6 +2996,8 @@ export class ComputerUseConnector {
           }
           const stateArgs: Row = {
             app: active,
+            compressAx: true,
+            incrementalAx: true,
             ...(imageDetail !== 'standard' ? { imageDetail } : {}),
             ...(cropFraction ? { cropFraction } : {}),
           };
@@ -2891,7 +3102,16 @@ export class ComputerUseConnector {
           });
           const guideDismissalRaw = this.deps.screenGuide?.consumeDismissalNotice?.(context.sessionId);
           const guideDismissalPrefix = guideDismissalRaw ? `[screen_guide_dismissed] ${guideDismissalRaw}\n` : '';
-          const observationText = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: omitImage })}`;
+          const axMetaParts: string[] = [];
+          if (state.axRevision !== undefined) axMetaParts.push(`rev=${state.axRevision}`);
+          if (state.axCompression) {
+            axMetaParts.push(`nodes=${state.axCompression.compressedNodeCount}/${state.axCompression.rawNodeCount} ratio=${state.axCompression.compressionRatio.toFixed(2)}`);
+          }
+          if (state.axDiff) {
+            axMetaParts.push(`incremental=${state.axDiff.incremental}${state.axDiff.cacheHit ? ' cacheHit=true' : ''} changed=${state.axDiff.changedCount} removed=${state.axDiff.removedCount}`);
+          }
+          const axMetaPrefix = axMetaParts.length > 0 ? `[ax_state ${axMetaParts.join(' ')}]\n` : '';
+          const observationText = `${axMetaPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: omitImage })}`;
           // First-visit app guidance rides along with the observation text, once
           // per app per session, so the know-how arrives with the first look.
           const guidance = state.app.bundleId !== undefined && !owner.guidesSent.has(state.app.bundleId) ? appGuidanceFor(state.app) : undefined;
@@ -3006,6 +3226,9 @@ export class ComputerUseConnector {
               ...(visionFallback ? { visionFallback: true } : {}),
               ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
               ...(state.secureInputActive ? { secureInputActive: true } : {}),
+              ...(state.axRevision !== undefined ? { axRevision: state.axRevision } : {}),
+              ...(state.axCompression ? { axCompression: state.axCompression } : {}),
+              ...(state.axDiff ? { axDiff: state.axDiff } : {}),
               ...(fastTrackMeta ? { fastTrack: fastTrackMeta } : {}),
             },
             _meta: {
@@ -3068,6 +3291,7 @@ export class ComputerUseConnector {
     const drag = owner.desktopDrag;
     if (!drag?.dragging) return owner.dragRelease ?? Promise.resolve();
     owner.desktopDrag = { dragging: false, x: drag.x, y: drag.y };
+    clearHeldModifiers(owner, ['mouse_left']);
     const budget = Number.isFinite(budgetMs) ? Math.max(500, Math.min(5000, budgetMs)) : 5000;
     const release = (async () => {
       try {
@@ -3162,7 +3386,7 @@ export class ComputerUseConnector {
     const pre = owner.pendingPreFrame;
     if (pre && Date.now() - pre.capturedAtMs <= COMPANION_PREFRAME_TTL_MS) {
       owner.pendingPreFrame = undefined;
-      owner.desktop = { ...pre.desktop, turnId };
+      owner.desktop = { ...pre.desktop, turnId, capturedAtMs: pre.capturedAtMs };
       owner.lastCaptureKind = 'desktop';
       return owner.desktop;
     }

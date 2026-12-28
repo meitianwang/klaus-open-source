@@ -246,6 +246,7 @@ import { initializeModelTierMapping } from '../services/model-tier-settings';
 import { createVoiceRuntime, voiceModelAccess } from './voice-runtime';
 import { createPipRuntime } from './pip-runtime';
 import { createComputerUseRuntime } from './computer-use-runtime';
+import { createCompanionTrayIcon, type CompanionTrayIconMode } from './companion-tray-icon';
 import { ComputerHistoryService } from '../services/computer-history/service';
 import { COMPUTER_HISTORY_TOOL_SPEC, executeReadComputerHistory, withComputerHistoryToolGate } from '../services/computer-history/tools';
 import { registerComputerHistorySettingsHandlers } from '../ipc/handlers/computer-history';
@@ -3813,6 +3814,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     recordingCommand: options.recordingFixtureCommand ?? (recordingHelper ? { executable: recordingHelper } : undefined),
     currentTurn: id => state.runningTurnId(id), pip: () => pip?.service,
     onElicitationCancelled: (sessionId, requestId) => events.cancelHostQuestion(sessionId, requestId),
+    onVirtualKey: event => {
+      broadcaster.emit('quick-input:virtual-key', event as unknown as Json);
+    },
     enabledChanged: async signal => {
       mcpRevision++;
       await refreshBoundHostCapabilities('computer-use', state.bindings());
@@ -3901,31 +3905,40 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let lastCompanionSessionId: string | undefined;
   let companionPrewarmFlight: Promise<string | undefined> | undefined;
   let cachedCompanionForeground: { capturedAtMs: number; value: { appName: string; bundleId?: string; windowTitle?: string } | undefined } | undefined;
+  let prewarmedCompanionSpeed: 'fast' | 'balanced' | 'deliberate' | undefined;
+  let fireRealtimePrewarmRef: ((override?: { authMode?: string; modelProviderId?: string }) => void) | undefined;
   const ensureCompanionSession = async (): Promise<{ sessionId: string; created: boolean }> => {
     const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    const currentSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
     let sessionId = lastCompanionSessionId;
+    if (sessionId && prewarmedCompanionSpeed && prewarmedCompanionSpeed !== currentSpeed) {
+      sessionId = undefined;
+      lastCompanionSessionId = undefined;
+      prewarmedCompanionSpeed = undefined;
+    }
     if (sessionId && computerUse?.consumeContextResetNeeded(sessionId)) {
       sessionId = undefined;
       lastCompanionSessionId = undefined;
+      prewarmedCompanionSpeed = undefined;
     }
     if (sessionId) {
       const existing = await sessions.threadRow(sessionId).catch(() => undefined);
       if (!existing || existing.archived === true || !computerUse?.isCompanionSession(sessionId)) {
         sessionId = undefined;
         lastCompanionSessionId = undefined;
+        prewarmedCompanionSpeed = undefined;
       }
     }
     if (!sessionId && companionPrewarmFlight) {
       const prewarmed = await companionPrewarmFlight.catch(() => undefined);
-      if (prewarmed && computerUse?.isCompanionSession(prewarmed)) {
+      if (prewarmed && computerUse?.isCompanionSession(prewarmed) && (!prewarmedCompanionSpeed || prewarmedCompanionSpeed === currentSpeed)) {
         sessionId = prewarmed;
       }
     }
     if (sessionId) {
       return { sessionId, created: false };
     }
-    const companionSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
-    const thinkingOverride = companionThinkingLevelForSpeed(companionSpeed);
+    const thinkingOverride = companionThinkingLevelForSpeed(currentSpeed);
     const row = object(await sessions.newSession({
       screenCompanion: true,
       thinkingOverride,
@@ -3937,6 +3950,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const createdId = typeof row?.id === 'string' ? row.id : '';
     if (!createdId) throw new Error(lang === 'zh' ? '无法创建屏幕协作会话' : 'Could not create Screen Companion session');
     lastCompanionSessionId = createdId;
+    prewarmedCompanionSpeed = currentSpeed;
     return { sessionId: createdId, created: true };
   };
   const prewarmCompanionSession = (): void => {
@@ -3944,11 +3958,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     void computerUse?.captureForegroundContext()
       .then(value => { cachedCompanionForeground = { capturedAtMs: Date.now(), value }; })
       .catch(() => {});
-    if (lastCompanionSessionId || companionPrewarmFlight) return;
+    const currentSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
+    if (lastCompanionSessionId && prewarmedCompanionSpeed === currentSpeed) return;
+    if (companionPrewarmFlight && prewarmedCompanionSpeed === currentSpeed) return;
+    if (lastCompanionSessionId && prewarmedCompanionSpeed !== currentSpeed) {
+      lastCompanionSessionId = undefined;
+    }
     const flight = (async () => {
       try {
-        const companionSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
-        const thinkingOverride = companionSpeed === 'deliberate' ? 'high' : companionSpeed === 'balanced' ? 'medium' : 'low';
+        const thinkingOverride = companionThinkingLevelForSpeed(currentSpeed);
         const row = object(await sessions.newSession({
           screenCompanion: true,
           thinkingOverride,
@@ -3960,6 +3978,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const createdId = typeof row?.id === 'string' ? row.id : '';
         if (createdId) {
           lastCompanionSessionId = createdId;
+          prewarmedCompanionSpeed = currentSpeed;
           void sessions.followHistory(createdId).catch(() => {});
         }
         return createdId || undefined;
@@ -4132,16 +4151,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         void sessions.followHistory(sessionId).catch(() => {});
       }
       // Fire-and-forget TCP/TLS keep-alive + token freshness prewarm; never opens microphone.
-      void companionRealtimeOptions()
-        .then(async resolved => {
-          if (closing || !resolved.available || !resolved.sourceId) return;
-          const client = await sessions.client();
-          const params: Record<string, Json> = resolved.sourceId.startsWith('subscription:')
-            ? { authMode: resolved.sourceId.slice('subscription:'.length) }
-            : { modelProviderId: resolved.sourceId };
-          await client.requestWithTimeout('session/realtimePrewarm', params, 6_000);
-        })
-        .catch(() => {});
+      fireRealtimePrewarmRef?.();
     },
     onHide: ownerId => {
       computerUse?.syncBannerVisibility();
@@ -4839,8 +4849,40 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     companionRealtimeOptionsCache = { key: cacheKey, fetchedAtMs: Date.now(), value: result };
     return { ...result };
   };
+  let companionVoicePhase: 'idle' | 'listening' | 'speaking' = 'idle';
+  const fireRealtimePrewarm = (override?: { authMode?: string; modelProviderId?: string }): void => {
+    if (closing) return;
+    void (async () => {
+      try {
+        let params: Record<string, Json> | undefined;
+        if (override?.authMode) {
+          params = { authMode: override.authMode };
+        } else if (override?.modelProviderId) {
+          params = { modelProviderId: override.modelProviderId };
+        } else {
+          const resolved = await companionRealtimeOptions();
+          if (closing || !resolved.available || !resolved.sourceId) return;
+          params = resolved.sourceId.startsWith('subscription:')
+            ? { authMode: resolved.sourceId.slice('subscription:'.length) }
+            : { modelProviderId: resolved.sourceId };
+        }
+        if (closing || !params) return;
+        const client = await sessions.client();
+        await client.requestWithTimeout('session/realtimePrewarm', params, 6_000);
+      } catch { /* best-effort warm keep-alive */ }
+    })();
+  };
+  fireRealtimePrewarmRef = fireRealtimePrewarm;
   registry.register('screen-companion:realtime-availability', async () => {
     return await companionRealtimeOptions() as unknown as Json;
+  }, 'screen-companion-realtime');
+  registry.register('screen-companion:set-user-busy', async raw => {
+    const payload = object(raw);
+    computerUse?.setUserBusy({
+      ...(typeof payload?.composing === 'boolean' ? { composing: payload.composing } : {}),
+      ...(typeof payload?.menuOpen === 'boolean' ? { menuOpen: payload.menuOpen } : {}),
+    });
+    return { ok: true };
   }, 'screen-companion-realtime');
   companionRealtime = new DesktopPetRealtime({
     owns: id => quickInput.ownsWebContents(id),
@@ -4901,6 +4943,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onEngineEvent: event => {
       if (!event.sessionId) return;
       if (event.kind === 'input_audio_buffer.speech_started') {
+        if (companionVoicePhase !== 'listening') {
+          companionVoicePhase = 'listening';
+          computerUse?.setVeilPhase('listening');
+          syncTrayStateRef?.();
+        }
         if (computerUse?.isControlling(event.sessionId)) {
           // Brief speech onset triggers a soft voice yield so ambient noise or a quick
           // cough auto-resumes without destroying an in-flight batch.
@@ -4908,6 +4955,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
         // Warm resident first frame immediately on speech onset without waiting for keyword heuristics.
         primeRealtimePreFrame(event.sessionId);
+      } else if (event.kind === 'response.audio.delta' || event.kind === 'response.output_audio.delta') {
+        if (companionVoicePhase !== 'speaking') {
+          companionVoicePhase = 'speaking';
+          computerUse?.setVeilPhase('listening');
+          syncTrayStateRef?.();
+        }
+      } else if (event.kind === 'response.done' || event.kind === 'response.audio.done' || event.kind === 'response.output_audio.done') {
+        if (companionVoicePhase === 'speaking') {
+          companionVoicePhase = 'listening';
+          computerUse?.setVeilPhase('listening');
+          syncTrayStateRef?.();
+        }
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
@@ -4932,17 +4991,27 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const live = phase === 'connecting' || phase === 'active';
       quickInput.setBackgroundThrottling(!live);
       if (!live) {
+        companionVoicePhase = 'idle';
+        computerUse?.setVeilPhase('idle');
         lastSyncedRealtimeContextDigest = '';
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
           realtimeContextSyncTimer = undefined;
         }
-      } else if (phase === 'active' && !realtimeContextSyncTimer) {
-        realtimeContextSyncTimer = setInterval(() => {
-          syncCompanionRealtimeContext?.();
-        }, 4000);
-        realtimeContextSyncTimer.unref?.();
+      } else {
+        companionVoicePhase = 'listening';
+        computerUse?.setVeilPhase('listening');
+        if (phase === 'active' && !realtimeContextSyncTimer) {
+          realtimeContextSyncTimer = setInterval(() => {
+            syncCompanionRealtimeContext?.();
+          }, 4000);
+          realtimeContextSyncTimer.unref?.();
+        }
       }
+      syncTrayStateRef?.();
+    },
+    onAfterStopPrewarm: info => {
+      fireRealtimePrewarm(info);
     },
     onInterrupt: sessionId => {
       if (sessionId) computerUse?.preemptPendingActions(sessionId);
@@ -5593,6 +5662,26 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         ? [{ label: chinese ? `急停控屏（${stopShortcutLabel}）` : `Emergency Stop (${stopShortcutLabel})`, click: () => { computerUse?.stopTurn(); } }]
         : []),
       { label: chinese ? '独立笔记与规则窗' : 'Companion Notes Window', click: () => { computerUse?.toggleNotesWindow(); } },
+      {
+        label: chinese ? '语音自动聆听（静音切换）' : 'Voice Auto-Listen (Mute Toggle)',
+        type: 'checkbox',
+        checked: cuSettings?.companionAutoVoice !== false,
+        click: () => {
+          const next = cuSettings?.companionAutoVoice === false;
+          void computerUse?.policy.setWorkspaceOptions({ companionAutoVoice: next }).then(() => {
+            syncTrayStateRef?.();
+          }).catch(() => {});
+        },
+      },
+      ...(!cuSettings?.companionOnboardingCompleted
+        ? [{
+            label: chinese ? '继续新手引导…' : 'Continue Setup…',
+            click: () => {
+              show();
+              sendToMainWindow(focusedMainWindow(), 'tray:open-settings', { tab: 'computer-use', openOnboarding: true });
+            },
+          }]
+        : []),
       ...(displays.length > 1
         ? [{ label: chinese ? '目标显示器' : 'Target Display', submenu: displaySubmenu }]
         : []),
@@ -5626,51 +5715,35 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     tray.on('click', show);
   }
   const baseTrayIconPath = join(resourceRoot(), 'tray-icon.png');
-  const buildStatefulTrayIcon = (mode: 'idle' | 'listening' | 'controlling' | 'paused'): Electron.NativeImage | null => {
-    if (!existsSync(baseTrayIconPath)) return null;
-    if (mode === 'idle') {
-      const base = nativeImage.createFromPath(baseTrayIconPath).resize({ width: 18, height: 18 });
-      if (process.platform === 'darwin') base.setTemplateImage(true);
-      return base;
-    }
-    const dotColor = mode === 'controlling'
-      ? '#10b981'
-      : mode === 'paused'
-        ? '#f59e0b'
-        : '#38bdf8';
-    const ringColor = mode === 'controlling'
-      ? '#059669'
-      : mode === 'paused'
-        ? '#d97706'
-        : '#0284c7';
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36"><circle cx="18" cy="18" r="11" fill="none" stroke="${ringColor}" stroke-width="3.2"/><circle cx="18" cy="18" r="6.2" fill="${dotColor}"/><circle cx="28" cy="8" r="4.5" fill="${dotColor}" stroke="#ffffff" stroke-width="1.5"/></svg>`;
-    const img = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`).resize({ width: 18, height: 18 });
-    return img;
+  const buildStatefulTrayIcon = (mode: CompanionTrayIconMode): Electron.NativeImage => {
+    return createCompanionTrayIcon<Electron.NativeImage>(nativeImage, mode, { baseIconPath: baseTrayIconPath });
   };
-  let lastTrayIconMode: 'idle' | 'listening' | 'controlling' | 'paused' = 'idle';
+  let lastTrayIconMode: CompanionTrayIconMode = 'idle';
   const syncTrayState = (): void => {
     if (!tray) return;
     const ctrl = computerUse?.controlState();
     const realtimeReserved = companionRealtime?.reserved() === true;
-    const nextMode: 'idle' | 'listening' | 'controlling' | 'paused' = ctrl?.mode === 'control-companion' && ctrl.status === 'paused'
+    const nextMode: CompanionTrayIconMode = ctrl?.mode === 'control-companion' && ctrl.status === 'paused'
       ? 'paused'
       : ctrl?.mode === 'control-companion' && (ctrl.status === 'controlling' || ctrl.status === 'guiding')
         ? 'controlling'
         : realtimeReserved
-          ? 'listening'
+          ? (companionVoicePhase === 'speaking' ? 'speaking' : 'listening')
           : 'idle';
     if (nextMode !== lastTrayIconMode) {
       lastTrayIconMode = nextMode;
       const nextImg = buildStatefulTrayIcon(nextMode);
-      if (nextImg) tray.setImage(nextImg);
+      if (!nextImg.isEmpty()) tray.setImage(nextImg);
       const chinese = menuChinese();
       const tipSuffix = nextMode === 'controlling'
         ? (chinese ? ' · 屏幕协作执行中' : ' · Controlling screen')
         : nextMode === 'paused'
           ? (chinese ? ' · 屏幕协作已暂停' : ' · Control paused')
-          : nextMode === 'listening'
-            ? (chinese ? ' · 语音聆听中' : ' · Listening')
-            : '';
+          : nextMode === 'speaking'
+            ? (chinese ? ' · 语音播报中' : ' · Speaking')
+            : nextMode === 'listening'
+              ? (chinese ? ' · 语音聆听中' : ' · Listening')
+              : '';
       tray.setToolTip(`${edition.productName}${tipSuffix}`);
     }
     if (menusInitialized) refreshMenus();

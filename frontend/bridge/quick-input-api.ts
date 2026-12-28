@@ -176,4 +176,9 @@ expose('klausQuickInput', {
   realtimeAudio: (payload: { requestId: string; generation: number; audio: string }) =>
     call('screen-companion:realtime-audio', payload),
   onRealtimeEvent: (cb: (event: unknown) => void) => subscribe('screen-companion:realtime-event', cb),
+  // Soft-yield user-busy signaling and background virtual keystroke routing while focus-locked.
+  setUserBusy: (payload: { composing?: boolean; menuOpen?: boolean }) =>
+    call('screen-companion:set-user-busy', payload),
+  onVirtualKey: (cb: (event: { keyCode: number; text: string; modifiers: string[]; isRepeat: boolean; atMs: number }) => void) =>
+    subscribe('quick-input:virtual-key', cb),
 })

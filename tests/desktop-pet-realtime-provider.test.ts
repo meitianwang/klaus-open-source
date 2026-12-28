@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { startDesktopPetRealtimeProvider, type RealtimeFixtureProtocol } from './fixtures/desktop-pet-realtime-provider';
 import { Harness, assert, assertEqual, waitFor } from './harness';
@@ -57,4 +58,4 @@ h.test('existing media sessions reject a second configuration instead of conceal
     assert(f.provider.messages.some(value => value.type === 'fixture.error' && value.message.includes('must not be reconfigured')), 'The fixture records the actual protocol violation');
   } finally { f.socket.terminate(); await f.provider.close(); }
 });
-void h.finish('result.json', 'desktop-pet-realtime-provider').then(code => { process.exitCode = code; });
+void h.finish(join(__dirname, 'desktop-pet-realtime-provider-results.json'), 'desktop-pet-realtime-provider').then(code => { process.exitCode = code; });

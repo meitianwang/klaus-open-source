@@ -1536,6 +1536,7 @@ receiptUndoBtn?.addEventListener('click', () => {
 receiptNotesBtn?.addEventListener('click', () => {
   receiptNotesOpen = !receiptNotesOpen
   if (receiptNotesPanelEl) receiptNotesPanelEl.hidden = !receiptNotesOpen
+  pushUserBusyState({ menuOpen: receiptNotesOpen })
   syncWindowGeometry()
 })
 receiptToggleBtn?.addEventListener('click', () => {
@@ -1668,17 +1669,76 @@ window.addEventListener('keydown', event => {
   }
 })
 
+let userBusyComposing = false
+let userBusyMenuOpen = false
+function pushUserBusyState(next?: { composing?: boolean; menuOpen?: boolean }): void {
+  const nextComposing = next?.composing ?? userBusyComposing
+  const nextMenuOpen = next?.menuOpen ?? userBusyMenuOpen
+  if (nextComposing === userBusyComposing && nextMenuOpen === userBusyMenuOpen) return
+  userBusyComposing = nextComposing
+  userBusyMenuOpen = nextMenuOpen
+  void api?.setUserBusy?.({ composing: userBusyComposing, menuOpen: userBusyMenuOpen })?.catch?.(() => {})
+}
+
 // Seamless typing handoff: starting an IME composition or typing directly into
 // the box immediately cancels active auto-listening without dropping characters.
 input.addEventListener('compositionstart', () => {
+  pushUserBusyState({ composing: true })
   if (state === 'recording' || state === 'starting') cancelVoice()
 })
 
+input.addEventListener('compositionend', () => {
+  pushUserBusyState({ composing: document.activeElement === input && input.value.length > 0 })
+})
+
+input.addEventListener('focus', () => {
+  pushUserBusyState({ composing: input.value.length > 0 })
+})
+
+input.addEventListener('blur', () => {
+  pushUserBusyState({ composing: false })
+})
+
 input.addEventListener('input', () => {
+  pushUserBusyState({ composing: input.value.length > 0 })
   if ((state === 'recording' || state === 'starting') && input.value.length > 0) {
     cancelVoice()
   } else if (isRealtimeActive() && realtimeState.activity === 'speaking' && input.value.length > 0) {
     void realtimeClient?.interrupt().catch(() => {})
+  }
+})
+
+// Receive focus-locked background physical keystrokes routed by the native VirtualInputRouter
+// so users can blind-type live steering instructions without stealing target app focus.
+api?.onVirtualKey?.((ev: { keyCode: number; text: string; modifiers: string[]; isRepeat: boolean; atMs: number }) => {
+  if (!ev || typeof ev !== 'object') return
+  if (islandForm !== 'expanded') {
+    setIslandForm('expanded', { focusInput: false })
+  }
+  if (ev.keyCode === 51) {
+    // Backspace / Delete
+    if (input.value.length > 0) {
+      input.value = input.value.slice(0, -1)
+    }
+    pushUserBusyState({ composing: input.value.length > 0 })
+    return
+  }
+  if (ev.keyCode === 36 || ev.keyCode === 76) {
+    // Return / Keypad Enter: submit live steer instruction immediately
+    const text = input.value.trim()
+    pushUserBusyState({ composing: false })
+    if (text) {
+      input.value = ''
+      void submitText(text)
+    }
+    return
+  }
+  if (ev.text && ev.text.length > 0 && !ev.modifiers.includes('cmd') && !ev.modifiers.includes('ctrl')) {
+    input.value += ev.text
+    pushUserBusyState({ composing: true })
+    if (isRealtimeActive() && realtimeState.activity === 'speaking') {
+      void realtimeClient?.interrupt().catch(() => {})
+    }
   }
 })
 

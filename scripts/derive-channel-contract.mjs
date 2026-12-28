@@ -154,7 +154,7 @@ function main() {
     bundle: 'bridge/quick-input-api.ts',
     invoke: [...qi].filter((c) => invokeSet.has(c)).sort(),
     // Focus activates this window; state pushes live companion status/receipts; voice & realtime events return only to their operation owner.
-    push: [...qi].filter((c) => c === 'quick-input:focus' || c === 'quick-input:state' || c === 'voice:session:event' || c === 'screen-companion:realtime-event').sort(),
+    push: [...qi].filter((c) => c === 'quick-input:focus' || c === 'quick-input:state' || c === 'quick-input:virtual-key' || c === 'voice:session:event' || c === 'screen-companion:realtime-event').sort(),
   });
 
   // --- canvas ---------------------------------------------------------------
@@ -302,7 +302,7 @@ function main() {
       }
     }
     for (const channel of role.push) {
-      const known = pushChannels.includes(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state';
+      const known = pushChannels.includes(channel) || channel === 'quick-input:focus' || channel === 'quick-input:state' || channel === 'quick-input:virtual-key';
       if (!known) {
         problems.push(`${role.role}: push channel '${channel}' is not a registered push channel`);
       }
