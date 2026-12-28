@@ -1,6 +1,6 @@
 import { compactMobileEngineEvent } from '../main/services/mobile/transcript-compact';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -26,6 +26,8 @@ import { object, string } from '../main/services/service-types';
 import { withSettingsDb } from '../main/services/settings';
 import { Harness, sleep, waitFor } from './harness';
 import { mobileFixture } from './mobile-fixture';
+import { AgentTaskService } from '../main/services/agent-tasks';
+import { IpcHandlerError } from '../main/ipc/registry';
 import { AttachmentService } from '../main/services/attachments';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { registerMobileModelConfigTests } from './mobile-model-config-tests';
@@ -3750,6 +3752,86 @@ void (async () => {
       assert.equal(httpErr.providerCode, 'antigravity_model_unavailable');
       assert(!string(httpErr.message).includes('app-server rpc error'), string(httpErr.message));
     } finally {
+      await f.close();
+    }
+  });
+  await h.test('GET /api/mobile/sessions/:id/agents returns 200 reconciled history for unloaded sessions and preserves error codes', async () => {
+    const f = await mobileFixture();
+    const coldEmptyId = randomUUID(), coldHistoryId = randomUUID(), loadedId = randomUUID(), brokenId = randomUUID(), missingId = randomUUID();
+    f.sessions.push(
+      { id: coldEmptyId, title: 'Cold empty', workdir: f.root, updatedAt: 4 },
+      { id: coldHistoryId, title: 'Cold history', workdir: f.root, updatedAt: 5 },
+      { id: loadedId, title: 'Loaded session', workdir: f.root, updatedAt: 6 },
+      { id: brokenId, title: 'Broken live query', workdir: f.root, updatedAt: 7 },
+    );
+    const agentTasks = new AgentTaskService({
+      configRoot: f.root,
+      agents: async id => {
+        if (id === loadedId) {
+          return {
+            agents: [
+              { id: 'live-1', description: 'Live scout', status: 'running', kind: 'background', idle: false },
+            ],
+          };
+        }
+        if (id === brokenId) {
+          throw new IpcHandlerError('ENGINE_REQUEST_FAILED', 'Engine request failed');
+        }
+        throw new IpcHandlerError('SESSION_NOT_LOADED', 'Live state is unavailable while this conversation is unloaded.');
+      },
+      withFiles: work => work(),
+    });
+    try {
+      await agentTasks.save(coldHistoryId, {
+        'tool-done': { agentId: 'child-done', agentName: 'Analyst', status: 'completed' },
+        'tool-stale-running': { agentId: 'child-running', agentName: 'Builder', status: 'running', isIdle: true },
+        'tool-stale-pending': { agentId: 'child-pending', agentName: 'Reviewer', status: 'pending' },
+      });
+      await agentTasks.save(loadedId, {
+        'tool-live': { agentId: 'live-1', agentName: 'Scout', status: 'running' },
+        'tool-finished': { agentId: 'done-1', agentName: 'Archivist', status: 'completed' },
+      });
+      f.intercept(async (channel, payload) => {
+        if (channel === 'agents:snapshot') {
+          return agentTasks.snapshot(string(payload.sessionId));
+        }
+        return undefined;
+      });
+      await f.enable();
+
+      const emptyResp = await f.request('GET', `/api/mobile/sessions/${coldEmptyId}/agents`);
+      assert.equal(emptyResp.status, 200);
+      assert.equal(emptyResp.body.sessionId, coldEmptyId);
+      assert.deepEqual(emptyResp.body.agents, []);
+      assert.deepEqual(emptyResp.body.tasks, {});
+
+      const historyResp = await f.request('GET', `/api/mobile/sessions/${coldHistoryId}/agents`);
+      assert.equal(historyResp.status, 200);
+      assert.equal(historyResp.body.sessionId, coldHistoryId);
+      assert.deepEqual(historyResp.body.agents, [
+        { taskId: 'tool-done', id: 'child-done', agentId: 'child-done', toolCallId: 'tool-done', agentName: 'Analyst', status: 'completed' },
+        { taskId: 'tool-stale-running', id: 'child-running', agentId: 'child-running', toolCallId: 'tool-stale-running', agentName: 'Builder', status: 'stopped', isIdle: false },
+        { taskId: 'tool-stale-pending', id: 'child-pending', agentId: 'child-pending', toolCallId: 'tool-stale-pending', agentName: 'Reviewer', status: 'stopped', isIdle: false },
+      ]);
+
+      const loadedResp = await f.request('GET', `/api/mobile/sessions/${loadedId}/agents`);
+      assert.equal(loadedResp.status, 200);
+      const loadedAgents = loadedResp.body.agents as JsonObject[];
+      assert.equal(loadedAgents.length, 2);
+      assert.equal(loadedAgents.find(row => row.agentId === 'live-1')?.status, 'running');
+      assert.equal(loadedAgents.find(row => row.agentId === 'done-1')?.status, 'completed');
+
+      const snapshotsBeforeMissing = f.calls.filter(row => row.channel === 'agents:snapshot').length;
+      const missingResp = await f.request('GET', `/api/mobile/sessions/${missingId}/agents`);
+      assert.equal(missingResp.status, 404);
+      assert.equal(object(missingResp.body.error).type, 'session_not_found');
+      assert.equal(f.calls.filter(row => row.channel === 'agents:snapshot').length, snapshotsBeforeMissing);
+
+      const brokenResp = await f.request('GET', `/api/mobile/sessions/${brokenId}/agents`);
+      assert.equal(brokenResp.status, 500);
+      assert.equal(object(brokenResp.body.error).type, 'ENGINE_REQUEST_FAILED');
+    } finally {
+      await agentTasks.close();
       await f.close();
     }
   });
