@@ -6,12 +6,12 @@
 const SEARCH_JUMP_HIGHLIGHT_NAME = 'klaus-search-jump'
 const SEARCH_JUMP_DURATION_MS = 2600
 
-let activeClearTimer: number | null = null
+let activeClearTimer: ReturnType<typeof setTimeout> | null = null
 let activeElement: HTMLElement | null = null
 
-function clearActiveHighlight(): void {
+export function clearSearchJumpHighlight(): void {
   if (activeClearTimer !== null) {
-    window.clearTimeout(activeClearTimer)
+    globalThis.clearTimeout(activeClearTimer)
     activeClearTimer = null
   }
   if (activeElement) {
@@ -52,7 +52,7 @@ function collectKeywordRanges(root: HTMLElement, query: string): Range[] {
  */
 export function applySearchJumpHighlight(element: HTMLElement | null, query?: string): void {
   if (!element) return
-  clearActiveHighlight()
+  clearSearchJumpHighlight()
   // Restart pulse animation reliably even when jumping to the same element twice.
   element.removeAttribute('data-search-jump-highlight')
   void element.offsetWidth
@@ -76,8 +76,8 @@ export function applySearchJumpHighlight(element: HTMLElement | null, query?: st
     }
   }
 
-  activeClearTimer = window.setTimeout(() => {
-    clearActiveHighlight()
+  activeClearTimer = globalThis.setTimeout(() => {
+    clearSearchJumpHighlight()
   }, SEARCH_JUMP_DURATION_MS)
 }
 
@@ -86,6 +86,65 @@ export interface TranscriptJumpTarget {
   foldKey?: string
   toolCallIds?: string[]
   turnId?: string
+}
+
+/**
+ * Open a subagent drawer inside the active session and scroll/highlight the
+ * matched subagent message once `#subagent-messages` finishes rendering.
+ */
+export async function openSubagentSearchJump(
+  subagentId: string,
+  messageUuid?: string,
+  query?: string,
+): Promise<boolean> {
+  if (!subagentId || typeof window === 'undefined' || typeof document === 'undefined') return false
+  const panel = (window as any).KlausSubagentPanel as {
+    openByConversationId?: (id: string) => Promise<boolean> | void
+    openByTaskId?: (id: string) => void
+  } | undefined
+  if (!panel) return false
+  try {
+    if (typeof panel.openByConversationId === 'function') {
+      await panel.openByConversationId(subagentId)
+    } else if (typeof panel.openByTaskId === 'function') {
+      panel.openByTaskId(subagentId)
+    }
+  } catch {
+    panel.openByTaskId?.(subagentId)
+  }
+
+  const maxAttempts = 25
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const container = document.getElementById('subagent-messages')
+    if (container) {
+      let target: HTMLElement | null = null
+      if (messageUuid) {
+        const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(messageUuid)
+          : messageUuid.replace(/"/g, '\\"')
+        target = container.querySelector<HTMLElement>(`[data-uuid="${escaped}"]`)
+      }
+      if (!target && query) {
+        const needle = query.trim().toLowerCase()
+        if (needle) {
+          const candidates = container.querySelectorAll<HTMLElement>('[data-uuid], .msg, .message')
+          for (const el of candidates) {
+            if ((el.textContent || '').toLowerCase().includes(needle)) {
+              target = el
+              break
+            }
+          }
+        }
+      }
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        applySearchJumpHighlight(target, query)
+        return true
+      }
+    }
+    await new Promise<void>(resolve => window.setTimeout(resolve, 60))
+  }
+  return false
 }
 
 export interface TranscriptJumpDetail {

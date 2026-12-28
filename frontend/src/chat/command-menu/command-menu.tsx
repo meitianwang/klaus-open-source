@@ -15,6 +15,7 @@ import { createPortal } from 'react-dom'
 import type {
   SessionSearchCancelResponse,
   SessionSearchIndexStatus,
+  SessionSearchRemoteFailure,
   SessionSearchRequest,
   SessionSearchResponse,
 } from '../../../../contracts/session-search'
@@ -25,10 +26,12 @@ import type { MainModelPaletteSnapshot } from '../composer/model-select'
 import { WorkspaceFileSearchSession } from '../composer/workspace-file-search-session'
 import { matchFragments } from './matcher'
 import {
+  DEFAULT_EXTENDED_SCOPE,
   LOCATIONS_EMPTY_LIMIT,
   LOCATIONS_SEARCH_LIMIT,
   QUICK_ACTION_IDS,
   RECENT_GROUP_LIMIT,
+  buildSearchRoles,
   chatSearchPlan,
   filterCommands,
   filterOptions,
@@ -36,6 +39,7 @@ import {
   flattenRows,
   isImportQuery,
   isSubViewMode,
+  parseInlineScopeQuery,
   rankLocations,
   rankSessions,
   shouldRunContentSearch,
@@ -44,6 +48,8 @@ import {
   type CommandMenuArchiveScope,
   type CommandMenuCommand,
   type CommandMenuContentHit,
+  type CommandMenuDeviceScope,
+  type CommandMenuExtendedScope,
   type CommandMenuLocation,
   type CommandMenuMode,
   type CommandMenuOption,
@@ -73,6 +79,7 @@ export interface CommandMenuDeps {
   searchSessions?(request: SessionSearchRequest): Promise<SessionSearchResponse>
   searchIndexStatus?(): Promise<SessionSearchIndexStatus>
   cancelSearch?(operationId: string): Promise<SessionSearchCancelResponse>
+  hasRemoteDevices?(): boolean
   switchSession(id: string): void
   openSearchHit?(hit: CommandMenuContentHit): void
   openLocation?(location: CommandMenuLocation): void
@@ -154,6 +161,13 @@ function roleLabelKey(role: CommandMenuContentHit['role']): CommandMenuExtKey {
   return 'cm_role_assistant'
 }
 
+function remoteFailureReasonKey(reason: SessionSearchRemoteFailure['reason']): CommandMenuExtKey {
+  if (reason === 'offline') return 'cm_remote_reason_offline'
+  if (reason === 'timeout') return 'cm_remote_reason_timeout'
+  if (reason === 'unsupported') return 'cm_remote_reason_unsupported'
+  return 'cm_remote_reason_error'
+}
+
 export function CommandMenu({
   open, mode, chatSearchIntent, query, highlighted, deps,
   initialArchiveScope = 'active', initialWorkspaceScope = 'all',
@@ -169,6 +183,8 @@ export function CommandMenu({
 
   const [archiveScope, setArchiveScope] = useState<CommandMenuArchiveScope>(initialArchiveScope)
   const [workspaceScope, setWorkspaceScope] = useState<CommandMenuWorkspaceScope>(initialWorkspaceScope)
+  const [extendedScope, setExtendedScope] = useState<CommandMenuExtendedScope>(DEFAULT_EXTENDED_SCOPE)
+  const [deviceScope, setDeviceScope] = useState<CommandMenuDeviceScope>('all')
   const [contentHits, setContentHits] = useState<CommandMenuContentHit[]>([])
   const [contentLoading, setContentLoading] = useState(false)
   const [contentLoadingMore, setContentLoadingMore] = useState(false)
@@ -176,6 +192,8 @@ export function CommandMenu({
   const [contentHasMore, setContentHasMore] = useState(false)
   const [contentNextCursor, setContentNextCursor] = useState<string | null>(null)
   const [contentComplete, setContentComplete] = useState(true)
+  const [remoteFailures, setRemoteFailures] = useState<SessionSearchRemoteFailure[]>([])
+  const [remoteBannerExpanded, setRemoteBannerExpanded] = useState(false)
   const [retryNonce, setRetryNonce] = useState(0)
   const [indexStatus, setIndexStatus] = useState<SessionSearchIndexStatus | null>(null)
   const [indexPollTrigger, setIndexPollTrigger] = useState(0)
@@ -202,8 +220,12 @@ export function CommandMenu({
       setContentHasMore(false)
       setContentNextCursor(null)
       setContentComplete(true)
+      setRemoteFailures(prev => (prev.length === 0 ? prev : []))
+      setRemoteBannerExpanded(false)
       setArchiveScope(initialArchiveScope)
       setWorkspaceScope(initialWorkspaceScope)
+      setExtendedScope(DEFAULT_EXTENDED_SCOPE)
+      setDeviceScope('all')
     }
   }, [open, initialArchiveScope, initialWorkspaceScope, cancelActiveSearch])
 
@@ -227,11 +249,29 @@ export function CommandMenu({
     [open, deps, mode, query],
   )
 
-  const trimmed = query.trim()
-  const plan = chatSearchPlan(mode, chatSearchIntent, query)
-  const contentSearchActive = shouldRunContentSearch(mode, chatSearchIntent, query, archiveScope, effectiveWorkspaceScope)
+  const parsedInput = useMemo(() => parseInlineScopeQuery(query), [query])
+  const effectiveQuery = parsedInput.query
+  const effectiveRoles = useMemo(
+    () => buildSearchRoles(extendedScope, parsedInput.roles),
+    [extendedScope, parsedInput.roles],
+  )
+  const hasRemoteDevices = useMemo(() => {
+    if (!open) return false
+    if (typeof deps.hasRemoteDevices === 'function') return deps.hasRemoteDevices()
+    const cached = typeof window !== 'undefined' ? (window as any).klaus?.remoteDesktop?.cachedDevices?.() : null
+    return Array.isArray(cached?.hosts) && cached.hosts.length > 0
+  }, [open, deps])
+  const trimmed = effectiveQuery
+  const plan = chatSearchPlan(mode, chatSearchIntent, effectiveQuery)
+  const contentSearchActive = shouldRunContentSearch(mode, chatSearchIntent, effectiveQuery, archiveScope, effectiveWorkspaceScope)
   const showFilterBar = open && mode === 'root' && (
-    chatSearchIntent || trimmed.length > 0 || archiveScope !== 'active' || effectiveWorkspaceScope !== 'all'
+    chatSearchIntent
+    || query.trim().length > 0
+    || archiveScope !== 'active'
+    || effectiveWorkspaceScope !== 'all'
+    || extendedScope.thinking
+    || extendedScope.toolUse
+    || extendedScope.subagent
   )
 
   const ranked = useMemo(
@@ -397,6 +437,7 @@ export function CommandMenu({
       setContentHasMore(false)
       setContentNextCursor(null)
       setContentComplete(true)
+      setRemoteFailures(prev => (prev.length === 0 ? prev : []))
       return
     }
     setContentLoading(true)
@@ -414,6 +455,8 @@ export function CommandMenu({
         limit: 20,
         archiveScope,
         operationId: opId,
+        includeRemote: deviceScope === 'all' && effectiveWorkspaceScope === 'all',
+        ...(effectiveRoles ? { roles: effectiveRoles } : {}),
         ...(effectiveWorkspaceScope === 'current' && currentScope?.workspaceId ? { workspaceId: currentScope.workspaceId } : {}),
         ...(effectiveWorkspaceScope === 'current' && !currentScope?.workspaceId && currentScope?.projectRoot ? { projectRoot: currentScope.projectRoot } : {}),
       }
@@ -458,6 +501,7 @@ export function CommandMenu({
           setContentHasMore(res.hasMore === true)
           setContentNextCursor(typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null)
           setContentComplete(res.complete !== false)
+          setRemoteFailures(Array.isArray(res.remoteFailures) ? res.remoteFailures : [])
           if (res.indexState === 'building' || res.indexState === 'degraded') {
             setIndexPollTrigger(n => n + 1)
           }
@@ -471,6 +515,7 @@ export function CommandMenu({
           setContentHasMore(false)
           setContentNextCursor(null)
           setContentComplete(true)
+          setRemoteFailures([])
           setContentError(err instanceof Error && err.message ? err.message : teRef.current('cm_search_error'))
           setContentLoading(false)
         })
@@ -479,7 +524,7 @@ export function CommandMenu({
       window.clearTimeout(timer)
       if (seq === searchSeqRef.current) cancelActiveSearch()
     }
-  }, [open, contentSearchActive, trimmed, archiveScope, effectiveWorkspaceScope, currentScope, retryNonce, deps, cancelActiveSearch])
+  }, [open, contentSearchActive, trimmed, archiveScope, effectiveWorkspaceScope, currentScope, effectiveRoles, deviceScope, retryNonce, deps, cancelActiveSearch])
 
   const sections = useMemo<CommandMenuSection[]>(() => {
     const out: CommandMenuSection[] = []
@@ -780,6 +825,53 @@ export function CommandMenu({
                 </button>
               </div>
             ) : null}
+            {hasRemoteDevices || remoteFailures.length > 0 ? (
+              <div className={styles['cm-filter-group']} role="group" aria-label={te('cm_filter_device_aria')}>
+                <button
+                  type="button"
+                  data-cm-device-scope="all"
+                  className={`${styles['cm-filter-pill']}${deviceScope === 'all' ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                  aria-pressed={deviceScope === 'all'}
+                  onClick={() => { setDeviceScope('all'); onHighlightedChange(0); inputRef.current?.focus() }}
+                >
+                  <span className={styles['cm-filter-pill-label']}>{te('cm_filter_device_all')}</span>
+                </button>
+                <button
+                  type="button"
+                  data-cm-device-scope="local"
+                  className={`${styles['cm-filter-pill']}${deviceScope === 'local' ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                  aria-pressed={deviceScope === 'local'}
+                  onClick={() => { setDeviceScope('local'); onHighlightedChange(0); inputRef.current?.focus() }}
+                >
+                  <span className={styles['cm-filter-pill-label']}>{te('cm_filter_device_local')}</span>
+                </button>
+              </div>
+            ) : null}
+            <div className={styles['cm-filter-group']} role="group" aria-label={te('cm_filter_scope_aria')}>
+              {([
+                ['thinking', 'cm_scope_thinking'],
+                ['toolUse', 'cm_scope_tool_use'],
+                ['subagent', 'cm_scope_subagent'],
+              ] as const).map(([key, labelKey]) => {
+                const pressed = extendedScope[key]
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    data-cm-ext-scope={key}
+                    className={`${styles['cm-filter-pill']}${pressed ? ` ${styles['cm-filter-pill-active']}` : ''}`}
+                    aria-pressed={pressed}
+                    onClick={() => {
+                      setExtendedScope(prev => ({ ...prev, [key]: !prev[key] }))
+                      onHighlightedChange(0)
+                      inputRef.current?.focus()
+                    }}
+                  >
+                    <span className={styles['cm-filter-pill-label']}>{te(labelKey)}</span>
+                  </button>
+                )
+              })}
+            </div>
             {indexStatus && (indexStatus.state === 'building' || indexStatus.state === 'degraded') ? (
               <span
                 className={styles['cm-index-status']}
@@ -801,6 +893,30 @@ export function CommandMenu({
                   <span>{te('cm_search_index_degraded')}</span>
                 )}
               </span>
+            ) : null}
+          </div>
+        ) : null}
+        {showFilterBar && remoteFailures.length > 0 ? (
+          <div className={styles['cm-remote-banner']} data-cm-remote-banner="1" role="status" aria-live="polite">
+            <button
+              type="button"
+              className={styles['cm-remote-banner-toggle']}
+              aria-expanded={remoteBannerExpanded}
+              onClick={() => setRemoteBannerExpanded(v => !v)}
+            >
+              <span>{te('cm_remote_degraded_summary', { count: remoteFailures.length })}</span>
+              <Icon name={remoteBannerExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+            </button>
+            {remoteBannerExpanded ? (
+              <div className={styles['cm-remote-banner-list']}>
+                {remoteFailures.map(failure => (
+                  <span key={`${failure.hostId}:${failure.reason}`} className={styles['cm-remote-banner-chip']}>
+                    <span>{failure.deviceName || failure.hostId}</span>
+                    <span>·</span>
+                    <span>{te(remoteFailureReasonKey(failure.reason))}</span>
+                  </span>
+                ))}
+              </div>
             ) : null}
           </div>
         ) : null}
@@ -857,11 +973,13 @@ export function CommandMenu({
                   const hit = row.hit
                   return (
                     <button
-                      key={`m-${hit.sessionId}`}
+                      key={`m-${hit.sessionId}:${hit.subagentId ?? ''}:${hit.messageUuid ?? ''}:${hit.turnId ?? ''}:${index}`}
                       type="button"
                       data-cm-row={index}
                       data-cm-content-hit={hit.sessionId}
                       data-cm-archived={hit.archived ? '1' : '0'}
+                      data-cm-device={hit.deviceId ?? 'local'}
+                      data-cm-subagent={hit.subagentId ?? ''}
                       className={`${rowClass} ${styles['cm-content-row']}`}
                       role="option"
                       aria-selected={active}
@@ -870,10 +988,16 @@ export function CommandMenu({
                     >
                       <span className={styles['cm-content-header']}>
                         <span className={styles['cm-content-title']}>
-                          <HighlightedTitle title={hit.title} query={mode === 'root' ? query : ''} />
+                          <HighlightedTitle title={hit.title} query={mode === 'root' ? trimmed : ''} />
                         </span>
                         <span className={styles['cm-content-meta']}>
+                          {hit.deviceName ? (
+                            <span className={styles['cm-device-badge']} data-cm-device-badge="1">{hit.deviceName}</span>
+                          ) : null}
                           <span className={styles['cm-role-badge']}>{te(roleLabelKey(hit.role))}</span>
+                          {hit.subagentTitle ? (
+                            <span className={styles['cm-subagent-badge']}>{hit.subagentTitle}</span>
+                          ) : null}
                           {hit.matches > 1 ? (
                             <span className={styles['cm-count-badge']}>{te('cm_matches_count', { count: hit.matches })}</span>
                           ) : null}
@@ -1025,6 +1149,8 @@ export function CommandMenu({
                           cursor,
                           archiveScope,
                           operationId: opId,
+                          includeRemote: false,
+                          ...(effectiveRoles ? { roles: effectiveRoles } : {}),
                           ...(effectiveWorkspaceScope === 'current' && currentScope?.workspaceId ? { workspaceId: currentScope.workspaceId } : {}),
                           ...(effectiveWorkspaceScope === 'current' && !currentScope?.workspaceId && currentScope?.projectRoot ? { projectRoot: currentScope.projectRoot } : {}),
                         })

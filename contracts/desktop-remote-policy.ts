@@ -3,7 +3,7 @@ export type DesktopRemotePolicy = 'read' | 'stream' | 'control' | 'mutation';
 export type DesktopRemotePriority = 'critical' | 'interactive' | 'background';
 
 const reads = new Set([
-  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list',
+  'spec:read-doc', 'spec:capabilities', 'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:runtime-state', 'session:unread-list', 'session:search',
   'session:get-workdir', 'session:get-resolved-workdir',
   'session:file-changes', 'session:background-processes', 'session:background-process-output',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',

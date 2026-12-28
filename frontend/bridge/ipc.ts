@@ -3,6 +3,7 @@
 // Binary payloads use an explicit envelope shared with the host decoder.
 import { DESKTOP_REMOTE_CHANNELS, type DesktopRouteKind } from '../../contracts/desktop-remote'
 import { mapDeviceIdentities, parseDeviceIdentity, requestDevice } from './remote-identity'
+import { fanOutSessionSearch } from './session-search-fanout'
 import { DeviceSessionCatalog, type CatalogChannel } from './device-session-catalog'
 import { transportErrorMessage } from './transport-errors'
 import { WINDOW_LOCAL_NATIVE_PANEL_CHANNELS } from './window-presentation'
@@ -601,7 +602,7 @@ async function allDeviceSessions(channel: CatalogChannel): Promise<any[]> {
 }
 
 const REMOTE_READ_CHANNELS = new Set<string>([
-  'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items',
+  'session:list', 'session:list-archived', 'session:history', 'session:history-page', 'session:history-items', 'session:search',
   'session:get-workdir', 'session:get-resolved-workdir',
   'session:get-main-model', 'session:get-main-model-options', 'session:get-custom-main-model-options',
   'session:get-thinking-level', 'session:get-ultra-mode', 'session:get-orchestration-mode', 'session:get-collaboration-mode',
@@ -713,12 +714,22 @@ function encodeBinary(value: unknown, depth = 0): unknown {
 
 const MISS_IS_UNDEFINED = new Set(['settings:kv:get'])
 
+async function allDeviceSessionSearch(input: unknown): Promise<any> {
+  await bootstrapRemoteDesktopCache()
+  return fanOutSessionSearch(input as any, {
+    callLocal: req => callLocal('session:search', req),
+    callRemote: (hostId, req, timeoutMs) => callOnDeviceRead(hostId, 'session:search', [req], { timeoutMs }),
+    devices: () => knownDevices,
+  })
+}
+
 /** Invoke a host channel and resolve with its result. */
 export function call(channel: string, ...args: unknown[]): Promise<any> {
   if (channel === 'session:list' || channel === 'session:list-archived') return allDeviceSessions(channel)
   if (channel === 'session:runtime-state') return allDeviceSessionRuntimeState(args[0])
   if (channel === 'session:unread-list') return allDeviceSessionUnreadList(args[0])
   if (channel === 'session:mark-read') return allDeviceSessionMarkRead(args[0])
+  if (channel === 'session:search') return allDeviceSessionSearch(args[0])
   if (channel.startsWith('projects:') || channel === 'workspaces:list') return callLocal(channel, ...args)
   if (LOCAL_ONLY_CHANNEL_PREFIX.test(channel) || LOCAL_ONLY_CHANNELS.has(channel)) {
     return callLocal(channel, ...args)
