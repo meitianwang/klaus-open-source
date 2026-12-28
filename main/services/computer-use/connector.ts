@@ -459,6 +459,27 @@ export function snapshot(value: unknown, expected: AppIdentity): AppSnapshot {
     ? row.windowTitle.slice(0, 1024)
     : app.windowTitle;
   const normalizedApp = windowTitle && !app.windowTitle ? { ...app, windowTitle } : app;
+  const rawAxComp = row.axCompression && typeof row.axCompression === 'object' && !Array.isArray(row.axCompression)
+    ? row.axCompression as Row : undefined;
+  const axCompression = rawAxComp
+    && typeof rawAxComp.rawNodeCount === 'number' && typeof rawAxComp.compressedNodeCount === 'number'
+    ? {
+        rawNodeCount: Math.max(0, Math.round(rawAxComp.rawNodeCount)),
+        compressedNodeCount: Math.max(0, Math.round(rawAxComp.compressedNodeCount)),
+        removedCount: typeof rawAxComp.removedCount === 'number' ? Math.max(0, Math.round(rawAxComp.removedCount)) : 0,
+        compressionRatio: typeof rawAxComp.compressionRatio === 'number' ? rawAxComp.compressionRatio : 1,
+      }
+    : undefined;
+  const rawAxDiff = row.axDiff && typeof row.axDiff === 'object' && !Array.isArray(row.axDiff)
+    ? row.axDiff as Row : undefined;
+  const axDiff = rawAxDiff && typeof rawAxDiff.revision === 'number'
+    ? {
+        revision: Math.max(0, Math.round(rawAxDiff.revision)),
+        incremental: rawAxDiff.incremental === true,
+        changedCount: typeof rawAxDiff.changedCount === 'number' ? Math.max(0, Math.round(rawAxDiff.changedCount)) : 0,
+        removedCount: typeof rawAxDiff.removedCount === 'number' ? Math.max(0, Math.round(rawAxDiff.removedCount)) : 0,
+      }
+    : undefined;
   return { app: normalizedApp, elements, windowId: number(row.windowId, 'window identifier', 1, Number.MAX_SAFE_INTEGER, true), bounds: windowBounds,
     ...(typeof row.treeTruncated === 'boolean' ? { treeTruncated: row.treeTruncated } : {}),
     ...(typeof row.loading === 'boolean' ? { loading: row.loading } : {}),
@@ -466,6 +487,9 @@ export function snapshot(value: unknown, expected: AppIdentity): AppSnapshot {
     ...(windowTitle ? { windowTitle } : {}),
     ...(typeof row.secureInputActive === 'boolean' ? { secureInputActive: row.secureInputActive } : {}),
     ...(typeof row.secureInputPid === 'number' && Number.isSafeInteger(row.secureInputPid) && row.secureInputPid > 0 ? { secureInputPid: row.secureInputPid } : {}),
+    ...(typeof row.axRevision === 'number' && Number.isSafeInteger(row.axRevision) ? { axRevision: row.axRevision } : {}),
+    ...(axCompression ? { axCompression } : {}),
+    ...(axDiff ? { axDiff } : {}),
     screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) } };
 }
 function enumValue(value: unknown, label: string, values: string[], fallback: string): string {
@@ -662,6 +686,25 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     ...(typeof row.secureInputPid === 'number' && Number.isSafeInteger(row.secureInputPid) && row.secureInputPid > 0 ? { secureInputPid: row.secureInputPid } : {}),
     ...(typeof row.secureDesktopActive === 'boolean' ? { secureDesktopActive: row.secureDesktopActive } : {}),
     ...(typeof row.redactedWindowCount === 'number' && Number.isSafeInteger(row.redactedWindowCount) && row.redactedWindowCount >= 0 ? { redactedWindowCount: row.redactedWindowCount } : {}),
+    ...(typeof row.usedResidentBuffer === 'boolean' ? { usedResidentBuffer: row.usedResidentBuffer } : {}),
+    ...(typeof row.frameSequence === 'number' && Number.isSafeInteger(row.frameSequence) ? { frameSequence: row.frameSequence } : {}),
+    ...(typeof row.frameAgeMs === 'number' && Number.isFinite(row.frameAgeMs) ? { frameAgeMs: row.frameAgeMs } : {}),
+    ...(typeof row.captureMs === 'number' && Number.isFinite(row.captureMs) ? { captureMs: row.captureMs } : {}),
+    ...(typeof row.displayChanged === 'boolean' ? { displayChanged: row.displayChanged } : {}),
+    ...(typeof row.previousPointerDisplayId === 'number' && Number.isSafeInteger(row.previousPointerDisplayId) ? { previousPointerDisplayId: row.previousPointerDisplayId } : {}),
+    ...(row.thumbnailStrip && typeof row.thumbnailStrip === 'object' && !Array.isArray(row.thumbnailStrip)
+      && typeof (row.thumbnailStrip as Row).data === 'string' && typeof (row.thumbnailStrip as Row).width === 'number'
+      && typeof (row.thumbnailStrip as Row).height === 'number'
+      ? {
+          thumbnailStrip: {
+            data: (row.thumbnailStrip as Row).data as string,
+            mimeType: 'image/jpeg' as const,
+            width: Math.round((row.thumbnailStrip as Row).width as number),
+            height: Math.round((row.thumbnailStrip as Row).height as number),
+            ...(typeof (row.thumbnailStrip as Row).activeDisplayId === 'number' ? { activeDisplayId: (row.thumbnailStrip as Row).activeDisplayId as number } : {}),
+          },
+        }
+      : {}),
   };
 }
 type DesktopCache = { turnId: string; app: AppIdentity | null; screenshot: { width: number; height: number; bounds?: Bounds };
@@ -690,7 +733,11 @@ export function validateDesktopAction(name: string, args: Row): Row {
     }
     case 'desktop_type_text': return { text: string(args.text, 'text', 50_000, true) };
     case 'desktop_press_key': {
-      const result: Row = { key: normalizeKeyChord(string(args.key, 'key', 128)) };
+      const rawKey = string(args.key, 'key', 128).trim();
+      const key = rawKey.toLowerCase().startsWith('symbolic:')
+        ? `symbolic:${rawKey.slice('symbolic:'.length).trim().toLowerCase()}`
+        : normalizeKeyChord(rawKey);
+      const result: Row = { key };
       if (args.duration !== undefined) result.duration = number(args.duration, 'duration', 0, 30);
       const confirmReason = optionalConfirmReason(args);
       if (confirmReason) result.confirm_reason = confirmReason;
@@ -1456,13 +1503,28 @@ export class ComputerUseConnector {
               values.preventDoubleSpacePeriod = true;
             }
             if (name === 'desktop_press_key') {
-              const symbolic = isSymbolicHotkeyChord(String(action.key));
-              if (symbolic.symbolic) {
+              const keyStr = String(action.key);
+              if (keyStr.startsWith('symbolic:')) {
                 if (!this.deps.policy.symbolicHotkeysEnabled()) {
-                  throw new Error(`System symbolic hotkey '${String(action.key)}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                  throw new Error(`System symbolic hotkey '${keyStr}' is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
                 }
                 if (owner.desktopDrag?.dragging) {
-                  throw new Error(`Cannot trigger system symbolic hotkey '${String(action.key)}' while a mouse button is held down; release the drag first.`);
+                  throw new Error(`Cannot trigger system symbolic hotkey '${keyStr}' while a mouse button is held down; release the drag first.`);
+                }
+                enteredNative = true;
+                await native('triggerSymbolicHotKey', { name: keyStr.slice('symbolic:'.length) });
+                completed = true;
+                return this.deps.policy.isCompanionSession(context.sessionId)
+                  ? text(`Applied ${keyStr}.`)
+                  : text(`Applied ${keyStr}. Call get_desktop_screenshot to observe the result.`);
+              }
+              const symbolic = isSymbolicHotkeyChord(keyStr);
+              if (symbolic.symbolic) {
+                if (!this.deps.policy.symbolicHotkeysEnabled()) {
+                  throw new Error(`System symbolic hotkey '${keyStr}' (${symbolic.description}) is blocked by default for safety. Enable symbolic hotkeys in Computer Use policy before using OS-level shortcuts.`);
+                }
+                if (owner.desktopDrag?.dragging) {
+                  throw new Error(`Cannot trigger system symbolic hotkey '${keyStr}' while a mouse button is held down; release the drag first.`);
                 }
                 values.allowSymbolicHotkeys = true;
               }
@@ -3370,6 +3432,16 @@ export class ComputerUseConnector {
     const policy = await this.deps.policy.detachSession(sessionId, Math.max(0, deadlineMs - (performance.now() - started)));
     const complete = drained && !owner.pending.size && policy.complete;
     if (complete && this.owners.get(sessionId) === owner) this.owners.delete(sessionId);
+    if (this.owners.size === 0 && !this.closing) {
+      void this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: ++owner.sequence,
+        method: 'releaseAxAssertions',
+        args: {},
+      }, AbortSignal.timeout(500)).catch(() => {});
+    }
     return { complete };
   }
   async close(deadlineMs = 5000): Promise<{ complete: boolean }> {

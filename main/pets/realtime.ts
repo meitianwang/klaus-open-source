@@ -21,6 +21,7 @@ export interface PetRealtimeDependencies {
   onEngineEvent?(event: { kind: string; sessionId?: string; turnId?: string; handoffId?: string; text?: string }): void;
   onInterrupt?(sessionId?: string): void;
   onPhaseChange?(phase: PetLiveVoiceState['phase']): void;
+  onAfterStopPrewarm?(info: { authMode?: string; modelProviderId?: string }): void;
   log?(message: string): void;
 }
 interface Call {
@@ -29,7 +30,7 @@ interface Call {
   finalTranscriptIds: Set<string>;
   tasks: Map<string, { turnId: string; owned: boolean }>;
   speechInterruptEligibleUntil?: number;
-  sessionId?: string; engineId?: string; ready: boolean; engineReady: boolean; websocket: boolean; starting?: Promise<PetRealtimeAnswer>;
+  sessionId?: string; engineId?: string; authMode?: string; modelProviderId?: string; ready: boolean; engineReady: boolean; websocket: boolean; starting?: Promise<PetRealtimeAnswer>;
   engineFailure?: Error;
   engineReadyPromise: Promise<void>;
   resolveEngineReady(): void;
@@ -100,9 +101,11 @@ export class DesktopPetRealtime {
   private lastAvailability: { value: PetRealtimeAvailability; sessionId?: string; fetchedAtMs: number } | undefined;
   private closed = false;
   private lastPublishedPhase: PetLiveVoiceState['phase'] = 'inactive';
+  private postStopPrewarms = 0;
   constructor(private readonly deps: PetRealtimeDependencies) {}
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
   reserved(): boolean { return this.value.phase !== 'inactive'; }
+  postStopPrewarmCount(): number { return this.postStopPrewarms; }
   private owner(id: number, visible = true): void {
     if (this.closed || !this.deps.owns(id) || visible && !this.deps.visible(id) || this.call && this.call.ownerId !== id) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'The caller does not own this voice session');
   }
@@ -176,7 +179,7 @@ export class DesktopPetRealtime {
       this.applyAvailability(availability);
       if (!availability.available) { this.value.available = false; this.value.unavailableReason = availability.reason; throw new IpcHandlerError('REALTIME_UNAVAILABLE', availability.reason || 'The configured source does not support realtime voice'); }
       const prepared = await this.deps.prepare(call.ownerId, offer.targetSessionId, call.abort.signal, availability); this.current(call);
-      call.sessionId = prepared.sessionId; call.engineId = prepared.engineId; this.value.sessionId = call.sessionId;
+      call.sessionId = prepared.sessionId; call.engineId = prepared.engineId; call.authMode = prepared.authMode; call.modelProviderId = prepared.modelProviderId; this.value.sessionId = call.sessionId;
       const websocket = availability.protocol === 'qoder';
       call.websocket = websocket; this.value.transport = websocket ? 'websocket' : 'webrtc';
       if (!websocket && !offer.offerSdp) throw new IpcHandlerError('BAD_REQUEST', 'The selected realtime source requires a WebRTC offer');
@@ -368,6 +371,15 @@ export class DesktopPetRealtime {
       try {
         if (call.engineId) await this.deps.request('session/realtimeStop', { sessionId: call.engineId, requestId: call.requestId });
         if (this.call === call) { call.abort.abort(); this.call = undefined; this.value.phase = 'inactive'; this.value.generation = Math.max(this.value.generation, call.generation + 1); this.publish(); }
+        if (call.engineId && !this.closed) {
+          this.postStopPrewarms += 1;
+          try {
+            this.deps.onAfterStopPrewarm?.({
+              ...(call.authMode ? { authMode: call.authMode } : {}),
+              ...(call.modelProviderId ? { modelProviderId: call.modelProviderId } : {}),
+            });
+          } catch { /* ignore prewarm observer failures */ }
+        }
       } catch (error) {
         if (this.call === call) {
           if (resumable) {

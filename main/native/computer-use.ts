@@ -363,7 +363,25 @@ export class NativeComputerUse implements ComputerUseBackend {
     if (Buffer.byteLength(payload) > 256 * 1024) { item.reject(new Error('Computer Use native input exceeds its byte limit')); this.pump(); return; }
     if (
       this.persistentSessionSupported
-      && ['resolve', 'listApps', 'activate', 'state', 'appshot', 'action', 'desktopState', 'desktopAction', 'foregroundWindow'].includes(item.request.method)
+      && [
+        'resolve',
+        'listApps',
+        'activate',
+        'state',
+        'appshot',
+        'action',
+        'desktopState',
+        'desktopAction',
+        'batchExecute',
+        'triggerSymbolicHotKey',
+        'axState',
+        'releaseAxAssertions',
+        'setCursorIsolation',
+        'startReviewRecording',
+        'appendReviewFrame',
+        'stopReviewRecording',
+        'foregroundWindow',
+      ].includes(item.request.method)
     ) {
       this.runOnPersistent(item, payload, command);
       return;

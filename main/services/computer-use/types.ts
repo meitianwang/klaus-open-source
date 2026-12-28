@@ -14,6 +14,9 @@ export interface AppSnapshot {
   windowTitle?: string;
   secureInputActive?: boolean;
   secureInputPid?: number;
+  axRevision?: number;
+  axCompression?: { rawNodeCount: number; compressedNodeCount: number; removedCount: number; compressionRatio: number };
+  axDiff?: { revision: number; incremental: boolean; changedCount: number; removedCount: number };
   screenshot: { data: string; mimeType: 'image/jpeg'; width: number; height: number; bounds?: Bounds; lumaGrid?: string };
 }
 export type ComputerUseImageDetail = 'standard' | 'fast' | 'original';
@@ -54,10 +57,35 @@ export interface DesktopSnapshot {
   secureInputPid?: number;
   secureDesktopActive?: boolean;
   redactedWindowCount?: number;
+  usedResidentBuffer?: boolean;
+  frameSequence?: number;
+  frameAgeMs?: number;
+  captureMs?: number;
+  displayChanged?: boolean;
+  previousPointerDisplayId?: number;
+  thumbnailStrip?: { data: string; mimeType: 'image/jpeg'; width: number; height: number; activeDisplayId?: number };
 }
 export interface NativeRequest {
   resourceId: string; operationId: string; generation: number; sequence: number;
-  method: 'listApps' | 'resolve' | 'activate' | 'state' | 'action' | 'appshot' | 'desktopState' | 'desktopAction' | 'foregroundWindow'; args: Row;
+  method:
+    | 'listApps'
+    | 'resolve'
+    | 'activate'
+    | 'state'
+    | 'action'
+    | 'appshot'
+    | 'desktopState'
+    | 'desktopAction'
+    | 'batchExecute'
+    | 'triggerSymbolicHotKey'
+    | 'axState'
+    | 'releaseAxAssertions'
+    | 'setCursorIsolation'
+    | 'startReviewRecording'
+    | 'appendReviewFrame'
+    | 'stopReviewRecording'
+    | 'foregroundWindow';
+  args: Row;
 }
 export interface ComputerUseBackend {
   availability(): { available: boolean; error?: string };

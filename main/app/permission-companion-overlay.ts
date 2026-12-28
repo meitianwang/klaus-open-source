@@ -1,4 +1,4 @@
-import { BrowserWindow, screen } from 'electron';
+import { app, BrowserWindow, powerMonitor, screen } from 'electron';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
 
 export const PERMISSION_COMPANION_WINDOW_TITLE = 'Klaus Permission Guide';
@@ -250,6 +250,7 @@ export class PermissionCompanionOverlay {
   private veilWindow: BrowserWindow | undefined;
   private arrowWindow: BrowserWindow | undefined;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private eventUnsubs: Array<() => void> = [];
   private focusedKind: string | undefined;
   private destroyed = false;
 
@@ -368,30 +369,51 @@ export class PermissionCompanionOverlay {
     }
   }
 
-  private startPolling(): void {
-    if (this.pollTimer) return;
-    this.pollTimer = setInterval(() => {
-      if (this.destroyed || !this.window || this.window.isDestroyed() || !this.window.isVisible()) {
-        this.stopPolling();
+  private refreshNow(): void {
+    if (this.destroyed || !this.window || this.window.isDestroyed() || !this.window.isVisible()) {
+      this.stopPolling();
+      return;
+    }
+    void this.deps.checkPermissions().then(perms => {
+      if (this.destroyed || !this.window || this.window.isDestroyed()) return;
+      if (allCorePermissionsGranted(perms)) {
+        this.hide();
+        this.deps.onAllGranted?.();
         return;
       }
-      void this.deps.checkPermissions().then(perms => {
-        if (this.destroyed || !this.window || this.window.isDestroyed()) return;
-        if (allCorePermissionsGranted(perms)) {
-          this.hide();
-          this.deps.onAllGranted?.();
-          return;
-        }
-        this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language() });
-      }).catch(() => {});
-    }, 1200);
-    this.pollTimer.unref?.();
+      this.render(this.window, { ...perms, focusedKind: this.focusedKind, language: this.deps.language() });
+    }).catch(() => {});
+  }
+
+  private startPolling(): void {
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => this.refreshNow(), 1200);
+      this.pollTimer.unref?.();
+    }
+    if (this.eventUnsubs.length === 0) {
+      const onTrigger = () => this.refreshNow();
+      try {
+        powerMonitor?.on?.('unlock-screen', onTrigger);
+        powerMonitor?.on?.('resume', onTrigger);
+        app?.on?.('browser-window-focus', onTrigger);
+        this.eventUnsubs.push(() => {
+          try { powerMonitor?.off?.('unlock-screen', onTrigger); } catch { /* ignore */ }
+          try { powerMonitor?.off?.('resume', onTrigger); } catch { /* ignore */ }
+          try { app?.off?.('browser-window-focus', onTrigger); } catch { /* ignore */ }
+        });
+      } catch {
+        // Ignore in headless unit tests where Electron powerMonitor/app are mocked.
+      }
+    }
   }
 
   private stopPolling(): void {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = undefined;
+    }
+    for (const unsub of this.eventUnsubs.splice(0)) {
+      try { unsub(); } catch { /* ignore */ }
     }
   }
 

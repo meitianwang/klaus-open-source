@@ -64,6 +64,7 @@ import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services/computer-use/task-notes';
 import { ComputerUseSessionArchive } from '../services/computer-use/session-archive';
+import { ComputerUseTaskLedger } from '../services/computer-use/task-ledger';
 import { ComputerUseDiagnosticsCollector } from '../services/computer-use/diagnostics-trace';
 import type { ShortcutState } from './shortcuts';
 import type { QuickInputTurnReceipt } from './quick-input';
@@ -199,7 +200,42 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const telemetry = new ComputerUseTelemetry(deps.configRoot, { log: message => deps.log('computer-use-telemetry', message) });
   const actionLedger = new ComputerUseActionLedger(deps.configRoot, { log: message => deps.log('computer-use-ledger', message) });
   const taskNotes = new ComputerUseTaskNotes(deps.configRoot, { log: message => deps.log('computer-use-notes', message) });
-  const sessionArchive = new ComputerUseSessionArchive(deps.configRoot, { log: message => deps.log('computer-use-archive', message) });
+  const taskLedger = new ComputerUseTaskLedger(deps.configRoot);
+  const crashedTasks = taskLedger.reconcileCrashedTasks();
+  if (crashedTasks.length > 0) {
+    deps.log('computer-use-ledger', `reconciled ${crashedTasks.length} orphaned running task(s) from crashed process`);
+  }
+  const sessionArchive = new ComputerUseSessionArchive(deps.configRoot, {
+    log: message => deps.log('computer-use-archive', message),
+    videoRecorder: process.platform === 'darwin'
+      ? {
+          start: (outputPath, opts) => native.request({
+            resourceId: 'review-recorder',
+            operationId: randomUUID(),
+            generation: 1,
+            sequence: 1,
+            method: 'startReviewRecording',
+            args: { path: outputPath, width: opts.width, height: opts.height, fps: opts.fps },
+          }, AbortSignal.timeout(3000)),
+          appendFrame: () => native.request({
+            resourceId: 'review-recorder',
+            operationId: randomUUID(),
+            generation: 1,
+            sequence: 1,
+            method: 'appendReviewFrame',
+            args: {},
+          }, AbortSignal.timeout(1500)),
+          stop: () => native.request({
+            resourceId: 'review-recorder',
+            operationId: randomUUID(),
+            generation: 1,
+            sequence: 1,
+            method: 'stopReviewRecording',
+            args: {},
+          }, AbortSignal.timeout(5000)),
+        }
+      : undefined,
+  });
   const diagnostics = new ComputerUseDiagnosticsCollector(deps.configRoot);
   const diagnosticsHud = new ComputerUseDiagnosticsHud({
     language: () => resolvedLanguage(),
@@ -573,12 +609,28 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }
     overlay.hide();
   };
+  let idleOverlayDisposeTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleIdleOverlayDisposal = (): void => {
+    if (idleOverlayDisposeTimer) clearTimeout(idleOverlayDisposeTimer);
+    if (overlayOwner || yieldBarOwner || screenGuide.list().length > 0) return;
+    idleOverlayDisposeTimer = setTimeout(() => {
+      idleOverlayDisposeTimer = undefined;
+      if (closing || overlayOwner || yieldBarOwner || screenGuide.list().length > 0) return;
+      // Release idle Chromium overlay renderers after 60s of inactivity to keep background RSS low.
+      aiCursorOverlay.hide();
+      companionVeil.hide();
+    }, 60_000);
+    idleOverlayDisposeTimer.unref?.();
+  };
   const hideOverlayFor = (id: string): void => {
     let changed = false;
     softYield.clearSession(id);
     if (overlayOwner === id) { overlayOwner = undefined; overlayTurn = undefined; overlay.hide(); aiCursorOverlay.hide(); changed = true; }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
-    if (changed) deps.onControlStateChange?.();
+    if (changed) {
+      deps.onControlStateChange?.();
+      scheduleIdleOverlayDisposal();
+    }
   };
   const resolveActiveControlSession = (requested?: string): string | undefined => {
     if (requested && (owners.has(requested) || activeCompanionSessionId === requested)) return requested;
@@ -1125,11 +1177,20 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }
     const stepLabel = formatActiveStepLabel(name, args, resolvedLanguage());
     activeStepLabels.set(context.sessionId, stepLabel);
+    taskLedger.recordTaskStart({ sessionId: context.sessionId, turnId: context.turnId, summary: stepLabel });
+    if (name === 'batch_actions') taskLedger.recordInputStat('batches');
+    else if (name.includes('click')) taskLedger.recordInputStat('clicks');
+    else if (name.includes('type') || name.includes('key') || name.includes('paste')) taskLedger.recordInputStat('keystrokes');
+    else if (name.includes('screenshot')) taskLedger.recordInputStat('screenshots');
     deps.onControlStateChange?.();
     try {
       const result = await connector.call(name, args, context);
       if (name === 'set_computer_use_policy') await recording.updatePolicy();
+      taskLedger.recordTaskStatus({ sessionId: context.sessionId, turnId: context.turnId, status: 'completed' });
       return result;
+    } catch (error) {
+      taskLedger.recordTaskStatus({ sessionId: context.sessionId, turnId: context.turnId, status: 'error' });
+      throw error;
     } finally {
       if (activeStepLabels.get(context.sessionId) === stepLabel) {
         activeStepLabels.delete(context.sessionId);
@@ -1494,6 +1555,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
+        if (idleOverlayDisposeTimer) { clearTimeout(idleOverlayDisposeTimer); idleOverlayDisposeTimer = undefined; }
+        await sessionArchive.stopVideoSegment().catch(() => {});
+        taskLedger.close();
         quotaGuard.close();
         softYield.clearAll();
         confirmCoordinator.cancelSession(undefined, 'aborted');

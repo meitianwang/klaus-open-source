@@ -352,4 +352,58 @@ describe('engine-mediated websocket voice', () => {
 
     await row.client.dispose();
   });
+  test('peer reservation pre-warms an RTCPeerConnection after stop and reuses it on the next call', async () => {
+    let createdPeers = 0;
+    let currentChannel: { onopen?: () => void; close(): void } | undefined;
+    let currentPeer: { onconnectionstatechange?: () => void; connectionState: string; close(): void } | undefined;
+    const timings: Array<import('./realtime-client').RealtimeConnectTimings> = [];
+    const row = fixture();
+    row.options.enablePeerReservation = true;
+    row.options.onTimings = t => { timings.push(t); };
+    row.options.peer = () => {
+      createdPeers += 1;
+      const channel = { readyState: 'connecting', onopen: undefined as (() => void) | undefined, close() { this.readyState = 'closed'; } };
+      currentChannel = channel;
+      const peer = {
+        connectionState: 'new',
+        onconnectionstatechange: undefined as (() => void) | undefined,
+        ontrack: undefined as ((e: unknown) => void) | undefined,
+        addTrack: () => ({}),
+        createDataChannel: () => channel,
+        createOffer: async () => ({ sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' }),
+        setLocalDescription: async () => {},
+        setRemoteDescription: async () => {},
+        close() { this.connectionState = 'closed'; },
+      };
+      currentPeer = peer;
+      return peer as unknown as RTCPeerConnection;
+    };
+    const connectCurrent = async () => {
+      currentPeer!.connectionState = 'connected';
+      currentPeer!.onconnectionstatechange?.();
+      currentChannel!.onopen?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // Call 1: cold start creates peer #1.
+    await row.client.start();
+    await connectCurrent();
+    expect(createdPeers).toBe(1);
+    expect(timings[0]?.usedReservedPeer).toBe(false);
+
+    // Stop triggers automatic peer reservation (peer #2 created immediately).
+    await row.client.stop();
+    expect(createdPeers).toBe(2);
+    expect(row.client.hasReservedPeer()).toBe(true);
+
+    // Call 2 reuses reserved peer #2 without creating a third peer.
+    await row.client.start();
+    await connectCurrent();
+    expect(createdPeers).toBe(2);
+    expect(timings[1]?.usedReservedPeer).toBe(true);
+
+    await row.client.dispose();
+    expect(row.client.hasReservedPeer()).toBe(false);
+  });
 });

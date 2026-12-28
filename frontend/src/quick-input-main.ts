@@ -413,6 +413,7 @@ let lastRealtimeNoiseFloor = 12
 
 const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endRealtime && api?.realtimeControl
   ? new PetRealtimeClient({
+      enablePeerReservation: true,
       transport: {
         state: () => api.realtimeState(),
         negotiate: value => api.negotiateRealtime(value),

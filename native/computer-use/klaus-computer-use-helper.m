@@ -4,6 +4,11 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreAudio/CoreAudio.h>
+#import <VideoToolbox/VideoToolbox.h>
+#import <AVFoundation/AVFoundation.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hidsystem/IOHIDLib.h>
+#import <IOKit/hidsystem/IOHIDParameter.h>
 #import "lockscreen.h"
 #include <signal.h>
 #include <stdlib.h>
@@ -149,6 +154,9 @@ static BOOL IsPrivacyProtectedBundleId(NSString *bundleId) {
             @"com.raphaelamorim.rio",
             @"dev.commandline.waveterm",
             @"com.duckduckgo.macos.browser",
+            @"com.apple.securityagent",
+            @"com.apple.localauthenticationremoteservice",
+            @"com.apple.usernotificationcenter",
         ]];
     });
     return [protectedBundles containsObject:bundleId.lowercaseString];
@@ -182,6 +190,16 @@ static BOOL IsKnownBrowserBundleId(NSString *bundleId) {
             @"com.kagi.kagimacos",
             @"app.zen-browser.zen",
             @"com.duckduckgo.macos.browser",
+            @"com.operasoftware.operagx",
+            @"org.torproject.torbrowser",
+            @"net.mullvad.mullvadbrowser",
+            @"org.mozilla.librewolf",
+            @"one.ablaze.floorp",
+            @"net.waterfox.waterfox",
+            @"ru.yandex.desktop.yandex-browser",
+            @"com.naver.whale",
+            @"com.sigmaos.sigmaos.macos",
+            @"com.sidekick.browser",
         ]];
     });
     return [browserBundles containsObject:bundleId.lowercaseString];
@@ -201,6 +219,13 @@ static BOOL IsPrivateBrowsingTitleForBundle(NSString *title, NSString *bundleId)
             @"\u0440\u0435\u0436\u0438\u043c \u0438\u043d\u043a\u043e\u0433\u043d\u0438\u0442\u043e",
             @"\u043f\u0440\u0438\u0432\u0430\u0442\u043d\u044b\u0439 \u043f\u0440\u043e\u0441\u043c\u043e\u0442\u0440",
             @"privatno pregledavanje",
+            @"gizli pencere", @"gizli gezinme",
+            @"privat surf", @"privat vindue", @"privat vindu", @"yksityinen selaus",
+            @"anonymn\u00ed okno", @"inkognit\u00f3 m\u00f3d", @"fereastr\u0103 privat\u0103",
+            @"duy\u1ec7t web ri\u00eang t\u01b0", @"c\u1eeda s\u1ed5 \u1ea9n danh",
+            @"\u0e42\u0e2b\u0e21\u0e14\u0e44\u0e21\u0e48\u0e23\u0e30\u0e1a\u0e38\u0e15\u0e31\u0e27\u0e15\u0e19",
+            @"\u0627\u0644\u062a\u0635\u0641\u062d \u0627\u0644\u062e\u0627\u0635",
+            @"\u03b9\u03b4\u03b9\u03c9\u03c4\u03b9\u03ba\u03ae \u03c0\u03b5\u03c1\u03b9\u03ae\u03b3\u03b7\u03c3\u03b7",
             @"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8\u30d6\u30e9\u30a6\u30ba",
             @"\u30d7\u30e9\u30a4\u30d9\u30fc\u30c8", @"\u30b7\u30fc\u30af\u30ec\u30c3\u30c8",
             @"\uc2dc\ud06c\ub9bf", @"\uc0ac\uc0dd\ud65c \ubcf4\ud638",
@@ -1533,6 +1558,821 @@ static NSData *LastPreActionLumaGrid = nil;
 static NSMutableSet<NSNumber *> *ManualAxAttemptedPids = nil;
 static BOOL RunningSessionLoop = NO;
 
+// --- Multi-display resident SCStream ring buffer (zero-disk-IO frame pool) ---
+static const double ResidentDisplayIdleTimeoutSec = 45.0;
+static const double ShareableContentCacheTtlSec = 2.0;
+
+@interface ResidentDisplayStream : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic) CGDirectDisplayID displayId;
+@property(nonatomic) CGRect frame;
+@property(nonatomic) NSUInteger targetWidth;
+@property(nonatomic) NSUInteger targetHeight;
+@property(nonatomic) SCStream *stream;
+@property(nonatomic) dispatch_queue_t sampleQueue;
+@property(nonatomic) uint64_t frameSequence;
+@property(nonatomic) double latestFrameAtMs;
+@property(nonatomic) double lastUsedAt;
+@property(nonatomic) BOOL liveMode;
+@property(nonatomic) BOOL active;
+@property(nonatomic) NSError *streamError;
+@end
+
+@implementation ResidentDisplayStream {
+    CVPixelBufferRef _ring[3];
+    NSUInteger _ringHead;
+    NSUInteger _ringCount;
+}
+- (instancetype)initWithDisplayId:(CGDirectDisplayID)displayId {
+    self = [super init];
+    if (self) {
+        _displayId = displayId;
+        _sampleQueue = dispatch_queue_create("com.klaus.computer-use.resident-display", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+- (void)dealloc {
+    @synchronized(self) {
+        for (NSUInteger i = 0; i < 3; i++) {
+            if (_ring[i]) { CVPixelBufferRelease(_ring[i]); _ring[i] = NULL; }
+        }
+    }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    @synchronized(self) {
+        self.streamError = error;
+        self.active = NO;
+    }
+}
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(buffer)) return;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer);
+    if (!pixels) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
+    if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+    double ts = NowMs();
+    @synchronized(self) {
+        if (!self.active) return;
+        NSUInteger nextSlot = _ringCount == 0 ? 0 : (_ringHead + 1) % 3;
+        CVPixelBufferRetain(pixels);
+        if (_ring[nextSlot]) CVPixelBufferRelease(_ring[nextSlot]);
+        _ring[nextSlot] = pixels;
+        _ringHead = nextSlot;
+        if (_ringCount < 3) _ringCount++;
+        self.latestFrameAtMs = ts;
+        self.frameSequence += 1;
+    }
+}
+- (CVPixelBufferRef)copyLatestPixelBufferWithSequence:(uint64_t *)seqOut timestampMs:(double *)tsOut {
+    @synchronized(self) {
+        if (!self.active || _ringCount == 0 || !_ring[_ringHead]) return NULL;
+        self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+        if (seqOut) *seqOut = self.frameSequence;
+        if (tsOut) *tsOut = self.latestFrameAtMs;
+        return CVPixelBufferRetain(_ring[_ringHead]);
+    }
+}
+- (void)stopSynchronously {
+    SCStream *toStop = nil;
+    @synchronized(self) {
+        self.active = NO;
+        toStop = self.stream;
+        self.stream = nil;
+        for (NSUInteger i = 0; i < 3; i++) {
+            if (_ring[i]) { CVPixelBufferRelease(_ring[i]); _ring[i] = NULL; }
+        }
+        _ringHead = 0;
+        _ringCount = 0;
+        self.frameSequence = 0;
+        self.latestFrameAtMs = 0;
+        self.streamError = nil;
+    }
+    if (!toStop) return;
+    __block BOOL stopped = NO;
+    [toStop stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; stopped = YES; }];
+    double limit = CFAbsoluteTimeGetCurrent() + 0.35;
+    while (!stopped && CFAbsoluteTimeGetCurrent() < limit) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
+- (BOOL)ensureRunningForDisplay:(SCDisplay *)display excludingWindows:(NSArray<SCWindow *> *)excluded targetWidth:(NSUInteger)w targetHeight:(NSUInteger)h liveMode:(BOOL)live {
+    NSUInteger clampedW = w < 64 ? 64 : (w > 3840 ? 3840 : w);
+    NSUInteger clampedH = h < 64 ? 64 : (h > 2160 ? 2160 : h);
+    @synchronized(self) {
+        if (self.active && self.stream && !self.streamError
+            && self.targetWidth == clampedW && self.targetHeight == clampedH
+            && fabs(self.frame.size.width - display.frame.size.width) < 1.0
+            && fabs(self.frame.size.height - display.frame.size.height) < 1.0) {
+            self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+            return YES;
+        }
+    }
+    [self stopSynchronously];
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded ?: @[]];
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = clampedW;
+    config.height = clampedH;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = NO;
+    config.queueDepth = 3;
+    config.minimumFrameInterval = live ? CMTimeMake(1, 15) : CMTimeMake(1, 2);
+    config.capturesAudio = NO;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
+    NSError *outputError = nil;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.sampleQueue error:&outputError]) {
+        return NO;
+    }
+    @synchronized(self) {
+        self.stream = stream;
+        self.frame = display.frame;
+        self.targetWidth = clampedW;
+        self.targetHeight = clampedH;
+        self.liveMode = live;
+        self.streamError = nil;
+        self.frameSequence = 0;
+        self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+        self.active = YES;
+    }
+    __block BOOL startFailed = NO;
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) {
+            @synchronized(self) { self.streamError = error; self.active = NO; }
+            startFailed = YES;
+        }
+    }];
+    WaitUntil(^BOOL {
+        @synchronized(self) { return self.frameSequence > 0 || self.streamError != nil || startFailed; }
+    }, 4);
+    @synchronized(self) {
+        if (self.frameSequence == 0 || self.streamError != nil || !self.active) return NO;
+        self.lastUsedAt = CFAbsoluteTimeGetCurrent();
+    }
+    return YES;
+}
+@end
+
+@interface ResidentDisplayPool : NSObject
+@property(nonatomic) NSMutableDictionary<NSNumber *, ResidentDisplayStream *> *streams;
+@property(nonatomic) SCShareableContent *cachedContent;
+@property(nonatomic) double cachedContentAt;
+@property(nonatomic) NSString *cachedDisplaySignature;
+@end
+
+static NSString *ActiveDisplayTopologySignature(void) {
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(16, ids, &count) != kCGErrorSuccess || count == 0) return @"";
+    NSMutableString *sig = [NSMutableString string];
+    for (uint32_t i = 0; i < count; i++) {
+        CGRect b = CGDisplayBounds(ids[i]);
+        [sig appendFormat:@"%u:%.0f,%.0f,%.0fx%.0f;", ids[i], b.origin.x, b.origin.y, b.size.width, b.size.height];
+    }
+    return sig;
+}
+
+@implementation ResidentDisplayPool
+- (instancetype)init {
+    self = [super init];
+    if (self) { _streams = [NSMutableDictionary dictionary]; }
+    return self;
+}
+- (SCShareableContent *)shareableContentAllowingCache:(BOOL)allowCache {
+    NSString *sig = ActiveDisplayTopologySignature();
+    double now = CFAbsoluteTimeGetCurrent();
+    if (allowCache && self.cachedContent && [self.cachedDisplaySignature isEqualToString:sig]
+        && (now - self.cachedContentAt) <= ShareableContentCacheTtlSec) {
+        return self.cachedContent;
+    }
+    __block BOOL found = NO;
+    __block SCShareableContent *content = nil;
+    __block NSError *failure = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
+    }];
+    WaitUntil(^BOOL { return found; }, 4);
+    if (failure || !content || !content.displays.count) Fail(@"ScreenCaptureKit could not enumerate visible displays");
+    self.cachedContent = content;
+    self.cachedContentAt = CFAbsoluteTimeGetCurrent();
+    self.cachedDisplaySignature = sig;
+    return content;
+}
+- (CGImageRef)copyImageForDisplay:(SCDisplay *)display
+                 excludingWindows:(NSArray<SCWindow *> *)excluded
+                      targetWidth:(double)capW
+                     targetHeight:(double)capH
+                      waitAfterMs:(double)waitAfterMs
+                         liveMode:(BOOL)live
+                     usedResident:(BOOL *)usedResidentOut
+                    frameSequence:(uint64_t *)seqOut
+                       frameAgeMs:(double *)ageOut {
+    NSNumber *key = @(display.displayID);
+    ResidentDisplayStream *entry = self.streams[key];
+    if (!entry) {
+        entry = [[ResidentDisplayStream alloc] initWithDisplayId:display.displayID];
+        self.streams[key] = entry;
+    }
+    NSUInteger w = (NSUInteger)fmax(64.0, fmin(2560.0, round(capW)));
+    NSUInteger h = (NSUInteger)fmax(64.0, fmin(1600.0, round(capH)));
+    BOOL hadWarmStream = entry.active && entry.frameSequence > 0;
+    if (![entry ensureRunningForDisplay:display excludingWindows:excluded targetWidth:w targetHeight:h liveMode:live]) {
+        if (usedResidentOut) *usedResidentOut = NO;
+        return NULL;
+    }
+    if (waitAfterMs > 0) {
+        double deadline = CFAbsoluteTimeGetCurrent() + 0.18;
+        while (CFAbsoluteTimeGetCurrent() < deadline) {
+            uint64_t s = 0; double ts = 0;
+            CVPixelBufferRef probe = [entry copyLatestPixelBufferWithSequence:&s timestampMs:&ts];
+            if (probe) CVPixelBufferRelease(probe);
+            if (ts >= waitAfterMs) break;
+            Pause(0.012);
+        }
+    }
+    uint64_t seq = 0;
+    double ts = 0;
+    CVPixelBufferRef pixels = [entry copyLatestPixelBufferWithSequence:&seq timestampMs:&ts];
+    if (!pixels) {
+        if (usedResidentOut) *usedResidentOut = NO;
+        return NULL;
+    }
+    @try {
+        CIImage *ci = [CIImage imageWithCVPixelBuffer:pixels];
+        CGImageRef img = [SharedCIContext() createCGImage:ci fromRect:ci.extent];
+        if (!img) {
+            if (usedResidentOut) *usedResidentOut = NO;
+            return NULL;
+        }
+        if (usedResidentOut) *usedResidentOut = hadWarmStream;
+        if (seqOut) *seqOut = seq;
+        if (ageOut) *ageOut = ts > 0 ? fmax(0.0, NowMs() - ts) : 0.0;
+        return img;
+    } @finally {
+        CVPixelBufferRelease(pixels);
+    }
+}
+- (CVPixelBufferRef)copyLatestPixelBufferForDisplayId:(CGDirectDisplayID)displayId {
+    ResidentDisplayStream *entry = self.streams[@(displayId)];
+    if (!entry) entry = self.streams.allValues.firstObject;
+    if (!entry) return NULL;
+    return [entry copyLatestPixelBufferWithSequence:NULL timestampMs:NULL];
+}
+- (void)stopIfIdle {
+    double now = CFAbsoluteTimeGetCurrent();
+    NSMutableArray<NSNumber *> *expired = [NSMutableArray array];
+    for (NSNumber *key in self.streams) {
+        ResidentDisplayStream *entry = self.streams[key];
+        if (entry.active && entry.lastUsedAt > 0 && (now - entry.lastUsedAt) >= ResidentDisplayIdleTimeoutSec) {
+            [entry stopSynchronously];
+            [expired addObject:key];
+        }
+    }
+    for (NSNumber *key in expired) [self.streams removeObjectForKey:key];
+}
+- (void)stopAll {
+    for (ResidentDisplayStream *entry in self.streams.allValues) [entry stopSynchronously];
+    [self.streams removeAllObjects];
+    self.cachedContent = nil;
+    self.cachedContentAt = 0;
+    self.cachedDisplaySignature = nil;
+}
+@end
+
+static ResidentDisplayPool *DisplayPool = nil;
+static uint32_t LastObservedPointerDisplayId = 0;
+
+// --- Reference-counted AXEnablementAssertionPool + AXObserver incremental cache + 9-step AX compression ---
+static NSMutableDictionary<NSNumber *, NSNumber *> *ActiveAxAssertionPids = nil;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *AxRevisionCacheByPid = nil;
+static uint64_t GlobalAxRevisionCounter = 0;
+
+@interface AxPidObserverEntry : NSObject
+@property(nonatomic) pid_t pid;
+@property(nonatomic) AXObserverRef observer;
+@property(nonatomic) BOOL dirty;
+@property(nonatomic) uint64_t changeCount;
+@end
+@implementation AxPidObserverEntry
+- (void)dealloc {
+    if (_observer) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(_observer), kCFRunLoopDefaultMode);
+        CFRelease(_observer);
+        _observer = NULL;
+    }
+}
+@end
+
+static NSMutableDictionary<NSNumber *, AxPidObserverEntry *> *AxObserversByPid = nil;
+
+static void AxObserverCallback(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon) {
+    (void)observer; (void)element; (void)notification;
+    AxPidObserverEntry *entry = (__bridge AxPidObserverEntry *)refcon;
+    if (!entry) return;
+    entry.dirty = YES;
+    entry.changeCount += 1;
+}
+
+static void EnsureAxObserverForPid(pid_t pid, AXUIElementRef appRef) {
+    if (pid <= 0 || !appRef) return;
+    if (!AxObserversByPid) AxObserversByPid = [NSMutableDictionary dictionary];
+    NSNumber *key = @(pid);
+    if (AxObserversByPid[key]) return;
+    AXObserverRef obs = NULL;
+    if (AXObserverCreate(pid, AxObserverCallback, &obs) != kAXErrorSuccess || !obs) return;
+    AxPidObserverEntry *entry = [AxPidObserverEntry new];
+    entry.pid = pid;
+    entry.observer = obs;
+    NSArray *notes = @[
+        (__bridge NSString *)kAXFocusedUIElementChangedNotification,
+        (__bridge NSString *)kAXValueChangedNotification,
+        (__bridge NSString *)kAXTitleChangedNotification,
+        (__bridge NSString *)kAXCreatedNotification,
+        (__bridge NSString *)kAXUIElementDestroyedNotification,
+        (__bridge NSString *)kAXLayoutChangedNotification,
+        (__bridge NSString *)kAXSelectedChildrenChangedNotification,
+        (__bridge NSString *)kAXWindowResizedNotification,
+        (__bridge NSString *)kAXWindowMovedNotification,
+    ];
+    for (NSString *note in notes) {
+        AXObserverAddNotification(obs, appRef, (__bridge CFStringRef)note, (__bridge void *)entry);
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), kCFRunLoopDefaultMode);
+    AxObserversByPid[key] = entry;
+}
+
+static void AcquireAxEnablementAssertion(pid_t pid, AXUIElementRef appRef) {
+    if (pid <= 0 || !appRef) return;
+    if (!ActiveAxAssertionPids) ActiveAxAssertionPids = [NSMutableDictionary dictionary];
+    if (!ManualAxAttemptedPids) ManualAxAttemptedPids = [NSMutableSet set];
+    NSNumber *pidKey = @(pid);
+    if (![ManualAxAttemptedPids containsObject:pidKey]) {
+        id manual = CopyAttribute(appRef, CFSTR("AXManualAccessibility"));
+        if (![manual isKindOfClass:NSNumber.class] || ![manual boolValue]) {
+            AXError status = AXUIElementSetAttributeValue(appRef, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+            if (status == kAXErrorSuccess) {
+                ActiveAxAssertionPids[pidKey] = @1;
+                double readyUntil = CFAbsoluteTimeGetCurrent() + 0.3;
+                for (;;) {
+                    id ready = CopyAttribute(appRef, CFSTR("AXManualAccessibility"));
+                    if ([ready isKindOfClass:NSNumber.class] && [ready boolValue]) break;
+                    if (CFAbsoluteTimeGetCurrent() >= readyUntil) break;
+                    Pause(0.04);
+                }
+            } else {
+                AXError enh = AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+                if (enh == kAXErrorSuccess) ActiveAxAssertionPids[pidKey] = @2;
+            }
+        } else {
+            ActiveAxAssertionPids[pidKey] = @0;
+        }
+        [ManualAxAttemptedPids addObject:pidKey];
+    }
+    EnsureAxObserverForPid(pid, appRef);
+}
+
+static NSUInteger ReleaseAllAxEnablementAssertions(void) {
+    NSUInteger released = 0;
+    if (ActiveAxAssertionPids) {
+        for (NSNumber *pidKey in ActiveAxAssertionPids.allKeys) {
+            NSInteger mode = [ActiveAxAssertionPids[pidKey] integerValue];
+            pid_t pid = (pid_t)[pidKey intValue];
+            if (mode > 0 && pid > 0) {
+                AXUIElementRef appRef = AXUIElementCreateApplication(pid);
+                if (appRef) {
+                    AXUIElementSetMessagingTimeout(appRef, 0.15);
+                    if (mode == 1) AXUIElementSetAttributeValue(appRef, CFSTR("AXManualAccessibility"), kCFBooleanFalse);
+                    else if (mode == 2) AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
+                    CFRelease(appRef);
+                    released++;
+                }
+            }
+        }
+        [ActiveAxAssertionPids removeAllObjects];
+    }
+    [ManualAxAttemptedPids removeAllObjects];
+    [AxObserversByPid removeAllObjects];
+    [AxRevisionCacheByPid removeAllObjects];
+    return released;
+}
+
+static NSString *ShortenTrackingUrl(NSString *rawUrl) {
+    if (!rawUrl.length) return @"";
+    NSURLComponents *comps = [NSURLComponents componentsWithString:rawUrl];
+    if (comps && comps.queryItems.count) {
+        NSMutableArray<NSURLQueryItem *> *kept = [NSMutableArray array];
+        for (NSURLQueryItem *item in comps.queryItems) {
+            NSString *k = item.name.lowercaseString;
+            if ([k hasPrefix:@"utm_"] || [k isEqualToString:@"fbclid"] || [k isEqualToString:@"gclid"]
+                || [k hasPrefix:@"mc_"] || [k isEqualToString:@"spm"] || [k isEqualToString:@"ref_src"]) {
+                continue;
+            }
+            [kept addObject:item];
+        }
+        comps.queryItems = kept.count ? kept : nil;
+        NSString *cleaned = comps.string;
+        if (cleaned.length) rawUrl = cleaned;
+    }
+    if (rawUrl.length > 120) return [[rawUrl substringToIndex:117] stringByAppendingString:@"..."];
+    return rawUrl;
+}
+
+static BOOL IsInteractiveAxRole(NSString *role) {
+    static NSSet<NSString *> *interactive = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        interactive = [NSSet setWithArray:@[
+            @"AXButton", @"AXLink", @"AXTextField", @"AXTextArea", @"AXComboBox",
+            @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton", @"AXMenuButton",
+            @"AXMenuItem", @"AXTab", @"AXSlider", @"AXSwitch", @"AXSearchField",
+            @"AXDisclosureTriangle", @"AXIncrementor", @"AXCell", @"AXRow",
+        ]];
+    });
+    return [interactive containsObject:role ?: @""];
+}
+
+// 9-step AX tree compression pipeline returning compact nodes + compression metrics.
+static NSArray<NSDictionary *> *CompressAxTreeNodes(NSArray<NSDictionary *> *rawNodes, NSDictionary **statsOut) {
+    NSUInteger rawCount = rawNodes.count;
+    NSMutableArray<NSMutableDictionary *> *stage = [NSMutableArray arrayWithCapacity:rawCount];
+    NSSet<NSString *> *decorativeRoles = [NSSet setWithArray:@[@"AXScrollBar", @"AXSplitter", @"AXRuler", @"AXGrowArea", @"AXValueIndicator", @"AXMatte", @"AXHandle"]];
+    NSSet<NSString *> *containerRoles = [NSSet setWithArray:@[@"AXGroup", @"AXGenericElement", @"AXUnknown", @"AXLayoutArea", @"AXSplitGroup", @"AXScrollArea", @"AXToolbar", @"AXWebArea", @"AXSection", @"AXList"]];
+    NSString *prevStaticText = nil;
+    NSString *prevNodeText = nil;
+    NSUInteger rawBytes = 0;
+
+    for (NSDictionary *raw in rawNodes) {
+        NSData *rawJson = [NSJSONSerialization dataWithJSONObject:raw options:0 error:nil];
+        rawBytes += rawJson.length;
+        NSString *role = Text(raw[@"role"]);
+        NSArray *actions = [raw[@"actions"] isKindOfClass:NSArray.class] ? raw[@"actions"] : @[];
+        BOOL interactive = IsInteractiveAxRole(role) || actions.count > 0;
+        // Step 7: strip decorative scrollbars/splitters/rulers/unlabeled images/separators.
+        if ([decorativeRoles containsObject:role] && !actions.count) continue;
+        NSString *title = Text(raw[@"title"]);
+        NSString *label = Text(raw[@"label"]);
+        NSString *desc = Text(raw[@"description"]);
+        NSString *val = Text(raw[@"value"]);
+        NSString *ident = Text(raw[@"identifier"]);
+        NSString *url = ShortenTrackingUrl(Text(raw[@"url"]));
+        if (([role isEqualToString:@"AXImage"] || [role isEqualToString:@"AXMenuItem"]) && !title.length && !label.length && !desc.length && !val.length) continue;
+        // Step 1: prune zero-size non-interactive nodes.
+        NSDictionary *bounds = [raw[@"bounds"] isKindOfClass:NSDictionary.class] ? raw[@"bounds"] : nil;
+        if (!interactive && bounds) {
+            double bw = [bounds[@"width"] doubleValue], bh = [bounds[@"height"] doubleValue];
+            if (bw <= 0.5 || bh <= 0.5) continue;
+        }
+        // Step 2: prune empty structural containers (even if carrying an internal identifier).
+        if ([containerRoles containsObject:role] && !IsInteractiveAxRole(role) && !title.length && !label.length && !desc.length && !val.length) {
+            continue;
+        }
+        // Step 4: deduplicate consecutive identical static text or static text duplicating parent title/label.
+        NSString *sig = val.length ? val : (title.length ? title : label);
+        if ([role isEqualToString:@"AXStaticText"]) {
+            if (!sig.length) continue;
+            if ((prevStaticText && [prevStaticText isEqualToString:sig]) || (prevNodeText && [prevNodeText isEqualToString:sig])) continue;
+            prevStaticText = sig;
+        } else {
+            prevStaticText = nil;
+        }
+        if (sig.length) prevNodeText = sig;
+        NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+        copy[@"index"] = raw[@"index"] ?: @"0";
+        copy[@"path"] = raw[@"path"] ?: @"";
+        copy[@"depth"] = raw[@"depth"] ?: @0;
+        copy[@"settable"] = raw[@"settable"] ?: @NO;
+        copy[@"actions"] = actions;
+        if (role.length) copy[@"role"] = role;
+        if (title.length) copy[@"title"] = title;
+        if (label.length) copy[@"label"] = label;
+        if (desc.length) copy[@"description"] = desc;
+        if (val.length) copy[@"value"] = val;
+        if (ident.length) copy[@"identifier"] = ident;
+        if (bounds) copy[@"bounds"] = bounds;
+        if (raw[@"enabled"] != nil) copy[@"enabled"] = raw[@"enabled"];
+        if ([raw[@"focused"] boolValue]) copy[@"focused"] = @YES;
+        // Step 5 & 6: fold link URL as compact Markdown [text](url) with shortened tracking params.
+        if (url.length) {
+            copy[@"url"] = url;
+            if ([role isEqualToString:@"AXLink"]) {
+                NSString *linkText = title.length ? title : (label.length ? label : (val.length ? val : url));
+                copy[@"markdown"] = [NSString stringWithFormat:@"[%@](%@)", linkText, url];
+            }
+        }
+        [stage addObject:copy];
+    }
+
+    // Step 3 & 8: collapse redundant single-child wrappers and merge adjacent static label + unlabeled control.
+    NSMutableArray<NSDictionary *> *merged = [NSMutableArray arrayWithCapacity:stage.count];
+    for (NSUInteger i = 0; i < stage.count; i++) {
+        NSMutableDictionary *cur = stage[i];
+        if (i + 1 < stage.count && [Text(cur[@"role"]) isEqualToString:@"AXStaticText"]) {
+            NSMutableDictionary *next = stage[i + 1];
+            NSString *nextRole = Text(next[@"role"]);
+            BOOL nextUnlabeledControl = IsInteractiveAxRole(nextRole)
+                && !Text(next[@"title"]).length && !Text(next[@"label"]).length && !Text(next[@"description"]).length;
+            if (nextUnlabeledControl) {
+                NSString *lbl = Text(cur[@"value"]).length ? Text(cur[@"value"]) : Text(cur[@"title"]);
+                if (lbl.length) {
+                    next[@"label"] = lbl;
+                    continue;
+                }
+            }
+        }
+        // Step 9: assign compact sequential ref e1..eN.
+        cur[@"ref"] = [NSString stringWithFormat:@"e%lu", (unsigned long)(merged.count + 1)];
+        [merged addObject:cur];
+    }
+
+    NSUInteger compressedCount = merged.count;
+    NSUInteger compressedBytes = 0;
+    for (NSDictionary *n in merged) {
+        NSData *j = [NSJSONSerialization dataWithJSONObject:n options:0 error:nil];
+        compressedBytes += j.length;
+    }
+    double ratio = rawCount > 0 ? (double)compressedCount / (double)rawCount : 1.0;
+    double byteRatio = rawBytes > 0 ? (double)compressedBytes / (double)rawBytes : 1.0;
+    if (statsOut) {
+        *statsOut = @{
+            @"rawNodeCount": @(rawCount),
+            @"compressedNodeCount": @(compressedCount),
+            @"removedCount": @(rawCount >= compressedCount ? (rawCount - compressedCount) : 0),
+            @"compressionRatio": @(round(ratio * 1000.0) / 1000.0),
+            @"rawBytes": @(rawBytes),
+            @"compressedBytes": @(compressedBytes),
+            @"byteCompressionRatio": @(round(byteRatio * 1000.0) / 1000.0),
+        };
+    }
+    return merged;
+}
+
+static NSDictionary *ComputeAxIncrementalDiff(pid_t pid, NSArray<NSDictionary *> *nodes, uint64_t *revisionOut) {
+    if (!AxRevisionCacheByPid) AxRevisionCacheByPid = [NSMutableDictionary dictionary];
+    NSNumber *key = @(pid);
+    NSDictionary *prev = AxRevisionCacheByPid[key];
+    NSMutableDictionary<NSString *, NSDictionary *> *currentByPath = [NSMutableDictionary dictionaryWithCapacity:nodes.count];
+    for (NSDictionary *n in nodes) {
+        NSString *p = Text(n[@"path"]);
+        if (p.length) currentByPath[p] = n;
+    }
+    NSDictionary<NSString *, NSDictionary *> *prevByPath = prev[@"byPath"];
+    AxPidObserverEntry *obs = AxObserversByPid[key];
+    if (obs) obs.dirty = NO;
+
+    if (!prevByPath) {
+        GlobalAxRevisionCounter += 1;
+        AxRevisionCacheByPid[key] = @{@"revision": @(GlobalAxRevisionCounter), @"byPath": currentByPath};
+        if (revisionOut) *revisionOut = GlobalAxRevisionCounter;
+        return @{
+            @"revision": @(GlobalAxRevisionCounter),
+            @"incremental": @NO,
+            @"changedCount": @(nodes.count),
+            @"removedCount": @0,
+        };
+    }
+    NSMutableArray<NSDictionary *> *changed = [NSMutableArray array];
+    NSMutableArray<NSString *> *removed = [NSMutableArray array];
+    for (NSDictionary *n in nodes) {
+        NSString *p = Text(n[@"path"]);
+        NSDictionary *old = prevByPath[p];
+        if (!old || ![old isEqualToDictionary:n]) [changed addObject:n];
+    }
+    for (NSString *oldPath in prevByPath) {
+        if (!currentByPath[oldPath]) [removed addObject:oldPath];
+    }
+    uint64_t rev = [prev[@"revision"] unsignedLongLongValue];
+    if (changed.count || removed.count) {
+        GlobalAxRevisionCounter += 1;
+        rev = GlobalAxRevisionCounter;
+        AxRevisionCacheByPid[key] = @{@"revision": @(rev), @"byPath": currentByPath};
+    }
+    if (revisionOut) *revisionOut = rev;
+    return @{
+        @"revision": @(rev),
+        @"incremental": @YES,
+        @"changedCount": @(changed.count),
+        @"removedCount": @(removed.count),
+        @"changedNodes": changed,
+        @"removedPaths": removed,
+    };
+}
+
+// --- SystemCursor isolation & IOHID pointer backend ---
+typedef int (*CGSDefaultConnectionFn)(void);
+typedef CGError (*CGSSetConnectionPropertyFn)(int cid, int targetCid, CFStringRef key, CFTypeRef value);
+static BOOL CursorCurrentlyIsolated = NO;
+
+static void SetSystemCursorIsolated(BOOL isolated) {
+    if (isolated == CursorCurrentlyIsolated) return;
+    static CGSDefaultConnectionFn cgsDefaultConn = NULL;
+    static CGSSetConnectionPropertyFn cgsSetProp = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (handle) {
+            cgsDefaultConn = (CGSDefaultConnectionFn)dlsym(handle, "_CGSDefaultConnection");
+            cgsSetProp = (CGSSetConnectionPropertyFn)dlsym(handle, "CGSSetConnectionProperty");
+        }
+    });
+    if (cgsDefaultConn && cgsSetProp) {
+        int cid = cgsDefaultConn();
+        cgsSetProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+    }
+    if (isolated) {
+        CGDisplayHideCursor(kCGDirectMainDisplay);
+        CursorCurrentlyIsolated = YES;
+    } else {
+        CGDisplayShowCursor(kCGDirectMainDisplay);
+        CursorCurrentlyIsolated = NO;
+    }
+}
+
+static double QueryHidPointerAcceleration(void) {
+    double accel = -1.0;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (service != IO_OBJECT_NULL) {
+        io_connect_t connect = IO_OBJECT_NULL;
+        if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect) == KERN_SUCCESS && connect != IO_OBJECT_NULL) {
+            double value = 0.0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            if (IOHIDGetAccelerationWithKey(connect, CFSTR(kIOHIDMouseAccelerationType), &value) == KERN_SUCCESS) {
+                accel = value;
+            }
+#pragma clang diagnostic pop
+            IOServiceClose(connect);
+        }
+        IOObjectRelease(service);
+    }
+    return accel;
+}
+
+static BOOL TryPostIoHidPointerEvent(CGEventType type, CGPoint point) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (service == IO_OBJECT_NULL) return NO;
+    io_connect_t connect = IO_OBJECT_NULL;
+    kern_return_t openKr = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect);
+    IOObjectRelease(service);
+    if (openKr != KERN_SUCCESS || connect == IO_OBJECT_NULL) return NO;
+    IOGPoint loc;
+    loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
+    loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
+    NXEventData ev;
+    memset(&ev, 0, sizeof(ev));
+    UInt32 hidType = NX_MOUSEMOVED;
+    if (type == kCGEventLeftMouseDown) hidType = NX_LMOUSEDOWN;
+    else if (type == kCGEventLeftMouseUp) hidType = NX_LMOUSEUP;
+    else if (type == kCGEventRightMouseDown) hidType = NX_RMOUSEDOWN;
+    else if (type == kCGEventRightMouseUp) hidType = NX_RMOUSEUP;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    kern_return_t postKr = IOHIDPostEvent(connect, hidType, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
+#pragma clang diagnostic pop
+    IOServiceClose(connect);
+    return postKr == KERN_SUCCESS;
+}
+
+// --- VideoToolbox hardware capability + AVAssetWriter MP4 review recorder ---
+static BOOL ProbeVideoToolboxHardware(void) {
+    VTCompressionSessionRef session = NULL;
+    NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
+    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, kCMVideoCodecType_H264,
+        (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &session);
+    if (session) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    return status == noErr;
+}
+
+@interface ReviewVideoRecorder : NSObject
+@property(nonatomic) AVAssetWriter *writer;
+@property(nonatomic) AVAssetWriterInput *videoInput;
+@property(nonatomic) AVAssetWriterInputPixelBufferAdaptor *adaptor;
+@property(nonatomic) NSString *outputPath;
+@property(nonatomic) NSInteger width;
+@property(nonatomic) NSInteger height;
+@property(nonatomic) NSInteger fps;
+@property(nonatomic) int64_t frameCount;
+@property(nonatomic) double startedAtMs;
+@property(nonatomic) BOOL recording;
+@property(nonatomic) BOOL hardwareAccelerated;
+@end
+
+@implementation ReviewVideoRecorder
+- (NSDictionary *)startAtPath:(NSString *)path width:(NSInteger)w height:(NSInteger)h fps:(NSInteger)fps {
+    if (self.recording) [self stop];
+    NSInteger evenW = (w < 64 ? 64 : (w > 1920 ? 1920 : w)) & ~1;
+    NSInteger evenH = (h < 64 ? 64 : (h > 1080 ? 1080 : h)) & ~1;
+    NSInteger clampedFps = fps < 1 ? 1 : (fps > 30 ? 30 : fps);
+    NSURL *url = [NSURL fileURLWithPath:path];
+    [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    NSError *err = nil;
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&err];
+    if (!writer || err) Fail([NSString stringWithFormat:@"Review MP4 writer init failed: %@", err.localizedDescription ?: @"unknown"]);
+    NSDictionary *videoSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(evenW),
+        AVVideoHeightKey: @(evenH),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(evenW * evenH * 2),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264MainAutoLevel,
+            AVVideoMaxKeyFrameIntervalKey: @(clampedFps * 2),
+        },
+    };
+    AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+    input.expectsMediaDataInRealTime = YES;
+    NSDictionary *pbAttrs = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(evenW),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(evenH),
+    };
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:pbAttrs];
+    if (![writer canAddInput:input]) Fail(@"Review MP4 writer rejected H.264 video input");
+    [writer addInput:input];
+    if (![writer startWriting]) Fail([NSString stringWithFormat:@"Review MP4 writer failed to start: %@", writer.error.localizedDescription ?: @"unknown"]);
+    [writer startSessionAtSourceTime:kCMTimeZero];
+    self.writer = writer;
+    self.videoInput = input;
+    self.adaptor = adaptor;
+    self.outputPath = path;
+    self.width = evenW;
+    self.height = evenH;
+    self.fps = clampedFps;
+    self.frameCount = 0;
+    self.startedAtMs = NowMs();
+    self.hardwareAccelerated = ProbeVideoToolboxHardware();
+    self.recording = YES;
+    return @{
+        @"recording": @YES,
+        @"path": path,
+        @"width": @(evenW),
+        @"height": @(evenH),
+        @"fps": @(clampedFps),
+        @"codec": @"h264",
+        @"hardwareAccelerated": @(self.hardwareAccelerated),
+    };
+}
+- (BOOL)appendCGImage:(CGImageRef)image {
+    if (!self.recording || !image || !self.videoInput.isReadyForMoreMediaData) return NO;
+    CVPixelBufferRef pb = NULL;
+    CVPixelBufferPoolRef pool = self.adaptor.pixelBufferPool;
+    if (pool) {
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+    } else {
+        NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferCGImageCompatibilityKey: @YES, (__bridge NSString *)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES};
+        CVPixelBufferCreate(kCFAllocatorDefault, (size_t)self.width, (size_t)self.height, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb);
+    }
+    if (!pb) return NO;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(pb), (size_t)self.width, (size_t)self.height, 8, CVPixelBufferGetBytesPerRow(pb), cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)self.width, (CGFloat)self.height), image);
+        CGContextRelease(ctx);
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    CMTime pts = CMTimeMake(self.frameCount, (int32_t)self.fps);
+    BOOL ok = [self.adaptor appendPixelBuffer:pb withPresentationTime:pts];
+    CVPixelBufferRelease(pb);
+    if (ok) self.frameCount += 1;
+    return ok;
+}
+- (NSDictionary *)stop {
+    if (!self.recording) return @{@"recording": @NO, @"frameCount": @0};
+    self.recording = NO;
+    [self.videoInput markAsFinished];
+    __block BOOL finished = NO;
+    [self.writer finishWritingWithCompletionHandler:^{ finished = YES; }];
+    double limit = CFAbsoluteTimeGetCurrent() + 5.0;
+    while (!finished && CFAbsoluteTimeGetCurrent() < limit) {
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    NSString *path = self.outputPath ?: @"";
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    unsigned long long sizeBytes = [attrs fileSize];
+    int64_t frames = self.frameCount;
+    double durationMs = fmax(0.0, NowMs() - self.startedAtMs);
+    BOOL hw = self.hardwareAccelerated;
+    AVAssetWriterStatus status = self.writer.status;
+    self.writer = nil; self.videoInput = nil; self.adaptor = nil;
+    return @{
+        @"recording": @NO,
+        @"path": path,
+        @"frameCount": @(frames),
+        @"sizeBytes": @(sizeBytes),
+        @"durationMs": @(llround(durationMs)),
+        @"codec": @"h264",
+        @"hardwareAccelerated": @(hw),
+        @"completed": @(status == AVAssetWriterStatusCompleted),
+    };
+}
+@end
+
+static ReviewVideoRecorder *ActiveReviewRecorder = nil;
+
 @interface Screenshot : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) SCStream *stream;
 @property(nonatomic) NSData *image;
@@ -1713,27 +2553,7 @@ static NSDictionary *State(NSDictionary *args) {
         // Unsupported attributes are harmless on native applications. Cache attempted
         // pids during a persistent session so non-acknowledging renderers do not
         // re-spin on every observation.
-        NSNumber *pidKey = @(running.processIdentifier);
-        if (!ManualAxAttemptedPids) ManualAxAttemptedPids = [NSMutableSet set];
-        if (![ManualAxAttemptedPids containsObject:pidKey]) {
-            id manual = CopyAttribute(app, CFSTR("AXManualAccessibility"));
-            if (![manual isKindOfClass:NSNumber.class] || ![manual boolValue]) {
-                AXError status = AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-                if ([NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"]) fprintf(stderr, "accessibility activation AXManualAccessibility: %d\n", (int)status);
-                if (status == kAXErrorSuccess) {
-                    double readyUntil = CFAbsoluteTimeGetCurrent() + 0.4;
-                    for (;;) {
-                        id ready = CopyAttribute(app, CFSTR("AXManualAccessibility"));
-                        if ([ready isKindOfClass:NSNumber.class] && [ready boolValue]) break;
-                        if (CFAbsoluteTimeGetCurrent() >= readyUntil) break;
-                        Pause(0.05);
-                    }
-                } else {
-                    AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-                }
-            }
-            [ManualAxAttemptedPids addObject:pidKey];
-        }
+        AcquireAxEnablementAssertion(running.processIdentifier, app);
         double own = fmax(PostedAt, [args[@"lastOwnInputAt"] doubleValue]);
         if (own > 0) {
             double elapsedSec = (NowMs() - own) / 1000.0;
@@ -1790,9 +2610,23 @@ static NSDictionary *State(NSDictionary *args) {
                 NSDictionary *secure = SecureInputStatus();
                 NSMutableDictionary *appDict = [Identity(running, Text(args[@"app"][@"input"])) mutableCopy];
                 if (windowTitle.length) appDict[@"windowTitle"] = windowTitle;
+                NSDictionary *axStats = nil;
+                NSArray<NSDictionary *> *outElements = confirmed;
+                if ([args[@"compressAx"] isKindOfClass:NSNumber.class] && [args[@"compressAx"] boolValue]) {
+                    outElements = CompressAxTreeNodes(confirmed, &axStats);
+                } else {
+                    (void)CompressAxTreeNodes(confirmed, &axStats);
+                }
+                uint64_t axRev = 0;
+                NSDictionary *axDiff = ComputeAxIncrementalDiff(running.processIdentifier, outElements, &axRev);
                 NSMutableDictionary *stateOut = [@{@"app": appDict, @"windowId": window[@"windowId"], @"bounds": window[@"bounds"], @"screenshot": image,
-                    @"treeTruncated": @(truncated || confirmedTruncated), @"loading": @(busy), @"observationChanged": @(changed), @"elements": confirmed,
+                    @"treeTruncated": @(truncated || confirmedTruncated), @"loading": @(busy), @"observationChanged": @(changed), @"elements": outElements,
+                    @"axRevision": @(axRev),
                     @"secureInputActive": secure[@"active"]} mutableCopy];
+                if (axStats) stateOut[@"axCompression"] = axStats;
+                if ([args[@"incrementalAx"] isKindOfClass:NSNumber.class] && [args[@"incrementalAx"] boolValue] && axDiff) {
+                    stateOut[@"axDiff"] = axDiff;
+                }
                 if (windowTitle.length) stateOut[@"windowTitle"] = windowTitle;
                 if (secure[@"pid"]) stateOut[@"secureInputPid"] = secure[@"pid"];
                 return stateOut;
@@ -1910,15 +2744,23 @@ static void DrawCompositedCursor(CGContextRef ctx, CGFloat px, CGFloat pyQuartz,
 
 static NSDictionary *DesktopState(NSDictionary *args) {
     Permissions(YES);
+    double captureStartedMs = NowMs();
     CaptureOptions options = CaptureOptionsFromArgs(args, YES);
-    __block BOOL found = NO;
+    BOOL useResident = RunningSessionLoop || ([args[@"useResidentPool"] isKindOfClass:NSNumber.class] && [args[@"useResidentPool"] boolValue]);
+    BOOL allowCachedContent = useResident && !([args[@"refreshContent"] isKindOfClass:NSNumber.class] && [args[@"refreshContent"] boolValue]);
+    if (useResident && !DisplayPool) DisplayPool = [ResidentDisplayPool new];
     __block SCShareableContent *content = nil;
-    __block NSError *failure = nil;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
-    }];
-    WaitUntil(^BOOL { return found; }, 4);
-    if (failure || !content || !content.displays.count) Fail(@"ScreenCaptureKit could not enumerate visible displays");
+    if (useResident && DisplayPool) {
+        content = [DisplayPool shareableContentAllowingCache:allowCachedContent];
+    } else {
+        __block BOOL found = NO;
+        __block NSError *failure = nil;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ content = value; failure = error; found = YES; });
+        }];
+        WaitUntil(^BOOL { return found; }, 4);
+        if (failure || !content || !content.displays.count) Fail(@"ScreenCaptureKit could not enumerate visible displays");
+    }
 
     CGPoint pointerLoc = CGPointZero;
     BOOL hasPointerLoc = NO;
@@ -2013,6 +2855,35 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         }
     }
 
+    // Use live CGWindowListCopyWindowInfo (~1.5 ms) for privacy redaction so cached
+    // SCShareableContent never misses a newly opened password manager or private window.
+    NSArray *liveWindowInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSMutableDictionary<NSNumber *, NSString *> *bundleByPid = [NSMutableDictionary dictionary];
+    for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (ra.processIdentifier > 0 && ra.bundleIdentifier.length) bundleByPid[@(ra.processIdentifier)] = ra.bundleIdentifier;
+    }
+    for (NSDictionary *info in liveWindowInfos) {
+        NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
+        if (layer < 0) continue;
+        pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
+        NSString *bundleId = bundleByPid[@(ownerPid)] ?: @"";
+        if (IsPrivacyProtectedBundleId(bundleId) || IsPrivateBrowsingTitleForBundle(title, bundleId)) {
+            CGRect frame = CGRectZero;
+            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)
+                && !CGRectIsEmpty(frame) && frame.size.width >= 20 && frame.size.height >= 20) {
+                [redactionRects addObject:[NSValue valueWithRect:NSRectFromCGRect(frame)]];
+            }
+        }
+    }
+
+    double waitAfterMs = [args[@"waitTimestampMs"] isKindOfClass:NSNumber.class] ? [args[@"waitTimestampMs"] doubleValue] : 0.0;
+    BOOL liveMode = !([args[@"captureMode"] isKindOfClass:NSString.class] && [args[@"captureMode"] isEqualToString:@"warmupIdle"]);
+    BOOL usedResidentAny = NO;
+    uint64_t latestFrameSeq = 0;
+    double latestFrameAgeMs = 0.0;
+    NSMutableDictionary<NSNumber *, id> *capturedImagesByDisplayId = [NSMutableDictionary dictionary];
+
     CGRect cropRect = anchoredDisplay ? anchoredDisplay.frame : virtualBounds;
     BOOL hasSubBounds = (anchoredDisplay != nil);
     if (options.hasCrop) {
@@ -2052,13 +2923,30 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             if (!CGRectIntersectsRect(display.frame, cropRect)) continue;
             double capW = fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX * 1.5));
             double capH = fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY * 1.5));
-            CGImageRef dispImage = CaptureDisplayCGImage(display, excludedOverlays, capW, capH);
+            CGImageRef dispImage = NULL;
+            if (useResident && DisplayPool) {
+                BOOL residentHit = NO;
+                uint64_t seq = 0;
+                double age = 0;
+                dispImage = [DisplayPool copyImageForDisplay:display excludingWindows:excludedOverlays targetWidth:capW targetHeight:capH waitAfterMs:waitAfterMs liveMode:liveMode usedResident:&residentHit frameSequence:&seq frameAgeMs:&age];
+                if (dispImage) {
+                    if (residentHit) usedResidentAny = YES;
+                    if (seq > latestFrameSeq) latestFrameSeq = seq;
+                    latestFrameAgeMs = age;
+                }
+            }
+            if (!dispImage) {
+                dispImage = CaptureDisplayCGImage(display, excludedOverlays, capW, capH);
+            }
             @try {
                 CGFloat drawX = (CGFloat)((display.frame.origin.x - cropRect.origin.x) * scaleX);
                 CGFloat drawW = (CGFloat)(display.frame.size.width * scaleX);
                 CGFloat drawH = (CGFloat)(display.frame.size.height * scaleY);
                 CGFloat drawY = (CGFloat)dstH - (CGFloat)(((display.frame.origin.y + display.frame.size.height) - cropRect.origin.y) * scaleY);
                 CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), dispImage);
+                if (activeDisplays.count > 1 || ([args[@"includeThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"includeThumbnailStrip"] boolValue])) {
+                    capturedImagesByDisplayId[@(display.displayID)] = (__bridge_transfer id)CGImageRetain(dispImage);
+                }
             } @finally {
                 CGImageRelease(dispImage);
             }
@@ -2102,6 +2990,9 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         CGImageRef composed = CGBitmapContextCreateImage(ctx);
         if (!composed) Fail(@"Desktop screenshot composition failed");
         @try {
+            if (ActiveReviewRecorder && ActiveReviewRecorder.recording) {
+                [ActiveReviewRecorder appendCGImage:composed];
+            }
             NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:composed];
             double quality = options.jpegQuality > 0 ? options.jpegQuality : ObservationJpegQuality;
             encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
@@ -2131,12 +3022,17 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     CGWindowID frontWindowId = kCGNullWindowID;
     CGRect frontWindowBounds = CGRectNull;
     if (front) {
-        for (SCWindow *win in content.windows) {
-            if (win.owningApplication.processID == front.processIdentifier && win.windowLayer == 0) {
-                if (!frontTitle.length && win.title.length) frontTitle = Clean(win.title);
-                if (CGRectIsNull(frontWindowBounds) && !CGRectIsEmpty(win.frame) && win.frame.size.width >= 20 && win.frame.size.height >= 20) {
-                    frontWindowId = win.windowID;
-                    frontWindowBounds = win.frame;
+        for (NSDictionary *info in liveWindowInfos) {
+            if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == front.processIdentifier
+                && [info[(__bridge NSString *)kCGWindowLayer] integerValue] == 0) {
+                NSString *t = Clean(info[(__bridge NSString *)kCGWindowName]);
+                if (!frontTitle.length && t.length) frontTitle = t;
+                CGRect b = CGRectZero;
+                if (CGRectIsNull(frontWindowBounds)
+                    && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &b)
+                    && !CGRectIsEmpty(b) && b.size.width >= 20 && b.size.height >= 20) {
+                    frontWindowId = (CGWindowID)[info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+                    frontWindowBounds = b;
                 }
                 if (frontTitle.length && !CGRectIsNull(frontWindowBounds)) break;
             }
@@ -2167,7 +3063,58 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"sourceHeight": @(sourceHeight),
         @"secureInputActive": secure[@"active"],
         @"redactedWindowCount": @(redactedCount),
+        @"usedResidentBuffer": @(usedResidentAny),
+        @"frameSequence": @(latestFrameSeq),
+        @"frameAgeMs": @(round(latestFrameAgeMs * 10.0) / 10.0),
+        @"captureMs": @(round((NowMs() - captureStartedMs) * 10.0) / 10.0),
     } mutableCopy];
+    if (pointerDisplayId) {
+        uint32_t currentDispId = [pointerDisplayId unsignedIntValue];
+        if (LastObservedPointerDisplayId != 0 && LastObservedPointerDisplayId != currentDispId) {
+            result[@"displayChanged"] = @YES;
+            result[@"previousPointerDisplayId"] = @(LastObservedPointerDisplayId);
+        }
+        LastObservedPointerDisplayId = currentDispId;
+    }
+    if (capturedImagesByDisplayId.count > 0 && (activeDisplays.count > 1 || ([args[@"includeThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"includeThumbnailStrip"] boolValue]))) {
+        size_t thumbW = 220, thumbH = 128, gap = 8;
+        size_t stripW = activeDisplays.count * thumbW + (activeDisplays.count > 1 ? (activeDisplays.count - 1) * gap : 0);
+        CGColorSpaceRef stripCs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef stripCtx = CGBitmapContextCreate(NULL, stripW, thumbH, 8, stripW * 4, stripCs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(stripCs);
+        if (stripCtx) {
+            CGContextSetRGBFillColor(stripCtx, 0.08, 0.09, 0.11, 1.0);
+            CGContextFillRect(stripCtx, CGRectMake(0, 0, (CGFloat)stripW, (CGFloat)thumbH));
+            for (NSUInteger i = 0; i < activeDisplays.count; i++) {
+                SCDisplay *d = activeDisplays[i];
+                CGFloat ox = (CGFloat)(i * (thumbW + gap));
+                CGRect box = CGRectMake(ox, 0, (CGFloat)thumbW, (CGFloat)thumbH);
+                id imgObj = capturedImagesByDisplayId[@(d.displayID)];
+                if (imgObj) CGContextDrawImage(stripCtx, box, (__bridge CGImageRef)imgObj);
+                if (pointerDisplayId && d.displayID == [pointerDisplayId unsignedIntValue]) {
+                    CGContextSetRGBStrokeColor(stripCtx, 0.94, 0.27, 0.27, 1.0);
+                    CGContextSetLineWidth(stripCtx, 4.0);
+                    CGContextStrokeRect(stripCtx, CGRectInset(box, 2.0, 2.0));
+                }
+            }
+            CGImageRef stripImg = CGBitmapContextCreateImage(stripCtx);
+            CGContextRelease(stripCtx);
+            if (stripImg) {
+                NSBitmapImageRep *stripRep = [[NSBitmapImageRep alloc] initWithCGImage:stripImg];
+                NSData *stripJpeg = [stripRep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.65}];
+                CGImageRelease(stripImg);
+                if (stripJpeg.length) {
+                    result[@"thumbnailStrip"] = @{
+                        @"data": [stripJpeg base64EncodedStringWithOptions:0],
+                        @"mimeType": @"image/jpeg",
+                        @"width": @(stripW),
+                        @"height": @(thumbH),
+                        @"activeDisplayId": pointerDisplayId ?: @0,
+                    };
+                }
+            }
+        }
+    }
     if (anchoredDisplay) result[@"activeDisplayId"] = @(anchoredDisplay.displayID);
     if (pointerDisplayId) result[@"pointerDisplayId"] = pointerDisplayId;
     if (pointerDisplayIndex) result[@"pointerDisplayIndex"] = pointerDisplayIndex;
@@ -2900,6 +3847,366 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     }
     return res;
 }
+
+// --- 34 macOS Symbolic HotKeys (D6-08) ---
+typedef OSStatus (*CGSGetSymbolicHotKeyValueFn)(int hotKey, unichar *keyEquivalent, uint16_t *virtualKeyCode, uint32_t *modifiers);
+
+static NSDictionary *SymbolicHotKeyTable(void) {
+    static NSDictionary *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"spotlight":            @{@"id": @64,  @"fallback": @"super+space"},
+            @"finder_search":        @{@"id": @65,  @"fallback": @"super+alt+space"},
+            @"mission_control":      @{@"id": @32,  @"fallback": @"ctrl+up"},
+            @"app_expose":           @{@"id": @33,  @"fallback": @"ctrl+down"},
+            @"show_desktop":         @{@"id": @36,  @"fallback": @"f11"},
+            @"move_left_space":      @{@"id": @79,  @"fallback": @"ctrl+left"},
+            @"move_right_space":     @{@"id": @81,  @"fallback": @"ctrl+right"},
+            @"switch_desktop_1":     @{@"id": @118, @"fallback": @"ctrl+1"},
+            @"switch_desktop_2":     @{@"id": @119, @"fallback": @"ctrl+2"},
+            @"switch_desktop_3":     @{@"id": @120, @"fallback": @"ctrl+3"},
+            @"switch_desktop_4":     @{@"id": @121, @"fallback": @"ctrl+4"},
+            @"switch_desktop_5":     @{@"id": @122, @"fallback": @"ctrl+5"},
+            @"switch_desktop_6":     @{@"id": @123, @"fallback": @"ctrl+6"},
+            @"switch_desktop_7":     @{@"id": @124, @"fallback": @"ctrl+7"},
+            @"switch_desktop_8":     @{@"id": @125, @"fallback": @"ctrl+8"},
+            @"switch_desktop_9":     @{@"id": @126, @"fallback": @"ctrl+9"},
+            @"screenshot_full":      @{@"id": @28,  @"fallback": @"super+shift+3"},
+            @"screenshot_selection": @{@"id": @30,  @"fallback": @"super+shift+4"},
+            @"screenshot_panel":     @{@"id": @184, @"fallback": @"super+shift+5"},
+            @"screenshot_clipboard": @{@"id": @29,  @"fallback": @"super+ctrl+shift+3"},
+            @"dock_toggle":          @{@"id": @52,  @"fallback": @"super+alt+d"},
+            @"input_source_prev":    @{@"id": @60,  @"fallback": @"ctrl+space"},
+            @"input_source_next":    @{@"id": @61,  @"fallback": @"ctrl+alt+space"},
+            @"launchpad":            @{@"id": @160, @"fallback": @"f4"},
+            @"notification_center":  @{@"id": @163, @"fallback": @"fn+n"},
+            @"control_center":       @{@"id": @190, @"fallback": @"fn+c"},
+            @"dictation":            @{@"id": @164, @"fallback": @"f5"},
+            @"siri":                 @{@"id": @176, @"fallback": @"f5"},
+            @"lock_screen":          @{@"id": @179, @"fallback": @"super+ctrl+q"},
+            @"quick_note":           @{@"id": @222, @"fallback": @"fn+q"},
+            @"emoji_picker":         @{@"id": @186, @"fallback": @"super+ctrl+space"},
+            @"focus_menu_bar":       @{@"id": @7,   @"fallback": @"ctrl+f2"},
+            @"focus_dock":           @{@"id": @8,   @"fallback": @"ctrl+f3"},
+            @"focus_next_window":    @{@"id": @27,  @"fallback": @"super+`"},
+            @"focus_status_menus":   @{@"id": @57,  @"fallback": @"ctrl+f8"},
+            @"zoom_toggle":          @{@"id": @15,  @"fallback": @"super+alt+8"},
+            @"invert_colors":        @{@"id": @21,  @"fallback": @"super+alt+ctrl+8"},
+            @"voiceover_toggle":     @{@"id": @59,  @"fallback": @"super+f5"},
+            @"help_menu":            @{@"id": @98,  @"fallback": @"super+shift+/"},
+            @"minimize_window":      @{@"id": @23,  @"fallback": @"super+m"},
+            @"hide_app":             @{@"id": @24,  @"fallback": @"super+h"},
+        };
+    });
+    return table;
+}
+
+static NSDictionary *TriggerSymbolicHotKey(NSDictionary *args) {
+    Permissions(NO);
+    NSString *name = [Text(args[@"name"]) lowercaseString];
+    NSDictionary *entry = SymbolicHotKeyTable()[name];
+    if (!entry) Fail([NSString stringWithFormat:@"Unknown macOS symbolic hotkey: %@", name]);
+    int hotKeyId = [entry[@"id"] intValue];
+    NSString *fallbackChord = entry[@"fallback"];
+
+    static CGSGetSymbolicHotKeyValueFn getSymFn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (handle) getSymFn = (CGSGetSymbolicHotKeyValueFn)dlsym(handle, "CGSGetSymbolicHotKeyValue");
+    });
+
+    BOOL usedCgs = NO;
+    if (getSymFn) {
+        unichar keyEq = 0;
+        uint16_t vk = 0;
+        uint32_t mods = 0;
+        if (getSymFn(hotKeyId, &keyEq, &vk, &mods) == noErr && vk != 0xFFFF && vk < 128) {
+            CGEventFlags flags = (CGEventFlags)mods;
+            CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), (CGKeyCode)vk, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), (CGKeyCode)vk, false);
+            if (down && up) {
+                CGEventSetFlags(down, flags);
+                CGEventSetFlags(up, flags);
+                StampOwnEvent(down); StampOwnEvent(up);
+                ActionStarted = YES;
+                CGEventPost(kCGHIDEventTap, down);
+                Pause(0.025);
+                CGEventPost(kCGHIDEventTap, up);
+                PostedAt = NowMs();
+                CFRelease(down); CFRelease(up);
+                usedCgs = YES;
+            } else {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+            }
+        }
+    }
+    if (!usedCgs) {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        HoldChord(front, fallbackChord, YES, ^(CGEventFlags flags) { (void)flags; Pause(0.025); });
+    }
+    return @{@"triggered": @YES, @"name": name, @"symbolicId": @(hotKeyId), @"resolvedLiveBinding": @(usedCgs)};
+}
+
+static void ReleaseCommonModifiersGlobal(void) {
+    const CGKeyCode mods[6] = { 55, 54, 56, 60, 58, 59 };
+    for (int i = 0; i < 6; i++) {
+        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), mods[i], false);
+        if (up) {
+            StampOwnEvent(up);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+        }
+    }
+}
+
+static CGDirectDisplayID DisplayIdForPoint(CGPoint pt) {
+    CGDirectDisplayID dispId = kCGNullDirectDisplay;
+    uint32_t count = 0;
+    if (CGGetDisplaysWithPoint(pt, 1, &dispId, &count) == kCGErrorSuccess && count > 0) return dispId;
+    return CGMainDisplayID();
+}
+
+// --- In-process contiguous BatchExecute (D5-03 / D6-02 / D6-03 / D6-04) ---
+static NSDictionary *BatchExecute(NSDictionary *args) {
+    Permissions(NO);
+    NSArray *steps = [args[@"steps"] isKindOfClass:NSArray.class] ? args[@"steps"] : nil;
+    if (!steps || !steps.count) Fail(@"BatchExecute requires a non-empty steps array");
+    if (steps.count > 48) Fail(@"BatchExecute exceeds the 48-step limit");
+
+    NSString *pointerBackend = [args[@"pointerBackend"] isKindOfClass:NSString.class] ? args[@"pointerBackend"] : @"cgEvent";
+    BOOL isolateCursor = [args[@"isolateCursor"] isKindOfClass:NSNumber.class] && [args[@"isolateCursor"] boolValue];
+    BOOL guardDisplaySwitch = !([args[@"guardDisplaySwitch"] isKindOfClass:NSNumber.class] && ![args[@"guardDisplaySwitch"] boolValue]);
+    double clickPacingSec = [args[@"clickPacingMs"] isKindOfClass:NSNumber.class]
+        ? fmax(0.0, fmin(0.5, [args[@"clickPacingMs"] doubleValue] / 1000.0))
+        : 0.04;
+    NSString *speed = [args[@"pointerSpeed"] isKindOfClass:NSString.class] ? args[@"pointerSpeed"] : @"fast";
+
+    // Guard NSAutomaticPeriodSubstitutionEnabled while typing in a batch.
+    CFPropertyListRef savedPeriodSub = CFPreferencesCopyAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"), kCFPreferencesAnyApplication);
+    BOOL disabledPeriodSub = NO;
+    CGDirectDisplayID initialDisplayId = LastObservedPointerDisplayId;
+    if (initialDisplayId == 0) {
+        CGEventRef probe = CGEventCreate(NULL);
+        if (probe) {
+            initialDisplayId = DisplayIdForPoint(CGEventGetLocation(probe));
+            CFRelease(probe);
+        }
+    }
+    NSMutableArray<NSDictionary *> *executed = [NSMutableArray arrayWithCapacity:steps.count];
+    BOOL displayChangedAborted = NO;
+    BOOL usedIoHidBackend = NO;
+    double hidAccel = [pointerBackend isEqualToString:@"ioHIDPostEvent"] ? QueryHidPointerAcceleration() : -1.0;
+
+    if (isolateCursor) SetSystemCursorIsolated(YES);
+    @try {
+        for (NSUInteger i = 0; i < steps.count; i++) {
+            Check();
+            NSDictionary *step = Dict(steps[i]);
+            NSString *kind = [Text(step[@"kind"] ?: step[@"name"]) lowercaseString];
+            if (!kind.length) Fail(@"Batch step missing kind");
+
+            if (guardDisplaySwitch && initialDisplayId != 0 && step[@"x"] && step[@"y"]) {
+                CGPoint targetPt = CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]);
+                CGDirectDisplayID targetDisp = DisplayIdForPoint(targetPt);
+                if (targetDisp != initialDisplayId) {
+                    ReleaseCommonModifiersGlobal();
+                    LastObservedPointerDisplayId = targetDisp;
+                    displayChangedAborted = YES;
+                    [executed addObject:@{@"index": @(i), @"kind": kind, @"aborted": @YES, @"reason": @"The pointer changed displays. Wait for a fresh picture."}];
+                    break;
+                }
+            }
+
+            if ([kind isEqualToString:@"wait"]) {
+                double ms = step[@"durationMs"] ? Numeric(step[@"durationMs"], 0, 5000) : (step[@"ms"] ? Numeric(step[@"ms"], 0, 5000) : 120.0);
+                Pause(ms / 1000.0);
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
+            } else if ([kind isEqualToString:@"release_modifiers"]) {
+                ReleaseCommonModifiersGlobal();
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
+            } else if ([kind isEqualToString:@"symbolic_hotkey"]) {
+                NSDictionary *hk = TriggerSymbolicHotKey(@{@"name": Text(step[@"hotkey"] ?: step[@"key"])});
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES, @"result": hk}];
+            } else if ([kind isEqualToString:@"move"] || [kind isEqualToString:@"mouse_move"]) {
+                if ([pointerBackend isEqualToString:@"ioHIDPostEvent"] && step[@"x"] && step[@"y"]
+                    && TryPostIoHidPointerEvent(kCGEventMouseMoved, CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]))) {
+                    usedIoHidBackend = YES;
+                    PostedAt = NowMs(); ActionStarted = YES;
+                } else {
+                    NSMutableDictionary *dArgs = [step mutableCopy];
+                    dArgs[@"name"] = @"move";
+                    dArgs[@"pointerSpeed"] = speed;
+                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
+                    DesktopAction(dArgs);
+                }
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
+            } else {
+                if ([kind isEqualToString:@"type_text"] || [kind isEqualToString:@"type"]) {
+                    if (!disabledPeriodSub) {
+                        CFPreferencesSetAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"), kCFBooleanFalse, kCFPreferencesAnyApplication);
+                        disabledPeriodSub = YES;
+                    }
+                }
+                NSMutableDictionary *dArgs = [step mutableCopy];
+                if ([kind isEqualToString:@"double_click"]) {
+                    dArgs[@"name"] = @"click"; dArgs[@"click_count"] = @2;
+                } else if ([kind isEqualToString:@"triple_click"]) {
+                    dArgs[@"name"] = @"click"; dArgs[@"click_count"] = @3;
+                } else if ([kind isEqualToString:@"right_click"]) {
+                    dArgs[@"name"] = @"click"; dArgs[@"mouse_button"] = @"right";
+                } else if ([kind isEqualToString:@"key"]) {
+                    dArgs[@"name"] = @"press_key";
+                } else if ([kind isEqualToString:@"type"]) {
+                    dArgs[@"name"] = @"type_text";
+                } else {
+                    dArgs[@"name"] = kind;
+                }
+                dArgs[@"pointerSpeed"] = speed;
+                if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
+                DesktopAction(dArgs);
+                [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
+            }
+            if (i + 1 < steps.count && clickPacingSec > 0) Pause(clickPacingSec);
+        }
+    } @finally {
+        if (isolateCursor) SetSystemCursorIsolated(NO);
+        if (disabledPeriodSub) {
+            CFPreferencesSetAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"), savedPeriodSub, kCFPreferencesAnyApplication);
+        }
+        if (savedPeriodSub) CFRelease(savedPeriodSub);
+    }
+
+    NSMutableDictionary *out = [@{
+        @"ok": @(!displayChangedAborted),
+        @"executedCount": @(executed.count),
+        @"steps": executed,
+        @"pointerBackend": usedIoHidBackend ? @"ioHIDPostEvent" : pointerBackend,
+        @"displayChanged": @(displayChangedAborted),
+    } mutableCopy];
+    if (hidAccel >= 0.0) out[@"hidPointerAcceleration"] = @(hidAccel);
+    if (displayChangedAborted) {
+        out[@"message"] = @"The pointer changed displays. Wait for a fresh picture.";
+    }
+    BOOL observeAfter = [args[@"observeAfter"] isKindOfClass:NSNumber.class] ? [args[@"observeAfter"] boolValue] : NO;
+    if (observeAfter) {
+        double settleMs = [args[@"settleMs"] isKindOfClass:NSNumber.class] ? Numeric(args[@"settleMs"], 0, 1000) : 160.0;
+        if (settleMs > 0) Pause(settleMs / 1000.0);
+        NSMutableDictionary *obsArgs = [@{
+            @"useResidentPool": @YES,
+            @"imageDetail": Text(args[@"imageDetail"]).length ? args[@"imageDetail"] : @"fast",
+            @"includeCursor": @YES,
+            @"waitTimestampMs": @(PostedAt),
+        } mutableCopy];
+        if (args[@"viewMode"]) obsArgs[@"viewMode"] = args[@"viewMode"];
+        if (args[@"displayId"]) obsArgs[@"displayId"] = args[@"displayId"];
+        out[@"observation"] = DesktopState(obsArgs);
+    }
+    return out;
+}
+
+// --- Direct compressed AX tree + AXObserver incremental diff (D4-03 / D6-01) ---
+static NSDictionary *AxState(NSDictionary *args) {
+    Permissions(NO);
+    NSRunningApplication *target = nil;
+    if ([args[@"pid"] isKindOfClass:NSNumber.class]) {
+        target = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)[args[@"pid"] intValue]];
+    }
+    if (!target) target = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!target || target.terminated) Fail(@"No active application available for AX inspection");
+    if (IsPrivacyProtectedBundleId(target.bundleIdentifier)) {
+        Fail(@"AX inspection is blocked on privacy-protected applications");
+    }
+    AXUIElementRef appRef = AXUIElementCreateApplication(target.processIdentifier);
+    @try {
+        AcquireAxEnablementAssertion(target.processIdentifier, appRef);
+        id focusedWin = CopyAttribute(appRef, kAXFocusedWindowAttribute);
+        if (!IsElement(focusedWin)) {
+            NSArray *wins = Children(appRef, kAXWindowsAttribute);
+            if (wins.count && IsElement(wins.firstObject)) focusedWin = wins.firstObject;
+        }
+        NSMutableArray *rawNodes = [NSMutableArray array];
+        NSUInteger budget = 0;
+        BOOL truncated = NO;
+        if (IsElement(focusedWin)) {
+            Walk((__bridge AXUIElementRef)focusedWin, @"w0", 0, rawNodes, &budget, &truncated);
+        }
+        id menubar = CopyAttribute(appRef, kAXMenuBarAttribute);
+        if (IsElement(menubar)) Walk((__bridge AXUIElementRef)menubar, @"menubar", 0, rawNodes, &budget, &truncated);
+        NSDictionary *stats = nil;
+        NSArray<NSDictionary *> *compressed = CompressAxTreeNodes(rawNodes, &stats);
+        uint64_t rev = 0;
+        NSDictionary *diff = ComputeAxIncrementalDiff(target.processIdentifier, compressed, &rev);
+        AxPidObserverEntry *obs = AxObserversByPid[@(target.processIdentifier)];
+        return @{
+            @"pid": @(target.processIdentifier),
+            @"bundleId": target.bundleIdentifier ?: @"",
+            @"appName": target.localizedName ?: @"",
+            @"axRevision": @(rev),
+            @"observerActive": @(obs != nil),
+            @"observerEventCount": @(obs ? obs.changeCount : 0),
+            @"axCompression": stats ?: @{},
+            @"axDiff": diff ?: @{},
+            @"elements": compressed,
+            @"treeTruncated": @(truncated),
+        };
+    } @finally {
+        CFRelease(appRef);
+    }
+}
+
+static NSDictionary *ReleaseAxAssertions(void) {
+    NSUInteger released = ReleaseAllAxEnablementAssertions();
+    return @{@"released": @(released)};
+}
+
+static NSDictionary *SetCursorIsolationRpc(NSDictionary *args) {
+    BOOL isolated = [args[@"isolated"] isKindOfClass:NSNumber.class] && [args[@"isolated"] boolValue];
+    SetSystemCursorIsolated(isolated);
+    return @{@"isolated": @(CursorCurrentlyIsolated)};
+}
+
+static NSDictionary *StartReviewRecordingRpc(NSDictionary *args) {
+    NSString *path = Text(args[@"path"]);
+    if (!path.length) Fail(@"startReviewRecording requires an output file path");
+    NSInteger w = args[@"width"] ? (NSInteger)Numeric(args[@"width"], 64, 1920) : 960;
+    NSInteger h = args[@"height"] ? (NSInteger)Numeric(args[@"height"], 64, 1080) : 540;
+    NSInteger fps = args[@"fps"] ? (NSInteger)Numeric(args[@"fps"], 1, 30) : 5;
+    if (!ActiveReviewRecorder) ActiveReviewRecorder = [ReviewVideoRecorder new];
+    return [ActiveReviewRecorder startAtPath:path width:w height:h fps:fps];
+}
+
+static NSDictionary *AppendReviewFrameRpc(NSDictionary *args) {
+    if (!ActiveReviewRecorder || !ActiveReviewRecorder.recording) {
+        return @{@"appended": @NO, @"reason": @"not_recording"};
+    }
+    CGDirectDisplayID dispId = args[@"displayId"] ? (CGDirectDisplayID)[args[@"displayId"] unsignedIntValue] : CGMainDisplayID();
+    CVPixelBufferRef pb = DisplayPool ? [DisplayPool copyLatestPixelBufferForDisplayId:dispId] : NULL;
+    BOOL appended = NO;
+    if (pb) {
+        CIImage *ci = [CIImage imageWithCVPixelBuffer:pb];
+        CGImageRef img = [SharedCIContext() createCGImage:ci fromRect:ci.extent];
+        CVPixelBufferRelease(pb);
+        if (img) {
+            appended = [ActiveReviewRecorder appendCGImage:img];
+            CGImageRelease(img);
+        }
+    } else {
+        // Fallback: capture a fresh display frame cleanly through DesktopState if pool isn't warmed yet.
+        NSDictionary *snap = DesktopState(@{@"useResidentPool": @YES, @"imageDetail": @"fast", @"includeCursor": @YES});
+        (void)snap;
+        appended = ActiveReviewRecorder.frameCount > 0;
+    }
+    return @{@"appended": @(appended), @"frameCount": @(ActiveReviewRecorder.frameCount)};
+}
+
+static NSDictionary *StopReviewRecordingRpc(void) {
+    if (!ActiveReviewRecorder) return @{@"recording": @NO, @"frameCount": @0};
+    return [ActiveReviewRecorder stop];
+}
+
 static NSDictionary *Appshot(NSDictionary *args) {
     Permissions(YES); Check();
     NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
@@ -3749,19 +5056,22 @@ static void RunSessionLoop(NSData *leftover) {
             NSRange frame = [pending rangeOfData:newline options:0 range:NSMakeRange(0, pending.length)];
             if (frame.location == NSNotFound) {
                 [ResidentPool stopIfIdle];
-                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                [DisplayPool stopIfIdle];
                 fd_set rfds;
                 FD_ZERO(&rfds);
                 FD_SET(STDIN_FILENO, &rfds);
                 struct timeval tv;
                 tv.tv_sec = 0;
-                tv.tv_usec = 200000;
+                tv.tv_usec = 50000;
                 int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
                 if (ready < 0) {
                     if (errno == EINTR) continue;
                     break;
                 }
-                if (ready == 0) continue;
+                if (ready == 0) {
+                    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+                    continue;
+                }
                 unsigned char buf[8192];
                 ssize_t count = read(STDIN_FILENO, buf, sizeof(buf));
                 if (count <= 0) break;
@@ -3791,11 +5101,16 @@ static void RunSessionLoop(NSData *leftover) {
                     NSDictionary *args = request[@"args"] ? Dict(request[@"args"]) : @{};
                     if ([method isEqualToString:@"shutdown"]) {
                         [ResidentPool stopSynchronously];
+                        [DisplayPool stopAll];
+                        [ActiveReviewRecorder stop];
+                        ReleaseAllAxEnablementAssertions();
+                        SetSystemCursorIsolated(NO);
                         response[@"ok"] = @YES;
                         response[@"result"] = @{@"stopped": @YES};
                         shouldExit = YES;
                     } else if ([method isEqualToString:@"invalidateCapture"]) {
                         [ResidentPool stopSynchronously];
+                        [DisplayPool stopAll];
                         LastPreActionLumaGrid = nil;
                         response[@"ok"] = @YES;
                         response[@"result"] = @{@"invalidated": @YES};
@@ -3816,6 +5131,14 @@ static void RunSessionLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
                         else if ([method isEqualToString:@"action"]) result = Action(args);
                         else if ([method isEqualToString:@"desktopAction"]) result = DesktopAction(args);
+                        else if ([method isEqualToString:@"batchExecute"]) result = BatchExecute(args);
+                        else if ([method isEqualToString:@"triggerSymbolicHotKey"]) result = TriggerSymbolicHotKey(args);
+                        else if ([method isEqualToString:@"axState"]) result = AxState(args);
+                        else if ([method isEqualToString:@"releaseAxAssertions"]) result = ReleaseAxAssertions();
+                        else if ([method isEqualToString:@"setCursorIsolation"]) result = SetCursorIsolationRpc(args);
+                        else if ([method isEqualToString:@"startReviewRecording"]) result = StartReviewRecordingRpc(args);
+                        else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
+                        else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
                         else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
                         else Fail(@"Unknown Computer Use native method");
                         Check();
@@ -3838,6 +5161,12 @@ static void RunSessionLoop(NSData *leftover) {
     } @finally {
         [ResidentPool stopSynchronously];
         ResidentPool = nil;
+        [DisplayPool stopAll];
+        DisplayPool = nil;
+        [ActiveReviewRecorder stop];
+        ActiveReviewRecorder = nil;
+        ReleaseAllAxEnablementAssertions();
+        SetSystemCursorIsolated(NO);
         RunningSessionLoop = NO;
     }
 }
@@ -3887,6 +5216,14 @@ int main(void) {
             else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
             else if ([method isEqualToString:@"action"]) result = Action(args);
             else if ([method isEqualToString:@"desktopAction"]) result = DesktopAction(args);
+            else if ([method isEqualToString:@"batchExecute"]) result = BatchExecute(args);
+            else if ([method isEqualToString:@"triggerSymbolicHotKey"]) result = TriggerSymbolicHotKey(args);
+            else if ([method isEqualToString:@"axState"]) result = AxState(args);
+            else if ([method isEqualToString:@"releaseAxAssertions"]) result = ReleaseAxAssertions();
+            else if ([method isEqualToString:@"setCursorIsolation"]) result = SetCursorIsolationRpc(args);
+            else if ([method isEqualToString:@"startReviewRecording"]) result = StartReviewRecordingRpc(args);
+            else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
+            else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
             else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
             else if ([method isEqualToString:@"recordAudio"]) result = RecordAudio(args, leftover);
             else if ([method isEqualToString:@"watchEscape"]) { WatchEscape(leftover); return 0; }

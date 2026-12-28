@@ -16,6 +16,7 @@ export interface RealtimeConnectTimings {
   webrtcConnectMs: number;
   connectedControlMs: number;
   totalMs: number;
+  usedReservedPeer?: boolean;
 }
 export interface RealtimeVoiceOptions {
   transport: RealtimeVoiceTransport;
@@ -28,6 +29,8 @@ export interface RealtimeVoiceOptions {
   onTimings?(timings: RealtimeConnectTimings): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
   resumeOnStopFailure?: boolean;
+  /** Pre-construct a warm RTCPeerConnection + DataChannel after stop() so subsequent calls skip cold peer setup. */
+  enablePeerReservation?: boolean;
   media?(): Promise<MediaStream>;
   peer?(): RTCPeerConnection;
   audio?(): HTMLAudioElement;
@@ -53,6 +56,7 @@ interface Call {
   peerReady: boolean;
   channelReady: boolean;
   released: boolean;
+  usedReservedPeer?: boolean;
   disposed?: boolean;
   refreshingInput?: Promise<void>;
   detachDevices?: () => void;
@@ -116,11 +120,48 @@ export class PetRealtimeClient {
   private starting: Promise<PetLiveVoiceState> | undefined;
   private pendingEnd: { requestId: string; generation?: number } | undefined;
   private latestTimings: RealtimeConnectTimings | undefined;
+  private reservedPeer: { peer: RTCPeerConnection; channel: RTCDataChannel; createdAtMs: number } | undefined;
   private readonly finalizedTranscriptIds = new Set<string>();
   private readonly authoritativeTranscriptIds = new Set<string>();
   constructor(private readonly options: RealtimeVoiceOptions) {}
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
   lastTimings(): RealtimeConnectTimings | undefined { return this.latestTimings ? { ...this.latestTimings } : undefined; }
+  hasReservedPeer(): boolean {
+    if (!this.reservedPeer) return false;
+    if (Date.now() - this.reservedPeer.createdAtMs > 45_000 || this.reservedPeer.peer.connectionState === 'closed') {
+      this.clearReservedPeer();
+      return false;
+    }
+    return true;
+  }
+  /** Pre-allocate a warm RTCPeerConnection + oai-events DataChannel for the next WebRTC call. */
+  reservePeer(): boolean {
+    if (this.disposed || this.call) return false;
+    if (this.hasReservedPeer()) return true;
+    try {
+      const peer = this.options.peer?.() ?? (typeof RTCPeerConnection !== 'undefined' ? new RTCPeerConnection() : undefined);
+      if (!peer) return false;
+      const channel = peer.createDataChannel('oai-events');
+      this.reservedPeer = { peer, channel, createdAtMs: Date.now() };
+      return true;
+    } catch {
+      this.clearReservedPeer();
+      return false;
+    }
+  }
+  private consumeReservedPeer(): { peer: RTCPeerConnection; channel: RTCDataChannel } | undefined {
+    if (!this.hasReservedPeer() || !this.reservedPeer) return undefined;
+    const entry = this.reservedPeer;
+    this.reservedPeer = undefined;
+    return { peer: entry.peer, channel: entry.channel };
+  }
+  private clearReservedPeer(): void {
+    const entry = this.reservedPeer;
+    this.reservedPeer = undefined;
+    if (!entry) return;
+    try { entry.channel.close(); } catch { /* ignore */ }
+    try { entry.peer.close(); } catch { /* ignore */ }
+  }
   private publish(): void { if (!this.disposed) this.options.state(this.snapshot()); }
   private current(call: Call): boolean { return !this.disposed && this.call === call && call.revision === this.revision; }
   private owned(call: Call): boolean { return !this.disposed && (this.current(call) || this.draining === call); }
@@ -223,9 +264,11 @@ export class PetRealtimeClient {
         await this.connectedNow(call);
         this.publish(); return this.snapshot();
       }
-      const peer = this.options.peer?.() ?? new RTCPeerConnection(); call.peer = peer;
+      const reserved = this.consumeReservedPeer();
+      const peer = reserved?.peer ?? this.options.peer?.() ?? new RTCPeerConnection(); call.peer = peer;
+      call.usedReservedPeer = Boolean(reserved);
       const output = this.options.audio?.() ?? document.createElement('audio'); call.output = output; output.autoplay = true; output.hidden = true; output.muted = this.value.speakerMuted;
-      const channel = peer.createDataChannel('oai-events'); call.channel = channel;
+      const channel = reserved?.channel ?? peer.createDataChannel('oai-events'); call.channel = channel;
       channel.onopen = () => { call.channelReady = true; void this.connected(call); };
       channel.onclose = () => { if (this.current(call)) this.fail(call, new Error('The voice event channel closed')); };
       channel.onerror = () => this.fail(call, new Error('The voice event channel failed'));
@@ -286,6 +329,7 @@ export class PetRealtimeClient {
       webrtcConnectMs: call.webrtcConnectMs,
       connectedControlMs,
       totalMs: Math.max(0, Date.now() - call.startedAtMs),
+      ...(call.usedReservedPeer !== undefined ? { usedReservedPeer: call.usedReservedPeer } : {}),
     };
     this.latestTimings = timings;
     try { this.options.onTimings?.(timings); } catch { /* ignore observer failures */ }
@@ -622,8 +666,16 @@ export class PetRealtimeClient {
         this.value.phase = 'active'; this.value.activity = previousPhase === 'active' ? previousActivity : this.value.microphoneMuted ? 'muted' : 'listening'; this.applyMute(call);
       } else this.value.phase = 'stopping';
       this.value.error = error(failure).message; this.publish(); throw failure;
-    }).finally(() => { clearTimeout(timer); if (call && !resumed) this.release(call); if (this.draining === call) this.draining = undefined; if (this.stopping === stopping) this.stopping = undefined; });
+    }).finally(() => {
+      clearTimeout(timer);
+      if (call && !resumed) this.release(call);
+      if (this.draining === call) this.draining = undefined;
+      if (this.stopping === stopping) this.stopping = undefined;
+      if (!resumed && !terminate && !this.disposed && !this.call && this.options.enablePeerReservation && this.value.transport !== 'websocket') {
+        this.reservePeer();
+      }
+    });
     this.stopping = stopping; return stopping;
   }
-  async dispose(): Promise<void> { if (this.disposed) return; try { await this.stop(true); } finally { this.disposed = true; } }
+  async dispose(): Promise<void> { if (this.disposed) return; this.clearReservedPeer(); try { await this.stop(true); } finally { this.disposed = true; this.clearReservedPeer(); } }
 }

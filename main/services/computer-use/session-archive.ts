@@ -89,25 +89,36 @@ function directoryStats(dir: string): { sizeBytes: number; latestMs: number; fra
   return { sizeBytes, latestMs, frameCount };
 }
 
+export interface SessionArchiveVideoRecorder {
+  start(outputPath: string, options: { width: number; height: number; fps: number }): Promise<unknown>;
+  appendFrame(): Promise<unknown>;
+  stop(): Promise<unknown>;
+}
+
 /**
  * Opt-in (default OFF) Computer Use session review archive.
- * Persists privacy-filtered observation keyframes alongside a synchronized
- * action timeline, enforcing rolling age and disk-space quotas.
+ * Persists privacy-filtered observation keyframes and optional hardware-encoded
+ * MP4 review segments alongside a synchronized action timeline, enforcing
+ * rolling age and disk-space quotas.
  */
 export class ComputerUseSessionArchive {
   private readonly defaultDir: string;
   private readonly now: () => number;
   private readonly log?: (message: string) => void;
+  private readonly videoRecorder?: SessionArchiveVideoRecorder;
   private config: SessionArchiveConfig;
   private frameSequence = new Map<string, number>();
   private lastTouchedMs = new Map<string, number>();
+  private activeVideoSessionId: string | undefined;
 
   constructor(configRoot: string, options?: {
     initialConfig?: Partial<SessionArchiveConfig>;
     now?: () => number;
     log?: (message: string) => void;
+    videoRecorder?: SessionArchiveVideoRecorder;
   }) {
     this.defaultDir = join(configRoot, 'computer-use-archives');
+    this.videoRecorder = options?.videoRecorder;
     this.now = options?.now ?? (() => Date.now());
     this.log = options?.log;
     this.config = clampConfig(this.defaultDir, options?.initialConfig);
@@ -209,6 +220,51 @@ export class ComputerUseSessionArchive {
     } catch (error) {
       this.log?.(`session-archive event failed: ${error instanceof Error ? error.message : String(error)}`);
       return false;
+    }
+  }
+
+  /** Begin a hardware-encoded MP4 review segment for an active archive session. */
+  async startVideoSegment(sessionId: string, options?: { width?: number; height?: number; fps?: number }): Promise<string | undefined> {
+    if (!this.config.enabled || !this.videoRecorder) return undefined;
+    const safeSession = sanitizeSegment(sessionId);
+    const dir = join(this.config.directory, safeSession);
+    ensurePrivateDirectory(dir);
+    const outputPath = join(dir, `review-${this.now()}.mp4`);
+    try {
+      await this.videoRecorder.start(outputPath, {
+        width: options?.width ?? 960,
+        height: options?.height ?? 540,
+        fps: options?.fps ?? 5,
+      });
+      this.activeVideoSessionId = sessionId;
+      this.lastTouchedMs.set(safeSession, this.now());
+      return outputPath;
+    } catch (error) {
+      this.log?.(`session-archive video start failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+
+  /** Append the latest screen frame to the active MP4 review segment if running. */
+  async appendVideoFrame(sessionId: string): Promise<boolean> {
+    if (!this.config.enabled || !this.videoRecorder || this.activeVideoSessionId !== sessionId) return false;
+    try {
+      await this.videoRecorder.appendFrame();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Finalize the active MP4 review segment cleanly. */
+  async stopVideoSegment(sessionId?: string): Promise<void> {
+    if (!this.videoRecorder || !this.activeVideoSessionId) return;
+    if (sessionId && this.activeVideoSessionId !== sessionId) return;
+    this.activeVideoSessionId = undefined;
+    try {
+      await this.videoRecorder.stop();
+    } catch (error) {
+      this.log?.(`session-archive video stop failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

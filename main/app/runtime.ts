@@ -4853,19 +4853,23 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     availability: async () => await companionRealtimeOptions(),
     prepare: async (_ownerId, _targetSessionId, signal, availability) => {
       signal.throwIfAborted();
+      // Parallelize foreground sampling with session bootstrap so prepare never
+      // adds a serial 350 ms wait before session/realtimeStart.
+      const fgContextPromise = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
+        ? Promise.resolve(cachedCompanionForeground.value)
+        : Promise.race([
+            computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined),
+            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 180)),
+          ]);
       const { sessionId } = await ensureCompanionSession();
       signal.throwIfAborted();
-      await sessions.followHistory(sessionId);
+      const [, fgContext] = await Promise.all([
+        sessions.followHistory(sessionId),
+        fgContextPromise,
+      ]);
       signal.throwIfAborted();
       const engineId = state.liveSession(sessionId);
       if (!engineId) throw new Error('The Screen Companion session is not active.');
-      const fgContext = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
-        ? cachedCompanionForeground.value
-        : await Promise.race([
-            computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined),
-            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 350)),
-          ]);
-      signal.throwIfAborted();
       const cuSettings = computerUse?.policy.get();
       const instructions = buildCompanionRealtimeInstructions({
         appName: fgContext?.appName,
@@ -4902,13 +4906,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           // cough auto-resumes without destroying an in-flight batch.
           computerUse.recordVoiceSoftYield(event.sessionId, event.turnId);
         }
+        // Warm resident first frame immediately on speech onset without waiting for keyword heuristics.
+        primeRealtimePreFrame(event.sessionId);
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
           if (computerUse?.isControlling(event.sessionId)) {
             computerUse.preemptPendingActions(event.sessionId, event.turnId);
           }
-          if (shouldCaptureCompanionFirstFrame(transcript)) {
+          if (shouldCaptureCompanionFirstFrame(transcript) || transcript.length >= 2) {
             primeRealtimePreFrame(event.sessionId);
           }
         }
@@ -4946,7 +4952,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let lastSyncedRealtimeContextDigest = '';
   let realtimeContextSyncTimer: ReturnType<typeof setInterval> | undefined;
   let realtimeContextSyncInFlight = false;
+  let lastPreFramePrimedAtMs = 0;
   const primeRealtimePreFrame = (sessionId: string): void => {
+    const nowMs = Date.now();
+    if (nowMs - lastPreFramePrimedAtMs < 2500) return;
+    lastPreFramePrimedAtMs = nowMs;
     void computerUse?.captureFastCompanionFirstFrame(sessionId).then(frame => {
       if (!frame || !companionRealtime?.reserved()) return;
       void companionRealtime.appendContext(`<screen_preframe>${frame.summary}</screen_preframe>`, {

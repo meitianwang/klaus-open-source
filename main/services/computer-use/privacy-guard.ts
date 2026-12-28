@@ -33,9 +33,12 @@ export const PRIVACY_PASSWORD_MANAGER_BUNDLE_IDS = [
   'me.proton.pass.catalyst',
 ] as const;
 
-/** Device-mirroring surfaces carrying sensitive mobile credentials and notifications. */
+/** Device-mirroring and system security auth surfaces carrying sensitive credentials. */
 export const PRIVACY_DEVICE_MIRRORING_BUNDLE_IDS = [
   'com.apple.ScreenContinuity',
+  'com.apple.SecurityAgent',
+  'com.apple.LocalAuthenticationRemoteService',
+  'com.apple.UserNotificationCenter',
 ] as const;
 
 /** Eight built-in macOS terminal bundle identifiers blocked by default. */
@@ -110,6 +113,20 @@ export const PRIVATE_BROWSING_TITLE_INDICATORS = [
   'режим инкогнито',
   'приватный просмотр',
   'privatno pregledavanje',
+  'gizli pencere',
+  'gizli gezinme',
+  'privat surf',
+  'privat vindue',
+  'privat vindu',
+  'yksityinen selaus',
+  'anonymní okno',
+  'inkognitó mód',
+  'fereastră privată',
+  'duyệt web riêng tư',
+  'cửa sổ ẩn danh',
+  'โหมดไม่ระบุตัวตน',
+  'التصفح الخاص',
+  'ιδιωτική περιήγηση',
   'プライベートブラウズ',
   'プライベート',
   'シークレット',
@@ -167,6 +184,16 @@ const KNOWN_BROWSER_BUNDLE_IDS = new Set([
   'com.kagi.kagimacos',
   'app.zen-browser.zen',
   'com.duckduckgo.macos.browser',
+  'com.operasoftware.operagx',
+  'org.torproject.torbrowser',
+  'net.mullvad.mullvadbrowser',
+  'org.mozilla.librewolf',
+  'one.ablaze.floorp',
+  'net.waterfox.waterfox',
+  'ru.yandex.desktop.yandex-browser',
+  'com.naver.whale',
+  'com.sigmaos.sigmaos.macos',
+  'com.sidekick.browser',
 ]);
 
 const KNOWN_BROWSER_NAMES = new Set([
