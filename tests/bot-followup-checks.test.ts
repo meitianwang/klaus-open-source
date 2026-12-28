@@ -67,12 +67,16 @@ function createFollowupHarness(configRoot: string, opts: FollowupHarnessOptions 
   const interruptedSessions: string[] = [];
   const workingSessions = new Set<string>();
   const delegations: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+  const logs: string[] = [];
 
   let serviceRef!: BotsService;
 
   const deps: BotsServiceDeps = {
     configRoot,
     now: () => currentNow,
+    log: message => {
+      logs.push(message);
+    },
     followupChecks: {
       tickIntervalMs: 60_000,
       checkRunTimeoutMs: 5_000,
@@ -139,9 +143,15 @@ function createFollowupHarness(configRoot: string, opts: FollowupHarnessOptions 
     interruptedSessions,
     workingSessions,
     delegations,
+    logs,
      limitsDefaults: BOT_FOLLOWUP_CHECK_LIMITS,
   };
 }
+
+test('BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC is declared readOnly so unattended never-approval follow-up runs auto-allow verdict reporting', () => {
+  assert.equal(BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC.name, 'bot_report_followup_check');
+  assert.equal(BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC.readOnly, true);
+});
 
 test('withBotToolsGate scopes bot_followup_check to coordinator sessions and bot_report_followup_check to follow-up check sessions', () => {
   const allSpecs = [
@@ -811,6 +821,84 @@ test('Restart/sleep recovery reconciles orphaned running checks & expired deadli
       );
     } finally {
       await h2.service.close();
+    }
+  });
+});
+
+test('Missing verdict failure records the latest scrubbed and truncated tool error in lastError and host logs', async () => {
+  await withTempEnv(async configRoot => {
+    const leakedSecret = ['sk', 'syntheticExampleKey0123456789abcdef'].join('-');
+    const longDetail = `${'x'.repeat(240)} trailing-detail`;
+    const h = createFollowupHarness(configRoot, {
+      onFollowupSend: ({ sessionId, service }) => {
+        queueMicrotask(() => {
+          service.observeChatEvents([
+            {
+              type: 'tool_end',
+              sessionId,
+              toolName: 'Bash',
+              toolCallId: 'call-1',
+              isError: true,
+              content: 'Earlier transient failure',
+            },
+            {
+              type: 'tool_end',
+              sessionId,
+              toolName: 'bot_report_followup_check',
+              toolCallId: 'call-2',
+              isError: true,
+              content: `Authorization failed with token ${leakedSecret}\n${longDetail}`,
+            },
+            { type: 'done', sessionId },
+          ]);
+        });
+      },
+    });
+
+    try {
+      const bot = (await h.service.create({ name: 'Diagnostic Bot' })).bot;
+      const homeId = (await h.service.ensureHomeSession(bot.id)).sessionId;
+
+      const scheduled = parseToolPayload(
+        await h.service.executeFollowupCheckTool(
+          {
+            action: 'schedule',
+            title: 'Verify deployment status',
+            checkPrompt: 'Inspect remote deployment status',
+            delayMinutes: 5,
+            maxChecks: 3,
+            ttlMinutes: 60,
+          },
+          homeId,
+          () => {},
+        ),
+      );
+      assert.equal(scheduled.ok, true);
+
+      h.advanceTime(5 * 60_000);
+      await h.service.followupChecks.tickNow();
+
+      const snap = (await h.service.activity({ id: bot.id })).followupChecks!;
+      assert.equal(snap.pending.length, 1);
+      const pending = snap.pending[0]!;
+      assert.equal(pending.consecutiveFailures, 1);
+      const lastError = pending.lastError ?? '';
+      assert.match(lastError, /Follow-up check finished without reporting a structured verdict/);
+      assert.match(lastError, /Last tool error: bot_report_followup_check:/);
+      assert.match(lastError, /\[REDACTED\]/);
+      assert(!lastError.includes(leakedSecret), 'raw secret must be scrubbed before storing lastError');
+      assert(!lastError.includes('Earlier transient failure'), 'latest tool error should supersede earlier ones');
+
+      const marker = 'Last tool error: ';
+      const toolSummary = lastError.slice(lastError.indexOf(marker) + marker.length);
+      assert(toolSummary.length <= 200, `tool error summary must be <= 200 chars, got ${toolSummary.length}`);
+      assert(toolSummary.endsWith('…'), 'truncated tool error summary should end with ellipsis');
+
+      const matchingLog = h.logs.find(entry => entry.includes(pending.id) && entry.includes('Last tool error:'));
+      assert(matchingLog, 'host log should include the scrubbed tool error summary');
+      assert(!matchingLog.includes(leakedSecret), 'host log must not leak raw secrets');
+    } finally {
+      await h.service.close();
     }
   });
 });
