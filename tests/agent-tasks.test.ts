@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AgentTaskService, reconcileTaskSnapshot } from '../main/services/agent-tasks';
 import { AgentTaskTracker } from '../main/sessions/agent-tasks';
-import { ChannelRegistry } from '../main/ipc/registry';
+import { ChannelRegistry, IpcHandlerError } from '../main/ipc/registry';
 import { registerAgentTaskHandlers } from '../main/ipc/handlers/agent-tasks';
 import { object, type JsonObject } from '../main/services/service-types';
 import type { Json } from '../main/ipc/contract';
@@ -207,8 +207,63 @@ h.test('a live query failure never masquerades as an authoritative empty snapsho
     await f.service.save(id,{call:{agentId:'running',status:'running'}});
     f.query(async()=>{throw new Error('engine connection lost');});
     await assertRejects(()=>f.service.snapshot(id),'failed query remains a failure');
+    f.query(async()=>{throw new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was not found');});
+    await assertRejects(()=>f.service.snapshot(id),'missing or private conversation remains a failure');
+    f.query(async()=>{throw new IpcHandlerError('ENGINE_REQUEST_FAILED', 'engine unavailable');});
+    await assertRejects(()=>f.service.snapshot(id),'engine RPC failure remains a failure');
     assertEqual(object(object((await f.service.load(id)).tasks).call).status,'running','cache remains unchanged');
   } finally { await f.service.close(); }
+});
+h.test('unloaded sessions reconcile persisted history with empty live state and normalize stale active statuses', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'klaus-agent-tasks-cold-')); roots.push(root);
+  const coldEmptyId = randomUUID(), coldHistoryId = randomUUID(), loadedId = randomUUID();
+  const observedSnapshots: Array<{ id: string; tasks: JsonObject }> = [];
+  const service = new AgentTaskService({
+    configRoot: root,
+    agents: async id => {
+      if (id === loadedId) {
+        return {
+          agents: [
+            { id: 'live-child', description: 'Live worker', status: 'running', kind: 'background', idle: false, startedAtMs: 100, updatedAtMs: 200 },
+          ],
+        };
+      }
+      throw new IpcHandlerError('SESSION_NOT_LOADED', 'Live state is unavailable while this conversation is unloaded.');
+    },
+    onSnapshot: (id, tasks) => { observedSnapshots.push({ id, tasks }); },
+    withFiles: work => work(),
+  });
+  try {
+    assertDeepEqual(await service.snapshot(coldEmptyId), { tasks: {} }, 'unloaded session with no saved tasks returns empty snapshot');
+    assertEqual(observedSnapshots.length, 0, 'unloaded empty snapshot does not seed live tracker state');
+
+    const persisted = {
+      'call-done': { agentId: 'child-done', description: 'Finished', status: 'completed', isIdle: false },
+      'call-running': { agentId: 'child-running', description: 'Interrupted run', status: 'running', isIdle: true },
+      'call-pending': { agentId: 'child-pending', description: 'Queued run', status: 'pending', isIdle: false },
+    };
+    await service.save(coldHistoryId, persisted);
+    const coldSnapshot = await service.snapshot(coldHistoryId);
+    assertDeepEqual(coldSnapshot, {
+      tasks: {
+        'call-done': { agentId: 'child-done', description: 'Finished', status: 'completed', isIdle: false },
+        'call-running': { agentId: 'child-running', description: 'Interrupted run', status: 'stopped', isIdle: false },
+        'call-pending': { agentId: 'child-pending', description: 'Queued run', status: 'stopped', isIdle: false },
+      },
+    }, 'unloaded session normalizes stale running and pending tasks to stopped while keeping terminal rows');
+    assertEqual(observedSnapshots.length, 0, 'unloaded history snapshot does not seed live tracker state');
+    assertDeepEqual((await service.load(coldHistoryId)).tasks, persisted, 'unloaded snapshot does not rewrite persisted sidecar');
+
+    await service.save(loadedId, {
+      'call-live': { agentId: 'live-child', description: 'Saved worker', status: 'running' },
+      'call-old': { agentId: 'old-child', description: 'Old worker', status: 'completed' },
+    });
+    const loadedSnapshot = await service.snapshot(loadedId);
+    assertEqual(object(object(loadedSnapshot.tasks)['call-live']).status, 'running', 'loaded session keeps live running status');
+    assertEqual(object(object(loadedSnapshot.tasks)['call-old']).status, 'completed', 'loaded session retains saved terminal row');
+    assertEqual(observedSnapshots.length, 1, 'loaded session continues to publish reconciled snapshot to tracker');
+    assertEqual(observedSnapshots[0]!.id, loadedId, 'tracker notification targets loaded session');
+  } finally { await service.close(); }
 });
 h.test('deletion does not wait behind a live query and late replies cannot resurrect its cache', async () => {
   const f = await fixture(), id = randomUUID(); let release!: (reply:JsonObject)=>void;

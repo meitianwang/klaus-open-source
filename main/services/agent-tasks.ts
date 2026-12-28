@@ -184,7 +184,21 @@ export class AgentTaskService {
       // Do not hold the file queue while resolving a session: deletion holds that session's gate.
       for (let attempt = 0; attempt < 3; attempt++) {
         const before = this.options.presentation?.(id).revision;
-        const reply = await this.options.agents(id); this.identity(id);
+        let reply: JsonObject;
+        let unloaded = false;
+        try {
+          reply = await this.options.agents(id);
+        } catch (error) {
+          // An unloaded conversation has no live sub-agents in the engine;
+          // reconcile the saved sidecar against an empty live set instead of failing.
+          if (error instanceof IpcHandlerError && error.code === 'SESSION_NOT_LOADED') {
+            unloaded = true;
+            reply = { agents: [] };
+          } else {
+            throw error;
+          }
+        }
+        this.identity(id);
         if (!Array.isArray(reply.agents)) throw new IpcHandlerError('AGENT_SNAPSHOT_INVALID', 'The engine returned an invalid sub-agent snapshot');
         this.queuedSaves.delete(id);
         const { tasks: cached } = await this.runFile(id, () => this.options.withFiles(async () => { this.identity(id); return this.read(id); }));
@@ -194,7 +208,7 @@ export class AgentTaskService {
         const combined = { ...cached };
         for (const [key, row] of Object.entries(current?.tasks ?? {})) Object.defineProperty(combined, key, {value:{...object(cached[key]),...object(row)},enumerable:true,configurable:true,writable:true});
         const tasks = reconcileTaskSnapshot(combined, reply.agents.map(object));
-        this.options.onSnapshot?.(id, tasks);
+        if (!unloaded) this.options.onSnapshot?.(id, tasks);
         return { tasks };
       }
       throw new IpcHandlerError('AGENT_SNAPSHOT_CHANGED', 'The sub-agent state changed during refresh. Try again.');
