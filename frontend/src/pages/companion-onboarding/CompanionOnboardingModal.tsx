@@ -71,6 +71,60 @@ export default function CompanionOnboardingModal({
   const [trimDone, setTrimDone] = useState(false)
   const [duplicateIds, setDuplicateIds] = useState<string[]>(['report-final.pdf', 'report-final (1).pdf', 'report-final (2).pdf'])
   const [step4Done, setStep4Done] = useState(false)
+  const [liveIslandStatus, setLiveIslandStatus] = useState<'idle' | 'opened' | 'active'>('idle')
+
+  useEffect(() => {
+    if (!open) return
+    let stopped = false
+    const pollControlState = async () => {
+      try {
+        const w = window as unknown as {
+          klaus?: { settings?: { computerUse?: { controlState?: () => Promise<{ mode?: string; status?: string }> } } }
+          settingsApi?: { computerUse?: { controlState?: () => Promise<{ mode?: string; status?: string }> } }
+        }
+        const cu = w.klaus?.settings?.computerUse ?? w.settingsApi?.computerUse
+        if (typeof cu?.controlState !== 'function') return
+        const snap = await cu.controlState()
+        if (stopped || !snap) return
+        if (snap.mode === 'control-companion' && (snap.status === 'active' || snap.status === 'paused')) {
+          setLiveIslandStatus('active')
+          setStep1Done(true)
+          if (step === 2) setInviteApproved(true)
+          if (step === 3) setTrimDone(true)
+          if (step === 4) setStep4Done(true)
+        }
+      } catch { /* sandbox fallback */ }
+    }
+    const onLivePracticeEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ step?: number }>).detail
+      setLiveIslandStatus('active')
+      const target = detail?.step ?? step
+      if (target === 1) {
+        setMerchant(isZh ? '星巴克臻选咖啡' : 'Blue Bottle Coffee')
+        setAmount('68.00')
+        setCategory(isZh ? '差旅餐饮' : 'Travel Meals')
+        setStep1Done(true)
+        setStep2Done(true)
+      } else if (target === 2) {
+        setInviteApproved(true)
+      } else if (target === 3) {
+        setTrimStartSec(8)
+        setTrimEndSec(52)
+        setTrimDone(true)
+      } else if (target === 4) {
+        setDuplicateIds(['report-final.pdf'])
+        setStep4Done(true)
+      }
+    }
+    window.addEventListener('klaus:companion-practice-event', onLivePracticeEvent)
+    void pollControlState()
+    const timer = window.setInterval(() => void pollControlState(), 1500)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+      window.removeEventListener('klaus:companion-practice-event', onLivePracticeEvent)
+    }
+  }, [open, step, isZh])
 
   useEffect(() => {
     if (!open || step !== 1) return
@@ -195,14 +249,26 @@ export default function CompanionOnboardingModal({
                   : (isZh ? '按住 ⌥+Space 对讲 / 双击展开 · ⌘⇧. 或双击 Esc 随时急停' : 'Hold ⌥+Space PTT / Double-Tap · ⌘⇧. or Esc ×2 Emergency Stop')}
             </span>
             <StorageButton
-              onClick={() => {
+              data-open-live-island="true"
+              onClick={async () => {
                 try {
-                  const api = (window as unknown as { klaus?: { quickInput?: { show?: () => Promise<unknown> } } }).klaus
-                  void api?.quickInput?.show?.()
+                  const w = window as unknown as {
+                    klaus?: { settings?: { computerUse?: { openCompanion?: () => Promise<unknown> } } }
+                    settingsApi?: { computerUse?: { openCompanion?: () => Promise<unknown> } }
+                  }
+                  const openFn = w.klaus?.settings?.computerUse?.openCompanion ?? w.settingsApi?.computerUse?.openCompanion
+                  if (typeof openFn === 'function') {
+                    await openFn()
+                    setLiveIslandStatus('opened')
+                  }
                 } catch { /* sandbox preview */ }
               }}
             >
-              {isZh ? '唤出灵动岛试练' : 'Open Live Island'}
+              {liveIslandStatus === 'active'
+                ? (isZh ? '● 灵动岛协作中' : '● Island Active')
+                : liveIslandStatus === 'opened'
+                  ? (isZh ? '已唤出灵动岛' : 'Island Opened')
+                  : (isZh ? '唤出灵动岛试练' : 'Open Live Island')}
             </StorageButton>
           </div>
         </div>

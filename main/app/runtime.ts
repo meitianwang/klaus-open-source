@@ -215,7 +215,7 @@ import { BUILT_IN_PETS } from '../../contracts/desktop-pet-builtins';
 import { QuickInputRuntime, type QuickInputPositionOffset } from './quick-input';
 import { QuickInputDelivery, type QuickInputSubmission } from './quick-input-delivery';
 import { DesktopShortcuts, borrowConflictingShortcut, restoreBorrowedShortcuts, type ShortcutState } from './shortcuts';
-import { PermissionCompanionOverlay } from './permission-companion-overlay';
+import { PermissionCompanionOverlay, resolveMacTccBundleId } from './permission-companion-overlay';
 import { ClipboardFiles, type FileClipboardItem } from '../services/clipboard-files';
 import { SystemPermissions } from '../services/system-permissions';
 import {
@@ -3872,7 +3872,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     resetOnboardingAndTcc: async () => {
       const resetServices: string[] = [];
       if (process.platform === 'darwin') {
-        const bundleId = process.env.KLAUS_BUNDLE_ID || 'com.klaus.desktop';
+        const bundleId = resolveMacTccBundleId();
         for (const svc of ['ScreenCapture', 'Accessibility', 'Microphone']) {
           try {
             await new Promise<void>(resolve => {
@@ -3898,7 +3898,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         speed: cuSettings.companionVoiceSpeed,
       };
       void companionRealtime?.updateSession(sessionPatch).catch(() => {});
-      broadcaster.emit('screen-companion:realtime-session-update', sessionPatch as unknown as Json);
+      broadcaster.emit('screen-companion:realtime-session-update', { session: sessionPatch } as unknown as Json);
     },
     pickArchiveDirectory: async () => {
       const picked = await dialog.showOpenDialog(focusedMainWindow(), {
@@ -4944,7 +4944,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       : (lastCompanionSessionId ?? 'companion');
     const sampleRate = typeof payload?.sampleRate === 'number' && Number.isFinite(payload.sampleRate) ? payload.sampleRate : 16000;
     const channels = typeof payload?.channels === 'number' && Number.isFinite(payload.channels) ? payload.channels : 1;
-    await computerUse?.appendReviewAudio(targetSessionId, pcm16Base64, { sampleRate, channels }).catch(() => {});
+    const direction = payload?.direction === 'downlink' ? 'downlink' : 'uplink';
+    await computerUse?.appendReviewAudio(targetSessionId, pcm16Base64, { sampleRate, channels, direction }).catch(() => {});
     return { ok: true };
   }, 'screen-companion-realtime');
   companionRealtime = new DesktopPetRealtime({

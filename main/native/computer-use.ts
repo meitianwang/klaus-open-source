@@ -13,8 +13,28 @@ export interface VirtualInputKeyEvent {
   atMs: number;
 }
 export interface CompanionGestureEvent {
-  kind: 'ptt-start' | 'ptt-end' | 'double-tap';
+  gesture: 'ptt-start' | 'ptt-end' | 'double-tap';
   atMs: number;
+}
+
+export function parseCompanionGestureLine(line: string): CompanionGestureEvent | null {
+  if (!line.includes('"event":"companionGesture"') && !line.includes('"event": "companionGesture"')) {
+    return null;
+  }
+  try {
+    const parsed = object(JSON.parse(line), 'companionGesture event');
+    const rawGesture = typeof parsed.gesture === 'string' ? parsed.gesture : parsed.kind;
+    if (
+      parsed.event === 'companionGesture'
+      && (rawGesture === 'ptt-start' || rawGesture === 'ptt-end' || rawGesture === 'double-tap')
+    ) {
+      return {
+        gesture: rawGesture,
+        atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
+      };
+    }
+  } catch { /* fall through */ }
+  return null;
 }
 
 export const PERSISTENT_SESSION_METHODS: readonly string[] = [
@@ -299,18 +319,10 @@ export class NativeComputerUse implements ComputerUseBackend {
             }
           } catch { /* fall through */ }
         }
-        if (line.includes('"event":"companionGesture"') || line.includes('"event": "companionGesture"')) {
-          try {
-            const parsed = object(JSON.parse(line), 'companionGesture event');
-            const kind = parsed.kind;
-            if (parsed.event === 'companionGesture' && (kind === 'ptt-start' || kind === 'ptt-end' || kind === 'double-tap')) {
-              this.options.onCompanionGesture?.({
-                kind,
-                atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
-              });
-              continue;
-            }
-          } catch { /* fall through */ }
+        const gestureEvent = parseCompanionGestureLine(line);
+        if (gestureEvent) {
+          this.options.onCompanionGesture?.(gestureEvent);
+          continue;
         }
         const cb = session.onLine;
         if (cb) {

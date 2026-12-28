@@ -22228,7 +22228,7 @@ inputEl.addEventListener('paste', handleMainComposerPaste)
 
 // Tray events
 klausApi.on.trayNewChat?.(() => newChat())
-klausApi.on.trayOpenSettings?.(payload => {
+klausApi.on.trayOpenSettings?.((payload?: { tab?: string; openOnboarding?: boolean }) => {
   handleTrayOpenSettings(payload)
 })
 klausApi.on.deepLinkOpenSession?.(async ({ sessionId }: { sessionId?: string }) => {

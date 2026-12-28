@@ -185,6 +185,6 @@ expose('klausQuickInput', {
     call('screen-companion:set-user-busy', payload),
   onVirtualKey: (cb: (event: { keyCode: number; text: string; modifiers: string[]; isRepeat: boolean; atMs: number }) => void) =>
     subscribe('quick-input:virtual-key', cb),
-  onCompanionGesture: (cb: (event: { kind: 'ptt-start' | 'ptt-end' | 'double-tap'; atMs: number }) => void) =>
+  onCompanionGesture: (cb: (event: { gesture: 'ptt-start' | 'ptt-end' | 'double-tap'; atMs: number }) => void) =>
     subscribe('quick-input:companion-gesture', cb),
 })

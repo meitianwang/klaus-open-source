@@ -1672,12 +1672,13 @@ static const double ShareableContentCacheTtlSec = 2.0;
     double ts = NowMs();
     @synchronized(self) {
         if (!self.active) return;
-        NSUInteger nextSlot = _ringCount == 0 ? 0 : (_ringHead + 1) % 3;
+        // Retain only the single latest IOSurface-backed CVPixelBuffer so SCStream's
+        // queueDepth pool (5) always has free buffers and never stalls after frame 3.
         CVPixelBufferRetain(pixels);
-        if (_ring[nextSlot]) CVPixelBufferRelease(_ring[nextSlot]);
-        _ring[nextSlot] = pixels;
-        _ringHead = nextSlot;
-        if (_ringCount < 3) _ringCount++;
+        if (_ring[0]) CVPixelBufferRelease(_ring[0]);
+        _ring[0] = pixels;
+        _ringHead = 0;
+        _ringCount = 1;
         self.latestFrameAtMs = ts;
         self.frameSequence += 1;
     }
@@ -1717,7 +1718,7 @@ static const double ShareableContentCacheTtlSec = 2.0;
 - (BOOL)ensureRunningForDisplay:(SCDisplay *)display excludingWindows:(NSArray<SCWindow *> *)excluded targetWidth:(NSUInteger)w targetHeight:(NSUInteger)h liveMode:(BOOL)live captureFps:(NSInteger)captureFps {
     NSUInteger clampedW = w < 64 ? 64 : (w > 3840 ? 3840 : w);
     NSUInteger clampedH = h < 64 ? 64 : (h > 2160 ? 2160 : h);
-    NSInteger clampedFps = captureFps >= 1 && captureFps <= 30 ? captureFps : (live ? 15 : 2);
+    NSInteger clampedFps = captureFps >= 1 && captureFps <= 60 ? captureFps : (live ? 15 : 2);
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
             && self.targetWidth == clampedW && self.targetHeight == clampedH
@@ -1735,7 +1736,7 @@ static const double ShareableContentCacheTtlSec = 2.0;
     config.height = clampedH;
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     config.showsCursor = NO;
-    config.queueDepth = 3;
+    config.queueDepth = 5;
     config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
     config.capturesAudio = NO;
     SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
@@ -1842,13 +1843,13 @@ static NSString *ActiveDisplayTopologySignature(void) {
         return NULL;
     }
     if (waitAfterMs > 0) {
-        double deadline = CFAbsoluteTimeGetCurrent() + 0.015;
+        double deadline = CFAbsoluteTimeGetCurrent() + 0.045;
         while (CFAbsoluteTimeGetCurrent() < deadline) {
             uint64_t s = 0; double ts = 0;
             CVPixelBufferRef probe = [entry copyLatestPixelBufferWithSequence:&s timestampMs:&ts];
             if (probe) CVPixelBufferRelease(probe);
             if (ts >= waitAfterMs) break;
-            Pause(0.005);
+            Pause(0.002);
         }
     }
     uint64_t seq = 0;
@@ -1872,6 +1873,15 @@ static NSString *ActiveDisplayTopologySignature(void) {
     } @finally {
         CVPixelBufferRelease(pixels);
     }
+}
+- (uint64_t)latestSequenceForDisplayId:(CGDirectDisplayID)displayId {
+    ResidentDisplayStream *entry = self.streams[@(displayId)];
+    if (!entry) entry = self.streams.allValues.firstObject;
+    if (!entry) return 0;
+    uint64_t seq = 0;
+    CVPixelBufferRef pb = [entry copyLatestPixelBufferWithSequence:&seq timestampMs:NULL];
+    if (pb) CVPixelBufferRelease(pb);
+    return seq;
 }
 - (CVPixelBufferRef)copyLatestPixelBufferForDisplayId:(CGDirectDisplayID)displayId {
     ResidentDisplayStream *entry = self.streams[@(displayId)];
@@ -2010,18 +2020,67 @@ static BOOL IsVoiceOverActive(void) {
 
 static NSDictionary *AppSpecificAxProfile(NSString *bundleId) {
     if ([bundleId isEqualToString:@"company.thebrowser.Browser"]) {
-        return @{@"family": @"arc", @"requiresEnhancedUI": @YES, @"tabContainer": @"AXOutline", @"webContentRole": @"AXWebArea"};
+        return @{
+            @"family": @"arc",
+            @"requiresEnhancedUI": @YES,
+            @"tabContainer": @"AXOutline",
+            @"webContentRole": @"AXWebArea",
+            @"maxRawNodes": @2200,
+            @"priorityRoles": @[@"AXOutline", @"AXRow", @"AXWebArea", @"AXLink", @"AXButton", @"AXTextField"],
+            @"extractWebMarkdown": @YES,
+        };
     }
     if ([bundleId isEqualToString:@"company.thebrowser.dia"]) {
-        return @{@"family": @"dia", @"requiresEnhancedUI": @YES, @"tabContainer": @"AXTabGroup", @"webContentRole": @"AXWebArea"};
+        return @{
+            @"family": @"dia",
+            @"requiresEnhancedUI": @YES,
+            @"tabContainer": @"AXTabGroup",
+            @"webContentRole": @"AXWebArea",
+            @"maxRawNodes": @2200,
+            @"priorityRoles": @[@"AXTabGroup", @"AXWebArea", @"AXLink", @"AXButton", @"AXTextField"],
+            @"extractWebMarkdown": @YES,
+        };
     }
     if ([bundleId isEqualToString:@"com.spotify.client"]) {
-        return @{@"family": @"spotify", @"requiresEnhancedUI": @YES, @"webContentRole": @"AXWebArea", @"playerControls": @[@"Play", @"Pause", @"Next", @"Previous"]};
+        return @{
+            @"family": @"spotify",
+            @"requiresEnhancedUI": @YES,
+            @"webContentRole": @"AXWebArea",
+            @"playerControls": @[@"Play", @"Pause", @"Next", @"Previous"],
+            @"maxRawNodes": @1400,
+            @"priorityRoles": @[@"AXButton", @"AXSlider", @"AXWebArea", @"AXRow", @"AXStaticText"],
+            @"extractWebMarkdown": @YES,
+        };
     }
     if ([bundleId isEqualToString:@"com.microsoft.Excel"]) {
-        return @{@"family": @"excel", @"requiresEnhancedUI": @NO, @"gridRole": @"AXTable", @"formulaBarRole": @"AXTextArea"};
+        return @{
+            @"family": @"excel",
+            @"requiresEnhancedUI": @NO,
+            @"gridRole": @"AXTable",
+            @"formulaBarRole": @"AXTextArea",
+            @"maxRawNodes": @2400,
+            @"priorityRoles": @[@"AXTable", @"AXCell", @"AXRow", @"AXColumn", @"AXTextArea", @"AXTextField"],
+            @"extractWebMarkdown": @NO,
+        };
     }
-    return @{@"family": @"standard", @"requiresEnhancedUI": @NO};
+    if ([bundleId isEqualToString:@"com.google.Chrome"] || [bundleId isEqualToString:@"com.apple.Safari"]
+        || [bundleId isEqualToString:@"com.brave.Browser"] || [bundleId isEqualToString:@"com.microsoft.edgemac"]) {
+        return @{
+            @"family": @"browser",
+            @"requiresEnhancedUI": @YES,
+            @"webContentRole": @"AXWebArea",
+            @"maxRawNodes": @2000,
+            @"priorityRoles": @[@"AXWebArea", @"AXLink", @"AXButton", @"AXTextField", @"AXHeading"],
+            @"extractWebMarkdown": @YES,
+        };
+    }
+    return @{
+        @"family": @"standard",
+        @"requiresEnhancedUI": @NO,
+        @"maxRawNodes": @1600,
+        @"priorityRoles": @[],
+        @"extractWebMarkdown": @NO,
+    };
 }
 
 static NSString *ExtractWebAreaMarkdown(NSArray<NSDictionary *> *nodes) {
@@ -2705,17 +2764,137 @@ static BOOL TryPostIoHidDrag(CGPoint from, CGPoint to) {
     return TryPostIoHidPointerEvent(kCGEventLeftMouseUp, to);
 }
 
-// --- VideoToolbox hardware capability + AVAssetWriter MP4 review recorder ---
+// --- VideoToolbox hardware capability (cached once) + persistent real-time encoder + AVAssetWriter MP4 review recorder ---
 static BOOL ProbeVideoToolboxHardware(void) {
-    VTCompressionSessionRef session = NULL;
-    NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
-    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, kCMVideoCodecType_H264,
-        (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &session);
-    if (session) {
-        VTCompressionSessionInvalidate(session);
-        CFRelease(session);
+    static BOOL cached = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        VTCompressionSessionRef session = NULL;
+        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
+        OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, 640, 360, kCMVideoCodecType_H264,
+            (__bridge CFDictionaryRef)spec, NULL, NULL, NULL, NULL, &session);
+        if (session) {
+            VTCompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        cached = (status == noErr);
+    });
+    return cached;
+}
+
+typedef struct {
+    size_t encodedBytes;
+    BOOL completed;
+} PersistentVtFrameResult;
+
+static void PersistentVtOutputCallback(
+    void *outputCallbackRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTEncodeInfoFlags infoFlags,
+    CMSampleBufferRef sampleBuffer
+) {
+    (void)outputCallbackRefCon;
+    (void)infoFlags;
+    PersistentVtFrameResult *res = (PersistentVtFrameResult *)sourceFrameRefCon;
+    if (!res) return;
+    if (status == noErr && sampleBuffer) {
+        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sampleBuffer);
+        if (bb) res->encodedBytes = CMBlockBufferGetDataLength(bb);
     }
-    return status == noErr;
+    res->completed = YES;
+}
+
+static VTCompressionSessionRef PersistentVtSession = NULL;
+static int32_t PersistentVtWidth = 0;
+static int32_t PersistentVtHeight = 0;
+static int64_t PersistentVtFrameIndex = 0;
+
+static NSDictionary *EncodeRealtimeFrameVideoToolbox(CGImageRef image, size_t width, size_t height) {
+    if (!image || width < 32 || height < 32) return nil;
+    int32_t evenW = (int32_t)(width & ~(size_t)1);
+    int32_t evenH = (int32_t)(height & ~(size_t)1);
+    BOOL reused = NO;
+    if (PersistentVtSession && PersistentVtWidth == evenW && PersistentVtHeight == evenH) {
+        reused = YES;
+    } else {
+        if (PersistentVtSession) {
+            VTCompressionSessionInvalidate(PersistentVtSession);
+            CFRelease(PersistentVtSession);
+            PersistentVtSession = NULL;
+        }
+        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES};
+        OSStatus createStatus = VTCompressionSessionCreate(
+            kCFAllocatorDefault, evenW, evenH, kCMVideoCodecType_H264,
+            (__bridge CFDictionaryRef)spec, NULL, NULL, PersistentVtOutputCallback, NULL, &PersistentVtSession);
+        if (createStatus != noErr || !PersistentVtSession) {
+            PersistentVtSession = NULL;
+            return nil;
+        }
+        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+        VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+        int32_t bitrate = MAX(600000, evenW * evenH * 2);
+        CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
+        if (brRef) {
+            VTSessionSetProperty(PersistentVtSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
+            CFRelease(brRef);
+        }
+        VTCompressionSessionPrepareToEncodeFrames(PersistentVtSession);
+        PersistentVtWidth = evenW;
+        PersistentVtHeight = evenH;
+    }
+
+    double t0 = NowMs();
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *pbAttrs = @{
+        (__bridge NSString *)kCVPixelBufferCGImageCompatibilityKey: @YES,
+        (__bridge NSString *)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+    };
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)evenW, (size_t)evenH, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)pbAttrs, &pb) != kCVReturnSuccess || !pb) {
+        return nil;
+    }
+    CVPixelBufferLockBaseAddress(pb, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        CVPixelBufferGetBaseAddress(pb), (size_t)evenW, (size_t)evenH, 8, CVPixelBufferGetBytesPerRow(pb), cs,
+        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (ctx) {
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)evenW, (CGFloat)evenH), image);
+        CGContextRelease(ctx);
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+
+    PersistentVtFrameResult res = { 0, NO };
+    CMTime pts = CMTimeMake(PersistentVtFrameIndex++, 30);
+    NSDictionary *frameProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+    OSStatus encStatus = VTCompressionSessionEncodeFrame(
+        PersistentVtSession, pb, pts, CMTimeMake(1, 30), (__bridge CFDictionaryRef)frameProps, &res, NULL);
+    if (encStatus == noErr) {
+        VTCompressionSessionCompleteFrames(PersistentVtSession, pts);
+    }
+    CVPixelBufferRelease(pb);
+    double elapsedMs = round((NowMs() - t0) * 100.0) / 100.0;
+    if (encStatus != noErr || !res.completed || res.encodedBytes == 0) return nil;
+    return @{
+        @"vtEncodedBytes": @(res.encodedBytes),
+        @"vtEncodeMs": @(elapsedMs),
+        @"vtSessionReused": @(reused),
+        @"codec": @"h264",
+    };
+}
+
+static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
+    if (!image) return nil;
+    NSMutableData *data = [NSMutableData dataWithCapacity:65536];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+    if (!dest) return nil;
+    NSDictionary *props = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(fmax(0.1, fmin(1.0, quality)))};
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok && data.length > 0 ? data : nil;
 }
 
 @interface ReviewVideoRecorder : NSObject
@@ -2735,43 +2914,41 @@ static BOOL ProbeVideoToolboxHardware(void) {
 @property(nonatomic) double startedAtMs;
 @property(nonatomic) BOOL recording;
 @property(nonatomic) BOOL hardwareAccelerated;
+@property(nonatomic) NSMutableData *mixSamples;
+@property(nonatomic) int64_t uplinkCursorSamples;
+@property(nonatomic) int64_t downlinkCursorSamples;
 @end
 
 @implementation ReviewVideoRecorder
-- (BOOL)appendPcm16Bytes:(const void *)bytes byteLength:(NSUInteger)byteLength sampleRate:(double)sampleRate channels:(int)channels {
-    if (!self.recording || !self.audioInput || !bytes || byteLength < 2) return NO;
-    double rate = sampleRate >= 8000.0 ? sampleRate : self.audioSampleRate;
-    int ch = channels >= 1 && channels <= 2 ? channels : self.audioChannels;
-    NSUInteger bytesPerFrame = (NSUInteger)(2 * ch);
-    NSUInteger numFrames = byteLength / bytesPerFrame;
-    if (numFrames == 0) return NO;
+- (BOOL)flushPcm16Mono48k:(const int16_t *)samples count:(NSUInteger)numFrames {
+    if (!self.audioInput || !samples || numFrames == 0) return NO;
     int waitCycles = 0;
-    while (!self.audioInput.isReadyForMoreMediaData && waitCycles < 20) {
-        [NSThread sleepForTimeInterval:0.005];
+    while (!self.audioInput.isReadyForMoreMediaData && waitCycles < 30) {
+        [NSThread sleepForTimeInterval:0.004];
         waitCycles++;
     }
     if (!self.audioInput.isReadyForMoreMediaData) return NO;
 
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));
-    asbd.mSampleRate = rate;
+    asbd.mSampleRate = self.audioSampleRate;
     asbd.mFormatID = kAudioFormatLinearPCM;
     asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
     asbd.mFramesPerPacket = 1;
-    asbd.mChannelsPerFrame = (UInt32)ch;
+    asbd.mChannelsPerFrame = 1;
     asbd.mBitsPerChannel = 16;
-    asbd.mBytesPerPacket = (UInt32)bytesPerFrame;
-    asbd.mBytesPerFrame = (UInt32)bytesPerFrame;
+    asbd.mBytesPerPacket = 2;
+    asbd.mBytesPerFrame = 2;
 
     CMAudioFormatDescriptionRef fmt = NULL;
     if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0, NULL, 0, NULL, NULL, &fmt) != noErr || !fmt) {
         return NO;
     }
 
-    size_t copyLen = numFrames * bytesPerFrame;
+    size_t copyLen = numFrames * sizeof(int16_t);
     void *copyBuf = malloc(copyLen);
     if (!copyBuf) { CFRelease(fmt); return NO; }
-    memcpy(copyBuf, bytes, copyLen);
+    memcpy(copyBuf, samples, copyLen);
 
     CMBlockBufferRef blockBuf = NULL;
     OSStatus status = CMBlockBufferCreateWithMemoryBlock(
@@ -2782,9 +2959,9 @@ static BOOL ProbeVideoToolboxHardware(void) {
         return NO;
     }
 
-    CMTime pts = CMTimeMake(self.audioSampleCount, (int32_t)llround(rate));
+    CMTime pts = CMTimeMake(self.audioSampleCount, (int32_t)llround(self.audioSampleRate));
     CMSampleTimingInfo timing;
-    timing.duration = CMTimeMake(1, (int32_t)llround(rate));
+    timing.duration = CMTimeMake(1, (int32_t)llround(self.audioSampleRate));
     timing.presentationTimeStamp = pts;
     timing.decodeTimeStamp = kCMTimeInvalid;
 
@@ -2799,6 +2976,62 @@ static BOOL ProbeVideoToolboxHardware(void) {
     CFRelease(sampleBuf);
     if (ok) self.audioSampleCount += (int64_t)numFrames;
     return ok;
+}
+
+- (BOOL)appendPcm16Bytes:(const void *)bytes byteLength:(NSUInteger)byteLength sampleRate:(double)sampleRate channels:(int)channels direction:(NSString *)direction {
+    if (!self.recording || !self.audioInput || !bytes || byteLength < 2) return NO;
+    double inRate = sampleRate >= 8000.0 ? sampleRate : self.audioSampleRate;
+    int ch = channels >= 1 && channels <= 2 ? channels : 1;
+    NSUInteger bytesPerFrame = (NSUInteger)(2 * ch);
+    NSUInteger inFrames = byteLength / bytesPerFrame;
+    if (inFrames == 0) return NO;
+
+    const int16_t *inPcm = (const int16_t *)bytes;
+    double targetRate = self.audioSampleRate > 0 ? self.audioSampleRate : 48000.0;
+    NSUInteger outFrames = (NSUInteger)llround((double)inFrames * (targetRate / inRate));
+    if (outFrames == 0) return NO;
+
+    // Anchor each direction (uplink vs downlink) independently to wall-clock elapsed time so
+    // full-duplex speech mixes cleanly at matching timestamps instead of concatenating serially.
+    int64_t wallSample = (int64_t)llround(fmax(0.0, NowMs() - self.startedAtMs) * (targetRate / 1000.0));
+    BOOL isDownlink = [direction isEqualToString:@"downlink"];
+    int64_t cursor = isDownlink ? self.downlinkCursorSamples : self.uplinkCursorSamples;
+    int64_t startOffset = cursor;
+    if (startOffset == 0 && wallSample > 0 && wallSample <= (int64_t)(targetRate * 60.0)) {
+        startOffset = wallSample;
+    } else if (wallSample > startOffset + (int64_t)(targetRate * 0.25)) {
+        startOffset = wallSample;
+    }
+    int64_t endOffset = startOffset + (int64_t)outFrames;
+    int64_t maxMixSamples = (int64_t)(targetRate * 600.0); // 10 min safety cap
+    if (endOffset > maxMixSamples) endOffset = maxMixSamples;
+    if (endOffset <= startOffset) return NO;
+
+    if (!self.mixSamples) self.mixSamples = [NSMutableData data];
+    NSUInteger requiredBytes = (NSUInteger)endOffset * sizeof(int32_t);
+    if (self.mixSamples.length < requiredBytes) {
+        [self.mixSamples setLength:requiredBytes];
+    }
+    int32_t *mix = (int32_t *)self.mixSamples.mutableBytes;
+    double step = inFrames > 1 ? ((double)(inFrames - 1) / (double)MAX((NSUInteger)1, outFrames - 1)) : 0.0;
+    NSUInteger writeCount = (NSUInteger)(endOffset - startOffset);
+    for (NSUInteger i = 0; i < writeCount; i++) {
+        double srcPos = (double)i * step;
+        NSUInteger idx0 = (NSUInteger)floor(srcPos);
+        NSUInteger idx1 = idx0 + 1 < inFrames ? idx0 + 1 : idx0;
+        double frac = srcPos - (double)idx0;
+        double s0 = ch == 2
+            ? (((double)inPcm[idx0 * 2] + (double)inPcm[idx0 * 2 + 1]) * 0.5)
+            : (double)inPcm[idx0];
+        double s1 = ch == 2
+            ? (((double)inPcm[idx1 * 2] + (double)inPcm[idx1 * 2 + 1]) * 0.5)
+            : (double)inPcm[idx1];
+        int32_t sample = (int32_t)llround(s0 + (s1 - s0) * frac);
+        mix[(NSUInteger)startOffset + i] += sample;
+    }
+    if (isDownlink) self.downlinkCursorSamples = endOffset;
+    else self.uplinkCursorSamples = endOffset;
+    return YES;
 }
 
 - (NSDictionary *)startAtPath:(NSString *)path width:(NSInteger)w height:(NSInteger)h fps:(NSInteger)fps {
@@ -2892,6 +3125,9 @@ static BOOL ProbeVideoToolboxHardware(void) {
     self.audioChannels = audioChannels;
     self.startedAtMs = NowMs();
     self.hardwareAccelerated = ProbeVideoToolboxHardware();
+    self.mixSamples = [NSMutableData data];
+    self.uplinkCursorSamples = 0;
+    self.downlinkCursorSamples = 0;
     self.recording = YES;
     return @{
         @"recording": @YES,
@@ -2935,25 +3171,36 @@ static BOOL ProbeVideoToolboxHardware(void) {
 }
 - (NSDictionary *)stop {
     if (!self.recording) return @{@"recording": @NO, @"frameCount": @0};
-    // Pad trailing audio silence up to video duration so audio & video streams stay duration-synced.
+    // Flush the unified 48kHz mixed uplink+downlink timeline aligned strictly to exact video duration.
     if (self.audioInput && self.frameCount > 0) {
         double videoSec = (double)self.frameCount / (double)MAX(1, self.fps);
         int64_t targetSamples = (int64_t)llround(videoSec * self.audioSampleRate);
-        int64_t missing = targetSamples - self.audioSampleCount;
-        if (missing > 0) {
-            int64_t chunkSamples = (int64_t)llround(self.audioSampleRate / 10.0); // 100ms chunks
-            size_t chunkBytes = (size_t)(chunkSamples * 2 * self.audioChannels);
-            void *silence = calloc(1, chunkBytes);
-            if (silence) {
-                while (missing > 0) {
-                    int64_t step = missing < chunkSamples ? missing : chunkSamples;
-                    if (![self appendPcm16Bytes:silence byteLength:(NSUInteger)(step * 2 * self.audioChannels) sampleRate:self.audioSampleRate channels:self.audioChannels]) break;
-                    missing -= step;
+        if (targetSamples > 0) {
+            NSUInteger mixAvailable = self.mixSamples.length / sizeof(int32_t);
+            const int32_t *mixPtr = mixAvailable > 0 ? (const int32_t *)self.mixSamples.bytes : NULL;
+            NSUInteger chunkSamples = (NSUInteger)llround(self.audioSampleRate / 10.0); // 100ms chunks
+            int16_t *chunkBuf = (int16_t *)malloc(chunkSamples * sizeof(int16_t));
+            if (chunkBuf) {
+                int64_t cursor = 0;
+                while (cursor < targetSamples) {
+                    NSUInteger count = (NSUInteger)((targetSamples - cursor) < (int64_t)chunkSamples
+                        ? (targetSamples - cursor)
+                        : (int64_t)chunkSamples);
+                    for (NSUInteger i = 0; i < count; i++) {
+                        NSUInteger idx = (NSUInteger)(cursor + (int64_t)i);
+                        int32_t mixed = (mixPtr && idx < mixAvailable) ? mixPtr[idx] : 0;
+                        if (mixed > 32767) mixed = 32767;
+                        else if (mixed < -32768) mixed = -32768;
+                        chunkBuf[i] = (int16_t)mixed;
+                    }
+                    if (![self flushPcm16Mono48k:chunkBuf count:count]) break;
+                    cursor += (int64_t)count;
                 }
-                free(silence);
+                free(chunkBuf);
             }
         }
     }
+    self.mixSamples = nil;
     self.recording = NO;
     [self.videoInput markAsFinished];
     if (self.audioInput) [self.audioInput markAsFinished];
@@ -3531,6 +3778,9 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     NSData *lumaGrid = nil;
     NSDictionary *pointerMeta = nil;
     NSUInteger redactedCount = 0;
+    NSDictionary *vtMeta = nil;
+    NSString *encoderBackend = @"imageio_jpeg";
+    double encodeElapsedMs = 0;
     @try {
         CGContextSetRGBFillColor(ctx, 0.05, 0.06, 0.08, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH));
@@ -3542,7 +3792,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             double capH = fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY * 1.5));
             CGImageRef dispImage = NULL;
             NSInteger captureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
-                ? (NSInteger)Numeric(args[@"captureFps"], 1, 30)
+                ? (NSInteger)Numeric(args[@"captureFps"], 1, 60)
                 : (liveMode ? 15 : 5);
             if (useResident && DisplayPool) {
                 BOOL residentHit = NO;
@@ -3609,16 +3859,28 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         lumaGrid = ComputeLumaGridRawBGRA((const uint8_t *)CGBitmapContextGetData(ctx), dstW, dstH, CGBitmapContextGetBytesPerRow(ctx));
         CGImageRef composed = CGBitmapContextCreateImage(ctx);
         if (!composed) Fail(@"Desktop screenshot composition failed");
+        double encodeStartMs = NowMs();
+        encoderBackend = @"imageio_jpeg";
         @try {
             if (ActiveReviewRecorder && ActiveReviewRecorder.recording) {
                 [ActiveReviewRecorder appendCGImage:composed];
             }
-            NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:composed];
+            BOOL useVtEncode = [args[@"encodeVideoToolbox"] isKindOfClass:NSNumber.class] && [args[@"encodeVideoToolbox"] boolValue];
+            if (useVtEncode && ProbeVideoToolboxHardware()) {
+                vtMeta = EncodeRealtimeFrameVideoToolbox(composed, dstW, dstH);
+                if (vtMeta) encoderBackend = @"videotoolbox_h264+imageio_jpeg";
+            }
             double quality = options.jpegQuality > 0 ? options.jpegQuality : ObservationJpegQuality;
-            encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
+            encoded = EncodeJpegFastImageIO(composed, quality);
+            if (!encoded.length) {
+                NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:composed];
+                encoded = [bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @(quality)}];
+                encoderBackend = @"cpu_bitmap_jpeg";
+            }
         } @finally {
             CGImageRelease(composed);
         }
+        encodeElapsedMs = round((NowMs() - encodeStartMs) * 100.0) / 100.0;
         if (hasPointerLoc && !pointerRedacted) {
             // Stash pointer metadata on a local dictionary returned below via args-independent capture.
             NSMutableDictionary *ptr = [@{
@@ -3686,10 +3948,14 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"usedResidentBuffer": @(usedResidentAny),
         @"frameSequence": @(latestFrameSeq),
         @"frameAgeMs": @(round(latestFrameAgeMs * 10.0) / 10.0),
-        @"captureMs": @(round((NowMs() - captureStartedMs) * 10.0) / 10.0),
-        @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 30) : (liveMode ? 15 : 5)),
+        @"captureMs": @(round((NowMs() - captureStartedMs) * 100.0) / 100.0),
+        @"encodeMs": @(encodeElapsedMs),
+        @"encoderBackend": encoderBackend,
+        @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 60) : (liveMode ? 15 : 5)),
         @"videoToolboxAvailable": @(ProbeVideoToolboxHardware()),
+        @"vtHardwareProbeCached": @YES,
     } mutableCopy];
+    if (vtMeta) result[@"videoToolbox"] = vtMeta;
     if (pointerDisplayId) {
         uint32_t currentDispId = [pointerDisplayId unsignedIntValue];
         if (LastObservedPointerDisplayId != 0 && LastObservedPointerDisplayId != currentDispId) {
@@ -4353,6 +4619,8 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         }
     }
     CGRect virtualBounds = DesktopVirtualBounds();
+    NSString *singlePointerBackend = [args[@"pointerBackend"] isKindOfClass:NSString.class] ? args[@"pointerBackend"] : @"cgEvent";
+    BOOL singleTryIoHid = [singlePointerBackend isEqualToString:@"ioHIDPostEvent"];
 
     if ([name isEqualToString:@"click"]) {
         GuardNoMouseHeld();
@@ -4360,6 +4628,12 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
         double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
         NSString *buttonName = Text(args[@"mouse_button"]);
+        if (singleTryIoHid && duration == 0 && (!buttonName.length || [buttonName isEqualToString:@"left"] || [buttonName isEqualToString:@"right"])
+            && TryPostIoHidClick(point, buttonName.length ? buttonName : @"left", (NSInteger)count)) {
+            PostedAt = NowMs();
+            ActionStarted = YES;
+            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+        }
         CGMouseButton btn = [buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
             : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
         CGEventType downType = btn == kCGMouseButtonRight ? kCGEventRightMouseDown
@@ -4385,12 +4659,22 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         }
     } else if ([name isEqualToString:@"move"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        if (singleTryIoHid && TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) {
+            PostedAt = NowMs();
+            ActionStarted = YES;
+            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+        }
         MoveGlobalPointerSmooth(point, pacing);
     } else if ([name isEqualToString:@"scroll"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
         int32_t dx = args[@"delta_x"] ? -(int32_t)llround(Numeric(args[@"delta_x"], -12000, 12000)) : 0;
         int32_t dy = args[@"delta_y"] ? -(int32_t)llround(Numeric(args[@"delta_y"], -12000, 12000)) : 0;
         if (!dx && !dy) Fail(@"Desktop scroll requires a non-zero delta_x or delta_y");
+        if (singleTryIoHid && TryPostIoHidScroll(point, dy, dx)) {
+            PostedAt = NowMs();
+            ActionStarted = YES;
+            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+        }
         PostGlobalMouseEvent(kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
         Pause(0.02);
         CGEventRef ev = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx);
@@ -4624,6 +4908,12 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
     BOOL displayChangedAborted = NO;
     BOOL usedIoHidBackend = NO;
     double hidAccel = [pointerBackend isEqualToString:@"ioHIDPostEvent"] ? QueryHidPointerAcceleration() : -1.0;
+    if (hidAccel > 0.0) {
+        double accelFactor = fmax(0.75, fmin(1.25, 1.0 / fmax(0.5, hidAccel)));
+        clickPacingSec *= accelFactor;
+    }
+    BOOL observeAfter = [args[@"observeAfter"] isKindOfClass:NSNumber.class] ? [args[@"observeAfter"] boolValue] : NO;
+    uint64_t preActionFrameSeq = DisplayPool ? [DisplayPool latestSequenceForDisplayId:initialDisplayId ? initialDisplayId : CGMainDisplayID()] : 0;
 
     if (isolateCursor) SetSystemCursorIsolated(YES);
     @try {
@@ -4774,7 +5064,6 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
     if (displayChangedAborted) {
         out[@"message"] = @"The pointer changed displays. Wait for a fresh picture.";
     }
-    BOOL observeAfter = [args[@"observeAfter"] isKindOfClass:NSNumber.class] ? [args[@"observeAfter"] boolValue] : NO;
     if (observeAfter) {
         double settleMs = [args[@"settleMs"] isKindOfClass:NSNumber.class] ? Numeric(args[@"settleMs"], 0, 1000) : 160.0;
         if (settleMs > 0) Pause(settleMs / 1000.0);
@@ -4783,11 +5072,16 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
             @"imageDetail": Text(args[@"imageDetail"]).length ? args[@"imageDetail"] : @"fast",
             @"includeCursor": @YES,
             @"waitTimestampMs": @(PostedAt),
+            @"captureFps": @(args[@"captureFps"] ? (NSInteger)Numeric(args[@"captureFps"], 1, 60) : 60),
         } mutableCopy];
         if (args[@"viewMode"]) obsArgs[@"viewMode"] = args[@"viewMode"];
         if (args[@"displayId"]) obsArgs[@"displayId"] = args[@"displayId"];
-        if (args[@"captureFps"]) obsArgs[@"captureFps"] = args[@"captureFps"];
-        out[@"observation"] = DesktopState(obsArgs);
+        NSDictionary *obs = DesktopState(obsArgs);
+        out[@"observation"] = obs;
+        out[@"preActionFrameSequence"] = @(preActionFrameSeq);
+        out[@"tailFrameSequence"] = obs[@"frameSequence"] ?: @0;
+        NSString *shotB64 = [obs[@"screenshot"] isKindOfClass:NSDictionary.class] ? Text(obs[@"screenshot"][@"data"]) : @"";
+        out[@"tailImageBytes"] = @(shotB64.length > 0 ? (shotB64.length * 3) / 4 : 0);
     }
     return out;
 }
@@ -4812,6 +5106,8 @@ static NSDictionary *AxState(NSDictionary *args) {
         BOOL includeMenubar = [args[@"includeMenubar"] isKindOfClass:NSNumber.class] && [args[@"includeMenubar"] boolValue];
         AxPidObserverEntry *obs = AxObserversByPid[@(target.processIdentifier)];
         NSDictionary *cached = AxRevisionCacheByPid[@(target.processIdentifier)];
+        NSDictionary *axProfile = AppSpecificAxProfile(target.bundleIdentifier ?: @"");
+        BOOL voiceOverOn = IsVoiceOverActive();
         // True event-driven AXObserver cache hit: when the observer has seen no mutations
         // since the last walk, skip recursive Walk() completely and return an incremental 0-diff hit.
         if (!forceRefresh && incrementalAx && obs && !obs.dirty && cached && cached[@"nodes"] && cached[@"stats"]) {
@@ -4820,6 +5116,8 @@ static NSDictionary *AxState(NSDictionary *args) {
                 @"pid": @(target.processIdentifier),
                 @"bundleId": target.bundleIdentifier ?: @"",
                 @"appName": target.localizedName ?: @"",
+                @"voiceOverActive": @(voiceOverOn),
+                @"appAxProfile": axProfile,
                 @"axRevision": @(rev),
                 @"observerActive": @YES,
                 @"observerEventCount": @(obs.changeCount),
@@ -4834,8 +5132,12 @@ static NSDictionary *AxState(NSDictionary *args) {
                     @"removedPaths": @[],
                 },
                 @"elements": cached[@"nodes"],
+                @"webMarkdown": cached[@"webMarkdown"] ?: @"",
                 @"treeTruncated": cached[@"truncated"] ?: @NO,
             };
+        }
+        if ([axProfile[@"requiresEnhancedUI"] boolValue]) {
+            AXUIElementSetAttributeValue(appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
         }
         id focusedWin = CopyAttribute(appRef, kAXFocusedWindowAttribute);
         if (!IsElement(focusedWin)) {
@@ -4845,9 +5147,12 @@ static NSDictionary *AxState(NSDictionary *args) {
         NSMutableArray *rawNodes = [NSMutableArray array];
         NSUInteger budget = 0;
         BOOL truncated = NO;
+        NSUInteger profileMaxRaw = [axProfile[@"maxRawNodes"] isKindOfClass:NSNumber.class]
+            ? (NSUInteger)[axProfile[@"maxRawNodes"] unsignedIntegerValue]
+            : 1600;
         NSUInteger maxRawNodes = [args[@"maxRawNodes"] isKindOfClass:NSNumber.class]
             ? (NSUInteger)Numeric(args[@"maxRawNodes"], 100, 4000)
-            : 1600;
+            : profileMaxRaw;
         if (IsElement(focusedWin)) {
             WalkWithLimit((__bridge AXUIElementRef)focusedWin, @"w0", 0, rawNodes, &budget, &truncated, maxRawNodes, 240000);
         }
@@ -4855,31 +5160,49 @@ static NSDictionary *AxState(NSDictionary *args) {
             id menubar = CopyAttribute(appRef, kAXMenuBarAttribute);
             if (IsElement(menubar)) Walk((__bridge AXUIElementRef)menubar, @"menubar", 0, rawNodes, &budget, &truncated);
         }
+        NSSet<NSString *> *priorityRoles = [NSSet setWithArray:([axProfile[@"priorityRoles"] isKindOfClass:NSArray.class] ? axProfile[@"priorityRoles"] : @[])];
         NSDictionary *stats = nil;
         NSArray<NSDictionary *> *compressed = CompressAxTreeNodes(rawNodes, &stats);
+        if (priorityRoles.count > 0 && compressed.count > 0) {
+            NSMutableArray<NSDictionary *> *tagged = [NSMutableArray arrayWithCapacity:compressed.count];
+            for (NSDictionary *n in compressed) {
+                NSString *role = Text(n[@"role"]);
+                if ([priorityRoles containsObject:role]) {
+                    NSMutableDictionary *m = [n mutableCopy];
+                    m[@"profilePriority"] = @YES;
+                    [tagged addObject:m];
+                } else {
+                    [tagged addObject:n];
+                }
+            }
+            compressed = tagged;
+        }
         uint64_t rev = 0;
         NSDictionary *diff = ComputeAxIncrementalDiff(target.processIdentifier, compressed, &rev);
+        NSString *webMarkdown = [axProfile[@"extractWebMarkdown"] boolValue]
+            ? (ExtractWebAreaMarkdown(compressed) ?: @"")
+            : @"";
         if (AxRevisionCacheByPid[@(target.processIdentifier)]) {
             NSMutableDictionary *enriched = [AxRevisionCacheByPid[@(target.processIdentifier)] mutableCopy];
             enriched[@"stats"] = stats ?: @{};
             enriched[@"truncated"] = @(truncated);
+            enriched[@"webMarkdown"] = webMarkdown;
             AxRevisionCacheByPid[@(target.processIdentifier)] = enriched;
         }
         obs = AxObserversByPid[@(target.processIdentifier)];
-        NSString *webMarkdown = ExtractWebAreaMarkdown(compressed);
         return @{
             @"pid": @(target.processIdentifier),
             @"bundleId": target.bundleIdentifier ?: @"",
             @"appName": target.localizedName ?: @"",
-            @"voiceOverActive": @(IsVoiceOverActive()),
-            @"appAxProfile": AppSpecificAxProfile(target.bundleIdentifier ?: @""),
+            @"voiceOverActive": @(voiceOverOn),
+            @"appAxProfile": axProfile,
             @"axRevision": @(rev),
             @"observerActive": @(obs != nil),
             @"observerEventCount": @(obs ? obs.changeCount : 0),
             @"axCompression": stats ?: @{},
             @"axDiff": diff ?: @{},
             @"elements": compressed,
-            @"webMarkdown": webMarkdown ?: @"",
+            @"webMarkdown": webMarkdown,
             @"treeTruncated": @(truncated),
         };
     } @finally {
@@ -4942,8 +5265,9 @@ static NSDictionary *AppendReviewAudioRpc(NSDictionary *args) {
     if (!pcm || pcm.length < 2) return @{@"appended": @NO, @"reason": @"invalid_base64"};
     double rate = args[@"sampleRate"] ? Numeric(args[@"sampleRate"], 8000, 96000) : ActiveReviewRecorder.audioSampleRate;
     int ch = args[@"channels"] ? (int)Numeric(args[@"channels"], 1, 2) : ActiveReviewRecorder.audioChannels;
-    BOOL ok = [ActiveReviewRecorder appendPcm16Bytes:pcm.bytes byteLength:pcm.length sampleRate:rate channels:ch];
-    return @{@"appended": @(ok), @"audioSampleCount": @(ActiveReviewRecorder.audioSampleCount)};
+    NSString *direction = [args[@"direction"] isKindOfClass:NSString.class] ? args[@"direction"] : @"uplink";
+    BOOL ok = [ActiveReviewRecorder appendPcm16Bytes:pcm.bytes byteLength:pcm.length sampleRate:rate channels:ch direction:direction];
+    return @{@"appended": @(ok), @"audioSampleCount": @(ActiveReviewRecorder.audioSampleCount), @"mixedSamples": @(ActiveReviewRecorder.mixSamples.length / sizeof(int32_t))};
 }
 
 static NSDictionary *StopReviewRecordingRpc(void) {

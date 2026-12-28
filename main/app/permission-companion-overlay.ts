@@ -1,7 +1,34 @@
 import { app, BrowserWindow, nativeImage, powerMonitor, screen, shell } from 'electron';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
+
+export const DEFAULT_MAC_BUNDLE_ID = 'ai.klaus.desktop';
+
+/**
+ * Resolve the macOS bundle identifier for TCC resets.
+ * Precedence: explicit KLAUS_BUNDLE_ID env -> packaged Info.plist CFBundleIdentifier -> 'ai.klaus.desktop'.
+ */
+export function resolveMacTccBundleId(options?: { execPath?: string; env?: NodeJS.ProcessEnv }): string {
+  const env = options?.env ?? process.env;
+  const fromEnv = typeof env.KLAUS_BUNDLE_ID === 'string' ? env.KLAUS_BUNDLE_ID.trim() : '';
+  if (fromEnv) return fromEnv;
+  const execPath = options?.execPath ?? process.execPath;
+  const appMarker = '.app/Contents/MacOS/';
+  const markerIdx = execPath.indexOf(appMarker);
+  if (markerIdx > 0) {
+    const plistPath = `${execPath.slice(0, markerIdx)}.app/Contents/Info.plist`;
+    try {
+      if (existsSync(plistPath)) {
+        const xml = readFileSync(plistPath, 'utf8');
+        const match = /<key>\s*CFBundleIdentifier\s*<\/key>\s*<string>([^<]+)<\/string>/.exec(xml);
+        const plistId = match?.[1]?.trim();
+        if (plistId && plistId !== 'com.github.Electron') return plistId;
+      }
+    } catch { /* fallback below */ }
+  }
+  return DEFAULT_MAC_BUNDLE_ID;
+}
 
 export const PERMISSION_COMPANION_WINDOW_TITLE = 'Klaus Permission Guide';
 export const PERMISSION_VEIL_WINDOW_TITLE = 'Klaus Permission Veil';
@@ -91,18 +118,17 @@ export function permissionTransitionVeilHtml(
         height: Math.max(120, Math.round(cutout.height) + 20),
       }
     : null;
-  const cutoutSvg = relCutout
-    ? `<svg class="perm-cutout-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-replicant-cutout="true">
+  const cutoutInitial = relCutout ?? { x: 0, y: 0, width: 0, height: 0 };
+  const cutoutSvg = `<svg class="perm-cutout-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" data-replicant-cutout="${relCutout ? 'true' : 'pending'}" style="${relCutout ? '' : 'display:none;'}">
         <defs>
           <mask id="settings-spotlight-mask">
             <rect x="0" y="0" width="${w}" height="${h}" fill="white" />
-            <rect x="${relCutout.x}" y="${relCutout.y}" width="${relCutout.width}" height="${relCutout.height}" rx="18" ry="18" fill="black" />
+            <rect x="${cutoutInitial.x}" y="${cutoutInitial.y}" width="${cutoutInitial.width}" height="${cutoutInitial.height}" rx="18" ry="18" fill="black" />
           </mask>
         </defs>
         <rect x="0" y="0" width="${w}" height="${h}" fill="rgba(15, 23, 42, 0.22)" mask="url(#settings-spotlight-mask)" />
-        <rect x="${relCutout.x}" y="${relCutout.y}" width="${relCutout.width}" height="${relCutout.height}" rx="18" ry="18" fill="none" stroke="rgba(96, 165, 250, 0.72)" stroke-width="2" />
-      </svg>`
-    : '';
+        <rect x="${cutoutInitial.x}" y="${cutoutInitial.y}" width="${cutoutInitial.width}" height="${cutoutInitial.height}" rx="18" ry="18" fill="none" stroke="rgba(96, 165, 250, 0.72)" stroke-width="2" />
+      </svg>`;
 
   return `<!doctype html>
 <html lang="${zh ? 'zh-CN' : 'en'}">
@@ -141,9 +167,18 @@ export function permissionTransitionVeilHtml(
   </div>
   <script>
     window.__klausUpdateCutout = function(rect) {
+      var svg = document.querySelector('.perm-cutout-svg');
+      var veil = document.querySelector('.perm-veil');
       var maskRect = document.querySelector('#settings-spotlight-mask rect[fill="black"]');
       var strokeRect = document.querySelector('.perm-cutout-svg > rect[fill="none"]');
-      if (!rect || !maskRect || !strokeRect) return;
+      if (!rect || !svg || !maskRect || !strokeRect) return;
+      svg.style.display = 'block';
+      svg.setAttribute('data-replicant-cutout', 'true');
+      if (veil) {
+        veil.style.background = 'transparent';
+        veil.style.backdropFilter = 'none';
+        veil.style.webkitBackdropFilter = 'none';
+      }
       maskRect.setAttribute('x', String(rect.x));
       maskRect.setAttribute('y', String(rect.y));
       maskRect.setAttribute('width', String(rect.width));

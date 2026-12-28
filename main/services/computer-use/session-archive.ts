@@ -92,7 +92,7 @@ function directoryStats(dir: string): { sizeBytes: number; latestMs: number; fra
 export interface SessionArchiveVideoRecorder {
   start(outputPath: string, options: { width: number; height: number; fps: number }): Promise<unknown>;
   appendFrame(): Promise<unknown>;
-  appendAudio?(pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<unknown>;
+  appendAudio?(pcmBase64: string, options?: { sampleRate?: number; channels?: number; direction?: 'uplink' | 'downlink' }): Promise<unknown>;
   stop(): Promise<unknown>;
 }
 
@@ -287,7 +287,7 @@ export class ComputerUseSessionArchive {
   }
 
   /** Append live PCM16 audio samples to the active MP4 review segment audio track. */
-  async appendVideoAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<boolean> {
+  async appendVideoAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number; direction?: 'uplink' | 'downlink' }): Promise<boolean> {
     if (!this.config.enabled || !this.videoRecorder?.appendAudio || this.activeVideoSessionId !== sessionId || !pcmBase64) return false;
     try {
       await this.videoRecorder.appendAudio(pcmBase64, options);

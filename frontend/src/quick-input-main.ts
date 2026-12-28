@@ -1867,9 +1867,13 @@ api?.onVirtualKey?.((ev: { keyCode: number; text: string; modifiers: string[]; i
 })
 
 // Live session.update hot-push from host when workspace options (speed, language, prompt) change mid-call.
-api?.onRealtimeSessionUpdate?.((sessionPatch: Record<string, unknown>) => {
-  if (sessionPatch && typeof sessionPatch === 'object') {
-    realtimeClient?.sendSessionUpdate(sessionPatch)
+api?.onRealtimeSessionUpdate?.((payload: { session?: Record<string, unknown> } | Record<string, unknown>) => {
+  if (!payload || typeof payload !== 'object') return
+  const patch = 'session' in payload && payload.session && typeof payload.session === 'object'
+    ? (payload.session as Record<string, unknown>)
+    : (payload as Record<string, unknown>)
+  if (Object.keys(patch).length > 0) {
+    realtimeClient?.sendSessionUpdate(patch)
   }
 })
 
@@ -1881,8 +1885,8 @@ api?.onCompanionGesture?.((ev: { gesture: 'ptt-start' | 'ptt-end' | 'double-tap'
     setIslandForm('expanded', { focusInput: false })
     if (isRealtimeActive()) {
       void realtimeClient?.microphone(false).catch(() => {})
-    } else if (realtimeClient) {
-      void startVoice()
+    } else {
+      void startContinuousVoice({ auto: false })
     }
   } else if (ev.gesture === 'ptt-end') {
     if (isRealtimeActive() && !realtimeState.microphoneMuted) {
@@ -1890,7 +1894,7 @@ api?.onCompanionGesture?.((ev: { gesture: 'ptt-start' | 'ptt-end' | 'double-tap'
     }
   } else if (ev.gesture === 'double-tap') {
     if (islandForm === 'expanded' && !isRealtimeActive()) {
-      setIslandForm('compact')
+      setIslandForm('collapsed', { focusInput: false })
     } else {
       setIslandForm('expanded', { focusInput: true })
     }

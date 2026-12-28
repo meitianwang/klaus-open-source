@@ -249,6 +249,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
               pcmBase64,
               sampleRate: opts?.sampleRate ?? 24000,
               channels: opts?.channels ?? 1,
+              direction: opts?.direction ?? 'uplink',
             },
           }, AbortSignal.timeout(1500)),
           stop: () => native.request({
@@ -1575,7 +1576,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       companionVeilVoicePhase = phase;
       syncCompanionVeil();
     },
-    appendReviewAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number }): Promise<boolean> {
+    appendReviewAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number; direction?: 'uplink' | 'downlink' }): Promise<boolean> {
       return sessionArchive.appendVideoAudio(sessionId, pcmBase64, options);
     },
     hourlyInputStats(hours = 24) {

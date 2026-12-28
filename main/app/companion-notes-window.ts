@@ -57,12 +57,12 @@ export function parseCompanionNotesNav(url: string): { action: string; arg?: str
 
 export function companionNotesHtml(state: CompanionNotesState): string {
   const zh = state.language === 'zh';
-  const title = zh ? '屏幕伴侣笔记' : 'Companion Notes';
+  const title = zh ? '屏幕协作笔记' : 'Companion Notes';
   const pinLabel = state.alwaysOnTop ? (zh ? '已置顶' : 'Pinned') : (zh ? '置顶' : 'Pin');
   const clearDoneLabel = zh ? '清理已完成' : 'Clear done';
   const addPlaceholder = zh ? '添加一条任务备忘，回车保存…' : 'Add a task note, press Enter…';
   const rulesLabel = zh ? '持久化规则与记忆' : 'Persistent Rules & Memory';
-  const rulesPlaceholder = zh ? '记录屏幕伴侣需要长期记住的偏好或规避事项…' : 'Preferences or guardrails to remember across tasks…';
+  const rulesPlaceholder = zh ? '记录屏幕协作需要长期记住的偏好或规避事项…' : 'Preferences or guardrails to remember across tasks…';
   const saveRulesLabel = zh ? '保存记忆' : 'Save memory';
   const emptyText = zh ? '暂无任务笔记。控屏过程中记录的要点会显示在这里。' : 'No task notes yet. Notes captured during tasks appear here.';
 

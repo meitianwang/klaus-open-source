@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 
-import { PERSISTENT_SESSION_METHODS, NativeComputerUse } from '../main/native/computer-use';
+import { PERSISTENT_SESSION_METHODS, NativeComputerUse, parseCompanionGestureLine } from '../main/native/computer-use';
 import { InPlaceConfirmCoordinator } from '../main/services/computer-use/in-place-confirm';
 import { isPointInsideRect } from '../main/app/computer-use-confirm-card';
 import { isCursorOverHudInteractiveRegion } from '../main/app/computer-use-diagnostics-hud';
-import { computePermissionArrowBounds } from '../main/app/permission-companion-overlay';
+import {
+  DEFAULT_MAC_BUNDLE_ID,
+  computePermissionArrowBounds,
+  permissionTransitionVeilHtml,
+  resolveMacTccBundleId,
+} from '../main/app/permission-companion-overlay';
+import { companionNotesHtml } from '../main/app/companion-notes-window';
 import { MACOS_SYMBOLIC_HOTKEYS, formatSymbolicHotkeysPromptLine } from '../main/services/computer-use/keys';
 import { SCREEN_COMPANION_BASE_PROMPT } from '../main/services/session-init';
 import { borrowConflictingShortcut, listBorrowedShortcuts, restoreBorrowedShortcuts } from '../main/app/shortcuts';
@@ -129,10 +135,64 @@ describe('Screen Companion Batch 4A host fixes', () => {
     assert.equal(listBorrowedShortcuts().length, 0);
   });
 
-  it('produces a non-silent dual-track MP4 through the resident helper appendReviewAudio RPC', { skip: process.platform !== 'darwin' }, async () => {
-    const helperPath = resolve(process.cwd(), 'native/artifacts/computer-use/darwin-arm64/klaus-computer-use-helper');
-    if (!existsSync(helperPath)) return;
-    const workDir = join(tmpdir(), `klaus-b4a-mp4-${randomUUID()}`);
+  it('parses native companionGesture JSON lines across all three gesture kinds with unified gesture field', () => {
+    for (const gesture of ['ptt-start', 'ptt-end', 'double-tap'] as const) {
+      const line = JSON.stringify({ event: 'companionGesture', gesture, atMs: 1700000000123 });
+      const parsed = parseCompanionGestureLine(line);
+      assert.ok(parsed, `expected gesture ${gesture} to parse`);
+      assert.equal(parsed.gesture, gesture);
+      assert.equal(parsed.atMs, 1700000000123);
+    }
+    assert.equal(parseCompanionGestureLine('{"event":"other","gesture":"ptt-start"}'), null);
+  });
+
+  it('resolves macOS TCC bundle id to ai.klaus.desktop by default and reads packaged Info.plist', () => {
+    assert.equal(DEFAULT_MAC_BUNDLE_ID, 'ai.klaus.desktop');
+    assert.equal(resolveMacTccBundleId({ execPath: '/usr/local/bin/node', env: {} }), 'ai.klaus.desktop');
+    assert.equal(
+      resolveMacTccBundleId({ execPath: '/usr/local/bin/node', env: { KLAUS_BUNDLE_ID: 'ai.klaus.custom' } }),
+      'ai.klaus.custom',
+    );
+    const fakeApp = join(tmpdir(), `klaus-tcc-${randomUUID()}`, 'Klaus.app', 'Contents');
+    mkdirSync(join(fakeApp, 'MacOS'), { recursive: true });
+    writeFileSync(
+      join(fakeApp, 'Info.plist'),
+      '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>ai.klaus.desktop</string></dict></plist>',
+    );
+    try {
+      assert.equal(resolveMacTccBundleId({ execPath: join(fakeApp, 'MacOS', 'Klaus'), env: {} }), 'ai.klaus.desktop');
+    } finally {
+      rmSync(resolve(fakeApp, '../..'), { recursive: true, force: true });
+    }
+  });
+
+  it('always mounts .perm-cutout-svg even when System Settings opens after permission overlay show()', () => {
+    const html = permissionTransitionVeilHtml('zh', 'screenRecording', null, { x: 0, y: 0, width: 1440, height: 900 });
+    assert.ok(html.includes('class="perm-cutout-svg"'), 'perm-cutout-svg must exist even when cutout is initially null');
+    assert.ok(html.includes('id="settings-spotlight-mask"'));
+    assert.ok(html.includes("svg.style.display = 'block'"), '__klausUpdateCutout must unhide cutout svg');
+  });
+
+  it('uses unified 屏幕协作笔记 terminology in CompanionNotesWindow', () => {
+    const html = companionNotesHtml({
+      language: 'zh',
+      alwaysOnTop: true,
+      taskNotes: [],
+      customRules: '',
+    });
+    assert.ok(html.includes('屏幕协作笔记'));
+    assert.ok(!html.includes('屏幕伴侣笔记'));
+  });
+
+  it('produces a duration-aligned non-silent dual-track MP4 through resident helper appendReviewAudio RPC', { skip: process.platform !== 'darwin' }, async () => {
+    const candidates = [
+      resolve(__dirname, '../../native/artifacts/computer-use/darwin-arm64/klaus-computer-use-helper'),
+      resolve(__dirname, '../../resources/computer-use/darwin-arm64/klaus-computer-use-helper'),
+      resolve(process.cwd(), 'native/artifacts/computer-use/darwin-arm64/klaus-computer-use-helper'),
+    ];
+    const helperPath = candidates.find(p => existsSync(p));
+    assert.ok(helperPath, `Expected built macOS computer-use helper in one of: ${candidates.join(', ')}`);
+    const workDir = join(tmpdir(), `klaus-b5-mp4-${randomUUID()}`);
     mkdirSync(workDir, { recursive: true });
     const outPath = join(workDir, 'dual-track.mp4');
     const native = new NativeComputerUse({ command: { executable: helperPath }, autoUnlockEnabled: () => false });
@@ -148,9 +208,10 @@ describe('Screen Companion Batch 4A host fixes', () => {
       }, AbortSignal.timeout(5000)) as Record<string, unknown>;
       assert.equal(startRes.recording, true);
 
-      // Feed frames and real 440 Hz PCM audio chunks over resident RPC
-      const audioChunk = generateSinePcm16Base64(16000, 0.25, 440);
-      for (let i = 0; i < 4; i++) {
+      // Feed 6 video frames (1.2 s @ 5 fps) plus concurrent 16 kHz uplink (440 Hz) + downlink (660 Hz) PCM
+      const uplinkChunk = generateSinePcm16Base64(16000, 0.2, 440);
+      const downlinkChunk = generateSinePcm16Base64(16000, 0.2, 660);
+      for (let i = 0; i < 6; i++) {
         await native.request({
           resourceId: 'review-recorder',
           operationId: randomUUID(),
@@ -159,16 +220,25 @@ describe('Screen Companion Batch 4A host fixes', () => {
           method: 'appendReviewFrame',
           args: {},
         }, AbortSignal.timeout(4000));
-        const audioRes = await native.request({
+        const upRes = await native.request({
           resourceId: 'review-recorder',
           operationId: randomUUID(),
           generation: 1,
-          sequence: i + 10,
+          sequence: i + 20,
           method: 'appendReviewAudio',
-          args: { pcmBase64: audioChunk, sampleRate: 16000, channels: 1 },
+          args: { pcmBase64: uplinkChunk, sampleRate: 16000, channels: 1, direction: 'uplink' },
         }, AbortSignal.timeout(3000)) as Record<string, unknown>;
-        assert.equal(audioRes.appended, true, 'appendReviewAudio must hit active resident ReviewVideoRecorder');
-        await new Promise(r => setTimeout(r, 140));
+        assert.equal(upRes.appended, true, 'uplink appendReviewAudio must hit active resident ReviewVideoRecorder');
+        const downRes = await native.request({
+          resourceId: 'review-recorder',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: i + 40,
+          method: 'appendReviewAudio',
+          args: { pcmBase64: downlinkChunk, sampleRate: 16000, channels: 1, direction: 'downlink' },
+        }, AbortSignal.timeout(3000)) as Record<string, unknown>;
+        assert.equal(downRes.appended, true, 'downlink appendReviewAudio must mix concurrently');
+        await new Promise(r => setTimeout(r, 150));
       }
 
       const stopRes = await native.request({
@@ -182,16 +252,18 @@ describe('Screen Companion Batch 4A host fixes', () => {
       assert.equal(stopRes.recording, false);
       assert.ok(existsSync(outPath) && statSync(outPath).size > 2048);
 
-      // Verify dual stream + non-silent audio via ffprobe / ffmpeg if installed
-      try {
-        const probeRaw = execFileSync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', outPath], { encoding: 'utf8' });
-        const probe = JSON.parse(probeRaw) as { streams?: Array<{ codec_type?: string }> };
-        assert.ok((probe.streams?.length ?? 0) >= 2, `Expected >=2 streams, got ${probe.streams?.length}`);
-        assert.ok(probe.streams?.some(s => s.codec_type === 'video'));
-        assert.ok(probe.streams?.some(s => s.codec_type === 'audio'));
-      } catch {
-        // ffprobe optional on CI
-      }
+      // Strictly verify dual streams + duration sync (|video - audio| <= 0.15 s) + non-silent audio
+      const probeRaw = execFileSync('ffprobe', ['-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format', outPath], { encoding: 'utf8' });
+      const probe = JSON.parse(probeRaw) as { streams?: Array<{ codec_type?: string; duration?: string; sample_rate?: string }> };
+      const videoStream = probe.streams?.find(s => s.codec_type === 'video');
+      const audioStream = probe.streams?.find(s => s.codec_type === 'audio');
+      assert.ok(videoStream, 'MP4 must contain a video stream');
+      assert.ok(audioStream, 'MP4 must contain an audio stream');
+      assert.equal(probe.streams?.length, 2, `Expected exactly 2 streams, got ${probe.streams?.length}`);
+      const videoDur = Number(videoStream.duration ?? 0);
+      const audioDur = Number(audioStream.duration ?? 0);
+      assert.ok(videoDur > 0.5 && audioDur > 0.5, `Expected valid durations, got video=${videoDur} audio=${audioDur}`);
+      assert.ok(Math.abs(videoDur - audioDur) <= 0.15, `Audio/video drift exceeded 0.15s: video=${videoDur}s audio=${audioDur}s`);
     } finally {
       await native.close(2000).catch(() => {});
       rmSync(workDir, { recursive: true, force: true });

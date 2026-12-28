@@ -244,7 +244,7 @@ export function ScreenCompanionSettingsTab() {
   const [companionWaveformPreset, setCompanionWaveformPreset] = useState<CompanionWaveformPreset>('balanced')
   const [companionBlossomBrightenMs, setCompanionBlossomBrightenMs] = useState(220)
   const [companionBlossomDimMs, setCompanionBlossomDimMs] = useState(480)
-  const [companionWaveformFallSpeed, setCompanionWaveformFallSpeed] = useState(0.72)
+  const [companionWaveformFallSpeed, setCompanionWaveformFallSpeed] = useState(0.32)
   const [companionVoiceSpeed, setCompanionVoiceSpeed] = useState(1.0)
   const [companionNotesAlwaysOnTop, setCompanionNotesAlwaysOnTop] = useState(true)
   const [companionOnboardingCompleted, setCompanionOnboardingCompleted] = useState(false)
@@ -272,6 +272,8 @@ export function ScreenCompanionSettingsTab() {
   const [noteContent, setNoteContent] = useState('')
   const [notesBusy, setNotesBusy] = useState(false)
   const [shortcutStates, setShortcutStates] = useState<ShortcutConflictRow[]>([])
+  const [borrowedSources, setBorrowedSources] = useState<string[]>([])
+  const [borrowBusy, setBorrowBusy] = useState(false)
   const [fallbackQueueEnabled, setFallbackQueueEnabled] = useState(false)
   const [fallbackQueue, setFallbackQueue] = useState<string[]>([])
   const [routingSaving, setRoutingSaving] = useState(false)
@@ -714,21 +716,88 @@ export function ScreenCompanionSettingsTab() {
             </p>
           </div>
         </div>
-        {activeConflicts.map(row => (
-          <div key={row.slot} className={`${styles.speedRow} ${styles.prefDivider}`} data-shortcut-conflict={row.slot}>
+        {activeConflicts.map(row => {
+          const rawSource = (row.conflict?.source ?? '').toLowerCase()
+          const borrowableSource = (rawSource === 'raycast' || rawSource === 'alfred' || rawSource === 'spotlight' || rawSource === 'claude')
+            ? rawSource
+            : null
+          const isBorrowed = borrowableSource ? borrowedSources.includes(borrowableSource) : false
+          return (
+            <div key={row.slot} className={`${styles.speedRow} ${styles.prefDivider}`} data-shortcut-conflict={row.slot}>
+              <div className={styles.speedCopy}>
+                <strong>{row.slot}: {row.effective ? formatShortcutBadge(row.effective, isMac) : '—'}</strong>
+                <p className={styles.speedDesc}>{isZh ? (row.conflict?.reasonZh || row.conflict?.reasonEn) : (row.conflict?.reasonEn || row.conflict?.reasonZh)}</p>
+              </div>
+              <div className={styles.queueActions}>
+                {isMac && borrowableSource && (
+                  <StorageButton
+                    disabled={borrowBusy}
+                    onClick={async () => {
+                      const client = api()
+                      if (!client) return
+                      setBorrowBusy(true)
+                      try {
+                        if (isBorrowed) {
+                          const res = await client.restoreShortcut?.(borrowableSource)
+                          if (res?.ok) {
+                            setBorrowedSources(prev => prev.filter(s => s !== borrowableSource))
+                            showToast(isZh ? `已归还 ${borrowableSource} 热键` : `Restored ${borrowableSource} shortcut`)
+                          }
+                        } else {
+                          const res = await client.borrowShortcut?.(borrowableSource)
+                          if (res?.ok) {
+                            setBorrowedSources(prev => [...new Set([...prev, borrowableSource])])
+                            showToast(isZh ? `已临时借用 ${borrowableSource} 冲突热键，退出时自动归还` : `Temporarily borrowed ${borrowableSource} shortcut (auto-restored on exit)`)
+                          }
+                        }
+                        await loadWorkspaceExtras()
+                      } finally {
+                        setBorrowBusy(false)
+                      }
+                    }}
+                  >
+                    {isBorrowed
+                      ? (isZh ? `归还 ${borrowableSource} 热键` : `Restore ${borrowableSource}`)
+                      : (isZh ? `临时借用 ${borrowableSource} 热键` : `Borrow from ${borrowableSource}`)}
+                  </StorageButton>
+                )}
+                {(row.conflict?.suggestions ?? []).slice(0, 2).map(candidate => (
+                  <StorageButton key={candidate} onClick={() => void applySafeShortcut(row.slot, candidate)}>
+                    {t('computer_use_shortcut_conflict_apply').replace('{shortcut}', formatShortcutBadge(candidate, isMac))}
+                  </StorageButton>
+                ))}
+              </div>
+            </div>
+          )
+        })}
+        {isMac && borrowedSources.length > 0 && activeConflicts.length === 0 && (
+          <div className={`${styles.speedRow} ${styles.prefDivider}`} data-borrowed-shortcuts="true">
             <div className={styles.speedCopy}>
-              <strong>{row.slot}: {row.effective ? formatShortcutBadge(row.effective, isMac) : '—'}</strong>
-              <p className={styles.speedDesc}>{row.conflict?.reasonZh || row.conflict?.reasonEn}</p>
+              <strong>{isZh ? `已临时借用热键：${borrowedSources.join('、')}` : `Borrowed shortcuts: ${borrowedSources.join(', ')}`}</strong>
+              <p className={styles.speedDesc}>{isZh ? '退出 Klaus 时会自动归还，也可随时立即归还。' : 'Automatically restored on exit, or restore immediately.'}</p>
             </div>
-            <div className={styles.queueActions}>
-              {(row.conflict?.suggestions ?? []).slice(0, 2).map(candidate => (
-                <StorageButton key={candidate} onClick={() => void applySafeShortcut(row.slot, candidate)}>
-                  {t('computer_use_shortcut_conflict_apply').replace('{shortcut}', formatShortcutBadge(candidate, isMac))}
-                </StorageButton>
-              ))}
-            </div>
+            <StorageButton
+              disabled={borrowBusy}
+              onClick={async () => {
+                const client = api()
+                if (!client) return
+                setBorrowBusy(true)
+                try {
+                  const res = await client.restoreShortcut?.()
+                  if (res?.ok) {
+                    setBorrowedSources([])
+                    showToast(isZh ? '已归还全部借用热键' : 'Restored all borrowed shortcuts')
+                    await loadWorkspaceExtras()
+                  }
+                } finally {
+                  setBorrowBusy(false)
+                }
+              }}
+            >
+              {isZh ? '归还全部热键' : 'Restore All'}
+            </StorageButton>
           </div>
-        ))}
+        )}
       </div>
     </section>
 

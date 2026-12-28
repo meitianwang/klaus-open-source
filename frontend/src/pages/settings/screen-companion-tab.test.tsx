@@ -207,5 +207,55 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(savedKv).toEqual([{ key: 'desktop_pet.realtime_voice.codex', value: 'sage' }])
     rtRoot.unmount()
+
+    // 5. Verify macOS conflicting shortcut Borrow -> Restore flow and default 0.32 fall speed.
+    const borrowedCalls: string[] = []
+    const restoredCalls: Array<string | undefined> = []
+    ;(domWindow as any).settingsApi.computerUse.shortcutConflicts = async () => ({
+      states: [
+        {
+          slot: 'screenCompanion',
+          effective: 'Alt+Space',
+          active: null,
+          conflict: {
+            source: 'raycast',
+            reasonEn: 'Conflicts with Raycast',
+            reasonZh: '与 Raycast 冲突',
+            suggestions: ['Control+Option+Space'],
+          },
+        },
+      ],
+    })
+    ;(domWindow as any).settingsApi.computerUse.borrowShortcut = async (src: string) => {
+      borrowedCalls.push(src)
+      return { ok: true }
+    }
+    ;(domWindow as any).settingsApi.computerUse.restoreShortcut = async (src?: string) => {
+      restoredCalls.push(src)
+      return { ok: true, restored: src ? [src] : ['raycast'] }
+    }
+    const borrowHost = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(borrowHost)
+    const borrowRoot = createRoot(borrowHost as unknown as Element)
+    flushSync(() => { borrowRoot.render(<ScreenCompanionSettingsTab />) })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const conflictRow = borrowHost.querySelector('[data-shortcut-conflict="screenCompanion"]')
+    expect(conflictRow).not.toBeNull()
+    const borrowBtn = Array.from(conflictRow?.querySelectorAll('button') ?? []).find(b =>
+      (b.textContent ?? '').toLowerCase().includes('raycast'),
+    ) as unknown as HTMLButtonElement | undefined
+    expect(borrowBtn).toBeDefined()
+    borrowBtn?.click()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(borrowedCalls).toEqual(['raycast'])
+    const restoreBtn = Array.from(conflictRow?.querySelectorAll('button') ?? []).find(b =>
+      (b.textContent ?? '').includes('Restore') || (b.textContent ?? '').includes('归还'),
+    ) as unknown as HTMLButtonElement | undefined
+    expect(restoreBtn).toBeDefined()
+    restoreBtn?.click()
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(restoredCalls).toEqual(['raycast'])
+    expect(borrowHost.textContent).not.toContain('0.72')
+    borrowRoot.unmount()
   })
 })

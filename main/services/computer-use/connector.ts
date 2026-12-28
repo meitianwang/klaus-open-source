@@ -1424,8 +1424,13 @@ export class ComputerUseConnector {
                   const elements = Array.isArray(axStatePayload.elements) ? axStatePayload.elements as Row[] : [];
                   const comp = axStatePayload.axCompression && typeof axStatePayload.axCompression === 'object' ? axStatePayload.axCompression as Row : undefined;
                   const diff = axStatePayload.axDiff && typeof axStatePayload.axDiff === 'object' ? axStatePayload.axDiff as Row : undefined;
+                  const profile = axStatePayload.appAxProfile && typeof axStatePayload.appAxProfile === 'object' ? axStatePayload.appAxProfile as Row : undefined;
+                  const profileFamily = typeof profile?.family === 'string' && profile.family.trim() ? profile.family.trim() : 'standard';
+                  const voiceOverFlag = axStatePayload.voiceOverActive === true ? 'on' : 'off';
+                  const webMarkdown = typeof axStatePayload.webMarkdown === 'string' ? axStatePayload.webMarkdown.trim() : '';
+                  const markdownExcerpt = webMarkdown ? `\n[web_markdown]\n${webMarkdown.slice(0, 2400)}` : '';
                   const topLines = elements.slice(0, 60).map(el => `[${String(el.ref ?? el.index ?? '')}] ${String(el.role ?? '')} ${String(el.title ?? el.label ?? el.value ?? '')}`.trim()).join('\n');
-                  axFallbackNotice = `\n[ax_state rev=${String(axStatePayload.axRevision ?? 0)}${comp ? ` nodes=${String(comp.compressedNodeCount ?? elements.length)}/${String(comp.rawNodeCount ?? elements.length)} ratio=${String(comp.compressionRatio ?? 1)}` : ''}${diff ? ` incremental=${String(diff.incremental === true)} cacheHit=${String(diff.cacheHit === true)} changed=${String(diff.changedCount ?? 0)}` : ''}]\n${topLines}`;
+                  axFallbackNotice = `\n[ax_state rev=${String(axStatePayload.axRevision ?? 0)} profile=${profileFamily} voiceover=${voiceOverFlag}${comp ? ` nodes=${String(comp.compressedNodeCount ?? elements.length)}/${String(comp.rawNodeCount ?? elements.length)} ratio=${String(comp.compressionRatio ?? 1)}` : ''}${diff ? ` incremental=${String(diff.incremental === true)} cacheHit=${String(diff.cacheHit === true)} changed=${String(diff.changedCount ?? 0)}` : ''}]\n${topLines}${markdownExcerpt}`;
                 }
               } catch { /* non-fatal when helper lacks axState */ }
             }
@@ -1456,7 +1461,18 @@ export class ComputerUseConnector {
                 ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
                 ...(state.pointer ? { pointer: state.pointer } : {}),
                 ...(state.thumbnailStrip ? { thumbnailStrip: { width: state.thumbnailStrip.width, height: state.thumbnailStrip.height, activeDisplayId: state.thumbnailStrip.activeDisplayId, attached: attachThumbnailStrip } } : {}),
-                ...(axStatePayload ? { axState: { axRevision: axStatePayload.axRevision, axCompression: axStatePayload.axCompression, axDiff: axStatePayload.axDiff } } : {}),
+                ...(axStatePayload ? {
+                  axState: {
+                    axRevision: axStatePayload.axRevision,
+                    axCompression: axStatePayload.axCompression,
+                    axDiff: axStatePayload.axDiff,
+                    appAxProfile: axStatePayload.appAxProfile,
+                    voiceOverActive: axStatePayload.voiceOverActive === true,
+                    ...(typeof axStatePayload.webMarkdown === 'string' && axStatePayload.webMarkdown.trim()
+                      ? { webMarkdown: axStatePayload.webMarkdown.trim().slice(0, 2400) }
+                      : {}),
+                  },
+                } : {}),
                 ...(state.secureInputActive ? { secureInputActive: true } : {}),
                 ...(state.redactedWindowCount ? { redactedWindowCount: state.redactedWindowCount } : {}),
                 ...(visualFastTrackMeta ? { fastTrack: visualFastTrackMeta } : {}),
