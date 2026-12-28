@@ -1232,15 +1232,15 @@ export function resolveNeedsYouQuickAction(
 export function formatNeedsYouOptionReply(
   selectedLabels: readonly string[],
   otherText = '',
+  multiSelect = false,
 ): string {
   const labels = selectedLabels.map(s => s.trim()).filter(Boolean)
-  const note = otherText.trim()
-  if (labels.length === 0) return note
+  const custom = otherText.trim()
+  if (labels.length === 0) return custom
   const isZh = (win()?.currentLang ?? 'en') === 'zh'
-  const joined = labels.join(isZh ? '、' : ', ')
-  const chosenPart = `${tGlobal('bots_home_options_selected_prefix')}${joined}`
-  if (!note) return chosenPart
-  return `${chosenPart}${isZh ? '；' : '; '}${tGlobal('bots_home_options_extra_prefix')}${note}`
+  const sep = isZh ? '、' : ', '
+  const parts = multiSelect && custom ? [...labels, custom] : labels
+  return `${tGlobal('bots_home_options_selected_prefix')}${parts.join(sep)}`
 }
 
 export async function respondToLiveWorkerAskPrompt(
@@ -1251,12 +1251,14 @@ export async function respondToLiveWorkerAskPrompt(
 ): Promise<{ answered: true }> {
   const rawQuestions = Array.isArray(prompt.req.toolInput?.questions) ? prompt.req.toolInput.questions : []
   const firstQuestion = rawQuestions.length === 1 && rawQuestions[0] && typeof rawQuestions[0] === 'object'
-    ? (rawQuestions[0] as { id?: string; question?: string })
+    ? (rawQuestions[0] as { id?: string; question?: string; multiSelect?: boolean })
     : null
   if (!firstQuestion || typeof firstQuestion.question !== 'string' || !firstQuestion.question.trim()) {
     throw new Error(tGlobal('bots_home_options_submit_failed'))
   }
-  const parts = [...selectedRawLabels.map(s => s.trim()).filter(Boolean), otherText.trim()].filter(Boolean)
+  const selected = selectedRawLabels.map(s => s.trim()).filter(Boolean)
+  const custom = firstQuestion.multiSelect === true || selected.length === 0 ? otherText.trim() : ''
+  const parts = [...selected, custom].filter(Boolean)
   if (parts.length === 0) {
     throw new Error(tGlobal('bots_home_options_submit_failed'))
   }
@@ -2159,7 +2161,7 @@ export async function replyToBotNeedsYouItem(
   const chosenOptions = (selectedOptions ?? []).map(s => s.trim()).filter(Boolean)
   const trimmed = replyText.trim()
   const formattedUserChoice = chosenOptions.length > 0
-    ? formatNeedsYouOptionReply(chosenOptions, trimmed)
+    ? formatNeedsYouOptionReply(chosenOptions, trimmed, item.multiSelect === true)
     : trimmed
 
   // One-click retry on a failed scheduled task triggers the task directly when

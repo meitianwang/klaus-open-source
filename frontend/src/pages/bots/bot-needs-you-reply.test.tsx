@@ -619,18 +619,34 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       expect(upsertCalls[4]?.options).toBeNull()
       expect(upsertCalls[4]?.multiSelect).toBeNull()
 
+      // Single-select ignores any leftover custom text when a preset option is selected (no supplementary-note suffix).
       await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
-        { ...optionItem, id: 'item-options-multiple' },
+        { ...optionItem, id: 'item-options-single-leftover', multiSelect: false },
+        '这段草稿不应拼接',
+        null,
+        ['直接全量发布'],
+      )
+      expect(chatSendCalls[6]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 灰度发布方案] 已选择：直接全量发布',
+      })
+
+      // Multi-select combines checked options and custom answer as equal items without supplementary-note prefix.
+      await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        { ...optionItem, id: 'item-options-multiple', multiSelect: true },
         '顺便开启告警静默 10 分钟',
         null,
         ['10% 灰度 30 分钟', '直接全量发布'],
       )
-      expect(chatSendCalls[6]).toEqual({
+      expect(chatSendCalls[7]).toEqual({
         sessionId: 'ops-home-1',
-        text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟、直接全量发布；补充建议：顺便开启告警静默 10 分钟',
+        text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟、直接全量发布、顺便开启告警静默 10 分钟',
       })
+      expect(chatSendCalls[7]?.text).not.toContain('补充建议')
 
+      // Custom answer without selecting any preset option sends the user's answer directly.
       await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
         { ...optionItem, id: 'item-options-custom' },
@@ -638,18 +654,170 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
         [],
       )
-      expect(chatSendCalls[7]).toEqual({
+      expect(chatSendCalls[8]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 改成先发测试环境再说',
       })
+      expect(chatSendCalls[8]?.text).not.toContain('已选择')
+      expect(chatSendCalls[8]?.text).not.toContain('补充建议')
     } finally {
       ;(globalThis as any).window.klaus.bots.activity = previousActivityFn
     }
   })
 
+  test('NeedsYou decision state aligns with AskUserQuestion single-select mutual exclusion and multi-select coexistence', async () => {
+    const {
+      changeNeedsYouCustomInput,
+      focusNeedsYouCustomInput,
+      initialNeedsYouDecisionDraft,
+      resolveNeedsYouDecisionSubmission,
+      selectNeedsYouOption,
+    } = await import('./needs-you-decision-state')
+    const { formatNeedsYouOptionReply } = await import('./store')
+    const { NeedsYouCard } = await import('./BotRightPanel')
+
+    const options = [
+      { displayLabel: '验收通过，推送三仓', rawLabel: '验收通过，推送三仓 (推荐)', recommended: true },
+      { displayLabel: '还需要微调，先不推送', rawLabel: '还需要微调，先不推送', recommended: false },
+      { displayLabel: '先关预览，暂缓推送', rawLabel: '先关预览，暂缓推送', recommended: false },
+    ]
+
+    // 1. Single-select starts with recommended option selected.
+    const initial = initialNeedsYouDecisionDraft(options, false)
+    expect(initial).toEqual({ selectedIndices: [0], reply: '' })
+
+    // 2. Focusing custom input clears preset selection automatically.
+    const focused = focusNeedsYouCustomInput(initial, true, false)
+    expect(focused.selectedIndices).toEqual([])
+    expect(resolveNeedsYouDecisionSubmission(focused, options, false).canSubmit).toBe(false)
+
+    // 3. Typing custom answer without selecting any preset option enables Confirm and submits raw custom answer.
+    const typed = changeNeedsYouCustomInput(initial, '先对齐交互细节再验收', true, false)
+    expect(typed.selectedIndices).toEqual([])
+    expect(typed.reply).toBe('先对齐交互细节再验收')
+    const customSub = resolveNeedsYouDecisionSubmission(typed, options, false)
+    expect(customSub).toEqual({
+      displayLabels: [],
+      rawLabels: [],
+      customReply: '先对齐交互细节再验收',
+      canSubmit: true,
+    })
+    expect(formatNeedsYouOptionReply(customSub.displayLabels, customSub.customReply, false)).toBe('先对齐交互细节再验收')
+
+    // Whitespace-only input cannot submit when no preset option is selected.
+    const blankTyped = changeNeedsYouCustomInput(initial, '   ', true, false)
+    expect(blankTyped.selectedIndices).toEqual([])
+    expect(resolveNeedsYouDecisionSubmission(blankTyped, options, false).canSubmit).toBe(false)
+
+    // 4. Clicking a preset option after typing retains the draft text but submits only the chosen option.
+    const switchedToPreset = selectNeedsYouOption(typed, 1, false)
+    expect(switchedToPreset.selectedIndices).toEqual([1])
+    expect(switchedToPreset.reply).toBe('先对齐交互细节再验收')
+    const presetSub = resolveNeedsYouDecisionSubmission(switchedToPreset, options, false)
+    expect(presetSub).toEqual({
+      displayLabels: ['还需要微调，先不推送'],
+      rawLabels: ['还需要微调，先不推送'],
+      customReply: '',
+      canSubmit: true,
+    })
+    expect(formatNeedsYouOptionReply(presetSub.displayLabels, presetSub.customReply, false)).toBe('已选择：还需要微调，先不推送')
+
+    // 5. Focusing custom input again clears the preset highlight and restores the retained custom answer.
+    const refocused = focusNeedsYouCustomInput(switchedToPreset, true, false)
+    expect(refocused.selectedIndices).toEqual([])
+    expect(resolveNeedsYouDecisionSubmission(refocused, options, false)).toEqual({
+      displayLabels: [],
+      rawLabels: [],
+      customReply: '先对齐交互细节再验收',
+      canSubmit: true,
+    })
+
+    // 6. Multi-select allows checking options alongside a custom answer, or custom-only without checked options.
+    const multiInitial = initialNeedsYouDecisionDraft(options, true)
+    expect(multiInitial).toEqual({ selectedIndices: [], reply: '' })
+    const multiChecked = selectNeedsYouOption(selectNeedsYouOption(multiInitial, 0, true), 2, true)
+    const multiFocused = focusNeedsYouCustomInput(multiChecked, true, true)
+    expect(multiFocused.selectedIndices).toEqual([0, 2])
+    const multiTyped = changeNeedsYouCustomInput(multiFocused, '顺便补一版暗色截图', true, true)
+    expect(multiTyped.selectedIndices).toEqual([0, 2])
+    const multiSub = resolveNeedsYouDecisionSubmission(multiTyped, options, true)
+    expect(multiSub).toEqual({
+      displayLabels: ['验收通过，推送三仓', '先关预览，暂缓推送'],
+      rawLabels: ['验收通过，推送三仓 (推荐)', '先关预览，暂缓推送'],
+      customReply: '顺便补一版暗色截图',
+      canSubmit: true,
+    })
+    expect(formatNeedsYouOptionReply(multiSub.displayLabels, multiSub.customReply, true)).toBe(
+      '已选择：验收通过，推送三仓、先关预览，暂缓推送、顺便补一版暗色截图',
+    )
+
+    // English formatting also omits any supplementary-note prefix.
+    ;(globalThis as any).window.currentLang = 'en'
+    expect(formatNeedsYouOptionReply(['Option A', 'Option B'], 'Custom choice', true)).toBe(
+      'Selected: Option A, Option B, Custom choice',
+    )
+    expect(formatNeedsYouOptionReply(['Option A'], 'Ignored draft', false)).toBe('Selected: Option A')
+    expect(formatNeedsYouOptionReply([], 'Custom choice', false)).toBe('Custom choice')
+    ;(globalThis as any).window.currentLang = 'zh'
+
+    // 7. Rendered NeedsYouCard uses independent-answer placeholder, Confirm CTA, and zero hover tooltips.
+    const html = renderToStaticMarkup(
+      <NeedsYouCard
+        bot={{
+          id: 'bot-dev',
+          name: '开发 Bot',
+          description: 'Coordinator',
+          tone: 'cobalt',
+          glyph: 'code',
+          skills: [],
+          autonomy: 'ask',
+          paused: false,
+          boundChannels: [],
+          disabledConnectors: [],
+          lookAround: { on: false, every: 'every-4h', weekdaysOnly: true, focus: '' },
+          homeSessionId: 'home-1',
+          createdAt: 1,
+          updatedAt: 1,
+          soulMarkdown: '',
+          botDir: '/tmp/bot-dev',
+          memoryPath: '/tmp/bot-dev/MEMORY.md',
+        }}
+        item={{
+          id: 'item-decision-render',
+          botId: 'bot-dev',
+          title: '推送拍板',
+          summary: '',
+          status: 'needs_you',
+          purpose: 'decision',
+          needsYouReason: 'decision',
+          question: '请确认下一步处理方式',
+          options: [
+            { label: '验收通过，推送三仓', recommended: true },
+            { label: '还需要微调，先不推送' },
+          ],
+          multiSelect: false,
+          snoozedUntil: null,
+          linkedSessionIds: [],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: 100,
+          updatedAt: 200,
+        }}
+        dispatchedLookup={new Map()}
+      />,
+    )
+    expect(html).toContain('placeholder="或直接输入你的回答…"')
+    expect(html).not.toContain('其他建议（选填）')
+    expect(html).toContain('aria-label="其他（请说明）"')
+    expect(html).toContain('>确认<')
+    expect(html).not.toContain(' title=')
+    expect(html).not.toContain('data-klaus-tip')
+  })
+
   test('respondToLiveWorkerAskPrompt submits single-question AskUserQuestion answers over permission or elicit IPC and clears tracking', async () => {
     const { respondToLiveWorkerAskPrompt } = await import('./store')
 
+    // Single-select with a preset option ignores leftover draft text (matching AskUserQuestion).
     await respondToLiveWorkerAskPrompt(
       'worker-ask-1',
       {
@@ -681,10 +849,43 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     expect(permissionRespondCalls[0]?.requestId).toBe('req-perm-1')
     expect(permissionRespondCalls[0]?.decision).toBe('allow')
     expect((permissionRespondCalls[0]?.updatedInput as any)?.answers).toEqual({
-      db_ver: 'PostgreSQL 16 (Recommended), Keep existing port 5432',
+      db_ver: 'PostgreSQL 16 (Recommended)',
     })
     expect(untrackCalls).toEqual(['req-perm-1'])
 
+    // Single-select with custom answer only submits the custom text directly.
+    await respondToLiveWorkerAskPrompt(
+      'worker-ask-1b',
+      {
+        kind: 'ask',
+        sessionId: 'worker-ask-1b',
+        startedAt: 100,
+        req: {
+          requestId: 'req-perm-1b',
+          toolName: 'AskUserQuestion',
+          toolInput: {
+            questions: [
+              {
+                id: 'db_ver',
+                question: 'Pick database version',
+                options: [
+                  { label: 'PostgreSQL 16 (Recommended)', description: 'LTS' },
+                  { label: 'PostgreSQL 17' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      [],
+      'Use SQLite locally instead',
+    )
+    expect(permissionRespondCalls).toHaveLength(2)
+    expect((permissionRespondCalls[1]?.updatedInput as any)?.answers).toEqual({
+      db_ver: 'Use SQLite locally instead',
+    })
+
+    // Multi-select combines checked options and custom answer cleanly.
     await respondToLiveWorkerAskPrompt(
       'worker-ask-2',
       {
@@ -707,7 +908,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         },
       },
       ['CN', 'US'],
-      '',
+      'EU',
     )
     expect(elicitRespondCalls).toEqual([
       {
@@ -715,12 +916,12 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         response: {
           kind: 'answers',
           answers: {
-            'Select target regions': 'CN, US',
+            'Select target regions': 'CN, US, EU',
           },
         },
       },
     ])
-    expect(untrackCalls).toEqual(['req-perm-1', 'req-elicit-2'])
+    expect(untrackCalls).toEqual(['req-perm-1', 'req-perm-1b', 'req-elicit-2'])
   })
 
   test('BotRightPanel renders Open-to-approve/respond actions instead of broken inline inputs for waiting Workers, keeps inline input for coordinator items, and labels canceled items Stopped', async () => {
@@ -1106,8 +1307,9 @@ describe('Bot right-panel Needs You inline reply routing', () => {
       expect(optionsHtml).toContain('data-needs-you-action="answer_worker_ask"')
       expect(optionsHtml).toContain('在线滚动迁移')
       expect(optionsHtml).not.toContain('在线滚动迁移 (Recommended)')
-      expect(optionsHtml).toContain('其他建议（选填）…')
-      expect(optionsHtml).toContain('或输入其他建议…')
+      expect(optionsHtml).toContain('或直接输入你的回答…')
+      expect(optionsHtml).toContain('或输入其他回答…')
+      expect(optionsHtml).not.toContain('其他建议（选填）')
       expect(optionsHtml).not.toContain(' title=')
       expect(optionsHtml).not.toContain('data-klaus-tip')
     } finally {

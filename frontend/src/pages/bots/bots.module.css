@@ -462,6 +462,15 @@
   border-color: var(--accent);
 }
 
+.inlineReplyInputActive {
+  border-color: color-mix(in srgb, var(--fg) 45%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, var(--bg));
+}
+
+.inlineReplyInputMuted {
+  color: var(--fg-tertiary);
+}
+
 .inlineReplyInput:disabled {
   opacity: 0.6;
 }

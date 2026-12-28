@@ -53,6 +53,16 @@ import { FieldInfoButton } from './FieldInfoButton'
 import { BotFollowupChecksSection } from './BotFollowupChecksSection'
 import { BotStandingRulesEditor } from './BotStandingRulesEditor'
 import {
+  changeNeedsYouCustomInput,
+  focusNeedsYouCustomInput,
+  initialNeedsYouDecisionDraft,
+  initialNeedsYouSelectedOptionIndices,
+  resolveNeedsYouDecisionSubmission,
+  selectNeedsYouOption,
+  type NeedsYouDecisionDraft,
+  type NeedsYouDecisionOption,
+} from './needs-you-decision-state'
+import {
   acceptBotSuggestion,
   activeNeedsYouItems,
   computeBotMetrics,
@@ -1194,16 +1204,9 @@ function notifyBotPanelActionError(error: unknown): void {
   ;(window as any).showToast?.(message)
 }
 
-interface CardOptionEntry {
-  displayLabel: string
-  rawLabel: string
-  description?: string
-  recommended: boolean
-}
-
 function extractLiveSingleWorkerAsk(
   prompts: readonly SessionPendingPromptItem[],
-): { prompt: SessionPendingPromptItem; questionText: string; options: CardOptionEntry[]; multiSelect: boolean } | null {
+): { prompt: SessionPendingPromptItem; questionText: string; options: NeedsYouDecisionOption[]; multiSelect: boolean } | null {
   for (const prompt of prompts) {
     if (prompt.kind !== 'ask') continue
     if ((prompt.req.responseChannel as string | undefined) === 'async-question') continue
@@ -1211,7 +1214,7 @@ function extractLiveSingleWorkerAsk(
     if (rawQuestions.length !== 1) continue
     const q = rawQuestions[0] as { question?: unknown; options?: unknown[]; multiSelect?: unknown } | undefined
     if (!q || typeof q.question !== 'string' || !q.question.trim() || !Array.isArray(q.options)) continue
-    const options: CardOptionEntry[] = []
+    const options: NeedsYouDecisionOption[] = []
     for (const rawOpt of q.options) {
       if (!rawOpt || typeof rawOpt !== 'object') continue
       const o = rawOpt as { label?: unknown; description?: unknown; recommended?: unknown }
@@ -1237,13 +1240,7 @@ function extractLiveSingleWorkerAsk(
   return null
 }
 
-function initialSelectedOptionIndices(options: readonly CardOptionEntry[], multiSelect: boolean): number[] {
-  if (multiSelect || options.length === 0) return []
-  const recommendedIdx = options.findIndex(opt => opt.recommended)
-  return recommendedIdx >= 0 ? [recommendedIdx] : []
-}
-
-function NeedsYouCard({
+export function NeedsYouCard({
   bot,
   item,
   dispatchedLookup,
@@ -1258,7 +1255,6 @@ function NeedsYouCard({
   const locale = currentLocaleKind()
   const snap = useBotsState()
   const activity = snap.activityByBotId[bot.id]
-  const [reply, setReply] = useState('')
   const [sending, setSending] = useState(false)
   const linkedSessionId = item.linkedSessionIds[0] ?? null
   const linkedInfo = linkedSessionId ? dispatchedLookup.get(linkedSessionId) : undefined
@@ -1290,7 +1286,7 @@ function NeedsYouCard({
     [linkedWorkerWaiting, isApprovalWait, linkedPrompts],
   )
 
-  const itemOptions: CardOptionEntry[] = useMemo(
+  const itemOptions: NeedsYouDecisionOption[] = useMemo(
     () => (item.options ?? []).map((opt: BotItemOption) => {
       const parsed = stripBotOptionRecommendedSuffix(opt.label)
       return {
@@ -1313,37 +1309,38 @@ function NeedsYouCard({
   const showOpenSessionOnly = Boolean(linkedWorkerWaiting && linkedSessionId && !liveWorkerAsk)
 
   const optionsKey = `${item.id}:${liveWorkerAsk?.prompt.req.requestId ?? ''}:${effectiveMultiSelect ? 'm' : 's'}:${effectiveOptions.map(o => `${o.rawLabel}:${o.recommended ? 1 : 0}`).join('|')}`
-  const [selectedIndices, setSelectedIndices] = useState<number[]>(() =>
-    initialSelectedOptionIndices(effectiveOptions, effectiveMultiSelect),
+  const [draft, setDraft] = useState<NeedsYouDecisionDraft>(() =>
+    initialNeedsYouDecisionDraft(effectiveOptions, effectiveMultiSelect),
   )
   const prevOptionsKeyRef = useRef(optionsKey)
   useEffect(() => {
     if (prevOptionsKeyRef.current !== optionsKey) {
       prevOptionsKeyRef.current = optionsKey
-      setSelectedIndices(initialSelectedOptionIndices(effectiveOptions, effectiveMultiSelect))
+      setDraft(prev => ({
+        ...prev,
+        selectedIndices: initialNeedsYouSelectedOptionIndices(effectiveOptions, effectiveMultiSelect),
+      }))
     }
   }, [optionsKey, effectiveOptions, effectiveMultiSelect])
 
+  const selectedIndices = draft.selectedIndices
+  const reply = draft.reply
   const quickAction = resolveNeedsYouQuickAction(bot.id, item, linkedInfo ?? null, activity)
   const isRetryAction = !hasOptions && (quickAction.kind === 'retry_automation' || quickAction.kind === 'retry_worker')
   const trimmedReply = reply.trim()
   const hasCustomReply = trimmedReply.length > 0
-  const hasSelectedOption = hasOptions && selectedIndices.some(idx => Boolean(effectiveOptions[idx]))
+  const submission = resolveNeedsYouDecisionSubmission(draft, effectiveOptions, effectiveMultiSelect)
+  const hasSelectedOption = hasOptions && submission.displayLabels.length > 0
+  const customAnswerActive = hasOptions && !hasSelectedOption && hasCustomReply
+  const customDraftInactive = hasOptions && !effectiveMultiSelect && hasSelectedOption && hasCustomReply
   const isAutomationRunning = !hasOptions && !hasCustomReply && quickAction.kind === 'retry_automation' && quickAction.automation.running
   const canSubmit = hasOptions
-    ? (hasSelectedOption || hasCustomReply)
+    ? submission.canSubmit
     : !isAutomationRunning
 
   const toggleOption = (idx: number) => {
     if (sending) return
-    setSelectedIndices(prev => {
-      if (effectiveMultiSelect) {
-        return prev.includes(idx)
-          ? prev.filter(i => i !== idx)
-          : [...prev, idx].sort((a, b) => a - b)
-      }
-      return prev.length === 1 && prev[0] === idx ? [] : [idx]
-    })
+    setDraft(prev => selectNeedsYouOption(prev, idx, effectiveMultiSelect))
   }
 
   const primaryActionKind = liveWorkerAsk
@@ -1355,7 +1352,7 @@ function NeedsYouCard({
   const primaryActionLabel = sending
     ? t(
       hasOptions
-        ? (hasSelectedOption ? 'bots_home_reply_confirming' : 'bots_home_reply_sending')
+        ? 'bots_home_reply_confirming'
         : hasCustomReply
           ? 'bots_home_reply_sending'
           : isRetryAction
@@ -1365,13 +1362,13 @@ function NeedsYouCard({
     : isAutomationRunning
       ? t('bots_auto_status_running')
       : hasOptions
-        ? (hasSelectedOption || !hasCustomReply ? t('bots_home_reply_confirm') : t('bots_home_reply_send'))
+        ? t('bots_home_reply_confirm')
         : hasCustomReply
           ? t('bots_home_reply_send')
           : t(isRetryAction ? 'bots_home_reply_retry' : 'bots_home_reply_confirm')
 
   const inputPlaceholder = hasOptions
-    ? t(hasSelectedOption ? 'bots_home_reply_placeholder_options' : 'bots_home_reply_placeholder_options_empty')
+    ? t(effectiveMultiSelect ? 'bots_home_reply_placeholder_options_multi' : 'bots_home_reply_placeholder_options')
     : t(isRetryAction ? 'bots_home_reply_placeholder_retry' : 'bots_home_reply_placeholder')
 
   const handleSubmit = async () => {
@@ -1379,22 +1376,21 @@ function NeedsYouCard({
     setSending(true)
     try {
       if (liveWorkerAsk && linkedSessionId) {
-        const chosenRawLabels = selectedIndices
-          .map(idx => effectiveOptions[idx]?.rawLabel)
-          .filter((label): label is string => Boolean(label))
-        await respondToLiveWorkerAskPrompt(linkedSessionId, liveWorkerAsk.prompt, chosenRawLabels, trimmedReply)
-        setReply('')
+        await respondToLiveWorkerAskPrompt(
+          linkedSessionId,
+          liveWorkerAsk.prompt,
+          submission.rawLabels,
+          submission.customReply,
+        )
+        setDraft(prev => ({ ...prev, reply: '' }))
         return
       }
-      const chosenLabels = hasOptions
-        ? selectedIndices
-            .map(idx => effectiveOptions[idx]?.displayLabel)
-            .filter((label): label is string => Boolean(label))
-        : undefined
+      const chosenLabels = hasOptions ? submission.displayLabels : undefined
+      const replyForSubmit = hasOptions ? submission.customReply : trimmedReply
       const outcome = await replyToBotNeedsYouItem(
         bot,
         item,
-        trimmedReply,
+        replyForSubmit,
         linkedInfo ?? null,
         chosenLabels,
       )
@@ -1402,7 +1398,7 @@ function NeedsYouCard({
         jumpFromBotToSession(outcome.targetSessionId, bot.id)
         return
       }
-      setReply('')
+      setDraft(prev => ({ ...prev, reply: '' }))
     } catch (error) {
       notifyBotPanelActionError(error)
     } finally {
@@ -1519,11 +1515,17 @@ function NeedsYouCard({
           <div className={styles.inlineReplyRow}>
             <input
               type="text"
-              className={styles.inlineReplyInput}
+              className={`${styles.inlineReplyInput}${customAnswerActive ? ` ${styles.inlineReplyInputActive}` : ''}${customDraftInactive ? ` ${styles.inlineReplyInputMuted}` : ''}`}
+              aria-label={hasOptions ? t('question_other') : undefined}
+              data-custom-active={customAnswerActive ? 'true' : 'false'}
               value={reply}
               disabled={sending}
               placeholder={inputPlaceholder}
-              onChange={e => setReply(e.target.value)}
+              onFocus={() => setDraft(prev => focusNeedsYouCustomInput(prev, hasOptions, effectiveMultiSelect))}
+              onChange={e => {
+                const nextValue = e.target.value
+                setDraft(prev => changeNeedsYouCustomInput(prev, nextValue, hasOptions, effectiveMultiSelect))
+              }}
               onKeyDown={e => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault()
