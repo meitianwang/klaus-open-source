@@ -27,6 +27,37 @@ export interface CommandMenuSession {
   projectLabel: string | null
   pinned: boolean
   updatedAt: number
+  /** Optional local workspace id for current-workspace filtering. */
+  workspaceId?: string | null
+  /** Optional normalized local project root for current-workspace filtering. */
+  projectRoot?: string | null
+}
+
+export type CommandMenuArchiveScope = 'active' | 'all' | 'archived'
+export type CommandMenuWorkspaceScope = 'all' | 'current'
+
+export interface CommandMenuScopeContext {
+  workspaceId?: string
+  projectRoot?: string
+  label: string
+}
+
+export interface CommandMenuContentHit {
+  sessionId: string
+  title: string
+  projectLabel: string | null
+  archived: boolean
+  role: 'user' | 'assistant' | 'tool' | 'summary'
+  snippet: string
+  matches: number
+  messageUuid?: string
+  updatedAt: number
+  rawSession: Record<string, unknown>
+}
+
+export interface SnippetPart {
+  text: string
+  hit: boolean
 }
 
 export interface CommandMenuLocation {
@@ -109,6 +140,74 @@ export function chatSearchPlan(mode: CommandMenuMode, chatSearchIntent: boolean,
   return trimmed.length < ROOT_MIN_QUERY_LENGTH
     ? null
     : { includeContentResults: trimmed.length >= ROOT_CONTENT_QUERY_LENGTH, maxResults: ROOT_MAX_RESULTS }
+}
+
+/**
+ * Whether cross-session message body search should run for the current query
+ * and filter state. Supports immediate body search when chat-search intent or
+ * explicit archive/workspace filters are active, and permits 2-character
+ * non-ASCII queries (e.g. CJK terms) in plain root mode.
+ */
+export function shouldRunContentSearch(
+  mode: CommandMenuMode,
+  chatSearchIntent: boolean,
+  query: string,
+  archiveScope: CommandMenuArchiveScope = 'active',
+  workspaceScope: CommandMenuWorkspaceScope = 'all',
+): boolean {
+  if (mode !== 'root') return false
+  const trimmed = query.trim()
+  if (trimmed.length === 0) return false
+  if (chatSearchIntent || archiveScope !== 'active' || workspaceScope !== 'all') return true
+  if (trimmed.length >= ROOT_CONTENT_QUERY_LENGTH) return true
+  return trimmed.length >= ROOT_MIN_QUERY_LENGTH && /[^\x00-\x7f]/.test(trimmed)
+}
+
+/**
+ * Split a plain-text snippet into literal ASCII-case-insensitive match spans
+ * for safe React rendering (never parses HTML or regex syntax).
+ */
+export function splitLiteralHighlight(text: string, query: string): SnippetPart[] {
+  if (!text) return []
+  const needle = query.trim()
+  if (!needle) return [{ text, hit: false }]
+  const lowerText = text.toLowerCase()
+  const lowerNeedle = needle.toLowerCase()
+  if (!lowerNeedle) return [{ text, hit: false }]
+  const parts: SnippetPart[] = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const idx = lowerText.indexOf(lowerNeedle, cursor)
+    if (idx === -1) {
+      parts.push({ text: text.slice(cursor), hit: false })
+      break
+    }
+    if (idx > cursor) parts.push({ text: text.slice(cursor, idx), hit: false })
+    parts.push({ text: text.slice(idx, idx + needle.length), hit: true })
+    cursor = idx + needle.length
+  }
+  return parts
+}
+
+/** Filter in-memory active sessions by the optional current workspace/project scope. */
+export function filterSessionsByScope(
+  sessions: readonly CommandMenuSession[],
+  workspaceScope: CommandMenuWorkspaceScope,
+  currentScope: CommandMenuScopeContext | null,
+): CommandMenuSession[] {
+  if (workspaceScope !== 'current' || !currentScope) return [...sessions]
+  if (currentScope.workspaceId) {
+    return sessions.filter(session => session.workspaceId === currentScope.workspaceId)
+  }
+  if (currentScope.projectRoot) {
+    const target = pathCompareKey(currentScope.projectRoot)
+    return sessions.filter(session => {
+      if (!session.projectRoot) return false
+      const key = pathCompareKey(session.projectRoot)
+      return key === target || key.startsWith(`${target}/`) || key.startsWith(`${target}\\`)
+    })
+  }
+  return [...sessions]
 }
 
 /** The reserved "import" query that suppresses command matching. */
@@ -357,6 +456,7 @@ export const QUICK_ACTION_IDS = [
 /** A flat, keyboard-navigable row list: section headers are not rows. */
 export type CommandMenuRow =
   | { kind: 'session'; session: CommandMenuSession; fragments: MatchFragment[] | null }
+  | { kind: 'contentHit'; hit: CommandMenuContentHit }
   | { kind: 'location'; location: CommandMenuLocation; fragments: MatchFragment[] | null }
   | { kind: 'command'; command: CommandMenuCommand }
   | { kind: 'option'; option: CommandMenuOption }

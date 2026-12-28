@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 897,
+    "registeredInvoke": 899,
     "registeredPush": 103,
     "roles": 16
   },
@@ -712,6 +712,7 @@
         "session:archive",
         "session:background-process-output",
         "session:background-processes",
+        "session:cancel-search",
         "session:clear-workdir",
         "session:delete",
         "session:export",
@@ -745,6 +746,7 @@
         "session:rename",
         "session:runtime-state",
         "session:scan-missing",
+        "session:search",
         "session:set-collaboration-mode",
         "session:set-fast-mode",
         "session:set-main-model",

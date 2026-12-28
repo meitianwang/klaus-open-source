@@ -320,7 +320,8 @@ void (async () => {
       // 884 adds `settings:computer-use:set-pointer-speed` and `settings:computer-use:clear-screen-guide` on the `computerUse` control surface.
       // 889 adds `settings:computer-use:set-yield-on-input`, `computer-use:control-state`, `computer-use:resume-turn`, `computer-use:stop-turn`, and `computer-use:fast-command` for collaborative screen control.
       // 897 adds `settings:computer-use:set-routing`, `settings:computer-use:set-quota-guard`, `settings:computer-use:set-custom-rules`, `settings:computer-use:reset-custom-rules`, `computer-use:quota-guard:respond`, `computer-use:ledger:list`, `computer-use:ledger:undo`, and `computer-use:ledger:clear` for Phase 3 routing, quota protection, custom rules, and action ledger.
-      assert.equal(channels.size, 897);
+      // 899 adds `session:search` and `session:cancel-search` for interactive cross-session full-text search in the command palette.
+      assert.equal(channels.size, 899);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

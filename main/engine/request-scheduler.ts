@@ -256,6 +256,7 @@ const criticalMethods = new Set([
   'trae/cancelOperation', 'trae/loginCancel',
   'kiro/cancelOperation', 'kiro/loginCancel',
   'claude/cancelTranscription', 'codex/cancelTranscription', 'qoder/cancelTranscription', 'qwenwork/cancelTranscription',
+  'engine/cancelSessionSearch',
   'session/beginModelUpdate', 'session/reconfigureModel', 'session/failModelUpdate',
 ]);
 

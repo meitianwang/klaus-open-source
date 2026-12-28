@@ -90,6 +90,46 @@ export function registerSessionHandlers(registry: ChannelRegistry, deps: {
       return { unreadSessionIds: next };
     },
     'session:list-archived': () => sessions.listArchivedSessions(),
+    'session:search': context => {
+      const value = payload(context);
+      const query = requiredString(value, 'query');
+      if (query.trim().length > 512) throw new IpcHandlerError('BAD_REQUEST', 'query exceeds maximum length');
+      const limit = value.limit;
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1 || limit > 100)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'limit must be a number between 1 and 100');
+      }
+      const archiveScope = value.archiveScope;
+      if (archiveScope !== undefined && archiveScope !== 'active' && archiveScope !== 'all' && archiveScope !== 'archived') {
+        throw new IpcHandlerError('BAD_REQUEST', 'archiveScope must be active, all, or archived');
+      }
+      const workspaceId = value.workspaceId;
+      if (workspaceId !== undefined && workspaceId !== null && (typeof workspaceId !== 'string' || workspaceId.length > 512)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'workspaceId must be a bounded string');
+      }
+      const projectRoot = value.projectRoot;
+      if (projectRoot !== undefined && projectRoot !== null && (typeof projectRoot !== 'string' || projectRoot.length > 4096)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'projectRoot must be a bounded string');
+      }
+      const operationId = value.operationId;
+      if (operationId !== undefined && (typeof operationId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(operationId))) {
+        throw new IpcHandlerError('BAD_REQUEST', 'operationId must be a valid operation token');
+      }
+      return sessions.searchSessions({
+        query,
+        ...(typeof limit === 'number' ? { limit } : {}),
+        ...(archiveScope !== undefined ? { archiveScope } : {}),
+        ...(typeof workspaceId === 'string' && workspaceId ? { workspaceId } : {}),
+        ...(typeof projectRoot === 'string' && projectRoot ? { projectRoot } : {}),
+        ...(typeof operationId === 'string' ? { operationId } : {}),
+      }) as unknown as Promise<Json>;
+    },
+    'session:cancel-search': context => {
+      const operationId = requiredString(payload(context), 'operationId');
+      if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(operationId)) {
+        throw new IpcHandlerError('BAD_REQUEST', 'operationId must be a valid operation token');
+      }
+      return sessions.cancelSessionSearch(operationId) as unknown as Promise<Json>;
+    },
     'session:scan-missing': () => sessions.scanMissingSessions() as unknown as Promise<Json>,
     'session:recovery-state': () => (deps.recoveryState?.() ?? emptyInterruptedRecoverySnapshot()) as unknown as Json,
     'session:recovery-resolve': async context => {

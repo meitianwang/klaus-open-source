@@ -11,6 +11,7 @@ import {
   chatSearchPlan,
   filterCommands,
   filterOptions,
+  filterSessionsByScope,
   flattenRows,
   isImportQuery,
   isSubViewMode,
@@ -18,6 +19,8 @@ import {
   rankSessions,
   rowSearchScore,
   shortenDisplayPath,
+  shouldRunContentSearch,
+  splitLiteralHighlight,
   splitSessionGroups,
   type CommandMenuCommand,
   type CommandMenuOption,
@@ -265,5 +268,75 @@ describe('sub-views and quick action providers', () => {
       keybindingActions: {},
     })
     expect(minimal.map(c => c.id)).toEqual(['newChat', 'switchModel', 'openFolder', 'searchFiles'])
+  })
+})
+
+describe('cross-session content search helpers', () => {
+  test('shouldRunContentSearch gates plain root, CJK, chat-search intent, and explicit filters', () => {
+    expect(shouldRunContentSearch('root', false, '')).toBe(false)
+    expect(shouldRunContentSearch('root', false, 'ab')).toBe(false)
+    expect(shouldRunContentSearch('root', false, 'abc')).toBe(true)
+    expect(shouldRunContentSearch('root', false, '死锁')).toBe(true)
+    expect(shouldRunContentSearch('root', true, 'a')).toBe(true)
+    expect(shouldRunContentSearch('root', false, 'a', 'archived', 'all')).toBe(true)
+    expect(shouldRunContentSearch('root', false, 'a', 'active', 'current')).toBe(true)
+    expect(shouldRunContentSearch('files', true, 'anything')).toBe(false)
+  })
+
+  test('splitLiteralHighlight matches ASCII case-insensitively and preserves literal metacharacters and HTML safely', () => {
+    expect(splitLiteralHighlight('Fixed Token refresh and TOKEN retry', 'token')).toEqual([
+      { text: 'Fixed ', hit: false },
+      { text: 'Token', hit: true },
+      { text: ' refresh and ', hit: false },
+      { text: 'TOKEN', hit: true },
+      { text: ' retry', hit: false },
+    ])
+    // Regex metacharacters and HTML tags stay literal plain text.
+    const xss = '<script>alert("foo.*")</script>'
+    expect(splitLiteralHighlight(xss, 'foo.*')).toEqual([
+      { text: '<script>alert("', hit: false },
+      { text: 'foo.*', hit: true },
+      { text: '")</script>', hit: false },
+    ])
+  })
+
+  test('filterSessionsByScope isolates workspaceId and projectRoot without matching sibling prefixes', () => {
+    const items: CommandMenuSession[] = [
+      session('1', 'Alpha ws', { workspaceId: 'ws-a', projectRoot: '/repo/alpha' }),
+      session('2', 'Alpha sub', { projectRoot: '/repo/alpha/pkg' }),
+      session('3', 'Alpha sibling', { projectRoot: '/repo/alpha-two' }),
+      session('4', 'Beta ws', { workspaceId: 'ws-b', projectRoot: '/repo/beta' }),
+    ]
+    expect(filterSessionsByScope(items, 'all', { workspaceId: 'ws-a', label: 'Alpha' }).map(s => s.id))
+      .toEqual(['1', '2', '3', '4'])
+    expect(filterSessionsByScope(items, 'current', { workspaceId: 'ws-a', label: 'Alpha' }).map(s => s.id))
+      .toEqual(['1'])
+    expect(filterSessionsByScope(items, 'current', { projectRoot: '/repo/alpha', label: 'alpha' }).map(s => s.id))
+      .toEqual(['1', '2'])
+  })
+
+  test('flattenRows includes contentHit rows in keyboard order', () => {
+    const sections: CommandMenuSection[] = [
+      {
+        key: 'contentHits',
+        label: 'Message matches',
+        rows: [{
+          kind: 'contentHit',
+          hit: {
+            sessionId: 's-1',
+            title: 'Session One',
+            projectLabel: 'klaus',
+            archived: true,
+            role: 'assistant',
+            snippet: '…matched needle…',
+            matches: 2,
+            messageUuid: 'u-1',
+            updatedAt: 100,
+            rawSession: { id: 's-1', archived: true },
+          },
+        }],
+      },
+    ]
+    expect(flattenRows(sections).map(r => r.kind)).toEqual(['contentHit'])
   })
 })

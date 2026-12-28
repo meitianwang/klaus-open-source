@@ -1,3 +1,4 @@
+import { useCallback } from 'react'
 import { useLang, type Lang } from './index'
 
 export const COMMAND_MENU_EXT_COPY = {
@@ -58,6 +59,26 @@ export const COMMAND_MENU_EXT_COPY = {
     missing_sessions_skipped_suffix: ' Skipped {skipped} unreadable or empty files.',
     missing_sessions_scan_failed: 'Could not scan for missing sessions: {reason}',
     missing_sessions_dismiss_aria: 'Dismiss scan result',
+    // Cross-session full-text search
+    cm_group_message_matches: 'Message matches',
+    cm_filter_archive_aria: 'Filter by archive status',
+    cm_filter_workspace_aria: 'Filter by workspace',
+    cm_filter_active: 'Active',
+    cm_filter_all: 'Include archived',
+    cm_filter_archived: 'Archived only',
+    cm_filter_all_workspaces: 'All workspaces',
+    cm_filter_current_workspace: 'Current: {name}',
+    cm_role_user: 'User',
+    cm_role_assistant: 'Assistant',
+    cm_role_tool: 'Tool',
+    cm_role_summary: 'Summary',
+    cm_badge_archived: 'Archived',
+    cm_matches_count: '{count} matches',
+    cm_searching_messages: 'Searching messages…',
+    cm_search_error: 'Could not search messages',
+    cm_search_retry: 'Retry',
+    cm_search_has_more: 'Showing the latest {count} matching chats — refine your query to narrow results',
+    cm_search_min_hint: 'Type at least 3 characters to search inside message content',
   },
   zh: {
     // Sections
@@ -116,6 +137,26 @@ export const COMMAND_MENU_EXT_COPY = {
     missing_sessions_skipped_suffix: '已跳过 {skipped} 个空文件或异常文件。',
     missing_sessions_scan_failed: '扫描丢失会话失败：{reason}',
     missing_sessions_dismiss_aria: '关闭扫描结果提示',
+    // Cross-session full-text search
+    cm_group_message_matches: '消息正文匹配',
+    cm_filter_archive_aria: '按归档状态筛选',
+    cm_filter_workspace_aria: '按工作区筛选',
+    cm_filter_active: '活跃',
+    cm_filter_all: '含归档',
+    cm_filter_archived: '仅归档',
+    cm_filter_all_workspaces: '全部工作区',
+    cm_filter_current_workspace: '当前：{name}',
+    cm_role_user: '用户',
+    cm_role_assistant: '助手',
+    cm_role_tool: '工具',
+    cm_role_summary: '摘要',
+    cm_badge_archived: '已归档',
+    cm_matches_count: '{count} 处',
+    cm_searching_messages: '正在搜索消息正文…',
+    cm_search_error: '搜索消息正文失败',
+    cm_search_retry: '重试',
+    cm_search_has_more: '已显示最近 {count} 条匹配会话，可输入更精确关键词缩小范围',
+    cm_search_min_hint: '继续输入即可搜索跨会话消息正文',
   },
 } as const
 
@@ -143,5 +184,5 @@ export function commandMenuExtText(
 
 export function useCommandMenuExtText(): (key: CommandMenuExtKey, vars?: Record<string, string | number>) => string {
   const lang = useLang()
-  return (key, vars) => commandMenuExtText(key, vars, lang)
+  return useCallback((key, vars) => commandMenuExtText(key, vars, lang), [lang])
 }
