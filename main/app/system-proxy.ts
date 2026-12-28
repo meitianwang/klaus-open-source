@@ -1,6 +1,7 @@
 import { session } from 'electron';
 import { execFile } from 'node:child_process';
 import net from 'node:net';
+import os from 'node:os';
 import {
   BUILTIN_PROXY_BYPASS_RULES,
   normalizeBypassList,
@@ -121,13 +122,17 @@ export function parseWindowsRegistryProxy(values: {
   proxyEnable: string;
   proxyServer: string;
   proxyOverride?: string;
+  autoConfigUrl?: string;
 }): Omit<SystemProxyDetection, 'tunActive' | 'tunInterfaces'> {
   const bypass = normalizeBypassList(values.proxyOverride ?? '');
+  const rawPac = (values.autoConfigUrl ?? '').trim();
+  const pacEnabled = rawPac.length > 0 && /^(?:https?|file):\/\//iu.test(rawPac);
+  const pacFlag = pacEnabled ? { pacEnabled: true } : {};
   if (!/0x1\b|^1$/iu.test(values.proxyEnable.trim())) {
-    return { detected: false, bypass };
+    return { detected: false, ...pacFlag, bypass };
   }
   const rawServer = values.proxyServer.trim();
-  if (!rawServer) return { detected: false, bypass };
+  if (!rawServer) return { detected: false, ...pacFlag, bypass };
 
   let chosen = '';
   let protocol: NetworkProxyProtocol = 'http';
@@ -153,33 +158,74 @@ export function parseWindowsRegistryProxy(values: {
     chosen = rawServer;
   }
 
-  if (!chosen) return { detected: false, bypass };
+  if (!chosen) return { detected: false, ...pacFlag, bypass };
   const stripped = chosen.replace(/^[a-z0-9+.-]+:\/\//iu, '');
   if (/^socks/iu.test(chosen)) protocol = 'socks5';
   const lastColon = stripped.lastIndexOf(':');
-  if (lastColon <= 0) return { detected: false, bypass };
+  if (lastColon <= 0) return { detected: false, ...pacFlag, bypass };
   const host = stripped.slice(0, lastColon).trim();
   const port = normalizeProxyPort(stripped.slice(lastColon + 1));
-  if (!host || !port) return { detected: false, bypass };
+  if (!host || !port) return { detected: false, ...pacFlag, bypass };
   return {
     detected: true,
     protocol,
     host,
     port,
     proxyUrl: `${protocol}://${host}:${port}`,
+    ...pacFlag,
     bypass,
   };
+}
+
+const WINDOWS_TUN_NAME_RE =
+  /(?:wintun|sing-?box|mihomo|clash|v2ray|nekoray|nekobox|hiddify|tailscale|wireguard|openvpn)|(?:^|[^a-z0-9])(?:u?tun|tap)\d*(?:$|[^a-z0-9])|(?:^|[_-])(?:u?tun|tap)\d*(?:$|[_-])/iu;
+
+const WINDOWS_NETSH_CONNECTED_RE =
+  /(?:\bconnected\b|已连接|已連線|接続済み|연결됨|\bverbunden\b|\bconnect[eé]\b|\bconectado\b|подключен)/iu;
+
+const WINDOWS_NETSH_DISCONNECTED_RE =
+  /(?:\bdisconnected\b|已断开|已中斷|切断|연결\s*끊김|\bgetrennt\b|\bd[eé]connect[eé]\b|\bdesconectado\b|отключен)/iu;
+
+export function isWindowsTunInterfaceName(name: string): boolean {
+  return WINDOWS_TUN_NAME_RE.test(name.trim());
+}
+
+function isFakeIpBenchmarkIpv4(address: string): boolean {
+  return /^198\.1[89]\.\d{1,3}\.\d{1,3}$/u.test(address.trim());
+}
+
+/**
+ * Locale- and codepage-independent TUN adapter detection from active OS network
+ * interfaces. `os.networkInterfaces()` only returns UP interfaces with assigned
+ * addresses, avoiding `netsh.exe` localized state words and GBK/CP936 decoding issues.
+ */
+export function parseNodeNetworkTunInterfaces(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+): { tunActive: boolean; tunInterfaces: string[] } {
+  const found: string[] = [];
+  for (const [name, entries] of Object.entries(interfaces)) {
+    if (!entries || entries.length === 0) continue;
+    const activeIpv4 = entries.filter(
+      entry => !entry.internal && (entry.family === 'IPv4' || (entry.family as unknown) === 4),
+    );
+    if (activeIpv4.length === 0) continue;
+    if (isWindowsTunInterfaceName(name) || activeIpv4.some(entry => isFakeIpBenchmarkIpv4(entry.address))) {
+      if (!found.includes(name)) found.push(name);
+    }
+  }
+  return { tunActive: found.length > 0, tunInterfaces: found };
 }
 
 export function parseWindowsTunInterfaces(netshStdout: string): { tunActive: boolean; tunInterfaces: string[] } {
   const found: string[] = [];
   for (const rawLine of netshStdout.split(/\r?\n/u)) {
     const line = rawLine.trim();
-    if (!/\bconnected\b/iu.test(line)) continue;
-    if (/\b(wintun|sing-box|mihomo|clash|tun|tap|tailscale|wireguard)\b/iu.test(line)) {
-      const cols = line.split(/\s{2,}/u);
-      const name = cols.at(-1)?.trim();
-      if (name && !found.includes(name)) found.push(name);
+    if (!line || WINDOWS_NETSH_DISCONNECTED_RE.test(line)) continue;
+    if (!WINDOWS_NETSH_CONNECTED_RE.test(line)) continue;
+    const cols = line.split(/\s{2,}/u);
+    const name = cols.at(-1)?.trim();
+    if (name && isWindowsTunInterfaceName(name) && !found.includes(name)) {
+      found.push(name);
     }
   }
   return { tunActive: found.length > 0, tunInterfaces: found };
@@ -254,6 +300,7 @@ function parseAmbientEnvProxy(
 export interface DetectSystemProxyOptions {
   env?: NodeJS.ProcessEnv;
   probeLoopback?: (host: string, port: number) => Promise<boolean>;
+  networkInterfaces?: () => NodeJS.Dict<os.NetworkInterfaceInfo[]>;
 }
 
 export async function detectSystemProxy(
@@ -308,17 +355,32 @@ export async function detectSystemProxy(
         '/v',
         name,
       ]);
-      const line = stdout.split(/\r?\n/u).find(row => row.trim().startsWith(name));
-      return line ? line.trim().split(/\s+/u).slice(2).join(' ').trim() : '';
+      const lowerName = name.toLowerCase();
+      const line = stdout.split(/\r?\n/u).find(row => row.trim().toLowerCase().startsWith(lowerName));
+      if (!line) return '';
+      const matched = /^\s*\S+\s+REG_\w+\s+(.*)$/iu.exec(line);
+      return matched ? matched[1]!.trim() : line.trim().split(/\s+/u).slice(2).join(' ').trim();
     };
-    const [proxyEnable, proxyServer, proxyOverride, netshOut] = await Promise.all([
+    const [proxyEnable, proxyServer, proxyOverride, autoConfigUrl, netshOut] = await Promise.all([
       queryReg('ProxyEnable'),
       queryReg('ProxyServer'),
       queryReg('ProxyOverride'),
+      queryReg('AutoConfigURL'),
       exec('netsh.exe', ['interface', 'ipv4', 'show', 'interfaces']),
     ]);
-    osBase = await verifyAlive(parseWindowsRegistryProxy({ proxyEnable, proxyServer, proxyOverride }));
-    tun = parseWindowsTunInterfaces(netshOut);
+    osBase = await verifyAlive(parseWindowsRegistryProxy({ proxyEnable, proxyServer, proxyOverride, autoConfigUrl }));
+    const fromNetsh = parseWindowsTunInterfaces(netshOut);
+    const ifaceSnapshot = options.networkInterfaces
+      ? options.networkInterfaces()
+      : exec === defaultExec
+        ? os.networkInterfaces()
+        : {};
+    const fromNode = parseNodeNetworkTunInterfaces(ifaceSnapshot);
+    const mergedTun = [...fromNode.tunInterfaces];
+    for (const name of fromNetsh.tunInterfaces) {
+      if (!mergedTun.includes(name)) mergedTun.push(name);
+    }
+    tun = { tunActive: mergedTun.length > 0, tunInterfaces: mergedTun };
   }
 
   if (osBase.detected) {

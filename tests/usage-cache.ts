@@ -869,4 +869,27 @@ export function registerUsageCacheTests(h: Harness): void {
       rmSync(temp, { recursive: true, force: true });
     }
   });
+
+  h.test('UsageService preserves proxy guard, DPAPI/credential, HTTP status, and timeout failures', async () => {
+    const cases: Array<{ thrown: unknown; expected: string }> = [
+      { thrown: new Error('proxy_guard_blocked'), expected: 'proxy_guard_blocked' },
+      { thrown: new Error('app-server rpc error -32603: Proxy protection blocked the request because the configured proxy is disconnected'), expected: 'proxy_guard_blocked' },
+      { thrown: new Error('app-server rpc error -32603: C:\\Users\\test\\.klaus\\.credentials.enc is a DPAPI-encrypted credential this engine cannot read'), expected: 'windows_dpapi_credentials_not_migrated' },
+      { thrown: new Error('app-server rpc error -32603: claude-subscription-oauth.json does not hold a credential object'), expected: 'credential_record_unreadable' },
+      { thrown: new Error('windows_credentials_key_conflict'), expected: 'windows_credentials_key_conflict' },
+      { thrown: new Error('windows_credential_encryption_unavailable'), expected: 'windows_credential_encryption_unavailable' },
+      { thrown: new Error('app-server rpc error -32603: Usage request failed (HTTP 403)'), expected: 'Usage request failed (HTTP 403)' },
+      { thrown: new Error('Usage request failed (timeout)'), expected: 'Usage request timed out; check your network or proxy' },
+    ];
+    for (const item of cases) {
+      const usage = service({ request: async () => { throw item.thrown; } });
+      try {
+        const result = await usage.query('chat-err', { force: true });
+        assertEqual(provider(result).state, 'error', `state is error for ${item.expected}`);
+        assertEqual(provider(result).error, item.expected, `preserves error "${item.expected}"`);
+      } finally {
+        usage.close();
+      }
+    }
+  });
 }

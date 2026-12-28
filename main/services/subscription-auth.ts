@@ -430,6 +430,7 @@ export class SubscriptionAuthService {
     const controller = new AbortController(); this.claudeController = controller;
     let browserResponse: ServerResponse | undefined;
     const listener = createServer();
+    let ipv6Listener: ReturnType<typeof createServer> | undefined;
     const timer = setTimeout(() => controller.abort(), this.deps.loginTimeoutMs ?? 10 * 60_000);
     try {
       const egress = await this.deps.checkSourceEgress?.('subscription');
@@ -438,10 +439,11 @@ export class SubscriptionAuthService {
       this.credentials();
       const config = claudeOAuthConfig();
       const verifier = randomBytes(32).toString('base64url'), state = randomBytes(32).toString('base64url');
+      let handleRequest!: (request: import('node:http').IncomingMessage, response: ServerResponse) => void;
       const captured = new Promise<string>((resolve, reject) => {
         const cancel = (): void => reject(new Error('Login cancelled'));
         controller.signal.addEventListener('abort', cancel, { once: true });
-        listener.on('request', (request, response) => {
+        handleRequest = (request, response) => {
           let url: URL;
           try { url = new URL(request.url ?? '/', 'http://localhost'); }
           catch { response.writeHead(400).end(); return; }
@@ -453,7 +455,8 @@ export class SubscriptionAuthService {
           }
           if (browserResponse) { response.writeHead(409).end(); return; }
           browserResponse = response; resolve(code);
-        });
+        };
+        listener.on('request', handleRequest);
         listener.on('error', reject);
       });
       // Attach a rejection handler before browser handoff or bind can fail.
@@ -461,6 +464,20 @@ export class SubscriptionAuthService {
       await new Promise<void>((resolve, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', () => { listener.off('error', reject); resolve(); }); });
       const address = listener.address();
       if (!address || typeof address === 'string') throw new Error('OAuth callback server closed');
+      // Bind a companion IPv6 loopback listener on the same port because
+      // `localhost` resolves to ::1 first on Windows; degrade silently to IPv4
+      // if IPv6 loopback is unavailable or already bound on this port.
+      const candidateV6 = createServer(handleRequest);
+      const v6Ready = await new Promise<boolean>(resolve => {
+        candidateV6.once('error', () => resolve(false));
+        candidateV6.listen({ port: address.port, host: '::1', ipv6Only: true }, () => {
+          candidateV6.removeAllListeners('error');
+          candidateV6.on('error', () => {});
+          resolve(true);
+        });
+      });
+      if (v6Ready) ipv6Listener = candidateV6;
+      else candidateV6.close();
       const redirect = `http://localhost:${address.port}/callback`;
       const url = new URL(config.authorize);
       for (const [key, value] of Object.entries({ code: 'true', client_id: CLAUDE_CLIENT_ID, response_type: 'code', redirect_uri: redirect, scope: SCOPES.join(' '), code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256', state })) url.searchParams.set(key, value);
@@ -516,6 +533,7 @@ export class SubscriptionAuthService {
     } finally {
       if (this.claudeController === controller) this.deps.closeOAuthWindow?.('subscription');
       clearTimeout(timer); controller.abort(); listener.closeAllConnections(); listener.close();
+      ipv6Listener?.closeAllConnections(); ipv6Listener?.close();
       if (this.claudeController === controller) this.claudeController = undefined;
     }
   }

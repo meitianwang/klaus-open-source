@@ -130,6 +130,13 @@ export class NativeSubscriptionCredentials {
     } catch (error) { return { accounts: [], error: errorCode(error) }; }
   }
 
+  /** Ensure Windows profiles that only hold `.credentials.enc` also expose the
+   *  engine-readable `claude-subscription-oauth.json` copy without re-login. */
+  async syncClaudeEngineCopy(): Promise<{ synced: boolean; error?: string }> {
+    if (this.windows) return this.windows.syncClaudeEngineCopy();
+    return { synced: false };
+  }
+
   /** Persist the whole account queue; the native writer takes the shared
    *  directory lock the engine's rotation writer uses. */
   async writeClaudeAccounts(accounts: Json[]): Promise<{ success: boolean; warning?: string; error?: string }> {

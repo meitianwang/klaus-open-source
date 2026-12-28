@@ -87,6 +87,61 @@ export function registerAntigravityLoginTests(h: Harness): void {
     } finally { await f.close(); }
   });
 
+  h.test('Claude OAuth callback server accepts both IPv6 ::1 and IPv4 127.0.0.1 while preserving localhost redirect_uri', async () => {
+    for (const host of ['[::1]', '127.0.0.1'] as const) {
+      const exchangedBodies: string[] = [];
+      const savedAccounts: Json[][] = [];
+      const f = await fixture(undefined, {
+        credentials: {
+          readClaudeOAuth: async () => ({ value: null }),
+          readClaudeAccounts: async () => ({ accounts: [] }),
+          writeClaudeAccounts: async accounts => { savedAccounts.push(accounts); return { success: true }; },
+          writeClaudeOAuth: async () => ({ success: true }),
+          removeClaudeOAuth: async () => true,
+          readLocalClaudeCredential: async () => ({ present: false }),
+          readCursorCredential: async () => ({ present: false }),
+          readQoderIdeCredential: async () => ({ present: false }),
+          readAntigravityKeychainSecret: async () => ({ present: false }),
+          readQwenWorkCredential: async () => ({ present: false }),
+          readWorkBuddyCredential: async () => ({ present: false }),
+        },
+        fetch: async (input, init) => {
+          const url = String(input);
+          if (url.includes('/oauth/token')) {
+            exchangedBodies.push(String(init?.body ?? ''));
+            return new Response(JSON.stringify({
+              access_token: `acc-${host}`,
+              refresh_token: `ref-${host}`,
+              expires_in: 3600,
+              scope: 'user:inference user:profile',
+              account: { uuid: `acct-${host}`, email_address: 'user@example.com' },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({ organization: { organization_type: 'claude_pro' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      try {
+        const pending = f.service.claudeLogin();
+        await waitFor(() => f.urls.length === 1, 3000, `Claude authorize URL opened for ${host}`);
+        const authUrl = new URL(f.urls[0]!);
+        const redirectUri = authUrl.searchParams.get('redirect_uri') ?? '';
+        const state = authUrl.searchParams.get('state') ?? '';
+        assert(/^http:\/\/localhost:\d+\/callback$/u.test(redirectUri), `redirect_uri stays localhost: ${redirectUri}`);
+        const port = new URL(redirectUri).port;
+        const callbackUrl = `http://${host}:${port}/callback?code=test-code-${host === '[::1]' ? 'v6' : 'v4'}&state=${encodeURIComponent(state)}`;
+        const callbackResp = await fetch(callbackUrl, { redirect: 'manual' });
+        assert.equal(callbackResp.status, 302, `callback over ${host} returns 302 redirect`);
+        const result = await pending as { ok?: boolean };
+        assert.equal(result.ok, true, `claudeLogin completes over ${host}`);
+        assert.equal(savedAccounts.length, 1, `account persisted over ${host}`);
+        assert(exchangedBodies[0]?.includes(redirectUri), `token exchange sends localhost redirect_uri`);
+      } finally { await f.close(); }
+    }
+  });
+
   h.test('browser authorization uses named login methods and publishes only a completed account', async () => {
     const data = await vector(); let polls = 0;
     const f = await fixture(async method => method === 'antigravity/loginStart' ? data.start
