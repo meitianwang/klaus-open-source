@@ -376,6 +376,9 @@ export interface DesktopRuntime {
   shutdown(): Promise<void>;
 }
 
+import { buildLoginItemSettings, shouldStartHidden } from './login-item';
+export { buildLoginItemSettings, shouldStartHidden };
+
 /** Compose one application. The production entry and GUI integration tests share this. */
 export async function createDesktopRuntime(app: App, options: { show?: boolean; tray?: boolean; quitState?: UpdateQuitState; beforeUpdateHandoff?: () => Promise<void>; nativeFixtureAddonPath?: string; engineFixtureBinary?: string; notificationFixture?: { show(notice: DesktopNotice): void; focused?: () => boolean }; windowsProfile?: WindowsProfileResult; sshIdentity?: SshIdentity; externalImportHome?: string; browserImportRoots?: readonly import('../../contracts/browser-import').BrowserSourceRoot[]; browserSecretCipher?: import('../../contracts/browser-credentials').BrowserSecretCipher; externalAuthHomeDir?: string; chooseWorkdir?: () => Promise<string | null>; mcpDeviceBaseUrl?: string; restartAfterWipeLocal?: () => void; chooseSessionExportPath?: (defaultPath: string) => Promise<string | undefined>; chooseSpecExportPath?: (name: string) => Promise<string | undefined>; openMcpAuthorizationUrl?: (url: string) => Promise<void>; voiceFixture?: Pick<VoiceOptions, 'speechCommand' | 'micPermission'>; recordingFixtureCommand?: RecordingCommand; readClipboardFiles?: () => Promise<readonly FileClipboardItem[]>; channelTransports?: Partial<Record<ChannelId, ChannelAdapterFactory>>; wechatPairingFetch?: typeof fetch; whatsappNativeFactory?: WhatsAppNativeFactory; discordTransport?: Omit<DiscordTransportOptions, 'access'> } = {}): Promise<DesktopRuntime> {
   const quitState = options.quitState ?? new UpdateQuitState();
@@ -535,6 +538,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let appshotRuntime: AppshotRuntime | undefined;
   const petMainConversations = new Map<number, string>();
   let petRealtimeProviderId: string | undefined;
+  let invalidateCompanionRealtimeOptions = (): void => {};
   let notificationAuthorization: NotificationAuthorization | undefined;
   let cronRuntime: CronRuntime | undefined;
   let channelTurns: ChannelTurns | undefined;
@@ -2739,7 +2743,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const value = kvGet(key, configRoot);
         petRealtimeProviderId = !isFailure(value) && typeof value === 'string' && value ? value : undefined;
       }
-      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model') await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability(), companionRealtime?.refreshAvailability()]);
+      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model') {
+        invalidateCompanionRealtimeOptions();
+        await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability(), companionRealtime?.refreshAvailability()]);
+      }
       if (key === 'klaus.providerTrace') await mobileDiagnostics.refresh();
       emit('app:preferences-changed', { key });
       if (key === 'language') refreshMenus();
@@ -2801,6 +2808,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isBotCoordinatorSession: id => sessions.isBotCoordinatorSession(id),
     onSessionConfigChanged: async change => {
       await configuration.composerChanged(change);
+      invalidateCompanionRealtimeOptions();
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error)));
       void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error)));
       void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error)));
@@ -2898,7 +2906,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       setImmediate(() => { if (!closing) void configuration.refreshSubagentModelCatalog().catch(error => log.write('subagent-model-catalog', String(error))); });
       if (!signedOut) setImmediate(() => { if (!closing) bots?.retryFailedWakeups('credential-changed'); });
       setImmediate(() => { if (!closing) void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error))); });
-      setImmediate(() => { if (!closing) { void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error))); } });
+      setImmediate(() => { if (!closing) { invalidateCompanionRealtimeOptions(); void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-availability', String(error))); void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error))); void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error))); } });
     },
     log: (kind, detail) => {
       log.write(kind, detail);
@@ -3919,7 +3927,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           },
         }));
         const createdId = typeof row?.id === 'string' ? row.id : '';
-        if (createdId) lastCompanionSessionId = createdId;
+        if (createdId) {
+          lastCompanionSessionId = createdId;
+          void sessions.followHistory(createdId).catch(() => {});
+        }
         return createdId || undefined;
       } catch {
         return undefined;
@@ -4084,6 +4095,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onShow: () => {
       prewarmCompanionSession();
+      const sessionId = lastCompanionSessionId;
+      if (sessionId) {
+        void sessions.followHistory(sessionId).catch(() => {});
+      }
+      // Fire-and-forget TCP/TLS keep-alive + token freshness prewarm; never opens microphone.
+      void companionRealtimeOptions()
+        .then(async resolved => {
+          if (closing || !resolved.available || !resolved.sourceId) return;
+          const client = await sessions.client();
+          const params: Record<string, Json> = resolved.sourceId.startsWith('subscription:')
+            ? { authMode: resolved.sourceId.slice('subscription:'.length) }
+            : { modelProviderId: resolved.sourceId };
+          await client.requestWithTimeout('session/realtimePrewarm', params, 6_000);
+        })
+        .catch(() => {});
     },
     onHide: ownerId => {
       void companionRealtime?.release(ownerId).catch(error => log.write('companion-realtime-hide', String(error)));
@@ -4748,16 +4774,34 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const resolved = resolveSessionAuth(lastCompanionSessionId ?? '__companion_realtime_probe__', configRoot);
     return resolved.kind === 'engineModel' ? resolved.source : undefined;
   };
+  const COMPANION_REALTIME_OPTIONS_TTL_MS = 30_000;
+  let companionRealtimeOptionsCache:
+    | { key: string; fetchedAtMs: number; value: PetRealtimeOptions & { voice?: string; resolvedFromActiveSource?: boolean } }
+    | undefined;
+  invalidateCompanionRealtimeOptions = () => {
+    companionRealtimeOptionsCache = undefined;
+  };
   const companionRealtimeOptions = async (): Promise<PetRealtimeOptions & { voice?: string; resolvedFromActiveSource?: boolean }> => {
     const explicit = petRealtimeProviderId;
-    const effectiveProvider = resolveSameSourceRealtimeProvider(explicit, activeCompanionAuthSource());
+    const activeSource = activeCompanionAuthSource();
+    const cacheKey = `${explicit ?? ''}|${activeSource ?? ''}|${lastCompanionSessionId ?? ''}`;
+    if (
+      companionRealtimeOptionsCache
+      && companionRealtimeOptionsCache.key === cacheKey
+      && Date.now() - companionRealtimeOptionsCache.fetchedAtMs <= COMPANION_REALTIME_OPTIONS_TTL_MS
+    ) {
+      return { ...companionRealtimeOptionsCache.value };
+    }
+    const effectiveProvider = resolveSameSourceRealtimeProvider(explicit, activeSource);
     const options = await petRealtimeOptions(effectiveProvider ?? '', lastCompanionSessionId);
     const voicePref = petRealtimeVoicePreference(options);
-    return {
+    const result = {
       ...options,
       ...(voicePref ? { voice: voicePref } : {}),
       resolvedFromActiveSource: !explicit && Boolean(effectiveProvider),
     };
+    companionRealtimeOptionsCache = { key: cacheKey, fetchedAtMs: Date.now(), value: result };
+    return { ...result };
   };
   registry.register('screen-companion:realtime-availability', async () => {
     return await companionRealtimeOptions() as unknown as Json;
@@ -5278,7 +5322,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     'app:loginItem:set': context => {
       const value = payload(context);
       if (typeof value.enabled !== 'boolean') throw new IpcHandlerError('BAD_REQUEST', 'enabled is required');
-      app.setLoginItemSettings({ openAtLogin: value.enabled });
+      if (!app.isPackaged) {
+        // Never mutate real OS login items from an unpackaged development session.
+        return { ok: true, enabled: false };
+      }
+      app.setLoginItemSettings(buildLoginItemSettings(value.enabled, process.platform));
       // Settings rows treat a missing `ok` as a failed write, so the envelope
       // carries it alongside the read-back registration state.
       return { ok: true, enabled: app.getLoginItemSettings().openAtLogin };
@@ -5396,9 +5444,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     } else {
       Menu.setApplicationMenu(null);
     }
+    const companionShortcutRaw = keymap.globalSlotValue('openQuickInput') || 'Alt+Space';
+    const companionShortcutLabel = process.platform === 'darwin'
+      ? companionShortcutRaw
+          .replace(/CommandOrControl\+|CmdOrCtrl\+|Command\+|Cmd\+/gi, '⌘')
+          .replace(/Control\+|Ctrl\+/gi, '⌃')
+          .replace(/Option\+|Alt\+/gi, '⌥')
+          .replace(/Shift\+/gi, '⇧')
+      : companionShortcutRaw;
+    const screenCompanionTrayLabel = chinese
+      ? `屏幕协作（${companionShortcutLabel}）`
+      : `Screen Companion (${companionShortcutLabel})`;
     tray?.setContextMenu(Menu.buildFromTemplate([
       { label: labels.newChat, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:new-chat'); } },
       { label: labels.show, click: show },
+      { label: screenCompanionTrayLabel, click: openQuickInput },
       { label: labels.quickInput, click: openQuickInput },
       { label: labels.mini, click: () => { void desktopPet?.toggleFromShortcut().catch(error => log.write('desktop-pet', String(error))); } },
       { label: labels.settings, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:open-settings'); } },
@@ -5818,7 +5878,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onError: error => log.write('open-file', error instanceof Error ? error.message : String(error)),
   });
   early.add(systemPathOpener.dispose);
-  if (options.show !== false) show();
+  const startHidden = options.show === false || shouldStartHidden(app, process.argv);
+  if (!startHidden) show();
+  if (options.show !== false && process.env.KLAUS_TEST !== '1') {
+    const prewarmQuickInputTimer = setTimeout(() => {
+      if (closing || computerUse?.policy.get().companionEnabled === false) return;
+      void quickInput.prewarmWindow().catch(error => log.write('quick-input-prewarm', String(error)));
+    }, 3_000);
+    prewarmQuickInputTimer.unref?.();
+    early.add(() => clearTimeout(prewarmQuickInputTimer));
+  }
   void channels.startConfigured().then(results => { for (const result of results) if (result.ok !== true) log.write('channel-startup', JSON.stringify(result)); }).catch(error => log.write('channel-startup', String(error)));
   log.write('ready', JSON.stringify({ version: app.getVersion(), node: process.versions.node, electron: process.versions.electron, implementedChannels: registry.size() }));
   return {

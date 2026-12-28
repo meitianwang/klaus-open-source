@@ -41,6 +41,11 @@ function isLauncherArgument(raw: string, index: number, argv: readonly string[])
   return false;
 }
 
+/** Remove silent-launch flags that must never be interpreted as activation targets or file paths. */
+export function filterActivationArgv(argv: readonly string[]): string[] {
+  return argv.filter(arg => arg !== '--background');
+}
+
 /** Activation only: arguments cannot select a profile, read a cwd, or execute a command. */
 export function instanceActivation(argv: unknown, protocol = 'klaus'): InstanceActivation {
   if (!isDesktopProtocol(protocol)) throw new Error('INSTANCE_INVALID_PROTOCOL');
@@ -48,7 +53,7 @@ export function instanceActivation(argv: unknown, protocol = 'klaus'): InstanceA
   for (const raw of argv) {
     if (typeof raw !== 'string' || Buffer.byteLength(raw) > 4096 || raw.includes('\0')) throw new Error('INSTANCE_INVALID_MESSAGE');
   }
-  const list = argv as string[];
+  const list = filterActivationArgv(argv as string[]);
   let deepLink: string | undefined;
   for (const raw of list) {
     const action = parseDeepLink(raw, protocol);

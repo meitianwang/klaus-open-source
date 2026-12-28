@@ -8,6 +8,15 @@ export interface RealtimeVoiceTransport {
   /** Engine-mediated websocket lines only: one base64 PCM16 microphone frame. */
   appendAudio?(value: PetRealtimeAudioFrame): Promise<unknown>;
 }
+export interface RealtimeConnectTimings {
+  requestId: string;
+  transport: 'webrtc' | 'websocket';
+  getUserMediaMs: number;
+  negotiateMs: number;
+  webrtcConnectMs: number;
+  connectedControlMs: number;
+  totalMs: number;
+}
 export interface RealtimeVoiceOptions {
   transport: RealtimeVoiceTransport;
   state(value: PetLiveVoiceState): void;
@@ -16,6 +25,7 @@ export interface RealtimeVoiceOptions {
   outputLevel?(value: number): void;
   outputBands?(value: number[]): void;
   onSpeechStarted?(): void;
+  onTimings?(timings: RealtimeConnectTimings): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
   resumeOnStopFailure?: boolean;
   media?(): Promise<MediaStream>;
@@ -57,6 +67,12 @@ interface Call {
   playbackTime?: number;
   playbackSources?: Set<AudioBufferSourceNode>;
   bargeInMuted?: boolean;
+  transportMode: 'webrtc' | 'websocket';
+  startedAtMs: number;
+  getUserMediaMs: number;
+  negotiateMs: number;
+  webrtcWaitStartedAtMs?: number;
+  webrtcConnectMs: number;
 }
 function object(value: unknown): Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
@@ -99,10 +115,12 @@ export class PetRealtimeClient {
   private stopping: Promise<PetLiveVoiceState> | undefined;
   private starting: Promise<PetLiveVoiceState> | undefined;
   private pendingEnd: { requestId: string; generation?: number } | undefined;
+  private latestTimings: RealtimeConnectTimings | undefined;
   private readonly finalizedTranscriptIds = new Set<string>();
   private readonly authoritativeTranscriptIds = new Set<string>();
   constructor(private readonly options: RealtimeVoiceOptions) {}
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
+  lastTimings(): RealtimeConnectTimings | undefined { return this.latestTimings ? { ...this.latestTimings } : undefined; }
   private publish(): void { if (!this.disposed) this.options.state(this.snapshot()); }
   private current(call: Call): boolean { return !this.disposed && this.call === call && call.revision === this.revision; }
   private owned(call: Call): boolean { return !this.disposed && (this.current(call) || this.draining === call); }
@@ -156,7 +174,18 @@ export class PetRealtimeClient {
     this.applyState(available);
     targetSessionId ??= available.targetSessionId;
     if (!available.available || available.transport !== 'webrtc' && available.transport !== 'websocket') throw new Error(available.unavailableReason || 'The selected source does not support realtime voice');
-    const call: Call = { requestId: this.options.id?.() ?? crypto.randomUUID(), revision, peerReady: false, channelReady: false, released: false };
+    const call: Call = {
+      requestId: this.options.id?.() ?? crypto.randomUUID(),
+      revision,
+      peerReady: false,
+      channelReady: false,
+      released: false,
+      transportMode: available.transport === 'websocket' ? 'websocket' : 'webrtc',
+      startedAtMs: Date.now(),
+      getUserMediaMs: 0,
+      negotiateMs: 0,
+      webrtcConnectMs: 0,
+    };
     this.call = call; this.finalizedTranscriptIds.clear(); this.authoritativeTranscriptIds.clear();
     this.value = { ...available, phase: 'connecting', activity: 'inactive', transcript: [] }; delete this.value.error; this.publish();
     call.timer = setTimeout(() => this.fail(call, new Error('The voice connection timed out')), this.options.timeoutMs ?? 30_000);
@@ -165,12 +194,16 @@ export class PetRealtimeClient {
       await this.options.prepare?.(call.requestId, targetSessionId);
       prepared = true;
       if (!this.current(call)) return this.snapshot();
+      const mediaStarted = Date.now();
       const stream = await (this.options.media?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false }));
+      call.getUserMediaMs = Math.max(0, Date.now() - mediaStarted);
       if (!this.current(call)) { stream.getTracks().forEach(track => track.stop()); return this.snapshot(); }
       call.stream = stream; stream.getAudioTracks().forEach(track => { track.enabled = false; track.onended = () => { void this.refreshInput(call).catch(failure => this.inputFailure(call, error(failure))); }; });
       if (available.transport === 'websocket') {
         stream.getAudioTracks().forEach(track => { track.onended = () => { void this.refreshCapture(call).catch(failure => this.inputFailure(call, error(failure))); }; });
+        const negotiateStarted = Date.now();
         const answer = await this.options.transport.negotiate({ requestId: call.requestId, ...(targetSessionId ? { targetSessionId } : {}), microphoneMuted: this.value.microphoneMuted, speakerMuted: this.value.speakerMuted });
+        call.negotiateMs = Math.max(0, Date.now() - negotiateStarted);
         if (!this.current(call)) { await this.options.transport.end({ requestId: call.requestId, generation: answer.generation }).catch(() => {}); return this.snapshot(); }
         if (answer.requestId !== call.requestId || !answer.sessionId || !Number.isSafeInteger(answer.generation)) throw new Error('The voice source returned an invalid session answer');
         call.generation = answer.generation; this.value.generation = answer.generation; this.value.sessionId = answer.sessionId;
@@ -221,6 +254,7 @@ export class PetRealtimeClient {
         const changed = () => { void signature().then(async value => { if (!this.current(call) || call.deviceSignature === value) return; call.deviceSignature = value; await this.refreshInput(call); }).catch(failure => this.inputFailure(call, error(failure))); };
         devices.addEventListener('devicechange', changed); call.detachDevices = () => devices.removeEventListener('devicechange', changed);
       }
+      const negotiateStarted = Date.now();
       const offer = await peer.createOffer(); if (!this.current(call)) return this.snapshot();
       if (!offer.sdp) throw new Error('The voice connection produced no offer');
       await peer.setLocalDescription(offer); if (!this.current(call)) return this.snapshot();
@@ -231,6 +265,8 @@ export class PetRealtimeClient {
       if (answer.protocol) this.value.protocol = answer.protocol;
       if (answer.transcriptSource) this.value.transcriptSource = answer.transcriptSource;
       await peer.setRemoteDescription({ type: 'answer', sdp: answer.answerSdp }); if (!this.current(call)) return this.snapshot();
+      call.negotiateMs = Math.max(0, Date.now() - negotiateStarted);
+      call.webrtcWaitStartedAtMs = Date.now();
       this.meter(call); await this.connected(call); this.publish(); return this.snapshot();
     } catch (failure) {
       if (this.current(call)) {
@@ -241,12 +277,31 @@ export class PetRealtimeClient {
       return this.snapshot();
     }
   }
+  private recordTimings(call: Call, connectedControlMs: number): void {
+    const timings: RealtimeConnectTimings = {
+      requestId: call.requestId,
+      transport: call.transportMode,
+      getUserMediaMs: call.getUserMediaMs,
+      negotiateMs: call.negotiateMs,
+      webrtcConnectMs: call.webrtcConnectMs,
+      connectedControlMs,
+      totalMs: Math.max(0, Date.now() - call.startedAtMs),
+    };
+    this.latestTimings = timings;
+    try { this.options.onTimings?.(timings); } catch { /* ignore observer failures */ }
+  }
   private async connected(call: Call): Promise<void> {
     if (!this.current(call) || !call.peerReady || !call.channelReady || call.generation === undefined || call.released) return;
     call.released = true; clearTimeout(call.timer);
+    if (call.webrtcWaitStartedAtMs !== undefined) {
+      call.webrtcConnectMs = Math.max(0, Date.now() - call.webrtcWaitStartedAtMs);
+    }
     try {
+      const controlStarted = Date.now();
       await this.options.transport.control({ requestId: call.requestId, generation: call.generation, action: 'connected' });
+      const connectedControlMs = Math.max(0, Date.now() - controlStarted);
       if (!this.current(call)) return;
+      this.recordTimings(call, connectedControlMs);
       this.value.phase = 'active'; this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening'; this.applyMute(call); this.publish();
     } catch (failure) { this.fail(call, error(failure)); }
   }
@@ -261,8 +316,11 @@ export class PetRealtimeClient {
     if (!this.current(call) || call.generation === undefined || call.released) return;
     call.released = true; clearTimeout(call.timer);
     try {
+      const controlStarted = Date.now();
       await this.options.transport.control({ requestId: call.requestId, generation: call.generation, action: 'connected' });
+      const connectedControlMs = Math.max(0, Date.now() - controlStarted);
       if (!this.current(call)) return;
+      this.recordTimings(call, connectedControlMs);
       this.value.phase = 'active'; this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening'; this.applyMute(call); this.publish();
     } catch (failure) { this.fail(call, error(failure)); }
   }

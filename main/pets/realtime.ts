@@ -2,7 +2,6 @@ import type { PetLiveVoiceState, PetRealtimeAnswer, PetRealtimeAudioFrame, PetRe
 import type { ClientEvent } from '../engine/protocol';
 import type { Json } from '../ipc/contract';
 import { ChannelRegistry, IpcHandlerError } from '../ipc/registry';
-import { setTimeout as delay } from 'node:timers/promises';
 
 export type PetRealtimeAvailability = Pick<PetRealtimeOptions, 'available' | 'reason'> & Partial<PetRealtimeOptions> & { voice?: string };
 export interface PreparedPetRealtime {
@@ -31,6 +30,53 @@ interface Call {
   tasks: Map<string, { turnId: string; owned: boolean }>;
   speechInterruptEligibleUntil?: number;
   sessionId?: string; engineId?: string; ready: boolean; engineReady: boolean; websocket: boolean; starting?: Promise<PetRealtimeAnswer>;
+  engineFailure?: Error;
+  engineReadyPromise: Promise<void>;
+  resolveEngineReady(): void;
+  rejectEngineReady(error: Error): void;
+}
+const AVAILABILITY_REUSE_TTL_MS = 30_000;
+const ENGINE_READY_TIMEOUT_MS = 15_000;
+function createEngineReadyWaiter(onError: (error: Error) => void): Pick<Call, 'engineReadyPromise' | 'resolveEngineReady' | 'rejectEngineReady'> {
+  let settled = false;
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const engineReadyPromise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+  // Prevent unhandled rejection when a call tears down before control('connected') awaits it.
+  void engineReadyPromise.catch(() => {});
+  return {
+    engineReadyPromise,
+    resolveEngineReady: () => { if (!settled) { settled = true; resolve(); } },
+    rejectEngineReady: (error: Error) => { if (!settled) { settled = true; onError(error); reject(error); } },
+  };
+}
+function waitForEngineReady(call: Call, timeoutMs: number): Promise<void> {
+  if (call.engineReady) return Promise.resolve();
+  if (call.engineFailure) return Promise.reject(call.engineFailure);
+  if (call.abort.signal.aborted) {
+    return Promise.reject(new IpcHandlerError('VOICE_EXPIRED', 'The realtime call changed'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let done = false;
+    const finish = (cb: () => void): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      call.abort.signal.removeEventListener('abort', onAbort);
+      cb();
+    };
+    const onAbort = (): void => {
+      finish(() => reject(call.engineFailure ?? new IpcHandlerError('VOICE_EXPIRED', 'The realtime call changed')));
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('The engine did not confirm the realtime task connection.')));
+    }, timeoutMs);
+    call.abort.signal.addEventListener('abort', onAbort, { once: true });
+    void call.engineReadyPromise.then(
+      () => finish(resolve),
+      error => finish(() => reject(error instanceof Error ? error : new Error(failure(error)))),
+    );
+  });
 }
 const channels = ['desktop-pet:realtime-state', 'desktop-pet:negotiate-realtime', 'desktop-pet:end-realtime', 'desktop-pet:realtime-control', 'desktop-pet:realtime-audio'] as const;
 const companionChannels = [
@@ -51,6 +97,7 @@ export class DesktopPetRealtime {
   private lastOwner: number | undefined;
   private stopping: Promise<void> | undefined;
   private availabilityRevision = 0;
+  private lastAvailability: { value: PetRealtimeAvailability; sessionId?: string; fetchedAtMs: number } | undefined;
   private closed = false;
   private lastPublishedPhase: PetLiveVoiceState['phase'] = 'inactive';
   constructor(private readonly deps: PetRealtimeDependencies) {}
@@ -84,11 +131,15 @@ export class DesktopPetRealtime {
     if (!this.call) {
       const revision = ++this.availabilityRevision;
       const availability = await this.deps.availability(ownerId, sessionId); this.owner(ownerId, false);
-      if (!this.call && revision === this.availabilityRevision) this.applyAvailability(availability);
+      if (!this.call && revision === this.availabilityRevision) {
+        this.applyAvailability(availability);
+        this.lastAvailability = { value: availability, sessionId, fetchedAtMs: Date.now() };
+      }
     }
     return this.snapshot();
   }
   async refreshAvailability(): Promise<void> {
+    this.lastAvailability = undefined;
     if (this.lastOwner === undefined || !this.deps.owns(this.lastOwner) || this.closed) return;
     await this.state(this.lastOwner); this.publish();
   }
@@ -100,15 +151,28 @@ export class DesktopPetRealtime {
       throw new IpcHandlerError('VOICE_BUSY', 'A realtime call is already active');
     }
     this.deps.beforeStart?.(ownerId);
-    const call: Call = { ownerId, requestId: offer.requestId, offerSignature: JSON.stringify(offer), generation: this.value.generation + 1, abort: new AbortController(), finalTranscriptIds: new Set(), tasks: new Map(), ready: false, engineReady: false, websocket: false };
+    let call!: Call;
+    call = { ownerId, requestId: offer.requestId, offerSignature: JSON.stringify(offer), generation: this.value.generation + 1, abort: new AbortController(), finalTranscriptIds: new Set(), tasks: new Map(), ready: false, engineReady: false, websocket: false, ...createEngineReadyWaiter(error => { call.engineFailure = error; }) };
     this.call = call; this.lastOwner = ownerId; this.availabilityRevision++;
     this.value = { ...this.value, transport: this.value.transport ?? 'webrtc', generation: call.generation, phase: 'connecting', microphoneMuted: offer.microphoneMuted, speakerMuted: offer.speakerMuted, activity: 'inactive', canInterrupt: false, transcript: [] }; delete this.value.error; this.publish();
     const starting = this.begin(call, offer); call.starting = starting; return starting;
   }
+  private reusableAvailability(targetSessionId: string | undefined): PetRealtimeAvailability | undefined {
+    const cached = this.lastAvailability;
+    if (!cached || !cached.value.available) return undefined;
+    if (Date.now() - cached.fetchedAtMs > AVAILABILITY_REUSE_TTL_MS) return undefined;
+    const matchesTarget = cached.sessionId === targetSessionId
+      || (targetSessionId !== undefined && cached.value.targetSessionId === targetSessionId);
+    return matchesTarget ? cached.value : undefined;
+  }
   private async begin(call: Call, offer: PetRealtimeOffer): Promise<PetRealtimeAnswer> {
     try {
       await this.stopping; this.current(call);
-      const availability = await this.deps.availability(call.ownerId, offer.targetSessionId); this.current(call);
+      const cached = this.reusableAvailability(offer.targetSessionId);
+      const availability = cached ?? await this.deps.availability(call.ownerId, offer.targetSessionId); this.current(call);
+      if (!cached) {
+        this.lastAvailability = { value: availability, sessionId: offer.targetSessionId, fetchedAtMs: Date.now() };
+      }
       this.applyAvailability(availability);
       if (!availability.available) { this.value.available = false; this.value.unavailableReason = availability.reason; throw new IpcHandlerError('REALTIME_UNAVAILABLE', availability.reason || 'The configured source does not support realtime voice'); }
       const prepared = await this.deps.prepare(call.ownerId, offer.targetSessionId, call.abort.signal, availability); this.current(call);
@@ -128,6 +192,7 @@ export class DesktopPetRealtime {
       call.ready = true; this.value.available = true; delete this.value.unavailableReason; this.publish();
       return { requestId: call.requestId, sessionId: call.sessionId!, ...(websocket ? {} : { answerSdp: text(result.answerSdp) }), generation: call.generation, protocol: this.value.protocol, transcriptSource: this.value.transcriptSource };
     } catch (error) {
+      this.lastAvailability = undefined;
       if (this.call === call) { this.value.error = failure(error); await this.stopInternal(call); }
       throw error;
     }
@@ -142,11 +207,8 @@ export class DesktopPetRealtime {
     const call = this.active(ownerId, value.requestId, value.generation);
     if (value.action === 'connected') {
       try {
-        const deadline = Date.now() + 15_000;
-        while (!call.engineReady) {
-          this.current(call);
-          if (Date.now() >= deadline) throw new Error('The engine did not confirm the realtime task connection.');
-          await delay(20, undefined, { signal: call.abort.signal });
+        if (!call.engineReady) {
+          await waitForEngineReady(call, ENGINE_READY_TIMEOUT_MS);
         }
         this.current(call); this.value.phase = 'active'; this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening';
       } catch (error) { if (this.call === call) { this.value.error = failure(error); await this.stopInternal(call); } throw error; }
@@ -192,12 +254,18 @@ export class DesktopPetRealtime {
   observeEngine(event: ClientEvent): void {
     const call = this.call;
     if (!call) return;
-    if (event.type === 'streamClosed') { this.value.error = 'The conversation engine disconnected'; void this.stopInternal(call).catch(error => this.deps.log?.(failure(error))); return; }
+    if (event.type === 'streamClosed') {
+      const message = 'The conversation engine disconnected';
+      this.value.error = message;
+      call.rejectEngineReady(new Error(message));
+      void this.stopInternal(call).catch(error => this.deps.log?.(failure(error)));
+      return;
+    }
     if (event.type !== 'productEvent' || event.method !== 'session/realtimeEvent') return;
     const envelope = object(event.params);
     if (envelope.sessionId !== call.engineId || envelope.requestId !== call.requestId) return;
     const data = object(envelope.event), kind = text(data.type), item = object(data.item), previousActivity = this.value.activity, previousCanInterrupt = this.value.canInterrupt;
-    if (kind === 'started') { call.engineReady = true; return; }
+    if (kind === 'started') { call.engineReady = true; call.resolveEngineReady(); return; }
     if (kind) {
       const eventText = text(data.transcript) || text(data.text) || undefined;
       try {
@@ -261,8 +329,19 @@ export class DesktopPetRealtime {
       const id = text(data.item_id) || text(item.id), content = text(data.transcript) || text(data.text);
       if (id && content) changed = this.transcript({ id, role: userFinal ? 'user' : 'assistant', text: content, final: true });
     }
-    if (kind === 'error') { const message = text(object(data.error).message) || 'The realtime source reported an error'; changed ||= this.value.error !== message; this.value.error = message; }
-    if (kind === 'session.closed' || kind === 'closed') { void this.stopInternal(call).catch(error => this.deps.log?.(failure(error))); return; }
+    if (kind === 'error') {
+      const message = text(object(data.error).message) || 'The realtime source reported an error';
+      changed ||= this.value.error !== message;
+      this.value.error = message;
+      if (!call.engineReady) call.rejectEngineReady(new Error(message));
+    }
+    if (kind === 'session.closed' || kind === 'closed') {
+      if (!call.engineReady) {
+        call.rejectEngineReady(new Error(this.value.error || 'The realtime connection closed before it became ready'));
+      }
+      void this.stopInternal(call).catch(error => this.deps.log?.(failure(error)));
+      return;
+    }
     if (changed || previousActivity !== this.value.activity || previousCanInterrupt !== this.value.canInterrupt) this.publish();
   }
   async action(ownerId: number, action: 'stop' | 'microphone' | 'speaker', muted = false): Promise<PetLiveVoiceState> {

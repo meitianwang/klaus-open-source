@@ -100,6 +100,8 @@ let orbAudioEnergy = 0
 let realtimeMicLevel = 0
 let realtimeOutputLevel = 0
 let realtimeOutputBands: number[] = [0, 0, 0, 0]
+let realtimeStateSyncedAtMs = 0
+const REALTIME_PREFLIGHT_REUSE_TTL_MS = 30_000
 let realtimeState: PetLiveVoiceState = {
   transport: 'webrtc',
   available: false,
@@ -484,12 +486,16 @@ const realtimeClient = api?.realtimeState && api?.negotiateRealtime && api?.endR
           void realtimeClient?.interrupt().catch(() => {})
         }
       },
+      onTimings: timings => {
+        ;(window as unknown as Record<string, unknown>).__klausCompanionRealtimeTimings = timings
+      },
     })
   : undefined
 
 api?.onRealtimeEvent?.((event: PetVoiceEvent) => {
   if (!realtimeClient || !event || typeof event !== 'object') return
   if (event.type === 'state' && event.state) {
+    realtimeStateSyncedAtMs = Date.now()
     realtimeClient.applyState(event.state)
   } else if (event.type === 'audio' && typeof event.audio === 'string') {
     realtimeClient.audio({ generation: event.generation, audio: event.audio })
@@ -950,8 +956,14 @@ async function startContinuousVoice(options?: { auto?: boolean }): Promise<void>
     return
   }
   if (realtimeClient) {
+    const canReusePreflight = realtimeState.available
+      && realtimeState.phase === 'inactive'
+      && realtimeStateSyncedAtMs > 0
+      && Date.now() - realtimeStateSyncedAtMs <= REALTIME_PREFLIGHT_REUSE_TTL_MS
+      && (!companionState.sessionId || !realtimeState.targetSessionId || realtimeState.targetSessionId === companionState.sessionId)
     try {
-      const preflight = await realtimeClient.refresh()
+      const preflight = canReusePreflight ? realtimeState : await realtimeClient.refresh()
+      if (!canReusePreflight) realtimeStateSyncedAtMs = Date.now()
       if (preflight.available) {
         // Tier 1: Full-duplex realtime voice (zero standalone STT calls!).
         tier2ContinuousActive = false
@@ -959,6 +971,7 @@ async function startContinuousVoice(options?: { auto?: boolean }): Promise<void>
         return
       }
     } catch (error: any) {
+      realtimeStateSyncedAtMs = 0
       if (!auto) {
         showNotice(String(error?.message || error), 'warn', 3500)
       }

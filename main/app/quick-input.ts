@@ -523,6 +523,28 @@ export class QuickInputRuntime {
     const owner = this.current;
     return Boolean(owner && !owner.destroyed && !owner.window.isDestroyed() && owner.window.isVisible());
   }
+  /**
+   * Idempotently pre-load the hidden Quick Input renderer in the background
+   * without showing, focusing, or opening any microphone/voice session.
+   * Recreates the window cleanly if a previously prewarmed instance was destroyed.
+   */
+  async prewarmWindow(): Promise<boolean> {
+    if (this.closing) return false;
+    const existing = this.current;
+    if (existing && !existing.destroyed && !existing.window.isDestroyed()) {
+      if (!existing.loaded) {
+        try { await this.track(existing.ready.promise); } catch { return false; }
+      }
+      return !this.closing && this.current === existing && !existing.destroyed && !existing.window.isDestroyed();
+    }
+    const owner = this.create();
+    try {
+      await this.track(owner.ready.promise);
+      return !this.closing && this.current === owner && !owner.destroyed && !owner.window.isDestroyed();
+    } catch {
+      return false;
+    }
+  }
   show(options?: { inactive?: boolean }): Promise<{ ok: boolean; error?: string }> {
     if (this.closing) return Promise.resolve({ ok: false, error: 'quick-input-closed' });
     if (this.showing) return this.showing.done;

@@ -406,7 +406,124 @@ async function run(): Promise<void> {
   await companionRealtime.close();
   assert.equal(companionRealtime.snapshot().phase, 'inactive');
 
-  console.log('screen-companion-realtime: 11 passed, 0 failed, 0 info');
+  // 12. B2-MVP event-driven connected waiter: late `started` wakes immediately without 20ms poll;
+  //     early `error`/`closed` fails fast without 15s wait and releases call lease; availability reuse skips duplicate probe.
+  let b2AvailabilityCalls = 0;
+  const b2Realtime = new DesktopPetRealtime({
+    owns: id => id === 99,
+    visible: id => id === 99,
+    availability: async () => {
+      b2AvailabilityCalls += 1;
+      return {
+        available: true,
+        sourceId: 'subscription:codex',
+        protocol: 'frameless',
+        transcriptSource: 'engine',
+        targetSessionId: 'comp-b2',
+      };
+    },
+    prepare: async () => ({
+      sessionId: 'comp-b2',
+      engineId: 'engine-b2',
+      authMode: 'codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+    }),
+    request: async (method): Promise<import('../main/ipc/contract').Json> => {
+      if (method === 'session/realtimeStart') {
+        return { answerSdp: 'v=0\r\ns=b2-early', callId: 'call-b2', protocol: 'frameless', transcriptSource: 'engine' };
+      }
+      return { ok: true };
+    },
+    emit: () => {},
+  });
+
+  // Prime availability via state(), then negotiate() reuses cached availability without calling availability() again.
+  await b2Realtime.state(99);
+  assert.equal(b2AvailabilityCalls, 1, 'initial state() fetches availability once');
+  const ansLate = await b2Realtime.negotiate(99, {
+    requestId: 'req-b2-late',
+    offerSdp: 'v=0\r\ns=offer-b2',
+    targetSessionId: 'comp-b2',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  assert.equal(b2AvailabilityCalls, 1, 'negotiate() reuses fresh availability for matching session');
+
+  // Start control('connected') BEFORE `started` arrives; wake immediately when late `started` arrives.
+  const lateConnectedPromise = b2Realtime.control(99, {
+    requestId: 'req-b2-late',
+    generation: ansLate.generation,
+    action: 'connected',
+  });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const wakeStart = Date.now();
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-b2', requestId: 'req-b2-late', event: { type: 'started', callId: 'call-b2' } },
+  } as never);
+  const lateState = await lateConnectedPromise;
+  const wakeElapsedMs = Date.now() - wakeStart;
+  assert.equal(lateState.phase, 'active', 'late started transitions control(connected) to active');
+  assert.ok(wakeElapsedMs < 50, `event-driven connected waiter resolved promptly (${wakeElapsedMs}ms)`);
+  await b2Realtime.end(99, { requestId: 'req-b2-late', generation: ansLate.generation });
+
+  // Early engine error + closed before `started` must fail fast (< 500ms, never 15s timeout) and release lease.
+  const ansFailFast = await b2Realtime.negotiate(99, {
+    requestId: 'req-b2-fail',
+    offerSdp: 'v=0\r\ns=offer-b2-fail',
+    targetSessionId: 'comp-b2',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  const failStart = Date.now();
+  const failFastPromise = b2Realtime.control(99, {
+    requestId: 'req-b2-fail',
+    generation: ansFailFast.generation,
+    action: 'connected',
+  });
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: {
+      sessionId: 'engine-b2',
+      requestId: 'req-b2-fail',
+      event: { type: 'error', error: { message: 'Sideband handshake refused (503)' } },
+    },
+  } as never);
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: {
+      sessionId: 'engine-b2',
+      requestId: 'req-b2-fail',
+      event: { type: 'closed', reason: 'sideband-failed', finalizationComplete: true },
+    },
+  } as never);
+  let failMessage = '';
+  try {
+    await failFastPromise;
+  } catch (error) {
+    failMessage = error instanceof Error ? error.message : String(error);
+  }
+  const failElapsedMs = Date.now() - failStart;
+  assert.ok(failMessage.includes('Sideband handshake refused (503)'), `fail-fast propagated engine error: ${failMessage}`);
+  assert.ok(failElapsedMs < 500, `control(connected) failed fast (${failElapsedMs}ms) instead of waiting 15s`);
+  assert.equal(b2Realtime.snapshot().phase, 'inactive', 'failed call released lease cleanly');
+
+  // Verify subsequent negotiate succeeds (no VOICE_BUSY leak) and refreshes availability after failure.
+  const ansRecovered = await b2Realtime.negotiate(99, {
+    requestId: 'req-b2-recover',
+    offerSdp: 'v=0\r\ns=offer-b2-recover',
+    targetSessionId: 'comp-b2',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  assert.ok(ansRecovered.generation > ansFailFast.generation, 'subsequent call succeeds without VOICE_BUSY');
+  await b2Realtime.close();
+
+  console.log('screen-companion-realtime: 12 passed, 0 failed, 0 info');
   process.exitCode = 0;
 }
 

@@ -13,7 +13,7 @@ import { UpdateQuitState, withShutdownDeadline } from './updater/quit-state';
 import { prepareWindowsProfile, type WindowsProfileResult } from './app/windows-profile';
 import { ensureSettingsBackup } from './app/settings-backup';
 import { instanceIdentity } from './app/instance-identity';
-import { DesktopInstanceGuard, instanceActivation, type InstanceActivation } from './native/instance-guard';
+import { DesktopInstanceGuard, filterActivationArgv, instanceActivation, type InstanceActivation } from './native/instance-guard';
 import { ensureSystemFileAssociations } from './app/file-associations';
 import { notificationProbeRequested, runNotificationProbe } from './app/notifications';
 import { runHeadlessBrowser } from './browser/headless-browser';
@@ -51,7 +51,7 @@ if (!app.isPackaged) {
 }
 const deepLinks = process.argv.filter(value => value.startsWith(edition.protocol + ':'));
 const initialOpenPaths = (() => {
-  try { return instanceActivation(process.argv, edition.protocol).openPaths ?? []; }
+  try { return instanceActivation(filterActivationArgv(process.argv), edition.protocol).openPaths ?? []; }
   catch { return []; }
 })();
 const openPaths: string[] = [...initialOpenPaths];
@@ -73,7 +73,7 @@ function acquireInstance(): DesktopInstanceGuard | undefined {
     const acquired = DesktopInstanceGuard.acquireSync({
       identity: instanceIdentity({ packaged: app.isPackaged, application: edition.application, configRoot: configRootFrom(), defaultConfigRoot: join(userInfo().homedir, edition.configDirectory), env: process.env }),
       protocol: edition.protocol,
-      argv: process.argv,
+      argv: filterActivationArgv(process.argv),
       addon: nativeAddonPath(),
     });
     if (acquired.acquired) return acquired.guard;
@@ -128,7 +128,7 @@ if (notificationProbe) {
     }
   };
   app.on('second-instance', (_event, argv) => {
-    try { activate(instanceActivation(argv, edition.protocol)); } catch (error) { console.error('Klaus instance activation:', error); }
+    try { activate(instanceActivation(filterActivationArgv(argv), edition.protocol)); } catch (error) { console.error('Klaus instance activation:', error); }
   });
   app.on('activate', () => runtime?.show());
   app.on('window-all-closed', () => { /* Closing a window keeps background work and the tray alive. */ });

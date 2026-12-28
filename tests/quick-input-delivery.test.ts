@@ -11,6 +11,8 @@ import {
   extractQuickInputErrorText,
 } from '../main/app/quick-input';
 import { DesktopShortcuts } from '../main/app/shortcuts';
+import { buildLoginItemSettings, shouldStartHidden } from '../main/app/login-item';
+import { filterActivationArgv, instanceActivation } from '../main/native/instance-guard';
 import { ClipboardFiles } from '../main/services/clipboard-files';
 import { Harness, assertEqual, assertRejects, waitFor } from './harness';
 
@@ -366,5 +368,144 @@ h.test('top-center 12pt island geometry, horizontal snap anchors, non-hiding col
   assertEqual(toggledCompanion, 1, 'Alt+Space invokes toggleScreenCompanion');
   assertEqual(stoppedCompanion, 1, 'CmdOrCtrl+Shift+. invokes stopScreenCompanion');
   shortcuts.close();
+});
+
+h.test('A5-MVP: shouldStartHidden, LoginItem settings, --background filtering, and idempotent prewarmWindow', async () => {
+  // 1. shouldStartHidden pure checks across platforms
+  assertEqual(
+    shouldStartHidden({ getLoginItemSettings: () => ({ wasOpenedAsHidden: false }) }, ['Klaus', '--background'], 'win32'),
+    true,
+    '--background forces hidden startup on Windows',
+  );
+  assertEqual(
+    shouldStartHidden({ getLoginItemSettings: () => ({ wasOpenedAsHidden: true }) }, ['Klaus'], 'darwin'),
+    true,
+    'macOS wasOpenedAsHidden triggers hidden startup',
+  );
+  assertEqual(
+    shouldStartHidden({ getLoginItemSettings: () => ({ wasOpenedAsHidden: true }) }, ['Klaus'], 'win32'),
+    false,
+    'Windows ignores macOS-only wasOpenedAsHidden without --background',
+  );
+  assertEqual(
+    shouldStartHidden({ getLoginItemSettings: () => ({ wasOpenedAsHidden: false }) }, ['Klaus'], 'darwin'),
+    false,
+    'Normal launch is not hidden',
+  );
+
+  // 2. Platform-specific LoginItem payloads
+  assertEqual(
+    JSON.stringify(buildLoginItemSettings(true, 'darwin')),
+    JSON.stringify({ openAtLogin: true, openAsHidden: true }),
+    'macOS LoginItem enables openAsHidden',
+  );
+  assertEqual(
+    JSON.stringify(buildLoginItemSettings(false, 'darwin')),
+    JSON.stringify({ openAtLogin: false, openAsHidden: false }),
+    'macOS LoginItem disables openAsHidden when turned off',
+  );
+  assertEqual(
+    JSON.stringify(buildLoginItemSettings(true, 'win32')),
+    JSON.stringify({ openAtLogin: true, args: ['--background'] }),
+    'Windows LoginItem passes --background',
+  );
+  assertEqual(
+    JSON.stringify(buildLoginItemSettings(false, 'win32')),
+    JSON.stringify({ openAtLogin: false, args: [] }),
+    'Windows LoginItem clears args when disabled',
+  );
+
+  // 3. --background filtering prevents treating startup flag as a file path
+  assertEqual(
+    JSON.stringify(filterActivationArgv(['Klaus', '--background', '/tmp/example.txt'])),
+    JSON.stringify(['Klaus', '/tmp/example.txt']),
+    'filterActivationArgv strips --background while keeping real arguments',
+  );
+  assertEqual(
+    JSON.stringify(instanceActivation(['Klaus', '--background'])),
+    JSON.stringify({}),
+    'instanceActivation ignores --background and produces no openPaths or deepLink',
+  );
+
+  // 4. QuickInputRuntime.prewarmWindow() is idempotent, never shows/focuses/opens mic, and recreates after destroy
+  const area = { x: 0, y: 25, width: 1440, height: 875 };
+  let nextId = 500;
+  let createdCount = 0;
+  let showCalls = 0;
+  let focusCalls = 0;
+  let onShowCalls = 0;
+  let voiceAttachCalls = 0;
+  class PrewarmFakeWebContents extends EventEmitter {
+    readonly id = nextId++;
+    isDestroyed() { return false; }
+  }
+  class PrewarmFakeWindow extends EventEmitter {
+    webContents = new PrewarmFakeWebContents();
+    visible = false;
+    focused = false;
+    destroyed = false;
+    loadedUrls: string[] = [];
+    bounds = { x: 0, y: 0, width: 540, height: 152 };
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds(next: { x: number; y: number; width: number; height: number }) { this.bounds = next; }
+    getBounds() { return this.bounds; }
+    show() { showCalls += 1; this.visible = true; this.focused = true; this.emit('focus'); }
+    showInactive() { showCalls += 1; this.visible = true; }
+    hide() { this.visible = false; this.focused = false; this.emit('hide'); }
+    focus() { focusCalls += 1; this.focused = true; this.emit('focus'); }
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL(url: string) { this.loadedUrls.push(url); queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
+  }
+  const windows: PrewarmFakeWindow[] = [];
+  const runtime = new QuickInputRuntime({
+    createWindow: () => {
+      createdCount += 1;
+      const win = new PrewarmFakeWindow();
+      windows.push(win);
+      return win as unknown as BrowserWindow;
+    },
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => area,
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => { voiceAttachCalls += 1; },
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    deliverState: async () => {},
+    onShow: () => { onShowCalls += 1; },
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitToMain: async () => {},
+    log: () => {},
+  });
+
+  assertEqual(await runtime.prewarmWindow(), true, 'first prewarmWindow loads hidden window');
+  assertEqual(createdCount, 1, 'prewarmWindow creates one window');
+  assertEqual(windows[0]!.loadedUrls[0], 'http://127.0.0.1/quick-input.html', 'prewarmWindow loads quick-input.html');
+  assertEqual(showCalls, 0, 'prewarmWindow never shows the window');
+  assertEqual(focusCalls, 0, 'prewarmWindow never focuses the window');
+  assertEqual(onShowCalls, 0, 'prewarmWindow never triggers onShow');
+  assertEqual(voiceAttachCalls, 0, 'prewarmWindow never attaches voice or opens mic');
+
+  // Idempotent second prewarm reuses the same hidden window.
+  assertEqual(await runtime.prewarmWindow(), true, 'second prewarmWindow succeeds idempotently');
+  assertEqual(createdCount, 1, 'second prewarmWindow does not create a duplicate window');
+
+  // First show() reuses the prewarmed window.
+  const shown = await runtime.show();
+  assertEqual(shown.ok, true, 'show() succeeds using prewarmed window');
+  assertEqual(createdCount, 1, 'show() reuses prewarmed window');
+
+  // After window destruction, prewarmWindow() recreates cleanly.
+  windows[0]!.destroy();
+  assertEqual(await runtime.prewarmWindow(), true, 'prewarmWindow recreates window after unexpected destruction');
+  assertEqual(createdCount, 2, 'destroyed prewarmed window is cleanly recreated');
+  await runtime.shutdown();
 });
 void h.finish(join(__dirname,'quick-input-delivery-result.json'),'quick-input-delivery').then(code=>process.exitCode=code);

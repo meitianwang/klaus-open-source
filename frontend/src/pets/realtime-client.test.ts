@@ -221,6 +221,23 @@ describe('realtime voice resource ownership', () => {
     await row.client.start(); await row.connect(); expect(row.client.snapshot().protocol).toBe('v1'); expect(row.client.snapshot().transcriptSource).toBe('engine');
     row.channel.onmessage?.({ data: JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'peer', transcript: 'Peer copy' }) }); expect(row.client.snapshot().transcript.length).toBe(0); await row.client.dispose();
   });
+  test('records segmented end-to-end connection timings on WebRTC connect', async () => {
+    const observed: Array<import('./realtime-client').RealtimeConnectTimings> = [];
+    const row = fixture({ onTimings: timings => observed.push(timings) });
+    await row.client.start();
+    await row.connect();
+    expect(observed.length).toBe(1);
+    const t = observed[0]!;
+    expect(t.requestId).toBe('request-one');
+    expect(t.transport).toBe('webrtc');
+    expect(t.getUserMediaMs).toBeGreaterThanOrEqual(0);
+    expect(t.negotiateMs).toBeGreaterThanOrEqual(0);
+    expect(t.webrtcConnectMs).toBeGreaterThanOrEqual(0);
+    expect(t.connectedControlMs).toBeGreaterThanOrEqual(0);
+    expect(t.totalMs).toBeGreaterThanOrEqual(0);
+    expect(row.client.lastTimings()).toEqual(t);
+    await row.client.dispose();
+  });
 
 });
 
