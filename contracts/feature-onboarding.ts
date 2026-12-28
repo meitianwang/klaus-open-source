@@ -177,12 +177,7 @@ export type GuideScene = (typeof GUIDE_SCENES)[number]
  *  vertical rhythm so more of a long reply fits one screen. */
 export type ReadingMode = 'comfortable' | 'efficient'
 
-/** One remote asset a page may show instead of the built-in line art.
- *
- *  Screenshots and demo loops are too heavy and too changeable to ship in the
- *  package, so they live wherever ops hosts them — but only on origins this
- *  client already trusts for media: the renderer's CSP carries the same list,
- *  and an origin outside it would be blocked by the browser anyway. */
+/** One remote asset a page may show instead of the built-in line art. */
 export interface GuideMedia {
   kind: 'image' | 'video'
   url: string
@@ -190,9 +185,7 @@ export interface GuideMedia {
   alt?: string
 }
 
-/** Origins guide media may load from. Kept in one place so the config
- *  validator and the renderer CSP cannot drift: index.html's img-src and
- *  media-src must carry each of these over https. */
+/** Allowed guide origins. The renderer's media-src must include each for video. */
 export const GUIDE_MEDIA_HOSTS = ['klaus-ai.cn', 'klaus-ai.site', 'img.alicdn.com'] as const
 
 export interface GuidePage {
@@ -345,9 +338,7 @@ function readPage(value: unknown, index: number): GuidePage | null {
   return { scene, eyebrow, title, emphasis, description, durationMs, media }
 }
 
-/** Validate one media entry. https on an allowlisted origin only: the renderer
- *  CSP allows exactly these hosts for img-src/media-src, so anything else would
- *  be blocked by the browser after we had already accepted it. */
+/** Enforce the guide allowlist for both screenshots and videos. */
 function readMedia(value: unknown): GuideMedia | null {
   if (!isRecord(value)) return null
   if (value.kind !== 'image' && value.kind !== 'video') return null

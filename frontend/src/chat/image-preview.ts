@@ -204,6 +204,7 @@ export function mountImageViewer(host: HTMLElement, gallery: PreviewImage[], ind
   const stage = document.createElement('div'); stage.className = 'image-preview-stage'; stage.tabIndex = 0
   const surface = document.createElement('div'); surface.className = 'image-preview-surface'
   const image = document.createElement('img'); image.draggable = false
+  image.referrerPolicy = 'no-referrer'
   const status = document.createElement('div'); status.className = 'image-preview-status'; status.setAttribute('role', 'status')
   const percent = document.createElement('span'); percent.className = 'image-preview-percent'; percent.setAttribute('aria-live', 'polite')
   const buttons = new Map<string, HTMLButtonElement>()

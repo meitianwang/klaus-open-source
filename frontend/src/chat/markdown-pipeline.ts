@@ -86,7 +86,7 @@ export function createMarkdownPipeline(sessionId: string, { resolveImageSrc, fil
     if (!src) return alt
     const title = token?.title ? ` title="${escapeHtml(token.title)}"` : ''
     return `<span class="md-media-figures"><button class="md-media-figure" type="button" data-media-figure="1" data-media-session="${escapeHtml(sessionId)}" data-media-path="${escapeHtml(path)}" aria-label="${alt || escapeHtml(path.split(/[\\/]/).pop() || 'image')}"${title}>`
-      + `<img src="${escapeHtml(src)}" alt="${alt}" loading="lazy"></button></span>`
+      + `<img src="${escapeHtml(src)}" alt="${alt}" loading="lazy" referrerpolicy="no-referrer"></button></span>`
   } as any
   // Code blocks with hljs
   renderer.code = function (token: any) {

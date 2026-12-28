@@ -229,6 +229,7 @@ export const coreEn: Record<string, string> = {
   image_next: "Next image",
   image_save: "Save image as…",
   image_open_tab: "Open image in new tab",
+  image_open_original: "Open original image",
   image_copy_address: "Copy image address",
   image_add_chat: "Add image to current chat",
   image_copy: "Copy image",

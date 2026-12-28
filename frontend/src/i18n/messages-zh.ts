@@ -229,6 +229,7 @@ export const coreZh: Record<string, string> = {
   image_next: "下一张",
   image_save: "图片另存为…",
   image_open_tab: "在新标签中打开图片",
+  image_open_original: "打开原图",
   image_copy_address: "复制图片地址",
   image_add_chat: "将图片加入当前聊天",
   image_copy: "复制图像",

@@ -720,16 +720,30 @@ export function isMediaBrokenTarget(target: EventTarget | null): HTMLElement | n
 function isThumbFigure(figure: HTMLElement): boolean {
   return figure.getAttribute('data-media-thumb') !== null
 }
+
+// A site can forbid embedding while still serving the image as a top-level page.
+function webImageUrl(figure: HTMLElement): URL | undefined {
+  if (isThumbFigure(figure) || figure.getAttribute('data-media-path')) return
+  const src = figure.querySelector('img')?.getAttribute('src')
+  if (!src || !/^https?:\/\//i.test(src)) return
+  try {
+    const url = new URL(src)
+    if (!url.username && !url.password && url.hostname !== 'klaus-media.localhost') return url
+  } catch { /* Keep malformed references in the normal failed state. */ }
+}
+
 export function markMediaBroken(target: EventTarget | null): HTMLElement | null {
   const figure = isMediaBrokenTarget(target)
   if (!figure) return null
   for (const token of MEDIA_BROKEN_CLASS_TOKENS.split(' ')) figure.classList.add(token)
+  const webUrl = webImageUrl(figure)
+  if (webUrl) figure.classList.add('open-web-image')
   // 图标两种卡都注入（缩略图 36px 方块里居中，产物图在文件名前）。
   if (!figure.querySelector(`.${BROKEN_ICON_CLASS}`)) {
     const icon = document.createElement('span')
     icon.className = `${styles[BROKEN_ICON_CLASS]} ${BROKEN_ICON_CLASS}`
     let iconHtml = ''
-    try { iconHtml = rawIconHtml('image-broken', { size: 16 }) } catch {}
+    try { iconHtml = rawIconHtml(webUrl ? 'resource-external' : 'image-broken', { size: 16 }) } catch {}
     if (iconHtml) icon.innerHTML = iconHtml
     figure.appendChild(icon)
   }
@@ -739,10 +753,10 @@ export function markMediaBroken(target: EventTarget | null): HTMLElement | null 
     if (name && !figure.querySelector(`.${BROKEN_NAME_CLASS}`)) {
       const label = document.createElement('span')
       label.className = `${styles[BROKEN_NAME_CLASS]} ${BROKEN_NAME_CLASS}`
-      const unavailable = tGlobalText('media_broken_image')
-      label.textContent = unavailable ? `${unavailable} · ${name}` : name
+      const prefix = webUrl ? `${tGlobalText('image_open_original')} · ${webUrl.host}` : tGlobalText('media_broken_image')
+      label.textContent = prefix ? `${prefix} · ${name}` : name
       figure.appendChild(label)
-      figure.setAttribute('aria-label', unavailable ? `${unavailable} ${name}` : name)
+      figure.setAttribute('aria-label', label.textContent)
     }
   }
   const img = figure.querySelector('img')
@@ -956,10 +970,16 @@ function handleTranscriptClick(event: React.MouseEvent, sessionId?: string): voi
     })
     return
   }
-  // Healthy and failed figures share the viewer. Failed local references retain
-  // their exact source and use scoped inspection plus explicit retry.
+  // Failed local references retain scoped inspection and retry in the viewer.
   const figure = target.closest('[data-media-figure]') as HTMLElement | null
   if (figure) {
+    const webUrl = figure.classList.contains(MEDIA_BROKEN_CLASS) && webImageUrl(figure)
+    if (webUrl) {
+      const host = w()
+      if (host.klausOpenBrowserTab) void host.klausOpenBrowserTab({ url: webUrl.href })
+      else void host.klaus?.app?.openExternal?.(webUrl.href)
+      return
+    }
     const img = figure.querySelector('img')
     const src = (img as HTMLImageElement | null)?.currentSrc || img?.getAttribute('src') || ''
     if (src) w().openImagePreview?.(src, imagePreviewOptionsFromElement(figure, event.currentTarget as HTMLElement))
