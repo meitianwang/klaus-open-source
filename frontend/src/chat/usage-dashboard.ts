@@ -3,6 +3,7 @@ import { knownAntigravityErrorText } from '../app/antigravity-errors'
 import { cursorErrorText } from '../app/cursor-errors'
 import { tt as defaultTt } from '../app/i18n'
 import { knownKiroAuthErrorText } from '../app/kiro-errors'
+import { knownModelSourceErrorText } from '../app/model-source-errors'
 import { registerOverlay, unregisterOverlay } from '../app/overlay-registry'
 import { escapeHtml as defaultEscapeHtml } from '../app/ui-shared'
 import { icon as klausIcon } from '../icons'
@@ -312,7 +313,7 @@ export function claudeUsageErrorText(error: string, env?: UsageRenderEnv) {
   const translate = env?.tt ?? defaultTt
   if (error === 'Claude login needs renewal; sign in again' || error === 'Usage request failed (HTTP 401)') return translate('usage_claude_login_required')
   if (error === 'Usage request failed (HTTP 429)') return translate('usage_claude_rate_limited')
-  return error
+  return knownModelSourceErrorText(error, translate, 'subscription') || error
 }
 
 export function renderUsageProvider(
@@ -329,7 +330,7 @@ export function renderUsageProvider(
   if (data?.state === 'signed_out' && !bodyHtml) {
     body = `<div class="usage-empty">${esc(translate('usage_signed_out'))}</div>`
   } else if (data?.state === 'error' && !bodyHtml) {
-    body = `<div class="usage-empty usage-error-text">${esc(translate('usage_error'))}${data?.error ? ` · ${esc(String(data.error).slice(0, 160))}` : ''}</div>`
+    body = `<div class="usage-empty usage-error-text">${esc(translate('usage_error'))}${data?.error ? ` · ${esc(String(data.error).slice(0, 320))}` : ''}</div>`
   }
   return `
     <div class="usage-provider">
@@ -402,6 +403,10 @@ export function renderUsageSnapshot(snapshot: UsageSnapshotPayload, env?: UsageR
       qwenwork_credential_write_failed: 'usage_qwenwork_credential_write_failed',
     } as Record<string, string>)[data.error]
     if (key) data = { ...data, error: translate(key) }
+  }
+  if (data.error) {
+    const known = knownModelSourceErrorText(data.error, translate, mode)
+    if (known) data = { ...data, error: known }
   }
   const nameKey = (USAGE_MODE_PROVIDER_KEYS as Record<string, string>)[mode]
   const name = nameKey ? translate(nameKey) : ((USAGE_PRESET_MODE_NAMES as Record<string, string>)[mode] || mode)

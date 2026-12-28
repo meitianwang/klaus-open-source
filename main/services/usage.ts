@@ -1176,12 +1176,19 @@ export class UsageService {
   private failure(error: unknown): string {
     // Facade failures can be plain RPC objects rather than Error instances.
     const message = error instanceof Error ? error.message : string(object(error).message);
-    if (/^(?:app-server rpc error -?\d+: )?qwenwork_(?:login_expired|refresh_failed|credential_changed|credential_write_failed)$/u.test(message)) return message.replace(/^app-server rpc error -?\d+: /u, '');
-    const qwenworkStatus = /^(?:app-server rpc error -?\d+: )?QwenWork (?:account-context|quota usage) request failed \(HTTP (\d{3})\)$/u.exec(message);
+    const cleaned = message.replace(/^app-server rpc error -?\d+:\s*/u, '');
+    if (/\bproxy_guard_blocked\b|proxy protection blocked the request/iu.test(cleaned)) return 'proxy_guard_blocked';
+    if (/^qwenwork_(?:login_expired|refresh_failed|credential_changed|credential_write_failed)$/u.test(cleaned)) return cleaned;
+    const qwenworkStatus = /^QwenWork (?:account-context|quota usage) request failed \(HTTP (\d{3})\)$/u.exec(cleaned);
     if (qwenworkStatus) return `Usage request failed (HTTP ${qwenworkStatus[1]})`;
-    if (error instanceof Error && /^cursor_[a-z_]+$/u.test(error.message)) return error.message;
-    if (error instanceof Error && /^(?:Usage request failed \(HTTP \d+\)|Invalid usage (?:response|endpoint))$/u.test(error.message)) return error.message;
-    if (error instanceof Error && error.message === 'Claude login needs renewal; sign in again') return error.message;
+    if (/^cursor_[a-z_]+$/u.test(cleaned)) return cleaned;
+    if (/^(?:Usage request failed \(HTTP \d+\)|Invalid usage (?:response|endpoint))$/u.test(cleaned)) return cleaned;
+    if (cleaned === 'Usage request failed (timeout)') return 'Usage request timed out; check your network or proxy';
+    if (cleaned === 'Claude login needs renewal; sign in again') return cleaned;
+    if (/DPAPI-encrypted credential/iu.test(cleaned)) return 'windows_dpapi_credentials_not_migrated';
+    if (/does not hold a credential object/iu.test(cleaned)) return 'credential_record_unreadable';
+    const credentialCode = /\b(windows_credentials?_[a-z_]+|windows_legacy_plaintext_[a-z_]+|windows_dpapi_credentials_not_migrated|credential_(?:file_read_failed|file_write_failed|record_unreadable|record_too_large|keychain_denied|keychain_unreadable|operation_outcome_unknown))\b/u.exec(cleaned)?.[1];
+    if (credentialCode) return credentialCode;
     if (error instanceof Error && /^Ark console (?:login needs renewal; sign in again|allowance request failed(?: \(HTTP \d{3}\)|; check your network and retry)|token refresh failed \(HTTP \d{3}\)|returned (?:invalid credentials|an invalid allowance response)|credential could not be saved|login changed; refresh the allowance again|usage endpoint is invalid)$/u.test(error.message)) return error.message;
     if (error instanceof Error && (/^Codex login needs renewal;/u.test(error.message) || /^Codex token refresh failed \(HTTP (?:400|401|403)\)/u.test(error.message))) return 'Codex login needs renewal; reuse the local login or sign in again';
     if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError' && !this.abort.signal.aborted)) return 'Usage request timed out; check your network or proxy';

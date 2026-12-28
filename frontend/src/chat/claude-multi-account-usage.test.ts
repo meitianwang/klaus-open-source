@@ -29,6 +29,8 @@ test('subscription renewal and usage throttling stay distinct and localized per 
       ['Claude login needs renewal; sign in again', 'usage_claude_login_required'],
       ['Usage request failed (HTTP 401)', 'usage_claude_login_required'],
       ['Usage request failed (HTTP 429)', 'usage_claude_rate_limited'],
+      ['proxy_guard_blocked', 'proxy_guard_blocked'],
+      ['windows_dpapi_credentials_not_migrated', 'auth_err_windows_dpapi_not_migrated'],
     ]) {
       const snapshot = { mode: 'subscription', provider: {
         state: 'error', error, accounts: [

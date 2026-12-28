@@ -1,9 +1,44 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { mkdir, open, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { Json } from '../ipc/contract';
 import type { CredentialShutdownReport } from './credentials';
+
+const execFileAsync = promisify(execFile);
+let cachedWindowsUserSid: Promise<string | null> | undefined;
+
+async function resolveCurrentWindowsUserSid(): Promise<string | null> {
+  if (process.platform !== 'win32') return null;
+  if (!cachedWindowsUserSid) {
+    cachedWindowsUserSid = (async () => {
+      try {
+        const whoami = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe');
+        const { stdout } = await execFileAsync(whoami, ['/user', '/fo', 'csv', '/nh'], { timeout: 3000, windowsHide: true });
+        const match = /\b(S-1-\d+(?:-\d+)+)\b/u.exec(stdout);
+        return match?.[1] ?? null;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return cachedWindowsUserSid;
+}
+
+/**
+ * Best-effort owner-only NTFS ACL hardening for the engine-readable credential
+ * copy on Windows. Uses the current user's SID so the icacls grant is immune
+ * to localized Windows account names.
+ */
+async function restrictWindowsPrivateFile(filePath: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const sid = await resolveCurrentWindowsUserSid();
+  if (!sid) return;
+  const icacls = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe');
+  await execFileAsync(icacls, [filePath, '/inheritance:r', '/grant:r', `*${sid}:F`], { timeout: 3000, windowsHide: true }).catch(() => {});
+}
 
 /** Inject Electron's built-in native capability after app readiness. Never expose it over IPC. */
 export interface WindowsSafeStorage {
@@ -136,6 +171,27 @@ async function removeFile(file: string): Promise<void> {
   });
 }
 
+function mergeRotatedOrder(primary: Json[], copy: Json[]): Json[] {
+  if (primary.length <= 1 || copy.length !== primary.length) return primary;
+  const byId = new Map<string, Json>();
+  for (const entry of primary) {
+    const id = (entry as Record<string, unknown>).id;
+    if (typeof id !== 'string' || !id || byId.has(id)) return primary;
+    byId.set(id, entry);
+  }
+  const ordered: Json[] = [];
+  const seen = new Set<string>();
+  for (const entry of copy) {
+    const id = (entry as Record<string, unknown>).id;
+    if (typeof id !== 'string' || seen.has(id)) return primary;
+    const match = byId.get(id);
+    if (!match) return primary;
+    seen.add(id);
+    ordered.push(match);
+  }
+  return ordered.length === primary.length ? ordered : primary;
+}
+
 /** A bounded transaction queue around Electron's Windows OSCrypt/DPAPI implementation. */
 export class WindowsCredentialStore {
   private readonly encrypted: string;
@@ -161,13 +217,15 @@ export class WindowsCredentialStore {
     legacyPlaintextProof?: WindowsLegacyPlaintextProof,
     private readonly migrationJournal?: WindowsLegacyMigrationJournal,
     legacyPlaintextCleanupSha256?: string,
+    private readonly restrictCopyFile: (filePath: string) => Promise<void> = restrictWindowsPrivateFile,
   ) {
     if (!path.isAbsolute(configRoot)) throw fail('INVALID_PATH');
     if (!Number.isInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 120_000) throw fail('INVALID_DEADLINE');
     this.encrypted = path.join(configRoot, '.credentials.enc');
     this.plaintext = path.join(configRoot, '.credentials.json');
-    // The cross-platform copy the engine CLI writes on this platform. Read
-    // as a migration source only; the DPAPI store stays the desktop's own.
+    // Engine-readable Claude subscription copy shared with the Rust engine and
+    // CLI on Windows. Kept in sync with the OSCrypt-encrypted desktop store so
+    // inference, usage queries, and account rotation all read the same login.
     this.copy = path.join(configRoot, 'claude-subscription-oauth.json');
     if (legacyPlaintextProof) {
       if (![legacyPlaintextProof.encryptedSha256, legacyPlaintextProof.plaintextSha256].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) {
@@ -280,6 +338,31 @@ export class WindowsCredentialStore {
     this.check(operation);
     return bytes === null ? null : plaintextRecord(bytes);
   }
+  private async readCopySafe(operation: Operation): Promise<RecordValue | null> {
+    try { return await this.readCopy(operation); }
+    catch (error) {
+      if (this.closed || Date.now() >= operation.expires) throw error;
+      return null;
+    }
+  }
+  /** Write the engine-readable copy atomically while preserving unrelated keys. */
+  private async syncCopy(patch: { accounts: RecordValue[] } | { claudeAiOauth: RecordValue }, operation: Operation): Promise<void> {
+    const existing = await this.readCopySafe(operation);
+    const next: RecordValue = existing ? { ...existing } : {};
+    removeKeys(next);
+    if ('accounts' in patch) {
+      if (patch.accounts.length > 0) next.accounts = patch.accounts;
+    } else {
+      next.claudeAiOauth = patch.claudeAiOauth;
+    }
+    if (Object.keys(next).length === 0) {
+      operation.mutationStarted = true;
+      await removeFile(this.copy);
+      return;
+    }
+    await this.writeAtomic(this.copy, Buffer.from(JSON.stringify(next)), operation);
+    await this.restrictCopyFile(this.copy).catch(() => {});
+  }
   /** Remove the login keys from the cross-platform copy, if it holds them. */
   private async pruneCopy(operation: Operation): Promise<void> {
     const bytes = await readOptional(this.copy);
@@ -287,8 +370,10 @@ export class WindowsCredentialStore {
     if (!bytes) return;
     const cleaned = pruneLegacyClaudeOAuth(bytes);
     if (!cleaned.changed) return;
-    if (cleaned.bytes) await this.writeAtomic(this.copy, cleaned.bytes, operation);
-    else { operation.mutationStarted = true; await removeFile(this.copy); }
+    if (cleaned.bytes) {
+      await this.writeAtomic(this.copy, cleaned.bytes, operation);
+      await this.restrictCopyFile(this.copy).catch(() => {});
+    } else { operation.mutationStarted = true; await removeFile(this.copy); }
   }
   private async verifyProof(operation: Operation): Promise<{ encrypted: Buffer; plaintext: Buffer }> {
     const proof = this.legacyProof;
@@ -393,7 +478,14 @@ export class WindowsCredentialStore {
     try {
       return await this.enqueue(async operation => {
         const value = await this.readRecord(operation);
-        return { value: claudeOAuth(value) };
+        const direct = claudeOAuth(value);
+        if (direct !== null) return { value: direct };
+        if (!this.legacyProof && value !== null && claudeAccountsOf(value).length === 0) {
+          const copy = await this.readCopySafe(operation);
+          const fromCopy = claudeOAuth(copy);
+          if (fromCopy !== null) return { value: fromCopy };
+        }
+        return { value: null };
       });
     } catch (error) { return { value: null, error: code(error) }; }
   }
@@ -401,9 +493,39 @@ export class WindowsCredentialStore {
     try {
       return await this.enqueue(async operation => {
         const value = await this.readRecord(operation);
-        return { accounts: claudeAccountsOf(value) };
+        const primaryAccounts = claudeAccountsOf(value);
+        const copyValue = this.legacyProof ? null : await this.readCopySafe(operation);
+        const copyAccounts = claudeAccountsOf(copyValue);
+        if (primaryAccounts.length === 0 && copyAccounts.length > 0 && !this.legacyProof) {
+          return { accounts: copyAccounts };
+        }
+        return { accounts: mergeRotatedOrder(primaryAccounts, copyAccounts) };
       });
     } catch (error) { return { accounts: [], error: code(error) }; }
+  }
+  /**
+   * Self-heal Windows profiles upgraded from earlier builds that only wrote
+   * `.credentials.enc` and pruned `claude-subscription-oauth.json`. Runs under
+   * the shared rotation lock and leaves an existing valid engine copy untouched.
+   */
+  async syncClaudeEngineCopy(): Promise<{ synced: boolean; error?: string }> {
+    try {
+      return await this.enqueue(async operation => withAccountLock(this.configRoot, async () => {
+        const primary = await this.readRecord(operation);
+        const primaryAccounts = claudeAccountsOf(primary);
+        if (primaryAccounts.length === 0) return { synced: false };
+        const existing = await this.readCopySafe(operation);
+        if (claudeAccountsOf(existing).length > 0) return { synced: false };
+        if (Array.isArray(primary?.accounts)) {
+          await this.syncCopy({ accounts: primaryAccounts.map(entry => record(JSON.stringify(entry))) }, operation);
+        } else {
+          const legacy = claudeOAuth(primary);
+          if (!legacy) return { synced: false };
+          await this.syncCopy({ claudeAiOauth: record(JSON.stringify(legacy)) }, operation);
+        }
+        return { synced: true };
+      }));
+    } catch (error) { return { synced: false, error: code(error) }; }
   }
   async writeClaudeAccounts(accounts: Json[]): Promise<{ success: boolean; warning?: string; error?: string }> {
     try {
@@ -413,15 +535,12 @@ export class WindowsCredentialStore {
         await this.finishJournal(operation);
         await withAccountLock(this.configRoot, async () => {
           const current = await this.readRecord(operation) ?? {};
+          removeKeys(current);
           current.accounts = snapshot;
           if (!await this.persist(current, operation)) throw fail('windows_credential_migration_commit_pending');
+          await this.syncCopy({ accounts: snapshot }, operation);
         });
         try { await this.prunePlaintext(operation); }
-        catch (error) {
-          if (this.closed || Date.now() >= operation.expires) throw error;
-          return { success: true, warning: 'legacy_credential_cleanup_failed' };
-        }
-        try { await this.pruneCopy(operation); }
         catch (error) {
           if (this.closed || Date.now() >= operation.expires) throw error;
           return { success: true, warning: 'legacy_credential_cleanup_failed' };
@@ -437,16 +556,16 @@ export class WindowsCredentialStore {
       const snapshot = record(JSON.stringify(tokens));
       return await this.enqueue(async operation => {
         await this.finishJournal(operation);
-        const current = await this.readRecord(operation) ?? {};
-        removeKeys(current);
-        current.claudeAiOauth = snapshot;
-        if (!await this.persist(current, operation)) return { success: true, warning: 'windows_credential_migration_commit_pending' };
+        let commitPending = false;
+        await withAccountLock(this.configRoot, async () => {
+          const current = await this.readRecord(operation) ?? {};
+          removeKeys(current);
+          current.claudeAiOauth = snapshot;
+          if (!await this.persist(current, operation)) { commitPending = true; return; }
+          await this.syncCopy({ claudeAiOauth: snapshot }, operation);
+        });
+        if (commitPending) return { success: true, warning: 'windows_credential_migration_commit_pending' };
         try { await this.prunePlaintext(operation); }
-        catch (error) {
-          if (this.closed || Date.now() >= operation.expires) throw error;
-          return { success: true, warning: 'legacy_credential_cleanup_failed' };
-        }
-        try { await this.pruneCopy(operation); }
         catch (error) {
           if (this.closed || Date.now() >= operation.expires) throw error;
           return { success: true, warning: 'legacy_credential_cleanup_failed' };
@@ -457,7 +576,7 @@ export class WindowsCredentialStore {
   }
   async removeClaudeOAuth(): Promise<boolean> {
     try {
-      return await this.enqueue(async operation => {
+      return await this.enqueue(async operation => withAccountLock(this.configRoot, async () => {
         await this.finishJournal(operation);
         if (this.legacyProof) {
           const current = await this.readRecord(operation) ?? {};
@@ -465,6 +584,7 @@ export class WindowsCredentialStore {
           // An encrypted empty record is a durable logout tombstone for startup recovery.
           if (!await this.persist(current, operation)) return false;
           await this.prunePlaintext(operation);
+          await this.pruneCopy(operation);
           return true;
         }
         let primaryOk = true;
@@ -481,7 +601,7 @@ export class WindowsCredentialStore {
         let copyOk = true;
         try { await this.pruneCopy(operation); } catch { copyOk = false; }
         return primaryOk && plaintextOk && copyOk;
-      });
+      }));
     } catch { return false; }
   }
   close(deadlineMs = 2000): Promise<CredentialShutdownReport> {

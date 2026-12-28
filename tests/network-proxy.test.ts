@@ -7,6 +7,7 @@ import {
   detectSystemProxy,
   parseMacOsScutilProxy,
   parseMacOsTunState,
+  parseNodeNetworkTunInterfaces,
   parseWindowsRegistryProxy,
   parseWindowsTunInterfaces,
   probeLoopbackProxyPort,
@@ -233,7 +234,7 @@ void h.test('parses macOS scutil proxy and distinguishes idle utun from active T
   assertDeepEqual(activeTun.tunInterfaces, ['utun4'], 'active TUN interface list');
 });
 
-void h.test('parses Windows Internet Settings proxy and Electron proxy rules', () => {
+void h.test('parses Windows Internet Settings proxy and Electron proxy rules', async () => {
   const winHttp = parseWindowsRegistryProxy({
     proxyEnable: '0x1',
     proxyServer: 'http=127.0.0.1:7890;https=127.0.0.1:7891',
@@ -248,6 +249,62 @@ void h.test('parses Windows Internet Settings proxy and Electron proxy rules', (
   );
   assertEqual(winTun.tunActive, true, 'Windows TUN detected');
   assertDeepEqual(winTun.tunInterfaces, ['sing-box-tun'], 'Windows TUN interface');
+
+  const zhWinTun = parseWindowsTunInterfaces([
+    'Idx     Met         MTU          状态                名称',
+    '---  ----------  ----------  ------------  ---------------------------',
+    '  1          75  4294967295  已连接           Loopback Pseudo-Interface 1',
+    ' 14          25        1500  已连接           以太网',
+    ' 15          25        1500  已连接           Teredo Tunneling Pseudo-Interface',
+    ' 18           5        1500  已连接           ClashMeta',
+    ' 19           5        1500  已断开连接        singbox_tun',
+    ' 20           5        1500  已連線           Mihomo',
+  ].join('\n'));
+  assertEqual(zhWinTun.tunActive, true, 'Localized Chinese Windows TUN detected');
+  assertDeepEqual(zhWinTun.tunInterfaces, ['ClashMeta', 'Mihomo'], 'Only connected TUN interfaces match');
+
+  const nodeTun = parseNodeNetworkTunInterfaces({
+    '以太网': [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '192.168.1.10/24' }],
+    'Clash': [{ address: '172.19.0.1', netmask: '255.255.255.252', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '172.19.0.1/30' }],
+    '本地连接 2': [{ address: '198.18.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '198.18.0.1/16' }],
+  });
+  assertEqual(nodeTun.tunActive, true, 'Locale-independent os.networkInterfaces TUN detected');
+  assertDeepEqual(nodeTun.tunInterfaces, ['Clash', '本地连接 2'], 'Named TUN and RFC 2544 fake-IP TUN both detected');
+
+  const winPacOnly = parseWindowsRegistryProxy({
+    proxyEnable: '0x0',
+    proxyServer: '',
+    autoConfigUrl: 'http://127.0.0.1:7890/pac',
+  });
+  assertEqual(winPacOnly.detected, false, 'PAC-only Windows registry has no fixed proxy endpoint');
+  assertEqual(winPacOnly.pacEnabled, true, 'Windows AutoConfigURL enables pacEnabled');
+
+  const winNoPac = parseWindowsRegistryProxy({
+    proxyEnable: '0x0',
+    proxyServer: '',
+    autoConfigUrl: '',
+  });
+  assertEqual(winNoPac.pacEnabled, undefined, 'Empty AutoConfigURL does not enable pacEnabled');
+
+  const winDetected = await detectSystemProxy(
+    'win32',
+    async (file, args) => {
+      if (file === 'reg.exe' && args.includes('ProxyEnable')) return '    ProxyEnable    REG_DWORD    0x0\n';
+      if (file === 'reg.exe' && args.includes('AutoConfigURL')) return '    AutoConfigURL    REG_SZ    http://127.0.0.1:7897/proxy.pac\n';
+      // Simulate garbled GBK/CP936 state column decoded as UTF-8 replacement characters.
+      if (file === 'netsh.exe') return ' 18  5  1500  \uFFFD\uFFFD\uFFFD\uFFFD  Clash\n';
+      return '';
+    },
+    {
+      env: {},
+      networkInterfaces: () => ({
+        Clash: [{ address: '198.18.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '198.18.0.1/16' }],
+      }),
+    },
+  );
+  assertEqual(winDetected.pacEnabled, true, 'detectSystemProxy reads Windows AutoConfigURL PAC');
+  assertEqual(winDetected.tunActive, true, 'detectSystemProxy detects TUN via os.networkInterfaces even when netsh is garbled');
+  assertDeepEqual(winDetected.tunInterfaces, ['Clash'], 'detectSystemProxy merges TUN interface names');
 
   const electronCfg = toElectronProxyConfig({ protocol: 'socks5', host: '127.0.0.1', port: 10808 }, ['*.corp.example.invalid']);
   assertEqual(electronCfg.mode, 'fixed_servers', 'Electron fixed_servers mode');

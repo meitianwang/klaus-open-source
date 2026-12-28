@@ -2354,6 +2354,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       log: (kind, detail) => log.write(kind, detail),
     });
   }
+  if (process.platform === 'win32') {
+    const syncResult = await credentials.syncClaudeEngineCopy().catch(error => ({
+      synced: false,
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    if (syncResult.synced) log.write('credentials', 'Synced Windows Claude subscription credential copy for engine');
+    else if (syncResult.error) log.write('credentials', `Windows Claude credential copy sync skipped (${syncResult.error})`);
+  }
   mcpRuntime = createMcpRuntime(window, registry, {
     configRoot, sessions, state, workspaces, configuration: mcp, credentials,
     openExternal: options.openMcpAuthorizationUrl ?? (url => shell.openExternal(url)),
