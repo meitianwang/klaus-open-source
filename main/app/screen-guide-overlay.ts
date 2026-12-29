@@ -11,6 +11,7 @@ import {
 } from '../services/computer-use/screen-guide';
 import type { Bounds } from '../services/computer-use/types';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 
 /**
  * Window title registered in the macOS native click-through overlay allowlist
@@ -28,6 +29,8 @@ export interface ScreenGuideOverlayDependencies {
   onDismissGroup?(groupId: string): void;
   /** Called when the user drags a frosted platter to a new screen offset. */
   onMovePlatter?(id: string, dx: number, dy: number): void;
+  /** Native macOS AppKit/Metal overlay bridge (0 Electron BrowserWindows on darwin). */
+  nativeOverlay?: NativeOverlayBridge;
 }
 
 const TYPOGRAPHY_CSS: Record<ScreenGuideTypographyStyle, { size: number; weight: number; tracking: string }> = {
@@ -777,6 +780,7 @@ export class ScreenGuideOverlay {
   private readonly draggingDisplays = new Set<number>();
   private hoverPollTimer?: NodeJS.Timeout;
   private destroyed = false;
+  private nativeVisible = false;
   private topologyBound = false;
   private readonly handleTopologyChange = (): void => {
     if (this.destroyed) return;
@@ -794,6 +798,7 @@ export class ScreenGuideOverlay {
   constructor(private readonly deps: ScreenGuideOverlayDependencies) {}
 
   get visibleWindowCount(): number {
+    if (this.deps.nativeOverlay?.available) return this.nativeVisible ? 1 : 0;
     let count = 0;
     for (const window of this.windows.values()) {
       if (!window.isDestroyed() && window.isVisible()) count++;
@@ -828,6 +833,54 @@ export class ScreenGuideOverlay {
 
   render(annotations: readonly ScreenGuideAnnotation[], nowMs: number = Date.now()): void {
     if (this.destroyed) return;
+    if (this.deps.nativeOverlay?.available) {
+      if (annotations.length === 0) {
+        this.hideAll();
+        return;
+      }
+      const items = annotations
+        .filter(item => !item.obscured)
+        .map(item => {
+          const color = typeof item.color === 'string' && item.color.startsWith('#') ? item.color : '#2563eb';
+          const isBroadPen = item.inkTool === 'pen6' || item.inkTool === 'pen7' || item.inkTool === 'bg';
+          if (item.points && item.points.length >= 2) {
+            return {
+              kind: item.shape === 'arrow' ? 'arrow' : 'stroke',
+              points: item.points.map(pt => ({ x: pt.x, y: pt.y })),
+              color,
+              width: item.strokeWidthPx ?? (isBroadPen ? 14 : 4.5),
+              opacity: isBroadPen ? 0.42 : 0.95,
+              ...(item.label ? { label: item.label, labelX: item.points[0]!.x, labelY: item.points[0]!.y - 26 } : {}),
+            };
+          }
+          if (item.shape === 'circle' || item.shape === 'arc') {
+            const w = item.width ?? (item.radius ? item.radius * 2 : 48);
+            const h = item.height ?? w;
+            return {
+              kind: 'ring',
+              x: item.x,
+              y: item.y,
+              radius: item.radius ?? Math.max(18, Math.max(w, h) / 2),
+              color,
+              width: item.strokeWidthPx ?? 4.0,
+              ...(item.label ? { label: item.label, labelX: item.x, labelY: Math.max(12, item.y - 36) } : {}),
+            };
+          }
+          return {
+            kind: 'box',
+            x: item.x,
+            y: item.y,
+            width: Math.max(24, item.width ?? 120),
+            height: Math.max(24, item.height ?? 44),
+            color,
+            strokeWidth: item.strokeWidthPx ?? 3.5,
+            ...(item.label ? { label: item.label, labelX: item.x, labelY: Math.max(12, item.y - 36) } : {}),
+          };
+        });
+      this.nativeVisible = items.length > 0;
+      void this.deps.nativeOverlay.guide({ visible: this.nativeVisible, items });
+      return;
+    }
     this.bindTopologyListeners();
     if (annotations.length === 0) {
       this.hideAll();
@@ -902,6 +955,10 @@ export class ScreenGuideOverlay {
   }
 
   hideAll(): void {
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.guide({ visible: false, clear: true });
+    }
     for (const window of this.windows.values()) {
       if (window.isDestroyed()) continue;
       try { if (window.isVisible()) window.hide(); }
@@ -912,6 +969,10 @@ export class ScreenGuideOverlay {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.guide({ visible: false, clear: true });
+    }
     this.unbindTopologyListeners();
     this.destroyAllWindows();
   }

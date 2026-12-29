@@ -10,6 +10,7 @@
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <IOKit/hidsystem/IOHIDParameter.h>
 #import "lockscreen.h"
+#import "companion-overlay.h"
 #include <signal.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -725,7 +726,7 @@ static NSRunningApplication *VerifiedApplication(NSDictionary *identity) {
     if (!app || app.terminated || ![CanonicalPath(app.bundleURL.path ?: app.executableURL.path ?: @"") isEqualToString:CanonicalPath(Text(identity[@"path"]))]
         || (Text(identity[@"bundleId"]).length && ![app.bundleIdentifier isEqualToString:identity[@"bundleId"]])) {
         if ([NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"]) {
-            NSDictionary *event = @{@"event": @"application-verification", @"pid": @(pid), @"present": @(app != nil), @"terminated": @(app.terminated), @"expectedPath": Text(identity[@"path"]), @"actualPath": app.bundleURL.path ?: app.executableURL.path ?: @"", @"expectedBundleId": Text(identity[@"bundleId"]), @"actualBundleId": app.bundleIdentifier ?: @""};
+            NSDictionary *event = @{@"event": @"application-verification", @"pid": @(pid), @"present": (app != nil ? @YES : @NO), @"terminated": (app.terminated ? @YES : @NO), @"expectedPath": Text(identity[@"path"]), @"actualPath": app.bundleURL.path ?: app.executableURL.path ?: @"", @"expectedBundleId": Text(identity[@"bundleId"]), @"actualBundleId": app.bundleIdentifier ?: @""};
             NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
             if (data) fprintf(stderr, "%s\n", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
         }
@@ -1300,7 +1301,7 @@ static NSDictionary *Window(AXUIElementRef app, pid_t pid, id *rootOut, BOOL all
                 NSMutableArray *allCandidates = [NSMutableArray array];
                 NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID));
                 for (NSDictionary *info in all) if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid) [allCandidates addObject:@{@"id": info[(__bridge NSString *)kCGWindowNumber] ?: @0, @"onscreen": info[(__bridge NSString *)kCGWindowIsOnscreen] ?: @NO, @"bounds": info[(__bridge NSString *)kCGWindowBounds] ?: @{}}];
-                NSDictionary *event = @{@"event": @"window-resolution", @"pid": @(pid), @"axWindowId": @(identifier), @"axBounds": Rectangle(bounds), @"axWindowCount": @(windows.count), @"listed": @(index != NSNotFound), @"candidates": candidates, @"allCandidates": allCandidates};
+                NSDictionary *event = @{@"event": @"window-resolution", @"pid": @(pid), @"axWindowId": @(identifier), @"axBounds": Rectangle(bounds), @"axWindowCount": @(windows.count), @"listed": (index != NSNotFound ? @YES : @NO), @"candidates": candidates, @"allCandidates": allCandidates};
                 NSData *data = [NSJSONSerialization dataWithJSONObject:event options:0 error:nil];
                 if (data) fprintf(stderr, "%s\n", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
                 lastTrace = CFAbsoluteTimeGetCurrent();
@@ -2757,7 +2758,7 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
 static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
     BOOL enable = [args[@"enabled"] isKindOfClass:NSNumber.class] && [args[@"enabled"] boolValue];
     if (enable == VirtualInputRoutingEnabled) {
-        return @{@"enabled": @(VirtualInputRoutingEnabled), @"tapActive": @(VirtualInputTap != NULL)};
+        return @{@"enabled": (VirtualInputRoutingEnabled ? @YES : @NO), @"tapActive": (VirtualInputTap != NULL ? @YES : @NO)};
     }
     if (enable) {
         if (!VirtualInputTap) {
@@ -2787,7 +2788,7 @@ static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
             VirtualInputTap = NULL;
         }
     }
-    return @{@"enabled": @(VirtualInputRoutingEnabled), @"tapActive": @(VirtualInputTap != NULL)};
+    return @{@"enabled": (VirtualInputRoutingEnabled ? @YES : @NO), @"tapActive": (VirtualInputTap != NULL ? @YES : @NO)};
 }
 
 static CFMachPortRef CompanionGestureTap = NULL;
@@ -2853,7 +2854,7 @@ static CGEventRef CompanionGestureTapCallback(CGEventTapProxy proxy, CGEventType
 static NSDictionary *SetCompanionGestureTapRpc(NSDictionary *args) {
     BOOL enable = [args[@"enabled"] isKindOfClass:NSNumber.class] && [args[@"enabled"] boolValue];
     if (enable == CompanionGestureTapEnabled) {
-        return @{@"enabled": @(CompanionGestureTapEnabled), @"tapActive": @(CompanionGestureTap != NULL)};
+        return @{@"enabled": (CompanionGestureTapEnabled ? @YES : @NO), @"tapActive": (CompanionGestureTap != NULL ? @YES : @NO)};
     }
     if (enable) {
         if (!CompanionGestureTap) {
@@ -2886,7 +2887,7 @@ static NSDictionary *SetCompanionGestureTapRpc(NSDictionary *args) {
             CompanionGestureTap = NULL;
         }
     }
-    return @{@"enabled": @(CompanionGestureTapEnabled), @"tapActive": @(CompanionGestureTap != NULL)};
+    return @{@"enabled": (CompanionGestureTapEnabled ? @YES : @NO), @"tapActive": (CompanionGestureTap != NULL ? @YES : @NO)};
 }
 
 static io_connect_t SharedIoHidConn = IO_OBJECT_NULL;
@@ -3781,7 +3782,7 @@ static NSDictionary *State(NSDictionary *args) {
                 uint64_t axRev = 0;
                 NSDictionary *axDiff = ComputeAxIncrementalDiff(running.processIdentifier, outElements, &axRev);
                 NSMutableDictionary *stateOut = [@{@"app": appDict, @"windowId": window[@"windowId"], @"bounds": window[@"bounds"], @"screenshot": image,
-                    @"treeTruncated": @(truncated || confirmedTruncated), @"loading": @(busy), @"observationChanged": @(changed), @"elements": outElements,
+                    @"treeTruncated": ((truncated || confirmedTruncated) ? @YES : @NO), @"loading": (busy ? @YES : @NO), @"observationChanged": (changed ? @YES : @NO), @"elements": outElements,
                     @"axRevision": @(axRev),
                     @"secureInputActive": secure[@"active"]} mutableCopy];
                 if (axStats) stateOut[@"axCompression"] = axStats;
@@ -4240,7 +4241,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                     vtMeta = @{
                         @"vtEncodedBytes": @(ActiveReviewRecorder.vtEncodedBytesTotal - beforeVtBytes),
                         @"vtEncodeMs": @(round((ActiveReviewRecorder.vtEncodeMsTotal - beforeVtMs) * 100.0) / 100.0),
-                        @"vtSessionReused": @(ActiveReviewRecorder.vtSessionReused || ActiveReviewRecorder.frameCount > 1),
+                        @"vtSessionReused": ((ActiveReviewRecorder.vtSessionReused || ActiveReviewRecorder.frameCount > 1) ? @YES : @NO),
                         @"codec": @"h264",
                         @"consumedByReviewMp4": @YES,
                     };
@@ -4308,15 +4309,15 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"secureInputActive": secure[@"active"],
         @"redactedForSecureInput": @(secureInputRedacted),
         @"redactedWindowCount": @(redactedCount),
-        @"usedResidentBuffer": @(usedResidentAny),
+        @"usedResidentBuffer": (usedResidentAny ? @YES : @NO),
         @"frameSequence": @(latestFrameSeq),
         @"frameAgeMs": @(round(latestFrameAgeMs * 10.0) / 10.0),
         @"captureMs": @(round((NowMs() - captureStartedMs) * 100.0) / 100.0),
         @"encodeMs": @(encodeElapsedMs),
         @"encoderBackend": encoderBackend,
         @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 120) : 60),
-        @"multiDisplayCompositedInFrame": @(activeDisplays.count > 1 && capturedImagesByDisplayId.count > 1 && !([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue])),
-        @"videoToolboxAvailable": @(ProbeVideoToolboxHardware()),
+        @"multiDisplayCompositedInFrame": ((activeDisplays.count > 1 && capturedImagesByDisplayId.count > 1 && !([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue])) ? @YES : @NO),
+        @"videoToolboxAvailable": (ProbeVideoToolboxHardware() ? @YES : @NO),
         @"vtHardwareProbeCached": @YES,
     } mutableCopy];
     if (vtMeta) result[@"videoToolbox"] = vtMeta;
@@ -5680,16 +5681,16 @@ static NSDictionary *AxState(NSDictionary *args) {
             @"pid": @(target.processIdentifier),
             @"bundleId": target.bundleIdentifier ?: @"",
             @"appName": target.localizedName ?: @"",
-            @"voiceOverActive": @(voiceOverOn),
+            @"voiceOverActive": (voiceOverOn ? @YES : @NO),
             @"appAxProfile": axProfile,
             @"axRevision": @(rev),
-            @"observerActive": @(obs != nil),
+            @"observerActive": (obs != nil ? @YES : @NO),
             @"observerEventCount": @(obs ? obs.changeCount : 0),
             @"axCompression": stats ?: @{},
             @"axDiff": diff ?: @{},
             @"elements": compressed,
             @"webMarkdown": webMarkdown,
-            @"treeTruncated": @(truncated),
+            @"treeTruncated": (truncated ? @YES : @NO),
         };
     } @finally {
         CFRelease(appRef);
@@ -5826,7 +5827,7 @@ static NSDictionary *Appshot(NSDictionary *args) {
         if (root) {
             NSMutableArray *confirmed = [NSMutableArray array]; NSUInteger budget = 0; BOOL changedTruncated = NO;
             Walk((__bridge AXUIElementRef)root, [NSString stringWithFormat:@"w%u", identifier], 0, confirmed, &budget, &changedTruncated);
-            context[@"observationChanged"] = @(![nodes isEqualToArray:confirmed] || truncated != changedTruncated);
+            context[@"observationChanged"] = ((![nodes isEqualToArray:confirmed] || truncated != changedTruncated) ? @YES : @NO);
         }
         Check();
         if (!args[@"soundEnabled"] || [args[@"soundEnabled"] boolValue]) {
@@ -6596,10 +6597,13 @@ static BOOL WriteFramedJson(NSDictionary *payload) {
     return YES;
 }
 
-static void RunSessionLoop(NSData *leftover) {
+static void RunSessionWorkerLoop(NSData *leftover) {
     RunningSessionLoop = YES;
     ResidentPool = [ResidentCapturePool new];
     if (!ManualAxAttemptedPids) ManualAxAttemptedPids = [NSMutableSet set];
+    KlausOverlaySetEventEmitter(^(NSDictionary *event) {
+        WriteFramedJson(event);
+    });
     NSMutableData *pending = leftover.length ? [leftover mutableCopy] : [NSMutableData data];
     const unsigned char newlineByte = '\n';
     NSData *newline = [NSData dataWithBytes:&newlineByte length:1];
@@ -6625,10 +6629,7 @@ static void RunSessionLoop(NSData *leftover) {
                     if (errno == EINTR) continue;
                     break;
                 }
-                if (ready == 0) {
-                    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
-                    continue;
-                }
+                if (ready == 0) continue;
                 unsigned char buf[8192];
                 ssize_t count = read(STDIN_FILENO, buf, sizeof(buf));
                 if (count <= 0) break;
@@ -6657,6 +6658,7 @@ static void RunSessionLoop(NSData *leftover) {
                     NSString *method = Text(request[@"method"]);
                     NSDictionary *args = request[@"args"] ? Dict(request[@"args"]) : @{};
                     if ([method isEqualToString:@"shutdown"]) {
+                        KlausOverlayShutdown();
                         [ResidentPool stopSynchronously];
                         [DisplayPool stopAll];
                         [ActiveReviewRecorder stop];
@@ -6682,7 +6684,8 @@ static void RunSessionLoop(NSData *leftover) {
                         }
                         Check();
                         id result = nil;
-                        if ([method isEqualToString:@"resolve"]) result = Resolve(Text(args[@"input"]));
+                        if (KlausOverlayHandlesMethod(method)) result = KlausOverlayHandleRpc(method, args);
+                        else if ([method isEqualToString:@"resolve"]) result = Resolve(Text(args[@"input"]));
                         else if ([method isEqualToString:@"listApps"]) result = ListApps();
                         else if ([method isEqualToString:@"activate"]) result = Activate(args);
                         else if ([method isEqualToString:@"state"]) result = State(args);
@@ -6717,13 +6720,15 @@ static void RunSessionLoop(NSData *leftover) {
                     if (InputSource) { CFRelease(InputSource); InputSource = NULL; }
                 }
                 response[@"postedAt"] = @(PostedAt);
-                response[@"actionStarted"] = @(ActionStarted);
+                response[@"actionStarted"] = (ActionStarted ? @YES : @NO);
                 if (CooldownUntil > 0) response[@"cooldownUntil"] = @(CooldownUntil);
                 if (!WriteFramedJson(response)) break;
                 if (shouldExit) break;
             }
         }
     } @finally {
+        KlausOverlayShutdown();
+        KlausOverlaySetEventEmitter(nil);
         [ResidentPool stopSynchronously];
         ResidentPool = nil;
         [DisplayPool stopAll];
@@ -6738,6 +6743,26 @@ static void RunSessionLoop(NSData *leftover) {
         SetCompanionGestureTapRpc(@{@"enabled": @NO});
         RunningSessionLoop = NO;
     }
+}
+
+static void RunSessionLoop(NSData *leftover) {
+    // Switch to Accessory (LSUIElement: no Dock icon, allows non-activating NSPanel overlays).
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    dispatch_queue_t rpcQueue = dispatch_queue_create("com.klaus.computer-use.rpc", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(rpcQueue, ^{
+        @autoreleasepool {
+            RunSessionWorkerLoop(leftover);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp stop:nil];
+            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
+                context:nil subtype:0 data1:0 data2:0];
+            [NSApp postEvent:wake atStart:YES];
+        });
+    });
+    [NSApp run];
 }
 
 int main(void) {
@@ -6767,7 +6792,7 @@ int main(void) {
             Check();
             if ([method isEqualToString:@"capabilities"]) {
                 NSDictionary *secure = SecureInputStatus();
-                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": @(CGPreflightScreenCaptureAccess()), @"input": @(CGPreflightPostEventAccess())}};
+                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
             }
             else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
             else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": @([KlausSystemLockScreenPlatform() hasPassword])};

@@ -2,6 +2,7 @@ import { app, BrowserWindow, nativeImage, powerMonitor, screen, shell } from 'el
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 
 export const DEFAULT_MAC_BUNDLE_ID = 'ai.klaus.desktop';
 
@@ -413,6 +414,8 @@ export interface PermissionCompanionDependencies {
   onAllGranted?(): void;
   getSystemSettingsBounds?(): Promise<RectBounds | null | undefined>;
   log?(message: string): void;
+  /** Native macOS AppKit spring PermissionGuide bridge (replaces 3 Electron HTML windows on darwin). */
+  nativeOverlay?: NativeOverlayBridge;
 }
 
 function createDragAppIcon(): Electron.NativeImage {
@@ -446,8 +449,20 @@ export class PermissionCompanionOverlay {
   private eventUnsubs: Array<() => void> = [];
   private focusedKind: string | undefined;
   private destroyed = false;
+  private nativeVisible = false;
+  private nativeUnsub?: () => void;
 
-  constructor(private readonly deps: PermissionCompanionDependencies) {}
+  constructor(private readonly deps: PermissionCompanionDependencies) {
+    if (deps.nativeOverlay) {
+      this.nativeUnsub = deps.nativeOverlay.onAction(ev => {
+        if (ev.surface !== 'permissionGuide') return;
+        if (ev.action === 'dismiss') {
+          this.nativeVisible = false;
+          this.stopPolling();
+        }
+      });
+    }
+  }
 
   async show(focusedKind?: string): Promise<boolean> {
     if (this.destroyed || process.platform !== 'darwin') return false;
@@ -458,6 +473,19 @@ export class PermissionCompanionOverlay {
       return false;
     }
     const settingsBounds = await this.deps.getSystemSettingsBounds?.().catch(() => null) ?? null;
+    const lang = this.deps.language();
+    if (this.deps.nativeOverlay?.available) {
+      this.nativeVisible = true;
+      await this.deps.nativeOverlay.permissionGuide({
+        visible: true,
+        focusedKind: this.focusedKind,
+        language: lang,
+        appBundlePath: resolveAppBundlePath(),
+        settingsBounds,
+      });
+      this.startPolling();
+      return true;
+    }
     const win = this.ensureWindow();
     const display = settingsBounds
       ? screen.getDisplayMatching(settingsBounds)
@@ -468,7 +496,6 @@ export class PermissionCompanionOverlay {
     const x = Math.round(area.x + area.width - width - 20);
     const y = Math.round(area.y + 44);
     win.setBounds({ x, y, width, height });
-    const lang = this.deps.language();
     this.showVeilsAndArrow(display.bounds, { x, y }, lang, this.focusedKind, settingsBounds);
     this.render(win, { ...perms, focusedKind: this.focusedKind, language: lang, appBundlePath: resolveAppBundlePath() });
     win.showInactive();
@@ -478,6 +505,10 @@ export class PermissionCompanionOverlay {
 
   hide(): void {
     this.stopPolling();
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.permissionGuide({ visible: false });
+    }
     if (this.window && !this.window.isDestroyed()) this.window.hide();
     for (const veil of this.veilWindows.values()) {
       if (!veil.isDestroyed()) veil.hide();
@@ -488,6 +519,12 @@ export class PermissionCompanionOverlay {
   destroy(): void {
     this.destroyed = true;
     this.stopPolling();
+    this.nativeUnsub?.();
+    this.nativeUnsub = undefined;
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.permissionGuide({ visible: false });
+    }
     for (const win of [this.window, ...this.veilWindows.values(), this.arrowWindow]) {
       if (win && !win.isDestroyed()) {
         try { win.destroy(); } catch { /* ignore */ }
@@ -598,7 +635,9 @@ export class PermissionCompanionOverlay {
   }
 
   private refreshNow(): void {
-    if (this.destroyed || !this.window || this.window.isDestroyed() || !this.window.isVisible()) {
+    const hasNative = Boolean(this.deps.nativeOverlay?.available && this.nativeVisible);
+    const hasElectron = Boolean(this.window && !this.window.isDestroyed() && this.window.isVisible());
+    if (this.destroyed || (!hasNative && !hasElectron)) {
       this.stopPolling();
       return;
     }
@@ -606,12 +645,23 @@ export class PermissionCompanionOverlay {
       this.deps.checkPermissions(),
       this.deps.getSystemSettingsBounds?.().catch(() => null) ?? Promise.resolve(null),
     ]).then(([perms, settingsBounds]) => {
-      if (this.destroyed || !this.window || this.window.isDestroyed()) return;
+      if (this.destroyed) return;
       if (allCorePermissionsGranted(perms)) {
         this.hide();
         this.deps.onAllGranted?.();
         return;
       }
+      if (hasNative && this.nativeVisible && this.deps.nativeOverlay?.available) {
+        void this.deps.nativeOverlay.permissionGuide({
+          visible: true,
+          focusedKind: this.focusedKind,
+          language: this.deps.language(),
+          appBundlePath: resolveAppBundlePath(),
+          settingsBounds,
+        });
+        return;
+      }
+      if (!this.window || this.window.isDestroyed()) return;
       if (settingsBounds && this.arrowWindow && !this.arrowWindow.isDestroyed()) {
         const display = screen.getDisplayMatching(settingsBounds);
         const cardBounds = this.window.getBounds();

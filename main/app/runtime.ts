@@ -247,7 +247,6 @@ import { initializeModelTierMapping } from '../services/model-tier-settings';
 import { createVoiceRuntime, voiceModelAccess } from './voice-runtime';
 import { createPipRuntime } from './pip-runtime';
 import { createComputerUseRuntime } from './computer-use-runtime';
-import { createCompanionTrayIcon, type CompanionTrayIconMode } from './companion-tray-icon';
 import { ComputerHistoryService } from '../services/computer-history/service';
 import { COMPUTER_HISTORY_TOOL_SPEC, executeReadComputerHistory, withComputerHistoryToolGate } from '../services/computer-history/tools';
 import { registerComputerHistorySettingsHandlers } from '../ipc/handlers/computer-history';
@@ -4265,6 +4264,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     checkPermissions: readCorePermissions,
     getSystemSettingsBounds: () => computerUse?.querySystemSettingsBounds() ?? Promise.resolve(undefined),
+    nativeOverlay: computerUse?.nativeOverlay,
     onAllGranted: () => {
       permissionCompanion?.hide();
       void quickInputRef?.show().catch(() => {});
@@ -5679,66 +5679,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           .replace(/Option\+|Alt\+/gi, '⌥')
           .replace(/Shift\+/gi, '⇧')
       : companionShortcutRaw;
-    const stopShortcutRaw = (shortcuts?.state('screenCompanionStop')?.effective
-      ?? keymap.globalSlotValue('stopScreenCompanion'))
-      || 'CommandOrControl+Shift+.';
-    const stopShortcutLabel = process.platform === 'darwin'
-      ? stopShortcutRaw
-          .replace(/CommandOrControl\+|CmdOrCtrl\+|Command\+|Cmd\+/gi, '⌘')
-          .replace(/Control\+|Ctrl\+/gi, '⌃')
-          .replace(/Option\+|Alt\+/gi, '⌥')
-          .replace(/Shift\+/gi, '⇧')
-      : stopShortcutRaw;
-    const ctrlState = computerUse?.controlState();
     const cuSettings = computerUse?.policy.get();
-    const isControlling = ctrlState?.mode === 'control-companion' && (ctrlState.status === 'controlling' || ctrlState.status === 'guiding');
-    const isPaused = ctrlState?.mode === 'control-companion' && ctrlState.status === 'paused';
-    const statusHeaderLabel = isControlling
-      ? (chinese ? '● 屏幕协作：执行中' : '● Screen Companion: Active')
-      : isPaused
-        ? (chinese ? '● 屏幕协作：已暂停' : '● Screen Companion: Paused')
-        : (chinese ? '○ 屏幕协作：待命' : '○ Screen Companion: Ready');
     const screenCompanionTrayLabel = chinese
       ? `唤出屏幕协作（${companionShortcutLabel}）`
       : `Summon Screen Companion (${companionShortcutLabel})`;
-    const displays = (() => { try { return screen.getAllDisplays(); } catch { return []; } })();
-    const displaySubmenu: Electron.MenuItemConstructorOptions[] = [
-      {
-        label: chinese ? '自动跟随焦点屏幕' : 'Follow Focused Display',
-        type: 'radio',
-        checked: !cuSettings?.companionDisplayId || cuSettings.companionDisplayId === 'auto',
-        click: () => { void computerUse?.policy.setWorkspaceOptions({ companionDisplayId: 'auto' }).then(() => refreshMenus()).catch(() => {}); },
-      },
-      ...displays.map((d, idx) => ({
-        label: `${chinese ? `显示器 ${idx + 1}` : `Display ${idx + 1}`} (${d.bounds.width}×${d.bounds.height})`,
-        type: 'radio' as const,
-        checked: cuSettings?.companionDisplayId === String(d.id),
-        click: () => { void computerUse?.policy.setWorkspaceOptions({ companionDisplayId: String(d.id) }).then(() => refreshMenus()).catch(() => {}); },
-      })),
-    ];
-    const companionControlItems: Electron.MenuItemConstructorOptions[] = [
-      { label: statusHeaderLabel, enabled: false },
+    tray?.setContextMenu(Menu.buildFromTemplate([
+      { label: labels.newChat, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:new-chat'); } },
+      { label: labels.show, click: show },
       { label: screenCompanionTrayLabel, click: openQuickInput },
-      ...(isControlling
-        ? [{ label: chinese ? '暂停控屏' : 'Pause Control', click: () => { computerUse?.pauseTurn(); } }]
-        : isPaused
-          ? [{ label: chinese ? '恢复控屏' : 'Resume Control', click: () => { computerUse?.resumeTurn(); } }]
-          : []),
-      ...(isControlling || isPaused
-        ? [{ label: chinese ? `急停控屏（${stopShortcutLabel}）` : `Emergency Stop (${stopShortcutLabel})`, click: () => { computerUse?.stopTurn(); } }]
-        : []),
-      { label: chinese ? '独立笔记与规则窗' : 'Companion Notes Window', click: () => { computerUse?.toggleNotesWindow(); } },
-      {
-        label: chinese ? '语音自动聆听（静音切换）' : 'Voice Auto-Listen (Mute Toggle)',
-        type: 'checkbox',
-        checked: cuSettings?.companionAutoVoice !== false,
-        click: () => {
-          const next = cuSettings?.companionAutoVoice === false;
-          void computerUse?.policy.setWorkspaceOptions({ companionAutoVoice: next }).then(() => {
-            syncTrayStateRef?.();
-          }).catch(() => {});
-        },
-      },
       ...(!cuSettings?.companionOnboardingCompleted
         ? [{
             label: chinese ? '继续新手引导…' : 'Continue Setup…',
@@ -5748,24 +5696,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             },
           }]
         : []),
-      ...(displays.length > 1
-        ? [{ label: chinese ? '目标显示器' : 'Target Display', submenu: displaySubmenu }]
-        : []),
-      ...(cuSettings?.reviewRecordingEnabled
-        ? [{
-            label: chinese ? '打开复盘录像目录' : 'Open Review Recordings',
-            click: () => {
-              const dir = cuSettings.reviewRecordingDir || join(configRoot, 'computer-use-archives');
-              void shell.openPath(dir).catch(() => {});
-            },
-          }]
-        : []),
-    ];
-    tray?.setContextMenu(Menu.buildFromTemplate([
-      ...companionControlItems,
-      { type: 'separator' },
-      { label: labels.newChat, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:new-chat'); } },
-      { label: labels.show, click: show },
       { label: labels.mini, click: () => { void desktopPet?.toggleFromShortcut().catch(error => log.write('desktop-pet', String(error))); } },
       { label: labels.settings, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:open-settings'); } },
       { type: 'separator' }, { label: labels.quit, click: () => app.quit() },
@@ -5780,38 +5710,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     tray.setToolTip(edition.productName);
     tray.on('click', show);
   }
-  const baseTrayIconPath = join(resourceRoot(), 'tray-icon.png');
-  const buildStatefulTrayIcon = (mode: CompanionTrayIconMode): Electron.NativeImage => {
-    return createCompanionTrayIcon<Electron.NativeImage>(nativeImage, mode, { baseIconPath: baseTrayIconPath });
-  };
-  let lastTrayIconMode: CompanionTrayIconMode = 'idle';
   const syncTrayState = (): void => {
-    if (!tray) return;
-    const ctrl = computerUse?.controlState();
-    const realtimeReserved = companionRealtime?.reserved() === true;
-    const nextMode: CompanionTrayIconMode = ctrl?.mode === 'control-companion' && ctrl.status === 'paused'
-      ? 'paused'
-      : ctrl?.mode === 'control-companion' && (ctrl.status === 'controlling' || ctrl.status === 'guiding')
-        ? 'controlling'
-        : realtimeReserved
-          ? (companionVoicePhase === 'speaking' ? 'speaking' : 'listening')
-          : 'idle';
-    if (nextMode !== lastTrayIconMode) {
-      lastTrayIconMode = nextMode;
-      const nextImg = buildStatefulTrayIcon(nextMode);
-      if (!nextImg.isEmpty()) tray.setImage(nextImg);
-      const chinese = menuChinese();
-      const tipSuffix = nextMode === 'controlling'
-        ? (chinese ? ' · 屏幕协作执行中' : ' · Controlling screen')
-        : nextMode === 'paused'
-          ? (chinese ? ' · 屏幕协作已暂停' : ' · Control paused')
-          : nextMode === 'speaking'
-            ? (chinese ? ' · 语音播报中' : ' · Speaking')
-            : nextMode === 'listening'
-              ? (chinese ? ' · 语音聆听中' : ' · Listening')
-              : '';
-      tray.setToolTip(`${edition.productName}${tipSuffix}`);
-    }
+    // Active Screen Companion state renders on the native floating AppKit/Metal island
+    // rather than mutating a dynamic menu-bar status icon.
+    computerUse?.syncNativeCompanionIsland({ voicePhase: companionVoicePhase });
     if (menusInitialized) refreshMenus();
   };
   syncTrayStateRef = syncTrayState;

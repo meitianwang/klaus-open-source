@@ -1,5 +1,6 @@
 import { BrowserWindow, globalShortcut, screen } from 'electron';
 import { applyOverlayCaptureProtection, type ComputerUseOverlayLanguage } from './computer-use-overlay';
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 import type {
   InPlaceConfirmCardPresentation,
   InPlaceConfirmDecision,
@@ -35,6 +36,8 @@ export interface ComputerUseConfirmCardDependencies {
    * holds focus. Prevents blur auto-deny while the user opens voice confirmation.
    */
   isVoiceConfirmSurfaceFocused?(): boolean;
+  /** Native macOS AppKit ConfirmPill bridge (0 Electron BrowserWindows on darwin). */
+  nativeOverlay?: NativeOverlayBridge;
 }
 
 export function isPointInsideRect(
@@ -328,8 +331,27 @@ export class ComputerUseConfirmCard {
   private destroyed = false;
   private blurTimer?: NodeJS.Timeout;
   private deferredBlurRequestId?: string;
+  private nativeUnsub?: () => void;
+  private nativeActive = false;
 
-  constructor(private readonly deps: ComputerUseConfirmCardDependencies) {}
+  constructor(private readonly deps: ComputerUseConfirmCardDependencies) {
+    if (deps.nativeOverlay) {
+      this.nativeUnsub = deps.nativeOverlay.onAction(ev => {
+        if (ev.surface !== 'confirmPill') return;
+        const reqId = ev.requestId || this.activeRequestId;
+        if (!reqId || (this.activeRequestId && reqId !== this.activeRequestId)) return;
+        this.activeRequestId = undefined;
+        this.nativeActive = false;
+        const decision: InPlaceConfirmDecision = ev.action === 'allow' ? 'allow' : 'deny';
+        const method: InPlaceConfirmMethod = ev.method === 'keyboard'
+          ? (decision === 'allow' ? 'tab' : 'escape')
+          : ev.method === 'timeout'
+            ? 'click'
+            : (decision === 'allow' ? 'click' : 'cancel');
+        this.deps.onDecision(reqId, decision, method);
+      });
+    }
+  }
 
   displays(): InPlaceConfirmDisplay[] {
     try {
@@ -356,6 +378,21 @@ export class ComputerUseConfirmCard {
 
   present(card: InPlaceConfirmCardPresentation): void {
     if (this.destroyed) return;
+    if (this.deps.nativeOverlay?.available) {
+      this.clearBlurGrace();
+      this.activeRequestId = card.requestId;
+      this.nativeActive = true;
+      void this.deps.nativeOverlay.confirmPill({
+        visible: true,
+        requestId: card.requestId,
+        label: card.actionLabel,
+        x: Math.round(card.bounds.x),
+        y: Math.round(card.bounds.y),
+        timeoutMs: card.timeoutMs ?? 3000,
+        autoCountdown: card.mode === 'pacing',
+      });
+      return;
+    }
     try {
       this.clearBlurGrace();
       const win = this.ensureWindow();
@@ -395,6 +432,10 @@ export class ComputerUseConfirmCard {
     this.clearBlurGrace();
     this.unbindScopedKeyShortcuts();
     this.activeRequestId = undefined;
+    if (this.deps.nativeOverlay?.available && this.nativeActive) {
+      this.nativeActive = false;
+      void this.deps.nativeOverlay.confirmPill({ visible: false });
+    }
     const win = this.window;
     if (!win || win.isDestroyed()) return;
     try { if (win.isVisible()) win.hide(); } catch { /* already hidden */ }
@@ -404,6 +445,12 @@ export class ComputerUseConfirmCard {
     this.destroyed = true;
     this.clearBlurGrace();
     this.unbindScopedKeyShortcuts();
+    this.nativeUnsub?.();
+    this.nativeUnsub = undefined;
+    if (this.deps.nativeOverlay?.available && this.nativeActive) {
+      this.nativeActive = false;
+      void this.deps.nativeOverlay.confirmPill({ visible: false });
+    }
     const pendingId = this.activeRequestId;
     this.activeRequestId = undefined;
     if (pendingId) this.deps.onDecision(pendingId, 'deny', 'aborted');

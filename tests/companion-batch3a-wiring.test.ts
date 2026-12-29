@@ -1,7 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCompanionTrayIcon, renderCompanionTrayIconPng, type CompanionTrayIconMode } from '../main/app/companion-tray-icon';
 import { NativeComputerUse, type VirtualInputKeyEvent } from '../main/native/computer-use';
 import { DesktopPetRealtime } from '../main/pets/realtime';
 import { ComputerUseConnector } from '../main/services/computer-use/connector';
@@ -78,40 +77,13 @@ function ctx(sessionId: string, turnId: string) {
   };
 }
 
-h.test('R2-01: companion tray icon renders genuine non-empty PNG buffers for all 5 states without SVG Data URLs', () => {
-  const modes: CompanionTrayIconMode[] = ['idle', 'listening', 'speaking', 'controlling', 'paused'];
-  const digests = new Set<string>();
-  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  for (const mode of modes) {
-    const png18 = renderCompanionTrayIconPng(mode, 18);
-    const png36 = renderCompanionTrayIconPng(mode, 36);
-    assert(png18.subarray(0, 8).equals(pngSig), `${mode} 18px PNG has valid PNG signature`);
-    assert(png36.subarray(0, 8).equals(pngSig), `${mode} 36px PNG has valid PNG signature`);
-    assertEqual(png18.readUInt32BE(16), 18, `${mode} 1x width is 18`);
-    assertEqual(png18.readUInt32BE(20), 18, `${mode} 1x height is 18`);
-    assertEqual(png36.readUInt32BE(16), 36, `${mode} 2x width is 36`);
-    assertEqual(png36.readUInt32BE(20), 36, `${mode} 2x height is 36`);
-    digests.add(png36.toString('hex'));
-
-    const reps: Array<{ scaleFactor: number; width: number; height: number; bytes: number }> = [];
-    const img = createCompanionTrayIcon({
-      createEmpty: () => ({
-        isEmpty: () => reps.length === 0,
-        getSize: () => ({ width: reps[0]?.width ?? 0, height: reps[0]?.height ?? 0 }),
-        addRepresentation: opts => { reps.push({ scaleFactor: opts.scaleFactor, width: opts.width, height: opts.height, bytes: opts.buffer.length }); },
-      }),
-      createFromBuffer: buf => ({ isEmpty: () => buf.length === 0, getSize: () => ({ width: 18, height: 18 }) }),
-      createFromPath: () => ({ isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) }),
-    }, mode);
-    assert(!img.isEmpty(), `${mode} tray image is non-empty`);
-    assertEqual(img.getSize().width, 18, `${mode} logical tray width is 18`);
-    assertEqual(reps.length, 2, `${mode} attaches both 1x and 2x PNG representations`);
-  }
-  assertEqual(digests.size, 5, 'all 5 tray modes render distinct icon bitmaps');
-
+h.test('Batch B: Screen Companion dynamic menu-bar tray icon is pruned while core Klaus tray and native island sync remain wired', () => {
+  assert(!existsSync(join(__dirname, '../../main/app/companion-tray-icon.ts')), 'companion-tray-icon.ts is removed');
   const runtimeSrc = readFileSync(join(__dirname, '../../main/app/runtime.ts'), 'utf8');
-  assert(!runtimeSrc.includes('data:image/svg+xml'), 'runtime.ts no longer uses broken SVG Data URLs for tray icons');
-  assert(runtimeSrc.includes('createCompanionTrayIcon'), 'runtime.ts wires createCompanionTrayIcon');
+  assert(!runtimeSrc.includes('data:image/svg+xml'), 'runtime.ts never uses SVG Data URLs for tray icons');
+  assert(!runtimeSrc.includes('createCompanionTrayIcon'), 'runtime.ts no longer mutates tray with fabricated dynamic companion PNGs');
+  assert(runtimeSrc.includes('tray-icon.png'), 'core Klaus static tray icon is preserved');
+  assert(runtimeSrc.includes('syncNativeCompanionIsland'), 'runtime.ts routes active companion state to native AppKit/Metal island');
 });
 
 h.test('R2-02: prewarmCompanionSession reuses companionThinkingLevelForSpeed and fast mode sends effort=none', async () => {

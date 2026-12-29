@@ -347,6 +347,13 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     const step2Next = findBtn('下一步')
     expect(step2Next?.disabled).toBe(false)
 
+    // Verify genuine MP4 video asset rendered with zero hardcoded fake demo data
+    const videoEl = domWindow.document.body.querySelector('video[data-onboarding-video="true"]')
+    expect(videoEl).not.toBeNull()
+    expect(videoEl?.getAttribute('src')).toMatch(/companion-onboarding\/companion-(welcome|stop)-(light|dark)\.mp4$/)
+    expect(domWindow.document.body.textContent ?? '').not.toContain('Blue Bottle Coffee')
+    expect(domWindow.document.body.textContent ?? '').not.toContain('68.00')
+
     modalRoot.unmount()
     unmountPill()
     pillBtn.remove()

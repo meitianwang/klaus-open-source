@@ -61,6 +61,7 @@ import { ComputerUseDiagnosticsHud } from './computer-use-diagnostics-hud';
 import { ComputerUseOverlay } from './computer-use-overlay';
 import { ComputerUseYieldBar } from './computer-use-yield-bar';
 import { DesktopCanvasWindowManager } from './desktop-canvas-windows';
+import { NativeOverlayBridge } from './native-overlay-bridge';
 import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services/computer-use/task-notes';
@@ -162,11 +163,13 @@ export function shouldShowComputerUseBanner(options: {
 
 /** Computer tools, approval transport and recording share one authenticated task owner. */
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
+  let nativeOverlayRef: NativeOverlayBridge | undefined;
   const native: NativeComputerUse = new NativeComputerUse({
     command: deps.command,
     autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
     onVirtualKey: event => { deps.onVirtualKey?.(event); },
     onCompanionGesture: event => { deps.onCompanionGesture?.(event); },
+    onOverlayAction: event => { nativeOverlayRef?.dispatchAction(event); },
   });
   // The native queue applies auto-unlock when an input job actually enters. A
   // separate task backend keeps that decision permanently false for friend work.
@@ -184,6 +187,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return { complete: results.every(result => result.status === 'fulfilled' && result.value.complete) };
     },
   };
+  const nativeOverlay = new NativeOverlayBridge(
+    backend,
+    () => native.supportsNativeOverlay(),
+    message => deps.log('native-overlay', message),
+  );
+  nativeOverlayRef = nativeOverlay;
   const owners = new Map<string, Owner>(), turns = new Map<string, string>(), background = new Set<Promise<unknown>>();
   const lastCompanionSteerAt = new Map<string, number>();
   const lastReceiptsBySession = new Map<string, QuickInputTurnReceipt>();
@@ -463,6 +472,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onDisplayTopologyChanged: displays => { screenGuide.reconcileDisplays(displays); },
     onDismissGroup: groupId => { screenGuide.dismissGroup(groupId); },
     onMovePlatter: (id, dx, dy) => { screenGuide.updatePlatterOffset(id, dx, dy); },
+    nativeOverlay,
   });
   const syncOcclusionPoll = (): void => {
     const needsGuidePoll = screenGuide.hasWindowAnchoredAnnotations();
@@ -605,6 +615,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     language: () => deps.language?.(),
     log: message => deps.log('computer-use-confirm-card', message),
     isVoiceConfirmSurfaceFocused: () => deps.isSelfCompanionFocused?.() === true,
+    nativeOverlay,
     onDecision: (requestId, decision, method) => {
       confirmCoordinator.respond(requestId, decision, method);
     },
@@ -624,6 +635,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('ai-cursor-overlay', message),
     convertPoint: (point, space) => screenGuideOverlay.convertPoint(point, space),
     style: () => policy.get().companionCursorStyle,
+    nativeOverlay,
   });
   const softYield = new SoftYieldController({
     isSelfCompanionFocused: () => deps.isSelfCompanionFocused?.() === true,
@@ -1546,8 +1558,55 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     background.add(task);
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
+  nativeOverlay.onAction(ev => {
+    if (ev.surface !== 'companionIsland') return;
+    if (ev.action === 'stop') {
+      stopActiveControl();
+    } else if (ev.action === 'pause') {
+      const sid = resolveActiveControlSession();
+      const tid = sid ? ((overlayOwner === sid ? overlayTurn : undefined) ?? turns.get(sid)) : undefined;
+      if (sid && tid) pauseActiveControl(sid, tid, 'command');
+    } else if (ev.action === 'resume') {
+      resumeActiveControl();
+    }
+  });
   return {
-    policy, recording, actionLedger, taskNotes, sessionArchive, diagnostics, quotaGuard, fastTrack,
+    policy, recording, actionLedger, taskNotes, sessionArchive, diagnostics, quotaGuard, fastTrack, nativeOverlay,
+    syncNativeCompanionIsland(options?: { voicePhase?: 'idle' | 'listening' | 'speaking' }): void {
+      if (!nativeOverlay.available) return;
+      const state = currentControlState();
+      const isControl = state.mode === 'control-companion';
+      const active = isControl || options?.voicePhase === 'listening' || options?.voicePhase === 'speaking';
+      if (!active) {
+        void nativeOverlay.companionIsland({ visible: false });
+        if (state.lastReceipt) {
+          void nativeOverlay.receiptCard({
+            visible: true,
+            title: `${state.lastReceipt.stepCount} steps · ${(state.lastReceipt.totalDurationMs / 1000).toFixed(1)}s`,
+            summary: state.lastReceipt.summaryText || state.lastReceipt.appName || 'Completed',
+            foldProgress: 1,
+            animate: true,
+          });
+        }
+        return;
+      }
+      const phase = state.status === 'paused'
+        ? 'paused'
+        : options?.voicePhase === 'listening'
+          ? 'listening'
+          : options?.voicePhase === 'speaking'
+            ? 'thinking'
+            : 'controlling';
+      void nativeOverlay.receiptCard({ visible: false });
+      void nativeOverlay.companionIsland({
+        visible: true,
+        form: 'collapsed',
+        phase,
+        label: state.activeStepLabel || state.appName || (resolvedLanguage() === 'zh' ? '屏幕协作中' : 'Screen Companion'),
+        audioLevel: options?.voicePhase === 'listening' ? 0.65 : options?.voicePhase === 'speaking' ? 0.52 : 0.28,
+        animate: phase === 'listening' || phase === 'thinking',
+      });
+    },
     controlState: currentControlState,
     fastCommand: dispatchFastCommand,
     pauseTurn(requestedSessionId?: string): boolean {

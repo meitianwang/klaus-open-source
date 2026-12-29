@@ -1,6 +1,7 @@
 import { BrowserWindow, screen } from 'electron';
 import type { Bounds } from '../services/computer-use/types';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 
 /**
  * Window title registered in the macOS native click-through overlay allowlist
@@ -20,6 +21,8 @@ export interface AiCursorOverlayDependencies {
   convertPoint?(point: { x: number; y: number }, space: 'logical' | 'physical'): { x: number; y: number };
   /** Optional dynamic provider for the active cursor visual style. */
   style?(): AiCursorStyle;
+  /** Native macOS AppKit/Metal overlay bridge (0 Electron BrowserWindows on darwin). */
+  nativeOverlay?: NativeOverlayBridge;
 }
 
 export interface AiCursorRenderState {
@@ -298,6 +301,7 @@ export class AiCursorOverlay {
   private windowReady = false;
   private destroyed = false;
   private position?: { x: number; y: number };
+  private nativeVisible = false;
   private displayBounds: { x: number; y: number; width: number; height: number } = { x: 0, y: 0, width: 1440, height: 900 };
   private activeStyle: AiCursorStyle = 'companion';
   private rippleCounter = 0;
@@ -312,6 +316,7 @@ export class AiCursorOverlay {
   }
 
   get visible(): boolean {
+    if (this.deps.nativeOverlay?.available) return this.nativeVisible;
     return Boolean(this.window && !this.window.isDestroyed() && this.window.isVisible());
   }
 
@@ -351,6 +356,23 @@ export class AiCursorOverlay {
     const endDip = this.toDip(target, space);
     const phase = options?.phase ?? 'moving';
     this.cancelTimers();
+    if (this.deps.nativeOverlay?.available) {
+      this.position = { ...endDip };
+      this.nativeVisible = true;
+      void this.deps.nativeOverlay.pointer({
+        visible: true,
+        fromX: startDip.x,
+        fromY: startDip.y,
+        x: endDip.x,
+        y: endDip.y,
+        pointerSpeed: options?.pointerSpeed ?? 'medium',
+        style: this.style,
+        phase,
+        ripple: phase === 'clicking',
+      });
+      this.scheduleAutoHide();
+      return;
+    }
     if (options?.pointerSpeed === 'fast') {
       this.placeAndRender(endDip, phase, options?.button, 0);
       this.scheduleAutoHide();
@@ -384,6 +406,21 @@ export class AiCursorOverlay {
       return;
     }
     this.cancelTimers();
+    if (this.deps.nativeOverlay?.available) {
+      void this.deps.nativeOverlay.pointer({
+        visible: true,
+        fromX: start.x,
+        fromY: start.y,
+        x: islandOrigin.x,
+        y: islandOrigin.y,
+        pointerSpeed: 'medium',
+        style: this.style,
+        phase: 'moving',
+      });
+      this.moveTimer = setTimeout(() => this.hide(), 190);
+      this.moveTimer.unref?.();
+      return;
+    }
     const path = computeBezierDeparturePath(start, islandOrigin, { steps: 10, durationMs: 180 });
     let idx = 0;
     const step = (): void => {
@@ -416,6 +453,22 @@ export class AiCursorOverlay {
     const startDip = this.toDip(from, space);
     const endDip = this.toDip(to, space);
     this.cancelTimers();
+    if (this.deps.nativeOverlay?.available) {
+      this.position = { ...endDip };
+      this.nativeVisible = true;
+      void this.deps.nativeOverlay.pointer({
+        visible: true,
+        fromX: startDip.x,
+        fromY: startDip.y,
+        x: endDip.x,
+        y: endDip.y,
+        pointerSpeed: options?.pointerSpeed ?? 'medium',
+        style: this.style,
+        phase: 'dragging',
+      });
+      this.scheduleAutoHide();
+      return;
+    }
     if (options?.pointerSpeed === 'fast') {
       this.placeAndRender(endDip, 'dragging', 'left');
       this.scheduleAutoHide();
@@ -458,6 +511,22 @@ export class AiCursorOverlay {
     const button = options?.button;
     this.cancelTimers();
     const start = this.position;
+    if (this.deps.nativeOverlay?.available) {
+      this.position = { ...tip };
+      this.nativeVisible = true;
+      void this.deps.nativeOverlay.pointer({
+        visible: true,
+        ...(start ? { fromX: start.x, fromY: start.y } : {}),
+        x: tip.x,
+        y: tip.y,
+        pointerSpeed: options?.pointerSpeed ?? 'medium',
+        style: this.style,
+        phase,
+        ripple: phase === 'clicking',
+      });
+      this.scheduleAutoHide();
+      return;
+    }
     if (options?.pointerSpeed === 'fast' || !start || Math.hypot(tip.x - start.x, tip.y - start.y) <= 6) {
       this.placeAndRender(tip, phase, button);
       this.scheduleAutoHide();
@@ -484,6 +553,10 @@ export class AiCursorOverlay {
 
   hide(): void {
     this.cancelTimers();
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.pointer({ visible: false });
+    }
     const win = this.window;
     if (!win || win.isDestroyed()) return;
     try { if (win.isVisible()) win.hide(); } catch { /* already hidden */ }
@@ -492,6 +565,10 @@ export class AiCursorOverlay {
   destroy(): void {
     this.destroyed = true;
     this.cancelTimers();
+    if (this.deps.nativeOverlay?.available && this.nativeVisible) {
+      this.nativeVisible = false;
+      void this.deps.nativeOverlay.pointer({ visible: false });
+    }
     const win = this.window;
     this.window = undefined;
     if (win && !win.isDestroyed()) {

@@ -16,6 +16,38 @@ export interface CompanionGestureEvent {
   gesture: 'ptt-start' | 'ptt-end' | 'double-tap';
   atMs: number;
 }
+export interface NativeOverlayActionEvent {
+  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide';
+  action: string;
+  requestId?: string;
+  method?: string;
+  permission?: string;
+  path?: string;
+}
+
+export function parseOverlayActionLine(line: string): NativeOverlayActionEvent | null {
+  if (!line.includes('"event":"overlayAction"') && !line.includes('"event": "overlayAction"')) {
+    return null;
+  }
+  try {
+    const parsed = object(JSON.parse(line), 'overlayAction event');
+    if (
+      parsed.event === 'overlayAction'
+      && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide')
+      && typeof parsed.action === 'string'
+    ) {
+      return {
+        surface: parsed.surface,
+        action: parsed.action,
+        ...(typeof parsed.requestId === 'string' ? { requestId: parsed.requestId } : {}),
+        ...(typeof parsed.method === 'string' ? { method: parsed.method } : {}),
+        ...(typeof parsed.permission === 'string' ? { permission: parsed.permission } : {}),
+        ...(typeof parsed.path === 'string' ? { path: parsed.path } : {}),
+      };
+    }
+  } catch { /* fall through */ }
+  return null;
+}
 
 export function parseCompanionGestureLine(line: string): CompanionGestureEvent | null {
   if (!line.includes('"event":"companionGesture"') && !line.includes('"event": "companionGesture"')) {
@@ -61,6 +93,15 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'stopReviewRecording',
   'systemSettingsWindowBounds',
   'foregroundWindow',
+  'overlayStatus',
+  'overlayCompanionIsland',
+  'overlayReceiptCard',
+  'overlayPointer',
+  'overlayGuide',
+  'overlayConfirmPill',
+  'overlayPermissionGuide',
+  'overlaySnapshot',
+  'overlayCloseAll',
 ];
 interface Queued {
   request: NativeRequest | (Omit<NativeRequest, 'method'> & { method: 'capabilities' | 'loginPasswordPresence' | 'promptLoginPassword' | 'deleteLoginPassword' }); signal: AbortSignal;
@@ -82,6 +123,7 @@ export class NativeComputerUse implements ComputerUseBackend {
   private passwordSupported = false;
   private audioSupported = false;
   private persistentSessionSupported = false;
+  private nativeOverlaySupported = false;
   private persistent?: {
     child: ChildProcessWithoutNullStreams;
     ready: Promise<void>;
@@ -101,7 +143,11 @@ export class NativeComputerUse implements ComputerUseBackend {
     autoUnlockEnabled?(): boolean;
     onVirtualKey?(event: VirtualInputKeyEvent): void;
     onCompanionGesture?(event: CompanionGestureEvent): void;
+    onOverlayAction?(event: NativeOverlayActionEvent): void;
   }) {}
+  supportsNativeOverlay(): boolean {
+    return this.nativeOverlaySupported && this.persistentSessionSupported && !this.closing;
+  }
   readonly loginPassword: ComputerUsePasswordStore = {
     available: () => this.passwordSupported && !this.closing,
     hasPassword: async signal => {
@@ -172,6 +218,7 @@ export class NativeComputerUse implements ComputerUseBackend {
         this.passwordSupported = platform === 'darwin' && response.autoUnlock === true;
         this.audioSupported = platform === 'darwin' && response.audio === true;
         this.persistentSessionSupported = platform === 'darwin' && response.persistentSession === true;
+        this.nativeOverlaySupported = platform === 'darwin' && response.nativeOverlay === true;
         this.supported = true; this.error = '';
       } catch (error) { this.error = error instanceof Error ? error.message : 'Computer Use helper failed'; }
     })();
@@ -324,6 +371,11 @@ export class NativeComputerUse implements ComputerUseBackend {
         const gestureEvent = parseCompanionGestureLine(line);
         if (gestureEvent) {
           this.options.onCompanionGesture?.(gestureEvent);
+          continue;
+        }
+        const overlayAction = parseOverlayActionLine(line);
+        if (overlayAction) {
+          this.options.onOverlayAction?.(overlayAction);
           continue;
         }
         const cb = session.onLine;

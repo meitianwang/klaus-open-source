@@ -91,7 +91,16 @@ export interface NativeRequest {
     | 'appendReviewAudio'
     | 'stopReviewRecording'
     | 'systemSettingsWindowBounds'
-    | 'foregroundWindow';
+    | 'foregroundWindow'
+    | 'overlayStatus'
+    | 'overlayCompanionIsland'
+    | 'overlayReceiptCard'
+    | 'overlayPointer'
+    | 'overlayGuide'
+    | 'overlayConfirmPill'
+    | 'overlayPermissionGuide'
+    | 'overlaySnapshot'
+    | 'overlayCloseAll';
   args: Row;
 }
 export interface ComputerUseBackend {

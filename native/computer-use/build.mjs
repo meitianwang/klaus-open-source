@@ -15,15 +15,17 @@ if (!['arm64', 'x64'].includes(arch) || positionals.length > 1) throw new Error(
 const machine = arch === 'x64' ? 'x86_64' : 'arm64';
 const output = resolve(positionals[0] ?? resolve(directory, '../artifacts/computer-use', `darwin-${arch}`));
 const source = resolve(directory, 'klaus-computer-use-helper.m'), plist = resolve(directory, 'helper-info.plist');
+const overlay = resolve(directory, 'companion-overlay.m'), overlayHeader = resolve(directory, 'companion-overlay.h');
+const shaders = resolve(directory, 'companion-shaders.metal');
 const lockscreen = resolve(directory, 'lockscreen.m'), lockscreenHeader = resolve(directory, 'lockscreen.h');
 const sha = value => createHash('sha256').update(value).digest('hex');
-const fingerprint = () => sha(Buffer.concat([source, lockscreen, lockscreenHeader, plist, fileURLToPath(import.meta.url)].map(file => readFileSync(file))));
+const fingerprint = () => sha(Buffer.concat([source, overlay, overlayHeader, shaders, lockscreen, lockscreenHeader, plist, fileURLToPath(import.meta.url)].map(file => readFileSync(file))));
 const sourceHash = fingerprint(), compiler = execFileSync('xcrun', ['clang', '--version'], { encoding: 'utf8' }).trim();
 mkdirSync(output, { recursive: true });
 const target = resolve(output, 'klaus-computer-use-helper'), temporary = target + '.tmp';
 execFileSync('xcrun', ['clang', '-arch', machine, '-O2', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=13.0',
-  '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'Carbon', '-framework', 'ScreenCaptureKit', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'VideoToolbox', '-framework', 'AVFoundation', '-framework', 'Security', '-framework', 'LocalAuthentication',
-  '-Wl,-sectcreate,__TEXT,__info_plist,' + plist, source, lockscreen, '-o', temporary], { stdio: 'inherit' });
+  '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'Carbon', '-framework', 'ScreenCaptureKit', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'VideoToolbox', '-framework', 'AVFoundation', '-framework', 'Security', '-framework', 'LocalAuthentication', '-framework', 'Metal', '-framework', 'QuartzCore',
+  '-Wl,-sectcreate,__TEXT,__info_plist,' + plist, '-Wl,-sectcreate,__TEXT,__companion_msl,' + shaders, source, overlay, lockscreen, '-o', temporary], { stdio: 'inherit' });
 // A translated parent can still spawn a native compiler; verify the actual Mach-O.
 const compiled = readFileSync(temporary);
 if (compiled.length < 32 || compiled.readUInt32LE(0) !== 0xfeedfacf

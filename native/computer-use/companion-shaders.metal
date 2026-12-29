@@ -1,0 +1,412 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct QuadOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+struct HaloUniforms {
+    float2 resolution;
+    float time;
+    float audioLevel;
+    float4 primaryColor;
+    float4 accentColor;
+    float cornerRadius;
+    float darkTheme;
+    float reducedMotion;
+    float phaseCode; // 0=idle, 1=listening, 2=thinking, 3=controlling, 4=paused
+    float bars[12];
+};
+
+vertex QuadOut haloVertex(uint vid [[vertex_id]]) {
+    constexpr float2 pos[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0),
+        float2(-1.0,  1.0), float2( 1.0, -1.0), float2( 1.0,  1.0)
+    };
+    constexpr float2 uvs[6] = {
+        float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.0),
+        float2(0.0, 0.0), float2(1.0, 1.0), float2(1.0, 0.0)
+    };
+    QuadOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+static inline float sdRoundedRect(float2 p, float2 halfSize, float r) {
+    float2 q = abs(p) - halfSize + float2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [[buffer(0)]]) {
+    float2 px = in.uv * u.resolution;
+    float2 center = u.resolution * 0.5;
+    float2 rel = px - center;
+    float radius = min(u.cornerRadius, min(center.x, center.y));
+    float d = sdRoundedRect(rel, center - float2(1.0), radius);
+    if (d > 1.5) discard_fragment();
+
+    float edgeMask = smoothstep(1.5, -1.5, d);
+    float rimDist = abs(d + 1.25);
+    float animPhase = u.reducedMotion > 0.5 ? 0.0 : u.time * (1.2 + u.audioLevel * 2.2);
+    float angle = atan2(rel.y, rel.x);
+    float sweep = 0.5 + 0.5 * sin(angle * 2.0 - animPhase);
+    float shimmer = mix(0.65, 1.0, sweep);
+
+    // Subtle luminous edge halo along the glass pill perimeter.
+    float rim = exp(-rimDist * 0.65) * (0.42 + 0.45 * u.audioLevel) * shimmer;
+    float3 rimColor = mix(u.primaryColor.rgb, u.accentColor.rgb, sweep);
+
+    // Subtle interior ambient mist that keeps NSVisualEffectView glass crisp and legible.
+    float3 baseTint = u.darkTheme > 0.5
+        ? float3(0.09, 0.11, 0.15)
+        : float3(0.97, 0.98, 1.0);
+    float baseAlpha = u.darkTheme > 0.5 ? 0.22 : 0.16;
+
+    // Left status orb + audio-reactive glow.
+    float2 orbCenter = float2(26.0, center.y);
+    float orbDist = length(px - orbCenter);
+    float pulse = u.reducedMotion > 0.5 ? 1.0 : (1.0 + 0.14 * sin(u.time * 4.5) * (0.35 + u.audioLevel));
+    float orbRadius = 9.0 * pulse;
+    float orbCore = smoothstep(orbRadius + 1.0, orbRadius - 1.5, orbDist);
+    float orbHalo = exp(-max(0.0, orbDist - orbRadius) * 0.22) * (0.45 + 0.35 * u.audioLevel);
+
+    // Audio waveform bars rendered directly in Metal on the right-center band.
+    float waveAlpha = 0.0;
+    float waveLeft = 48.0;
+    float waveRight = min(u.resolution.x - 128.0, 140.0);
+    if (waveRight > waveLeft + 24.0) {
+        float t = (px.x - waveLeft) / (waveRight - waveLeft);
+        if (t >= 0.0 && t <= 1.0) {
+            float slot = t * 12.0;
+            int idx = clamp(int(floor(slot)), 0, 11);
+            float localX = fract(slot) - 0.5;
+            float barHalfW = 0.24;
+            float amp = clamp(u.bars[idx], 0.12, 1.0);
+            float barHalfH = mix(3.5, center.y * 0.56, amp);
+            float dx = abs(localX) - barHalfW;
+            float dy = abs(rel.y) - barHalfH;
+            if (dx <= 0.06 && dy <= 1.2) {
+                float aa = smoothstep(0.06, -0.04, dx) * smoothstep(1.2, -0.6, dy);
+                waveAlpha = aa * 0.92;
+            }
+        }
+    }
+
+    float3 col = baseTint;
+    float alpha = baseAlpha * edgeMask;
+
+    col = mix(col, rimColor, clamp(rim, 0.0, 0.85));
+    alpha = clamp(alpha + rim * 0.65 * edgeMask, 0.0, 0.95);
+
+    col = mix(col, mix(u.primaryColor.rgb, u.accentColor.rgb, 0.35), clamp(orbHalo, 0.0, 0.8));
+    alpha = clamp(alpha + orbHalo * 0.55 * edgeMask, 0.0, 0.96);
+
+    col = mix(col, u.primaryColor.rgb, orbCore);
+    alpha = clamp(alpha + orbCore * 0.95, 0.0, 0.98);
+
+    float3 waveColor = mix(u.primaryColor.rgb, u.accentColor.rgb, 0.45);
+    col = mix(col, waveColor, waveAlpha);
+    alpha = clamp(alpha + waveAlpha * 0.92, 0.0, 0.98);
+
+    return float4(col * alpha, alpha);
+}
+
+struct MotionBlurUniforms {
+    float2 resolution;
+    float2 pointerPos;
+    float2 velocity; // points per second in screen space
+    float time;
+    float rippleProgress; // 0..1, 0 = inactive
+    float4 primaryColor;
+    float4 accentColor;
+    float styleCode; // 0=companion, 1=ring, 2=arrow, 3=spark, 4=crosshair
+    float phaseCode; // 0=idle, 1=moving, 2=clicking, 3=dragging
+    float darkTheme;
+    float reducedMotion;
+};
+
+vertex QuadOut motionBlurVertex(uint vid [[vertex_id]]) {
+    constexpr float2 pos[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0),
+        float2(-1.0,  1.0), float2( 1.0, -1.0), float2( 1.0,  1.0)
+    };
+    constexpr float2 uvs[6] = {
+        float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.0),
+        float2(0.0, 0.0), float2(1.0, 1.0), float2(1.0, 0.0)
+    };
+    QuadOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+static inline float cursorCoreSdf(float2 p, float styleCode) {
+    if (styleCode > 1.5 && styleCode < 2.5) {
+        // Stylized pointer chevron
+        float2 q = p - float2(6.0, 7.0);
+        float d1 = abs(q.x - q.y * 0.55) - 3.0;
+        float d2 = max(-q.y - 8.0, q.y - 8.0);
+        return max(d1, d2);
+    }
+    if (styleCode > 3.5) {
+        // Precision crosshair
+        float h = max(abs(p.y) - 1.2, abs(p.x) - 11.0);
+        float v = max(abs(p.x) - 1.2, abs(p.y) - 11.0);
+        return min(h, v);
+    }
+    return length(p) - 9.0;
+}
+
+fragment float4 motionBlurFragment(QuadOut in [[stage_in]], constant MotionBlurUniforms &u [[buffer(0)]]) {
+    float2 px = in.uv * u.resolution;
+    float2 delta = px - u.pointerPos;
+    float speed = length(u.velocity);
+    float trailLen = u.reducedMotion > 0.5 ? 0.0 : clamp(speed * 0.014, 0.0, 72.0);
+    float maxRadius = max(56.0, trailLen + 36.0);
+    if (length(delta) > maxRadius) discard_fragment();
+
+    float3 color = float3(0.0);
+    float alpha = 0.0;
+
+    // 11-tap directional velocity motion blur along the negative velocity vector.
+    if (trailLen > 2.0) {
+        float2 dir = u.velocity / max(speed, 1e-4);
+        float accum = 0.0;
+        for (int i = 1; i <= 11; i++) {
+            float frac = float(i) / 11.0;
+            float2 samplePos = u.pointerPos - dir * (trailLen * frac);
+            float d = length(px - samplePos);
+            float r = mix(8.5, 2.5, frac);
+            float w = (1.0 - frac) * (1.0 - frac);
+            accum += smoothstep(r + 2.5, r - 1.5, d) * w * 0.19;
+        }
+        float3 trailCol = mix(u.primaryColor.rgb, u.accentColor.rgb, 0.55);
+        color = mix(color, trailCol, clamp(accum, 0.0, 0.72));
+        alpha = max(alpha, clamp(accum, 0.0, 0.65));
+    }
+
+    // Click ripple ring
+    if (u.rippleProgress > 0.001 && u.rippleProgress < 1.0 && u.reducedMotion < 0.5) {
+        float rippleR = mix(10.0, 38.0, u.rippleProgress);
+        float rippleDist = abs(length(delta) - rippleR);
+        float rippleFade = (1.0 - u.rippleProgress) * (1.0 - u.rippleProgress);
+        float rippleMask = smoothstep(2.6, 0.6, rippleDist) * rippleFade * 0.85;
+        color = mix(color, u.accentColor.rgb, rippleMask);
+        alpha = max(alpha, rippleMask);
+    }
+
+    // Main cursor silhouette
+    float dCore = cursorCoreSdf(delta, u.styleCode);
+    float ringMode = (u.styleCode > 0.5 && u.styleCode < 1.5) ? 1.0 : 0.0;
+    float outerBorder = smoothstep(2.4, 0.6, abs(dCore));
+    float innerFill = ringMode > 0.5
+        ? smoothstep(2.4, 0.4, abs(length(delta) - 10.5))
+        : smoothstep(1.2, -1.2, dCore);
+
+    float3 strokeColor = u.darkTheme > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.10, 0.12, 0.16);
+    float3 fillColor = u.phaseCode > 2.5
+        ? float3(0.06, 0.73, 0.51)
+        : u.primaryColor.rgb;
+
+    float softShadow = exp(-max(0.0, dCore) * 0.25) * 0.28;
+    color = mix(color, float3(0.0), softShadow * (1.0 - innerFill));
+    alpha = max(alpha, softShadow);
+
+    color = mix(color, fillColor, innerFill);
+    alpha = max(alpha, innerFill * 0.94);
+
+    color = mix(color, strokeColor, outerBorder * 0.92);
+    alpha = max(alpha, outerBorder * 0.96);
+
+    if (alpha < 0.004) discard_fragment();
+    return float4(color * alpha, alpha);
+}
+
+struct InkSegmentGPU {
+    float2 p0;
+    float2 p1;
+    float4 color;
+    float width;
+    float opacity;
+    float kind; // 0=stroke, 1=ring(center=p0, radius=p1.x), 2=rect(min=p0, max=p1), 3=markerFill(min=p0, max=p1)
+    float fade;
+};
+
+struct InkUniforms {
+    float2 resolution;
+    float time;
+    float segmentCount;
+    float reducedMotion;
+    float darkTheme;
+    float2 _pad;
+};
+
+vertex QuadOut inkTrailVertex(uint vid [[vertex_id]]) {
+    constexpr float2 pos[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0),
+        float2(-1.0,  1.0), float2( 1.0, -1.0), float2( 1.0,  1.0)
+    };
+    constexpr float2 uvs[6] = {
+        float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.0),
+        float2(0.0, 0.0), float2(1.0, 1.0), float2(1.0, 0.0)
+    };
+    QuadOut out;
+    out.position = float4(pos[vid], 0.0, 1.0);
+    out.uv = uvs[vid];
+    return out;
+}
+
+static inline float sdSegment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float denom = max(dot(ba, ba), 1e-4);
+    float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fragment float4 inkTrailFragment(
+    QuadOut in [[stage_in]],
+    constant InkUniforms &u [[buffer(0)]],
+    const device InkSegmentGPU *segments [[buffer(1)]]
+) {
+    float2 px = in.uv * u.resolution;
+    int count = clamp(int(u.segmentCount), 0, 256);
+    float4 outCol = float4(0.0);
+
+    for (int i = 0; i < count; i++) {
+        InkSegmentGPU seg = segments[i];
+        float segAlpha = 0.0;
+        float glowAlpha = 0.0;
+
+        if (seg.kind < 0.5) {
+            // Anti-aliased ink capsule segment with subtle organic glow
+            float d = sdSegment(px, seg.p0, seg.p1);
+            float halfW = max(1.0, seg.width * 0.5);
+            segAlpha = smoothstep(halfW + 1.25, halfW - 0.85, d);
+            glowAlpha = exp(-max(0.0, d - halfW) * 0.35) * 0.24;
+        } else if (seg.kind < 1.5) {
+            // Callout ring centered at p0 with radius p1.x
+            float r = max(4.0, seg.p1.x);
+            float d = abs(length(px - seg.p0) - r);
+            float halfW = max(1.2, seg.width * 0.5);
+            segAlpha = smoothstep(halfW + 1.2, halfW - 0.8, d);
+            glowAlpha = exp(-max(0.0, d - halfW) * 0.32) * 0.28;
+        } else if (seg.kind < 2.5) {
+            // Rounded focus box outline (p0=min, p1=max)
+            float2 c = (seg.p0 + seg.p1) * 0.5;
+            float2 hs = max((seg.p1 - seg.p0) * 0.5, float2(4.0));
+            float d = abs(sdRoundedRect(px - c, hs, 10.0));
+            float halfW = max(1.2, seg.width * 0.5);
+            segAlpha = smoothstep(halfW + 1.2, halfW - 0.8, d);
+            glowAlpha = exp(-max(0.0, d - halfW) * 0.28) * 0.22;
+        } else {
+            // Solid marker fill (used by SharingNone leak verification & filled chips)
+            float2 c = (seg.p0 + seg.p1) * 0.5;
+            float2 hs = max((seg.p1 - seg.p0) * 0.5, float2(2.0));
+            float d = sdRoundedRect(px - c, hs, 6.0);
+            segAlpha = smoothstep(1.0, -1.0, d);
+        }
+
+        float a = clamp((segAlpha + glowAlpha) * seg.opacity * seg.fade, 0.0, 1.0);
+        if (a > 0.002) {
+            float3 premulSrc = seg.color.rgb * a;
+            outCol.rgb = premulSrc + outCol.rgb * (1.0 - a);
+            outCol.a = a + outCol.a * (1.0 - a);
+        }
+    }
+
+    if (outCol.a < 0.003) discard_fragment();
+    return outCol;
+}
+
+struct ReceiptUniforms {
+    float2 resolution;
+    float foldProgress; // 0=folded flat, 1=fully unfolded
+    float time;
+    float darkTheme;
+    float reducedMotion;
+    float4 accentColor;
+};
+
+struct ReceiptVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float creaseShade;
+};
+
+vertex ReceiptVertexOut receiptCardVertex(uint vid [[vertex_id]], constant ReceiptUniforms &u [[buffer(0)]]) {
+    // Two hinged halves (top half anchored, bottom half folds via 3D perspective rotation)
+    // 12 vertices = 2 quads (top half + bottom hinged flap)
+    float progress = clamp(u.foldProgress, 0.0, 1.0);
+    float angle = u.reducedMotion > 0.5 ? 0.0 : (1.0 - progress) * 1.48; // ~85 deg fold
+    float c = cos(angle);
+    float s = sin(angle);
+
+    const float2 topPos[6] = {
+        float2(-0.92,  0.0), float2( 0.92,  0.0), float2(-0.92,  0.90),
+        float2(-0.92,  0.90), float2( 0.92,  0.0), float2( 0.92,  0.90)
+    };
+    const float2 topUv[6] = {
+        float2(0.0, 0.5), float2(1.0, 0.5), float2(0.0, 0.0),
+        float2(0.0, 0.0), float2(1.0, 0.5), float2(1.0, 0.0)
+    };
+    const float2 botPos[6] = {
+        float2(-0.92, -0.90), float2( 0.92, -0.90), float2(-0.92,  0.0),
+        float2(-0.92,  0.0),  float2( 0.92, -0.90), float2( 0.92,  0.0)
+    };
+    const float2 botUv[6] = {
+        float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.5),
+        float2(0.0, 0.5), float2(1.0, 1.0), float2(1.0, 0.5)
+    };
+
+    ReceiptVertexOut out;
+    if (vid < 6) {
+        float2 p = topPos[vid];
+        out.position = float4(p.x, p.y, 0.0, 1.0);
+        out.uv = topUv[vid];
+        out.creaseShade = 1.0;
+    } else {
+        uint bi = vid - 6;
+        float2 p = botPos[bi];
+        float localY = p.y; // negative downward from hinge at y=0
+        float ry = localY * c;
+        float rz = -localY * s;
+        float persp = 1.0 / (1.0 + rz * 0.42);
+        out.position = float4(p.x * persp, ry * persp, 0.0, 1.0);
+        out.uv = botUv[bi];
+        out.creaseShade = mix(0.68, 1.0, c);
+    }
+    return out;
+}
+
+fragment float4 receiptCardFragment(ReceiptVertexOut in [[stage_in]], constant ReceiptUniforms &u [[buffer(0)]]) {
+    float2 px = in.uv * u.resolution;
+    float2 center = u.resolution * 0.5;
+    float d = sdRoundedRect(px - center, center - float2(2.0), 14.0);
+    if (d > 1.5) discard_fragment();
+
+    float mask = smoothstep(1.5, -1.0, d);
+    float3 paper = u.darkTheme > 0.5
+        ? float3(0.14, 0.16, 0.20)
+        : float3(0.985, 0.988, 0.995);
+    float3 borderCol = u.darkTheme > 0.5
+        ? float3(0.32, 0.36, 0.44)
+        : float3(0.82, 0.85, 0.90);
+
+    // Subtle crease shadow along horizontal fold line (uv.y == 0.5)
+    float creaseDist = abs(in.uv.y - 0.5);
+    float creaseIntensity = (1.0 - clamp(u.foldProgress, 0.0, 1.0)) * exp(-creaseDist * 28.0);
+    float3 col = paper * in.creaseShade * (1.0 - creaseIntensity * 0.28);
+
+    // Subtle top accent strip
+    float accentStrip = smoothstep(0.06, 0.02, in.uv.y);
+    col = mix(col, u.accentColor.rgb, accentStrip * 0.22);
+
+    float rim = smoothstep(1.8, 0.0, abs(d + 0.5));
+    col = mix(col, borderCol, rim * 0.7);
+
+    float alpha = mask * mix(0.88, 0.96, clamp(u.foldProgress, 0.0, 1.0));
+    return float4(col * alpha, alpha);
+}
