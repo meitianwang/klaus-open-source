@@ -1129,15 +1129,28 @@ h.test('RC2-NEW-01 & RC2-NEW-03: cached preframe passes attachments, all termina
     await waitForDeltaActive(false);
 
     // 4. preemptPendingActions on active companion session with empty DSL queue must still notify engine (cancels half-line buffer)
+    //    unless options.notifyEngine === false (used when dropping only local queued actions without killing an active engine delegation).
     cancelSignals.length = 0;
     runtime.registerCompanionSession('sess-preempt');
     await waitForDeltaActive(true);
+    runtime.preemptPendingActions('sess-preempt', undefined, { notifyEngine: false });
+    assert(
+      cancelSignals.length === 0,
+      'preemptPendingActions({ notifyEngine: false }) must not invoke onCancelStreamingDsl',
+    );
     runtime.preemptPendingActions('sess-preempt');
     assert(
       cancelSignals.some(s => s.sessionId === 'sess-preempt' && s.reason === 'preempt'),
       'RC2-NEW-03: preemptPendingActions must notify onCancelStreamingDsl even with empty local DSL queue',
     );
-    runtime.clearCompanionSession('sess-preempt');
+    // clearCompanionSession with keepDeltaStream:true clears control-companion status while keeping SCStream warm during active voice call.
+    runtime.clearCompanionSession('sess-preempt', { keepDeltaStream: true });
+    assert(
+      runtime.controlState('sess-preempt').mode === 'new-conversation',
+      'clearCompanionSession({ keepDeltaStream: true }) must clear control-companion status immediately',
+    );
+    assert(runtime.deltaFrameStream.isActive(), 'keepDeltaStream: true keeps deltaFrameStream warm');
+    await runtime.stopCompanionDeltaStream();
     await waitForDeltaActive(false);
   } finally {
     await runtime.shutdown().catch(() => {});

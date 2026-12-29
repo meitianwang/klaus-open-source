@@ -330,7 +330,10 @@ export class DesktopPetRealtime {
     else if (kind === 'input_audio_buffer.speech_stopped') this.value.activity = 'recognizing';
     else if (kind === 'response.created') { call.speechInterruptEligibleUntil = undefined; this.value.activity = 'thinking'; }
     else if (['response.audio.delta', 'response.output_audio.delta', 'conversation.output_audio.delta', 'output_audio.delta'].includes(kind)) { call.speechInterruptEligibleUntil = undefined; this.value.activity = 'speaking'; }
-    else if (kind === 'response.done') { call.speechInterruptEligibleUntil = undefined; this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening'; }
+    else if (kind === 'response.done' || kind === 'response.audio.done' || kind === 'response.output_audio.done') {
+      call.speechInterruptEligibleUntil = undefined;
+      this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening';
+    }
     if (call.websocket && kind === 'response.audio.delta') {
       const audio = text(data.delta);
       if (audio) {
@@ -367,6 +370,11 @@ export class DesktopPetRealtime {
     if (assistantDelta && !call.tasks.size) {
       call.speechInterruptEligibleUntil = undefined;
       this.value.activity = 'speaking';
+    } else if (assistantFinal) {
+      call.speechInterruptEligibleUntil = undefined;
+      this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening';
+    } else if ((userDelta || userFinal) && this.value.activity === 'speaking' && !call.tasks.size) {
+      this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening';
     }
     if (this.value.transcriptSource === 'engine' && (userDelta || assistantDelta)) {
       const id = text(data.item_id) || text(item.id), delta = text(data.delta);

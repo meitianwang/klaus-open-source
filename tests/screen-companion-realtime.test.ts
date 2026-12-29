@@ -392,15 +392,27 @@ async function run(): Promise<void> {
   assert.equal(shouldCaptureCompanionFirstFrame('open Safari'), false, 'English app launch skips pre-frame capture');
   assert.equal(shouldCaptureCompanionFirstFrame('帮我点击右上角的发送按钮'), true, 'visual click instruction requests pre-frame capture');
   const runtimeSrc = readFileSync(join(__dirname, '../../main/app/runtime.ts'), 'utf8');
-  const taskQueuedSlice = runtimeSrc.slice(
-    runtimeSrc.indexOf("if (event.kind === 'task.queued')"),
-    runtimeSrc.indexOf("if (event.kind === 'task.queued')") + 320,
-  );
-  assert.ok(taskQueuedSlice.length > 0, 'located task.queued handler in runtime.ts');
+  const taskQueuedIdx = runtimeSrc.indexOf("event.kind === 'task.queued' || event.kind === 'task.started'");
+  assert.ok(taskQueuedIdx > 0, 'located task.queued handler in runtime.ts');
+  const taskQueuedSlice = runtimeSrc.slice(taskQueuedIdx, taskQueuedIdx + 240);
   assert.equal(
     taskQueuedSlice.includes('primeRealtimePreFrame'),
     false,
     'task.queued must not unconditionally capture a stale post-delegation pre-frame',
+  );
+  assert.equal(
+    taskQueuedSlice.includes('preemptPendingActions'),
+    false,
+    'task.queued must not invoke preemptPendingActions (which sends session/realtimeInterrupt and kills the newly queued delegation)',
+  );
+  const windowsSrc = readFileSync(join(__dirname, '../../main/app/windows.ts'), 'utf8');
+  const quickInputWinIdx = windowsSrc.indexOf('export function createQuickInputWindow');
+  assert.ok(quickInputWinIdx > 0, 'located createQuickInputWindow in windows.ts');
+  const quickInputWinSlice = windowsSrc.slice(quickInputWinIdx, quickInputWinIdx + 550);
+  assert.equal(
+    quickInputWinSlice.includes("vibrancy: 'hud'"),
+    false,
+    'createQuickInputWindow must not attach full-frame macOS vibrancy:hud (causes rectangular grey border outside rounded corners)',
   );
 
   await companionRealtime.close();
@@ -511,6 +523,43 @@ async function run(): Promise<void> {
   assert.ok(failMessage.includes('Sideband handshake refused (503)'), `fail-fast propagated engine error: ${failMessage}`);
   assert.ok(failElapsedMs < 500, `control(connected) failed fast (${failElapsedMs}ms) instead of waiting 15s`);
   assert.equal(b2Realtime.snapshot().phase, 'inactive', 'failed call released lease cleanly');
+
+  // Verify subsequent negotiate succeeds (no VOICE_BUSY leak) and refreshes availability after failure.
+  // Also verify Frameless response.audio_transcript.done (from turn.done) transitions speaking -> listening cleanly.
+  const ansDone = await b2Realtime.negotiate(99, {
+    requestId: 'req-b2-done',
+    offerSdp: 'v=0\r\ns=offer-b2-done',
+    targetSessionId: 'comp-b2',
+    microphoneMuted: false,
+    speakerMuted: false,
+  });
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: { sessionId: 'engine-b2', requestId: 'req-b2-done', event: { type: 'started', callId: 'call-b2-done' } },
+  } as never);
+  await b2Realtime.control(99, { requestId: 'req-b2-done', generation: ansDone.generation, action: 'connected' });
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: {
+      sessionId: 'engine-b2',
+      requestId: 'req-b2-done',
+      event: { type: 'response.audio_transcript.delta', item_id: 'a-done-1', delta: '今天是12月29日' },
+    },
+  } as never);
+  assert.equal(b2Realtime.snapshot().activity, 'speaking', 'assistant transcript delta sets speaking');
+  b2Realtime.observeEngine({
+    type: 'productEvent',
+    method: 'session/realtimeEvent',
+    params: {
+      sessionId: 'engine-b2',
+      requestId: 'req-b2-done',
+      event: { type: 'response.audio_transcript.done', item_id: 'a-done-1', transcript: '今天是12月29日' },
+    },
+  } as never);
+  assert.equal(b2Realtime.snapshot().activity, 'listening', 'Frameless response.audio_transcript.done resets speaking to listening');
+  await b2Realtime.end(99, { requestId: 'req-b2-done', generation: ansDone.generation });
 
   // Verify subsequent negotiate succeeds (no VOICE_BUSY leak) and refreshes availability after failure.
   const ansRecovered = await b2Realtime.negotiate(99, {

@@ -4102,7 +4102,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } as unknown as Record<string, Json>;
       if (state.isWorking(value.sessionId)) {
         const runningTurnId = state.runningSubmissionId(value.sessionId) ?? undefined;
-        computerUse?.preemptPendingActions(value.sessionId, runningTurnId);
+        computerUse?.preemptPendingActions(value.sessionId, runningTurnId, { notifyEngine: false });
         const steerPayload = {
           ...payload,
           expectedTurnId: runningTurnId ?? null,
@@ -4162,7 +4162,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       try {
         if (state.isWorking(sessionId)) {
           const runningTurnId = state.runningSubmissionId(sessionId) ?? undefined;
-          computerUse?.preemptPendingActions(sessionId, runningTurnId);
+          computerUse?.preemptPendingActions(sessionId, runningTurnId, { notifyEngine: false });
           const steerPayload = {
             ...payload,
             expectedTurnId: runningTurnId ?? null,
@@ -5067,16 +5067,34 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           companionVoicePhase = 'speaking';
           syncTrayStateRef?.();
         }
-      } else if (event.kind === 'response.done' || event.kind === 'response.audio.done' || event.kind === 'response.output_audio.done') {
+      } else if (
+        event.kind === 'response.done'
+        || event.kind === 'response.audio.done'
+        || event.kind === 'response.output_audio.done'
+        || event.kind === 'response.audio_transcript.done'
+        || event.kind === 'response.output_audio_transcript.done'
+        || event.kind === 'response.text.done'
+        || event.kind === 'response.output_text.done'
+      ) {
         if (companionVoicePhase === 'speaking') {
           companionVoicePhase = 'listening';
           syncTrayStateRef?.();
         }
+      } else if (event.kind === 'conversation.item.input_audio_transcription.delta') {
+        if (companionVoicePhase === 'speaking') {
+          companionVoicePhase = 'listening';
+          syncTrayStateRef?.();
+        }
+        // In frameless realtime protocols, input_audio_buffer.speech_started is not emitted
+        // and delegation.created can arrive before turn.done; warm the preframe on first speech delta.
+        primeRealtimePreFrame(event.sessionId);
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
+          // Only drop stale local queued desktop actions; never send session/realtimeInterrupt
+          // here because frameless protocols deliver transcription.completed AFTER delegation.created.
           if (computerUse?.isControlling(event.sessionId)) {
-            computerUse.preemptPendingActions(event.sessionId, event.turnId);
+            computerUse.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
           }
           if (shouldCaptureCompanionFirstFrame(transcript) || transcript.length >= 2) {
             primeRealtimePreFrame(event.sessionId);
@@ -5089,10 +5107,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (event.kind === 'task.queued' || event.kind === 'task.started') {
         lastCompanionSessionId = event.sessionId;
         computerUse?.registerCompanionSession(event.sessionId);
-        if (event.kind === 'task.queued') {
-          if (computerUse?.isControlling(event.sessionId)) {
-            computerUse.preemptPendingActions(event.sessionId, event.turnId);
-          }
+      } else if (event.kind === 'task.superseded') {
+        computerUse?.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
+      } else if (event.kind === 'task.event') {
+        const nested = object(event.payload?.event);
+        if (nested && (nested.result !== undefined || nested.error !== undefined)) {
+          computerUse?.clearCompanionSession(event.sessionId, { keepDeltaStream: true });
         }
       }
     },
@@ -5102,6 +5122,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!live) {
         companionVoicePhase = 'idle';
         lastSyncedRealtimeContextDigest = '';
+        computerUse?.clearCompanionSession(lastCompanionSessionId);
         void computerUse?.stopCompanionDeltaStream().catch(() => {});
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
@@ -5109,8 +5130,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else {
         companionVoicePhase = 'listening';
-        if (phase === 'active' && lastCompanionSessionId) {
-          void computerUse?.ensureCompanionDeltaStream(lastCompanionSessionId).catch(() => {});
+        const activeSid = companionRealtime?.snapshot().sessionId ?? lastCompanionSessionId;
+        if (phase === 'active' && activeSid) {
+          lastCompanionSessionId = activeSid;
+          void computerUse?.ensureCompanionDeltaStream(activeSid).catch(() => {});
+          primeRealtimePreFrame(activeSid);
         }
         if (phase === 'active' && !realtimeContextSyncTimer) {
           realtimeContextSyncTimer = setInterval(() => {

@@ -286,7 +286,7 @@ export function createQuickInputWindow(): BrowserWindow {
     show: false,
     ...TRANSIENT,
     ...(process.platform === 'darwin'
-      ? { type: 'panel' as const, vibrancy: 'hud' as const, visualEffectState: 'active' as const }
+      ? { type: 'panel' as const }
       : {}),
     acceptFirstMouse: true,
     fullscreenable: false,

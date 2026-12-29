@@ -1850,9 +1850,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     setVirtualInputRouting(enabled: boolean): void {
       setVirtualInputRoutingNative(enabled);
     },
-    preemptPendingActions(sessionId: string, turnId?: string): boolean {
+    preemptPendingActions(
+      sessionId: string,
+      turnId?: string,
+      options?: { notifyEngine?: boolean },
+    ): boolean {
       const cancelledDsl = streamingDslExecutor.cancelAll('preempt');
-      if (cancelledDsl > 0 || (sessionId && activeCompanionSessionId === sessionId)) {
+      if (
+        options?.notifyEngine !== false
+        && (cancelledDsl > 0 || (sessionId && activeCompanionSessionId === sessionId))
+      ) {
         void deps.onCancelStreamingDsl?.(sessionId, 'preempt');
       }
       return connector.preemptBatch(sessionId, turnId) || cancelledDsl > 0;
@@ -1993,11 +2000,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       void startCompanionDeltaStream(sessionId);
       deps.onControlStateChange?.();
     },
-    clearCompanionSession(sessionId?: string): void {
+    clearCompanionSession(sessionId?: string, options?: { keepDeltaStream?: boolean }): void {
       if (!activeCompanionSessionId) return;
       if (sessionId && activeCompanionSessionId !== sessionId) return;
       activeCompanionSessionId = undefined;
-      void stopCompanionDeltaStream();
+      if (!options?.keepDeltaStream) {
+        void stopCompanionDeltaStream();
+      }
       deps.onControlStateChange?.();
     },
     async setCompanionGestureTap(enabled: boolean): Promise<boolean> {
