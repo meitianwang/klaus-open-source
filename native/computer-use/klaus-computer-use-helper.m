@@ -699,7 +699,7 @@ static NSDictionary *Resolve(NSString *input) {
                 if (frame.size.width >= 60 && frame.size.height >= 40 && QueryWindowSpaceState(sl, activeSpaces, wid) == KlausWindowSpaceOther) count++;
             }
         }
-        candidate[@"windowCount"] = @(count); candidate[@"regular"] = @(app.activationPolicy == NSApplicationActivationPolicyRegular);
+        candidate[@"windowCount"] = @(count); candidate[@"regular"] = (app.activationPolicy == NSApplicationActivationPolicyRegular) ? @YES : @NO;
         [candidates addObject:candidate];
     }
     NSDictionary *selected = SelectApplication(candidates, input, NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
@@ -3522,7 +3522,7 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
         @"vtAvgEncodeMs": @(vtAvgMs),
         @"audioCodec": audioCodec,
         @"hardwareAccelerated": @(hw),
-        @"completed": @(status == AVAssetWriterStatusCompleted),
+        @"completed": (status == AVAssetWriterStatusCompleted) ? @YES : @NO,
     };
 }
 @end
@@ -4783,7 +4783,7 @@ static void Paste(NSRunningApplication *app, NSString *value, NSString *format) 
     }
 }
 static NSDictionary *Action(NSDictionary *args) {
-    Permissions(NO); BOOL unlocked = GuardInteraction(args); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"]));
+    Permissions(NO); GuardSecureInputForDesktopInput(); BOOL unlocked = GuardInteraction(args); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"]));
     if (IsConfirmedActionGrace(args)) RestoreVerifiedAppFocus(running);
     Foreground(running);
     AXUIElementRef app = AXUIElementCreateApplication(running.processIdentifier);
@@ -5297,7 +5297,7 @@ static NSDictionary *RestoreSymbolicHotKeyRpc(NSDictionary *args) {
     CGError err = setFn(hotKeyId, restoreEnabled ? true : false);
     BOOL isNowEnabled = isFn ? (isFn(hotKeyId) ? YES : NO) : restoreEnabled;
     [BorrowedSymbolicHotKeys removeObjectForKey:@(hotKeyId)];
-    return @{@"ok": @(err == kCGErrorSuccess), @"symbolicId": @(hotKeyId), @"enabled": @(restoreEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
+    return @{@"ok": (err == kCGErrorSuccess) ? @YES : @NO, @"symbolicId": @(hotKeyId), @"enabled": @(restoreEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
 }
 
 static void RestoreAllBorrowedSymbolicHotKeys(void) {
@@ -5381,7 +5381,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
             Check();
             GuardSecureInputForDesktopInput();
             NSDictionary *step = Dict(steps[i]);
-            NSString *kind = [Text(step[@"kind"] ?: step[@"name"]) lowercaseString];
+            NSString *kind = [Text(step[@"kind"] ?: step[@"name"] ?: step[@"action"]) lowercaseString];
             if (!kind.length) Fail(@"Batch step missing kind");
 
             if (guardDisplaySwitch && initialDisplayId != 0 && step[@"x"] && step[@"y"]) {
@@ -5397,7 +5397,8 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
             }
 
             if ([kind isEqualToString:@"wait"]) {
-                double ms = step[@"durationMs"] ? Numeric(step[@"durationMs"], 0, 5000) : (step[@"ms"] ? Numeric(step[@"ms"], 0, 5000) : 120.0);
+                id rawWait = step[@"durationMs"] ?: step[@"duration_ms"] ?: step[@"ms"];
+                double ms = rawWait ? Numeric(rawWait, 0, 5000) : 120.0;
                 Pause(ms / 1000.0);
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
             } else if ([kind isEqualToString:@"release_modifiers"]) {

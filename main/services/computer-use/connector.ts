@@ -1913,7 +1913,8 @@ export class ComputerUseConnector {
                   for (let i = 0; i < steps.length; i++) {
                     const step = steps[i]!;
                     if (step.action === 'wait') {
-                      nativeSteps.push({ action: 'wait', duration_ms: step.waitMs ?? 200 });
+                      const waitMs = step.waitMs ?? 200;
+                      nativeSteps.push({ kind: 'wait', name: 'wait', action: 'wait', durationMs: waitMs, ms: waitMs });
                     } else {
                       const vals = desktopActionValues(step.action, step.validated!, pinned);
                       if (step.action === 'desktop_click' && typeof vals.x === 'number' && typeof vals.y === 'number') {

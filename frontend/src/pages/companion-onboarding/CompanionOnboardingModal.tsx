@@ -30,7 +30,7 @@ const PRACTICE_STEPS: readonly PracticeStepMeta[] = [
     titleZh: '2. 日历会议邀请与原位审阅',
     titleEn: '2. Schedule Meeting & In-Place Review',
     subtitleZh: '对外发送会议邀请触发原位倒计时审阅或风控确认卡，点击、按 Tab 或语音即可放行。',
-    subtitleEn: 'External invites trigger an in-place pacing ring or guardian card — click, press Tab, or say allow.',
+    subtitleEn: 'External invites trigger an in-place pacing ring or confirmation card — click, press Tab, or say allow.',
   },
   {
     id: 3,
@@ -352,7 +352,7 @@ export default function CompanionOnboardingModal({
             <div style={{ fontSize: 12, opacity: 0.8 }}>
               {isZh
                 ? '风险门控：外部邮件/日程发送前自动弹出原位倒计时审阅环或确认卡，点击 / Tab / 语音放行。'
-                : 'Risk Gate: External sends pause for an in-place pacing ring or guardian card (Click / Tab / Voice).'}
+                : 'Risk Gate: External sends pause for an in-place pacing ring or confirmation card (Click / Tab / Voice).'}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <StorageButton onClick={() => setInviteApproved(true)} disabled={inviteApproved}>

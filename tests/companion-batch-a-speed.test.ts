@@ -440,12 +440,186 @@ describe('Screen Companion fast execution & compact surface', () => {
       const axAct = await call('axState', {});
       strict.equal(axAct.ok, false, 'AxState must be blocked during Secure Input');
       strict.ok(String(axAct.error).includes('Secure Input'));
+
+      const appState = await call('state', { app: { name: 'Finder', bundleId: 'com.apple.finder', path: '/System/Library/CoreServices/Finder.app', pid: 1 } });
+      strict.equal(appState.ok, false, 'AX State must be blocked during Secure Input');
+      strict.ok(String(appState.error).includes('Secure Input'));
+
+      const axClick = await call('action', { name: 'click', app: { name: 'Finder', bundleId: 'com.apple.finder', path: '/System/Library/CoreServices/Finder.app', pid: 1 } });
+      strict.equal(axClick.ok, false, 'AX Action non-keyboard click must be blocked during Secure Input');
+      strict.ok(String(axClick.error).includes('Secure Input'));
     } finally {
       try { send('sessionExit', {}); child.stdin.end(); } catch { /* ignore */ }
       await new Promise<void>(resolve => {
         const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } resolve(); }, 1500);
         child.once('exit', () => { clearTimeout(timer); resolve(); });
       });
+    }
+  });
+
+  it('round-trips batch_actions wait steps and boolean CGS hotkey restore against the real compiled macOS helper', async () => {
+    if (process.platform !== 'darwin') return;
+    const helperPath = join(__dirname, '..', '..', 'native', 'artifacts', 'computer-use', 'darwin-arm64', 'klaus-computer-use-helper');
+    const resolvedHelper = existsSync(helperPath)
+      ? helperPath
+      : join(__dirname, '..', 'native', 'artifacts', 'computer-use', 'darwin-arm64', 'klaus-computer-use-helper');
+    strict.equal(existsSync(resolvedHelper), true, `compiled helper not found at ${resolvedHelper}`);
+
+    const child = spawn(resolvedHelper, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = '';
+    let seq = 1;
+    const pending: Array<(msg: Record<string, unknown>) => void> = [];
+    let resolveReady!: () => void;
+    const ready = new Promise<void>(r => { resolveReady = r; });
+    child.stdout.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      while (true) {
+        const nl = buf.indexOf('\n');
+        if (nl < 0) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.event === 'sessionReady') { resolveReady(); continue; }
+        if (msg.event) continue;
+        const p = pending.shift();
+        if (p) p(msg);
+      }
+    });
+    const send = (method: string, args: Record<string, unknown> = {}) => {
+      const id = seq++;
+      child.stdin.write(`${JSON.stringify({ resourceId: 'rt-test', operationId: `op-${id}`, generation: 1, sequence: id, method, args })}\n`);
+    };
+    send('sessionLoop', {});
+    const call = async (method: string, args: Record<string, unknown> = {}) => {
+      await ready;
+      return new Promise<Record<string, unknown>>(resolve => {
+        pending.push(resolve);
+        send(method, args);
+      });
+    };
+
+    const workDir = mkdtempSync(join(tmpdir(), 'klaus-real-helper-rt-'));
+    try {
+      // 1. Direct real-helper BatchExecute with both legacy { action: 'wait', duration_ms } and canonical { kind: 'wait', durationMs }.
+      const t0 = performance.now();
+      const rawBatch = await call('batchExecute', {
+        pointerBackend: 'auto',
+        isolateCursor: false,
+        observeAfter: false,
+        steps: [
+          { action: 'wait', duration_ms: 15 },
+          { kind: 'wait', durationMs: 10 },
+        ],
+      });
+      const elapsedDirect = performance.now() - t0;
+      strict.equal(rawBatch.ok, true, `Direct BatchExecute wait failed: ${JSON.stringify(rawBatch)}`);
+      const rawBatchRes = rawBatch.result as Record<string, unknown>;
+      strict.equal(rawBatchRes.executedCount, 2);
+      strict.ok(elapsedDirect >= 18, `Expected real wait sleep >= 18ms, got ${elapsedDirect.toFixed(1)}ms`);
+
+      // 2. Real ComputerUseConnector -> real compiled Helper batch_actions with { action: 'wait', ms: 15 }.
+      const policy = new ComputerUsePolicyService({
+        configRoot: workDir,
+        availability: () => ({ available: true }),
+        enabledChanged: async () => {},
+      });
+      await policy.setEnabled({ enabled: true });
+      policy.markCompanionSession('s-real-wait');
+
+      let batchCallsToHelper = 0;
+      const realBackend: ComputerUseBackend = {
+        availability: () => ({ available: true }),
+        request: async req => {
+          if (req.method === 'desktopState') return makeDesktopSnapshot();
+          if (req.method === 'batchExecute') {
+            batchCallsToHelper += 1;
+            const resp = await call('batchExecute', req.args);
+            if (resp.ok !== true) throw new Error(String(resp.error ?? 'helper batchExecute failed'));
+            return resp.result;
+          }
+          return { ok: true };
+        },
+        close: async () => ({ complete: true }),
+      };
+
+      const connector = new ComputerUseConnector({
+        policy,
+        backend: realBackend,
+        desktopAvailable: true,
+        nativeBatchEnabled: true,
+        screenGuideCoordinateSpace: 'logical',
+        saveScreenshot: () => join(workDir, 'unused.jpg'),
+      });
+      connector.attachSession('s-real-wait');
+      try {
+        await connector.call('get_desktop_screenshot', { image_detail: 'fast' }, makeCtx('s-real-wait', 't-w1'));
+        const tConn = performance.now();
+        const waitRes = await connector.call('batch_actions', {
+          steps: [{ action: 'wait', ms: 15 }],
+          observe_after: false,
+        }, makeCtx('s-real-wait', 't-w1'));
+        const elapsedConn = performance.now() - tConn;
+        strict.equal(batchCallsToHelper, 1, 'connector must dispatch wait batch to real helper BatchExecute');
+        strict.ok(waitRes.content.length > 0);
+        strict.ok(elapsedConn >= 12, `Expected connector wait >= 12ms, got ${elapsedConn.toFixed(1)}ms`);
+      } finally {
+        await connector.close();
+      }
+
+      // 3. Real CGS borrow + restore JSON boolean contract & ledger cleanup (symbolicId 65, immediately restored).
+      const rawBorrow = await call('borrowSymbolicHotKey', { symbolicId: 65 });
+      strict.equal(rawBorrow.ok, true, `borrowSymbolicHotKey failed: ${JSON.stringify(rawBorrow)}`);
+      const borrowRow = rawBorrow.result as Record<string, unknown>;
+      strict.equal(typeof borrowRow.ok, 'boolean', `borrow result.ok must be boolean, got ${typeof borrowRow.ok}`);
+      strict.equal(borrowRow.ok, true);
+      const origEnabled = Boolean(borrowRow.wasEnabled);
+
+      const rawRestore = await call('restoreSymbolicHotKey', { symbolicId: 65, enabled: origEnabled });
+      strict.equal(rawRestore.ok, true, `restoreSymbolicHotKey failed: ${JSON.stringify(rawRestore)}`);
+      const restoreRow = rawRestore.result as Record<string, unknown>;
+      strict.equal(typeof restoreRow.ok, 'boolean', `restore result.ok must be JSON boolean, got ${typeof restoreRow.ok} (${JSON.stringify(restoreRow.ok)})`);
+      strict.equal(restoreRow.ok, true, 'restore result.ok must satisfy strict === true');
+      strict.equal(restoreRow.isNowEnabled, origEnabled);
+
+      // Verify exact computer-use-runtime.ts strict handler contract + borrowed-symbolic-hotkeys.json cleanup.
+      const ledgerDir = join(workDir, 'ledger');
+      setNativeSymbolicHotKeyHandler(async (op, symbolicId, enabled) => {
+        if (op === 'borrow') {
+          const resp = await call('borrowSymbolicHotKey', { symbolicId });
+          const row = resp.result as Record<string, unknown> | undefined;
+          return {
+            ok: resp.ok === true && row?.ok === true,
+            ...(typeof row?.wasEnabled === 'boolean' ? { wasEnabled: row.wasEnabled } : {}),
+            ...(typeof row?.isNowEnabled === 'boolean' ? { isNowEnabled: row.isNowEnabled } : {}),
+          };
+        }
+        const resp = await call('restoreSymbolicHotKey', { symbolicId, enabled });
+        const row = resp.result as Record<string, unknown> | undefined;
+        return {
+          ok: resp.ok === true && row?.ok === true,
+          ...(typeof row?.isNowEnabled === 'boolean' ? { isNowEnabled: row.isNowEnabled } : {}),
+          ...(resp.ok !== true || row?.ok !== true ? { error: `Native symbolic hotkey restore failed (${String(row?.backend ?? 'unknown')})` } : {}),
+        };
+      });
+      try {
+        // Use spotlight (symbolicId 64) only if restore succeeds; restore immediately to original wasEnabled.
+        const b = await borrowConflictingShortcut('spotlight', { platform: 'darwin', dryRun: false, ledgerDir });
+        strict.equal(b.ok, true, `real CGS borrow failed: ${JSON.stringify(b)}`);
+        strict.equal(existsSync(join(ledgerDir, 'borrowed-symbolic-hotkeys.json')), true, 'ledger created on borrow');
+        const r = await restoreBorrowedShortcuts('spotlight', { platform: 'darwin', dryRun: false, ledgerDir });
+        strict.equal(r.ok, true, `real CGS restore failed: ${JSON.stringify(r)}`);
+        strict.equal(existsSync(join(ledgerDir, 'borrowed-symbolic-hotkeys.json')), false, 'ledger removed cleanly after real boolean restore');
+      } finally {
+        setNativeSymbolicHotKeyHandler(null);
+      }
+    } finally {
+      try { send('sessionExit', {}); child.stdin.end(); } catch { /* ignore */ }
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } resolve(); }, 1500);
+        child.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 });
