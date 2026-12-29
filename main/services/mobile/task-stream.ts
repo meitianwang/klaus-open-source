@@ -25,6 +25,7 @@ interface BufferedDelta {
   location: 'root' | 'event';
   field: string;
   delta: string;
+  atomic?: boolean;
 }
 
 interface DeltaBuffer {
@@ -80,7 +81,14 @@ const deltaDescriptor = (event: JsonObject): (Omit<BufferedDelta, 'event'> & { k
   const key = [type, row.turnId, row.messageId, row.phase, row.display, row.toolCallId, row.id]
     .map(value => typeof value === 'string' ? value : '')
     .join(':');
-  return { kind: type === 'progress' ? 'output' : 'text', key, location, field, delta };
+  return {
+    kind: type === 'progress' ? 'output' : 'text',
+    key,
+    location,
+    field,
+    delta,
+    atomic: type === 'thinking_delta' && row.display === 'titles',
+  };
 };
 
 const withDelta = (segment: BufferedDelta, delta: string): JsonObject => segment.location === 'event'
@@ -264,7 +272,13 @@ export class MobileTaskStreams {
     descriptor: Omit<BufferedDelta, 'event'> & { key: string },
   ): void {
     const buffer = stream.textBuffers.get(descriptor.key) ?? { segments: [] };
-    buffer.segments.push({ event, location: descriptor.location, field: descriptor.field, delta: descriptor.delta });
+    buffer.segments.push({
+      event,
+      location: descriptor.location,
+      field: descriptor.field,
+      delta: descriptor.delta,
+      atomic: descriptor.atomic,
+    });
     stream.textBuffers.set(descriptor.key, buffer);
     this.scheduleText(stream, sessionId);
   }
@@ -326,6 +340,12 @@ export class MobileTaskStreams {
       const segment = buffer.segments[0]!;
       if (!segment.delta.length) {
         events.push(withDelta(segment, '')); buffer.segments.shift(); continue;
+      }
+      if (segment.atomic) {
+        events.push(withDelta(segment, segment.delta));
+        remaining = Math.max(0, remaining - segment.delta.length);
+        buffer.segments.shift();
+        continue;
       }
       const delta = segment.delta.slice(0, remaining);
       events.push(withDelta(segment, delta));

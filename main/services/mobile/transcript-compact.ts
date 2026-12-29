@@ -641,7 +641,7 @@ export function compactMobileEngineEvent(event: JsonObject): JsonObject | null {
   const type = string(event.type);
   if (
     type === 'progress'
-    || type === 'thinking_delta'
+    || (type === 'thinking_delta' && event.display !== 'titles')
     || type === 'tool_input_delta'
     || type === 'input_json_delta'
     || type === 'diff_update'

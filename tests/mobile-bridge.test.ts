@@ -2471,6 +2471,8 @@ void (async () => {
       assert.equal((recoveredTasks!.tasks as Json[]).length, 2);
 
       f.bridge.publishEngineEvent({ type: 'thinking_delta', sessionId: 's1', turnId: 't-live', thinking: 'Hidden thought '.repeat(200) }, f.owner());
+      f.bridge.publishEngineEvent({ type: 'thinking_delta', sessionId: 's1', turnId: 't-live', thinking: 'Other mode reasoning', display: 'summarized' }, f.owner());
+      f.bridge.publishEngineEvent({ type: 'thinking_delta', sessionId: 's1', turnId: 't-live', thinking: 'Inspecting authentication middleware.\n', display: 'titles' }, f.owner());
       f.bridge.publishEngineEvent({ type: 'tool_start', sessionId: 's1', turnId: 't-live', toolCallId: 'live-edit', toolName: 'edit', args: { file_path: 'src/live.ts', oldString: 'old\n'.repeat(200), newString: 'new\n'.repeat(250) } }, f.owner());
       f.bridge.publishEngineEvent({ type: 'progress', sessionId: 's1', turnId: 't-live', toolCallId: 'live-edit', content: 'Streaming stdout '.repeat(500) }, f.owner());
       f.bridge.publishEngineEvent({ type: 'diff_update', sessionId: 's1', turnId: 't-live', changes: [{ path: 'src/live.ts', kind: 'modify', added: 250, removed: 200 }] }, f.owner());
@@ -2480,6 +2482,7 @@ void (async () => {
       await sleep(70);
       const liveRaw = JSON.stringify(client.messages);
       assert(!liveRaw.includes('Hidden thought'));
+      assert(!liveRaw.includes('Other mode reasoning'));
       assert(!liveRaw.includes('Streaming stdout'));
       assert(!liveRaw.includes('Huge result'));
       assert(!liveRaw.includes('Huge internal compaction summary'));
@@ -2489,6 +2492,10 @@ void (async () => {
       const engineEvents = client.messages
         .filter(row => row.type === 'task_patch')
         .flatMap(row => (row.patches as JsonObject[] ?? []).map(patch => object(object(patch.value).event)));
+      const titleEvents = engineEvents.filter(ev => ev.type === 'thinking_delta');
+      assert.equal(titleEvents.length, 1, 'display=titles thinking_delta must be forwarded intact without 24-char slicing');
+      assert.equal(titleEvents[0]?.display, 'titles');
+      assert.equal(titleEvents[0]?.thinking, 'Inspecting authentication middleware.\n');
       const liveBoundary = engineEvents.find(ev => ev.type === 'compact_boundary')!;
       assert.equal(liveBoundary.trigger, 'auto');
       assert.equal(liveBoundary.summaryText, undefined);
