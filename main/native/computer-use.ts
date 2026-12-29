@@ -45,6 +45,8 @@ export interface DeltaFrameEvent {
   suppressedStatic: number;
   lumaDelta: number;
   dirtyRects: DeltaFrameDirtyRect[];
+  secureInputProtected: boolean;
+  redactedCount: number;
   mimeType: string;
   imageBytes: number;
   imageBase64?: string;
@@ -82,9 +84,11 @@ export function parseDeltaFrameLine(line: string): DeltaFrameEvent | null {
       suppressedStatic: typeof parsed.suppressedStatic === 'number' ? parsed.suppressedStatic : 0,
       lumaDelta: typeof parsed.lumaDelta === 'number' ? parsed.lumaDelta : 0,
       dirtyRects,
+      secureInputProtected: parsed.secureInputProtected === true,
+      redactedCount: typeof parsed.redactedCount === 'number' ? parsed.redactedCount : 0,
       mimeType: typeof parsed.mimeType === 'string' ? parsed.mimeType : 'image/jpeg',
       imageBytes: typeof parsed.imageBytes === 'number' ? parsed.imageBytes : 0,
-      ...(typeof parsed.imageBase64 === 'string' ? { imageBase64: parsed.imageBase64 } : {}),
+      ...(parsed.secureInputProtected !== true && typeof parsed.imageBase64 === 'string' ? { imageBase64: parsed.imageBase64 } : {}),
     };
   } catch { /* fall through */ }
   return null;

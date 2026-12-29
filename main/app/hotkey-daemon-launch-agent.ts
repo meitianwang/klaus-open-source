@@ -1,9 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const DEFAULT_HOTKEY_DAEMON_LABEL = 'ai.klaus.desktop.hotkey-daemon';
 
@@ -34,10 +34,15 @@ export interface HotkeyDaemonStatus {
   hostAttached: boolean;
   secureInputActive: boolean;
   secureInputDegraded: boolean;
+  listenerActive: boolean;
+  listenerBackend: string;
+  listenerDegradedReason: string;
   pendingWakeups: number;
   rejectedAuthCount: number;
   hostCrashRecoveries: number;
   restartCount: number;
+  circuitBreakerTripped: boolean;
+  degradedReason: string;
 }
 
 function escapeXml(value: string): string {
@@ -123,6 +128,41 @@ export function validateLaunchAgentPlistFile(plistPath: string): { valid: boolea
   }
 }
 
+function canonicalizePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  const missing: string[] = [];
+  let cursor = abs;
+  while (cursor && !existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missing.unshift(cursor.slice(parent.length).replace(/^\/+/, ''));
+    cursor = parent;
+  }
+  let base = cursor;
+  if (existsSync(cursor)) {
+    try {
+      base = realpathSync(cursor);
+    } catch {
+      base = cursor;
+    }
+  }
+  return resolve(base, ...missing);
+}
+
+function isInsideOrEqualDir(candidatePath: string, protectedDir: string): boolean {
+  const normCandidate = canonicalizePath(candidatePath);
+  const normProtected = canonicalizePath(protectedDir);
+  const rel = relative(normProtected, normCandidate);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
 /**
  * Writes the LaunchAgent plist into the specified directory (isolated temp dir
  * in tests, or user's LaunchAgents dir only when explicitly opted in).
@@ -130,13 +170,20 @@ export function validateLaunchAgentPlistFile(plistPath: string): { valid: boolea
 export function installHotkeyDaemonLaunchAgent(
   options: HotkeyDaemonLaunchAgentOptions & { allowRealLaunchAgentsDir?: boolean },
 ): { plistPath: string; valid: boolean; lintOutput: string } {
-  const realDir = join(homedir(), 'Library', 'LaunchAgents');
-  const targetDir = options.launchAgentsDir ?? realDir;
-  if (targetDir === realDir && options.allowRealLaunchAgentsDir !== true) {
+  const realDir = resolve(homedir(), 'Library', 'LaunchAgents');
+  const rawTargetDir = options.launchAgentsDir ?? realDir;
+  if (rawTargetDir.split(/[\\/]+/).includes('..')) {
+    throw new Error('Refusing path traversal ("..") in LaunchAgents target directory');
+  }
+  const targetDir = resolve(rawTargetDir);
+  if (isInsideOrEqualDir(targetDir, realDir) && options.allowRealLaunchAgentsDir !== true) {
     throw new Error('Refusing to write into real ~/Library/LaunchAgents without explicit user opt-in');
   }
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const plistPath = launchAgentPlistPath({ label: options.label, launchAgentsDir: targetDir });
+  if (!isInsideOrEqualDir(plistPath, targetDir)) {
+    throw new Error('Refusing LaunchAgent plist path escaping target directory');
+  }
   const xml = generateHotkeyDaemonLaunchAgentPlist(options);
   writeFileSync(plistPath, xml, { encoding: 'utf8', mode: 0o600 });
   const lint = validateLaunchAgentPlistFile(plistPath);
@@ -146,12 +193,19 @@ export function installHotkeyDaemonLaunchAgent(
 export function uninstallHotkeyDaemonLaunchAgent(
   options: { label?: string; launchAgentsDir?: string; allowRealLaunchAgentsDir?: boolean },
 ): { removed: boolean; plistPath: string } {
-  const realDir = join(homedir(), 'Library', 'LaunchAgents');
-  const targetDir = options.launchAgentsDir ?? realDir;
-  if (targetDir === realDir && options.allowRealLaunchAgentsDir !== true) {
+  const realDir = resolve(homedir(), 'Library', 'LaunchAgents');
+  const rawTargetDir = options.launchAgentsDir ?? realDir;
+  if (rawTargetDir.split(/[\\/]+/).includes('..')) {
+    throw new Error('Refusing path traversal ("..") in LaunchAgents target directory');
+  }
+  const targetDir = resolve(rawTargetDir);
+  if (isInsideOrEqualDir(targetDir, realDir) && options.allowRealLaunchAgentsDir !== true) {
     throw new Error('Refusing to mutate real ~/Library/LaunchAgents without explicit user opt-in');
   }
   const plistPath = launchAgentPlistPath({ label: options.label, launchAgentsDir: targetDir });
+  if (!isInsideOrEqualDir(plistPath, targetDir)) {
+    throw new Error('Refusing LaunchAgent plist path escaping target directory');
+  }
   if (existsSync(plistPath)) {
     unlinkSync(plistPath);
     return { removed: true, plistPath };
@@ -166,8 +220,15 @@ export interface HotkeyDaemonSupervisorOptions {
   hotkey?: string;
   autoRestart?: boolean;
   heartbeatIntervalMs?: number;
+  /** Exponential backoff schedule (ms) applied before each crash recovery respawn. */
+  backoffScheduleMs?: readonly number[];
+  /** Sliding time window (ms) for crash-loop circuit breaker (default 60_000 ms). */
+  restartWindowMs?: number;
+  /** Maximum automatic restarts permitted within `restartWindowMs` before tripping circuit breaker (default 5). */
+  maxRestartsInWindow?: number;
   onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void;
-  onRecoveredFromCrash?(info: { previousPid: number | null; newPid: number | null; restartCount: number }): void;
+  onRecoveredFromCrash?(info: { previousPid: number | null; newPid: number | null; restartCount: number; backoffMs: number }): void;
+  onCircuitBreakerTripped?(info: { restartCount: number; windowRestarts: number; reason: string }): void;
   onBorrowedRecoveryNeeded?(): Promise<void> | void;
   log?(kind: string, message: string): void;
 }
@@ -196,6 +257,10 @@ export class HotkeyDaemonSupervisor {
   private stopping = false;
   private restarting = false;
   private restartCount = 0;
+  private readonly restartTimestamps: number[] = [];
+  private circuitBreakerTripped = false;
+  private degradedReason = '';
+  private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lastStatus: HotkeyDaemonStatus = {
     running: false,
@@ -205,10 +270,15 @@ export class HotkeyDaemonSupervisor {
     hostAttached: false,
     secureInputActive: false,
     secureInputDegraded: false,
+    listenerActive: false,
+    listenerBackend: 'uninitialized',
+    listenerDegradedReason: '',
     pendingWakeups: 0,
     rejectedAuthCount: 0,
     hostCrashRecoveries: 0,
     restartCount: 0,
+    circuitBreakerTripped: false,
+    degradedReason: '',
   };
 
   constructor(private readonly options: HotkeyDaemonSupervisorOptions) {
@@ -226,14 +296,33 @@ export class HotkeyDaemonSupervisor {
   }
 
   status(): HotkeyDaemonStatus {
-    return { ...this.lastStatus, restartCount: this.restartCount };
+    return {
+      ...this.lastStatus,
+      restartCount: this.restartCount,
+      circuitBreakerTripped: this.circuitBreakerTripped,
+      degradedReason: this.degradedReason,
+    };
+  }
+
+  /** Manually resets a tripped crash-loop circuit breaker so `start()` can re-arm supervision. */
+  resetCircuitBreaker(): void {
+    this.circuitBreakerTripped = false;
+    this.degradedReason = '';
+    this.restartTimestamps.length = 0;
+    this.lastStatus.circuitBreakerTripped = false;
+    this.lastStatus.degradedReason = '';
   }
 
   async start(): Promise<{ pid: number; pendingWakeups: HotkeyWakeupIntent[]; secureInputActive: boolean }> {
     this.stopping = false;
+    this.circuitBreakerTripped = false;
+    this.degradedReason = '';
+    this.lastStatus.circuitBreakerTripped = false;
+    this.lastStatus.degradedReason = '';
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
     try { chmodSync(this.stateDir, 0o700); } catch { /* best effort */ }
     mkdirSync(dirname(this.socketPath), { recursive: true, mode: 0o700 });
+    try { chmodSync(dirname(this.socketPath), 0o700); } catch { /* best effort */ }
     this.token = randomBytes(32).toString('hex');
     writeFileSync(this.tokenFilePath, `${this.token}\n`, { encoding: 'utf8', mode: 0o600 });
     try { chmodSync(this.tokenFilePath, 0o600); } catch { /* best effort */ }
@@ -245,6 +334,10 @@ export class HotkeyDaemonSupervisor {
 
   private async spawnAndConnect(): Promise<{ pid: number; pendingWakeups: HotkeyWakeupIntent[]; secureInputActive: boolean }> {
     if (existsSync(this.socketPath)) {
+      const st = lstatSync(this.socketPath);
+      if (st.isSymbolicLink() || !st.isSocket()) {
+        throw new Error('Refusing to unlink non-socket or symlink at hotkey daemon socket path');
+      }
       try { unlinkSync(this.socketPath); } catch { /* ignore stale socket */ }
     }
     const args = [
@@ -300,13 +393,62 @@ export class HotkeyDaemonSupervisor {
   }
 
   private async recoverFromCrash(previousPid: number | null): Promise<void> {
-    if (this.restarting || this.stopping) return;
+    if (this.restarting || this.stopping || this.circuitBreakerTripped) return;
     this.restarting = true;
     try {
-      this.options.log?.('hotkey-daemon-crash', `Recovering crashed hotkey daemon pid=${previousPid ?? 'unknown'}`);
+      const now = Date.now();
+      const windowMs = Math.max(1000, this.options.restartWindowMs ?? 60_000);
+      const maxRestarts = Math.max(1, this.options.maxRestartsInWindow ?? 5);
+      while (this.restartTimestamps.length > 0 && now - this.restartTimestamps[0]! > windowMs) {
+        this.restartTimestamps.shift();
+      }
+      if (this.restartTimestamps.length >= maxRestarts) {
+        this.circuitBreakerTripped = true;
+        this.degradedReason = 'crash_loop_circuit_open';
+        this.lastStatus.circuitBreakerTripped = true;
+        this.lastStatus.degradedReason = this.degradedReason;
+        this.lastStatus.running = false;
+        this.options.log?.(
+          'hotkey-daemon-circuit-open',
+          `Circuit breaker tripped after ${this.restartTimestamps.length} restarts within ${windowMs} ms`,
+        );
+        await this.options.onBorrowedRecoveryNeeded?.();
+        this.options.onCircuitBreakerTripped?.({
+          restartCount: this.restartCount,
+          windowRestarts: this.restartTimestamps.length,
+          reason: this.degradedReason,
+        });
+        return;
+      }
+
+      const schedule = this.options.backoffScheduleMs?.length
+        ? this.options.backoffScheduleMs
+        : [250, 500, 1000, 2000, 4000];
+      const attemptIndex = this.restartTimestamps.length;
+      const backoffMs = schedule[Math.min(attemptIndex, schedule.length - 1)] ?? 250;
+      this.restartTimestamps.push(now);
+
+      this.options.log?.(
+        'hotkey-daemon-crash',
+        `Recovering crashed hotkey daemon pid=${previousPid ?? 'unknown'} backoffMs=${backoffMs} windowCount=${this.restartTimestamps.length}/${maxRestarts}`,
+      );
       await this.options.onBorrowedRecoveryNeeded?.();
+
+      if (backoffMs > 0) {
+        await new Promise<void>(resolve => {
+          this.recoveryTimer = setTimeout(() => {
+            this.recoveryTimer = null;
+            resolve();
+          }, backoffMs);
+        });
+      }
+      if (this.stopping || this.circuitBreakerTripped) return;
+
       if (existsSync(this.socketPath)) {
-        try { unlinkSync(this.socketPath); } catch { /* best effort */ }
+        try {
+          const st = lstatSync(this.socketPath);
+          if (!st.isSymbolicLink() && st.isSocket()) unlinkSync(this.socketPath);
+        } catch { /* best effort */ }
       }
       this.token = randomBytes(32).toString('hex');
       writeFileSync(this.tokenFilePath, `${this.token}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -317,6 +459,7 @@ export class HotkeyDaemonSupervisor {
         previousPid,
         newPid: handshake.pid,
         restartCount: this.restartCount,
+        backoffMs,
       });
     } catch (err) {
       this.options.log?.('hotkey-daemon-recover-error', err instanceof Error ? err.message : String(err));
@@ -401,6 +544,9 @@ export class HotkeyDaemonSupervisor {
               ? (parsed.pendingWakeups as HotkeyWakeupIntent[])
               : [];
             if (typeof parsed.uid === 'number') this.lastStatus.uid = parsed.uid;
+            this.lastStatus.listenerActive = parsed.listenerActive === true;
+            if (typeof parsed.listenerBackend === 'string') this.lastStatus.listenerBackend = parsed.listenerBackend;
+            if (typeof parsed.listenerDegradedReason === 'string') this.lastStatus.listenerDegradedReason = parsed.listenerDegradedReason;
             resolve({
               pid: typeof parsed.pid === 'number' ? parsed.pid : (this.child?.pid ?? 0),
               pendingWakeups,
@@ -499,10 +645,15 @@ export class HotkeyDaemonSupervisor {
       hostAttached: res.hostAttached === true,
       secureInputActive: res.secureInputActive === true,
       secureInputDegraded: res.secureInputDegraded === true,
+      listenerActive: res.listenerActive === true,
+      listenerBackend: typeof res.listenerBackend === 'string' ? res.listenerBackend : this.lastStatus.listenerBackend,
+      listenerDegradedReason: typeof res.listenerDegradedReason === 'string' ? res.listenerDegradedReason : this.lastStatus.listenerDegradedReason,
       pendingWakeups: typeof res.pendingWakeups === 'number' ? res.pendingWakeups : 0,
       rejectedAuthCount: typeof res.rejectedAuthCount === 'number' ? res.rejectedAuthCount : 0,
       hostCrashRecoveries: typeof res.hostCrashRecoveries === 'number' ? res.hostCrashRecoveries : 0,
       restartCount: this.restartCount,
+      circuitBreakerTripped: this.circuitBreakerTripped,
+      degradedReason: this.degradedReason,
     };
     return this.status();
   }
@@ -527,6 +678,10 @@ export class HotkeyDaemonSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;

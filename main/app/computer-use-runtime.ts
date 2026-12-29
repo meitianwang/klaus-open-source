@@ -143,6 +143,10 @@ export interface ComputerUseRuntimeDependencies {
   onVirtualKey?(event: VirtualInputKeyEvent): void;
   /** Native hotkey PTT hold & double-tap gestures captured by the resident helper CGEventTap. */
   onCompanionGesture?(event: CompanionGestureEvent): void;
+  /** Sends a streaming companion DSL cancellation signal back to the Rust engine (e.g. Esc / preempt). */
+  onCancelStreamingDsl?(sessionId: string, reason: string): Promise<boolean> | boolean | void;
+  /** Invoked when the standalone native hotkey daemon delivers a live or cold-start wakeup trigger. */
+  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -200,7 +204,43 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   nativeOverlayRef = nativeOverlay;
   const deltaFrameStream = new DeltaFrameStreamController(backend);
   deltaFrameStreamRef = deltaFrameStream;
-  let dslSequence = 0;
+  let connectorRef: ComputerUseConnector | undefined;
+  let deltaStreamStartFlight: Promise<void> | undefined;
+  const startCompanionDeltaStream = (sessionId: string): Promise<void> => {
+    if (closing || process.platform !== 'darwin' || !backend.availability().available) {
+      return Promise.resolve();
+    }
+    if (deltaFrameStream.isActive()) {
+      if (deltaFrameStream.isPaused()) {
+        return deltaFrameStream.resume(true).then(() => {}).catch(err => {
+          deps.log('delta-frame-stream', `resume failed: ${String(err)}`);
+        });
+      }
+      return Promise.resolve();
+    }
+    if (deltaStreamStartFlight) return deltaStreamStartFlight;
+    const flight = deltaFrameStream.start({
+      streamId: `companion:${sessionId}`,
+      activeFps: 30,
+      includeImage: true,
+    }).then(() => {
+      deps.log('delta-frame-stream', `started streamId=companion:${sessionId}`);
+    }).catch(err => {
+      deps.log('delta-frame-stream', `start failed: ${String(err)}`);
+    }).finally(() => {
+      if (deltaStreamStartFlight === flight) deltaStreamStartFlight = undefined;
+    });
+    deltaStreamStartFlight = flight;
+    return flight;
+  };
+  const stopCompanionDeltaStream = (): Promise<void> => {
+    if (!deltaFrameStream.isActive() && !deltaStreamStartFlight) return Promise.resolve();
+    return deltaFrameStream.stop().then(() => {
+      deps.log('delta-frame-stream', 'stopped');
+    }).catch(err => {
+      deps.log('delta-frame-stream', `stop failed: ${String(err)}`);
+    });
+  };
   const streamingDslExecutor = new StreamingDslExecutor({
     executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const action = envelope.action;
@@ -223,52 +263,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         }
         return;
       }
-      if (action.kind === 'open_url' && typeof p.url === 'string') {
-        await shell.openExternal(p.url);
-        return;
+      if (!connectorRef) {
+        throw new Error('Computer Use connector is not initialized');
       }
-      if (action.kind === 'open_app' && typeof p.app === 'string') {
-        await backend.request({
-          resourceId: `dsl:${sessionId}`,
-          operationId: randomUUID(),
-          generation: 1,
-          sequence: ++dslSequence,
-          method: 'activate',
-          args: { input: p.app },
-        }, signal);
-        return;
-      }
-      if (action.kind === 'confirm') {
-        // Explicit confirmation step already gated by confirmAction before executeAction.
-        return;
-      }
-      const step: Record<string, unknown> = (() => {
-        switch (action.kind) {
-          case 'move': return { kind: 'move', x: p.x, y: p.y };
-          case 'click': return { kind: 'click', ...(typeof p.x === 'number' ? { x: p.x, y: p.y } : {}), button: p.button ?? 'left', clickCount: p.clickCount ?? 1 };
-          case 'drag': return { kind: 'drag', x: p.fromX, y: p.fromY, toX: p.toX, toY: p.toY };
-          case 'scroll': return { kind: 'scroll', x: p.x, y: p.y, deltaX: p.deltaX ?? 0, deltaY: p.deltaY ?? 0 };
-          case 'type': return { kind: 'type', text: p.text ?? '' };
-          case 'key': return { kind: 'key', key: p.combo ?? '' };
-          case 'wait': return { kind: 'wait', durationMs: p.durationMs ?? 50 };
-          default: return { kind: 'wait', durationMs: 10 };
-        }
-      })();
-      if (action.kind === 'move' && typeof p.x === 'number' && typeof p.y === 'number') {
-        aiCursorOverlay.showAt({ x: p.x, y: p.y });
-      }
-      await backend.request({
-        resourceId: `dsl:${sessionId}`,
-        operationId: randomUUID(),
-        generation: 1,
-        sequence: ++dslSequence,
-        method: 'batchExecute',
-        args: {
-          steps: [step],
-          pointerBackend: 'auto',
-          captureTailFrame: false,
-        },
-      }, signal);
+      await connectorRef.executeCompanionDslAction(sessionId, action, signal);
     },
     confirmAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const p = envelope.action.payload;
@@ -750,6 +748,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           ? `yielding:${activeYield.category ?? 'input'}`
           : 'idle',
       );
+      if (deltaFrameStream.isActive()) {
+        if (activeYield?.active && !deltaFrameStream.isPaused()) {
+          void deltaFrameStream.pause().catch(() => {});
+        } else if (!activeYield?.active && deltaFrameStream.isPaused()) {
+          void deltaFrameStream.resume(true).catch(() => {});
+        }
+      }
       deps.onControlStateChange?.();
     },
   });
@@ -837,6 +842,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (state.recording === true || state.state === 'approving' || state.state === 'starting') throw new Error('Computer input is paused while the user records a demonstration');
     },
   });
+  connectorRef = connector;
   const overlay = new ComputerUseOverlay({ language: () => deps.language?.(), log: message => deps.log('computer-use-overlay', message) });
   // The banner belongs to the session whose call armed it, independent of whether the
   // escape watch itself could arm; that session's turn end or release hides it.
@@ -1390,6 +1396,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('computer-use-escape', message),
     onEscape: (sessionId, turnId) => {
       streamingDslExecutor.cancelAll('escape_stop');
+      void deps.onCancelStreamingDsl?.(sessionId, 'escape_stop');
+      void stopCompanionDeltaStream();
       screenGuide.clearAll();
       softYield.clearAll();
       confirmCoordinator.cancelSession(undefined, 'escape');
@@ -1411,6 +1419,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     log: message => deps.log('computer-use-locked', message),
     onPhysicalInput: (sessionId, turnId, relocked) => {
       streamingDslExecutor.cancelAll('physical_input');
+      void deps.onCancelStreamingDsl?.(sessionId, 'physical_input');
+      void stopCompanionDeltaStream();
       screenGuide.clearAll();
       softYield.clearAll();
       confirmCoordinator.cancelSession(undefined, 'cancel');
@@ -1820,9 +1830,27 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
       const cancelledDsl = streamingDslExecutor.cancelAll('preempt');
+      if (cancelledDsl > 0) {
+        void deps.onCancelStreamingDsl?.(sessionId, 'preempt');
+      }
       return connector.preemptBatch(sessionId, turnId) || cancelledDsl > 0;
     },
     deltaFrameStream,
+    ensureCompanionDeltaStream(sessionId: string): Promise<void> {
+      return startCompanionDeltaStream(sessionId);
+    },
+    pauseCompanionDeltaStream(): Promise<void> {
+      return deltaFrameStream.isActive() ? deltaFrameStream.pause().then(() => {}).catch(() => {}) : Promise.resolve();
+    },
+    resumeCompanionDeltaStream(): Promise<void> {
+      return deltaFrameStream.isActive() ? deltaFrameStream.resume(true).then(() => {}).catch(() => {}) : Promise.resolve();
+    },
+    retargetCompanionDeltaStream(target: { displayId?: number; windowId?: number }): Promise<void> {
+      return deltaFrameStream.isActive() ? deltaFrameStream.retarget(target).then(() => {}).catch(() => {}) : Promise.resolve();
+    },
+    stopCompanionDeltaStream(): Promise<void> {
+      return stopCompanionDeltaStream();
+    },
     streamingDslExecutor,
     handleRealtimeDslEvent(sessionId: string, event: Record<string, unknown>): boolean {
       if (sessionId) activeCompanionSessionId = sessionId;
@@ -1837,6 +1865,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           hotkey: options?.hotkey ?? 'Alt+Space',
           onHotkeyTriggered: event => {
             deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart}`);
+            if (deps.onCompanionHotkeyTriggered) {
+              deps.onCompanionHotkeyTriggered(event);
+            } else {
+              void deps.openCompanion?.().catch(() => {});
+            }
           },
           onBorrowedRecoveryNeeded: async () => {
             await recoverStaleBorrowedShortcuts().catch(() => {});
@@ -1912,12 +1945,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (policy.get().reviewRecordingEnabled) {
         void sessionArchive.startVideoSegment(sessionId);
       }
+      void startCompanionDeltaStream(sessionId);
       deps.onControlStateChange?.();
     },
     clearCompanionSession(sessionId?: string): void {
       if (!activeCompanionSessionId) return;
       if (sessionId && activeCompanionSessionId !== sessionId) return;
       activeCompanionSessionId = undefined;
+      void stopCompanionDeltaStream();
       deps.onControlStateChange?.();
     },
     async setCompanionGestureTap(enabled: boolean): Promise<boolean> {
@@ -2060,6 +2095,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         if (idleOverlayDisposeTimer) { clearTimeout(idleOverlayDisposeTimer); idleOverlayDisposeTimer = undefined; }
         await deltaFrameStream.stop().catch(() => {});
         streamingDslExecutor.cancelAll('shutdown');
+        if (activeCompanionSessionId) {
+          void deps.onCancelStreamingDsl?.(activeCompanionSessionId, 'shutdown');
+        }
         await hotkeyDaemonSupervisor?.stop().catch(() => {});
         hotkeyDaemonSupervisor = undefined;
         await sessionArchive.stopVideoSegment().catch(() => {});

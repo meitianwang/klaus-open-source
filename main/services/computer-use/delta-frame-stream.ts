@@ -3,6 +3,13 @@ import type { DeltaFrameEvent } from '../../native/computer-use';
 import type { ComputerUseBackend, Row } from './types';
 import { object } from './types';
 
+export interface DeltaFrameRedactionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface StartDeltaFrameStreamOptions {
   streamId?: string;
   displayId?: number;
@@ -13,6 +20,8 @@ export interface StartDeltaFrameStreamOptions {
   changeThreshold?: number;
   jpegQuality?: number;
   includeImage?: boolean;
+  simulateSecureInput?: boolean;
+  redactRects?: DeltaFrameRedactionRect[];
 }
 
 export interface UpdateDeltaFrameStreamOptions {
@@ -22,6 +31,8 @@ export interface UpdateDeltaFrameStreamOptions {
   activeFps?: number;
   changeThreshold?: number;
   forceKeyframe?: boolean;
+  simulateSecureInput?: boolean;
+  redactRects?: DeltaFrameRedactionRect[];
 }
 
 export interface DeltaFrameStreamStatus {
@@ -30,6 +41,8 @@ export interface DeltaFrameStreamStatus {
   streamId: string;
   displayId: number;
   windowId: number;
+  captureWidth: number;
+  captureHeight: number;
   seq: number;
   dropped: number;
   suppressedStatic: number;
@@ -40,6 +53,8 @@ export interface DeltaFrameStreamStatus {
   receivedFrames: number;
   duplicateSeqCount: number;
   outOfOrderSeqCount: number;
+  rssBytes?: number;
+  physFootprintBytes?: number;
 }
 
 export type DeltaFrameListener = (frame: DeltaFrameEvent) => void;
@@ -107,11 +122,20 @@ export class DeltaFrameStreamController {
     return true;
   }
 
-  /** Returns the latest cached frame when fresh within `maxAgeMs`. */
+  /** Returns the latest cached frame when fresh within `maxAgeMs` and not protected by Secure Input. */
   getFreshFrame(maxAgeMs = 1500): DeltaFrameEvent | null {
     if (!this.latestFrame) return null;
+    if (this.latestFrame.secureInputProtected || !this.latestFrame.imageBase64) return null;
     if (Date.now() - this.latestFrame.atMs > maxAgeMs) return null;
     return this.latestFrame;
+  }
+
+  isActive(): boolean {
+    return this.activeStreamId !== null;
+  }
+
+  isPaused(): boolean {
+    return this.paused;
   }
 
   async start(options: StartDeltaFrameStreamOptions = {}, signal: AbortSignal = AbortSignal.timeout(8000)): Promise<DeltaFrameStreamStatus> {
@@ -135,6 +159,8 @@ export class DeltaFrameStreamController {
           ...(typeof options.changeThreshold === 'number' ? { changeThreshold: options.changeThreshold } : {}),
           ...(typeof options.jpegQuality === 'number' ? { jpegQuality: options.jpegQuality } : {}),
           ...(typeof options.includeImage === 'boolean' ? { includeImage: options.includeImage } : {}),
+          ...(typeof options.simulateSecureInput === 'boolean' ? { simulateSecureInput: options.simulateSecureInput } : {}),
+          ...(Array.isArray(options.redactRects) ? { redactRects: options.redactRects } : {}),
         }),
         signal,
       ),
@@ -153,6 +179,8 @@ export class DeltaFrameStreamController {
           ...(typeof options.activeFps === 'number' ? { activeFps: options.activeFps } : {}),
           ...(typeof options.changeThreshold === 'number' ? { changeThreshold: options.changeThreshold } : {}),
           ...(typeof options.forceKeyframe === 'boolean' ? { forceKeyframe: options.forceKeyframe } : {}),
+          ...(typeof options.simulateSecureInput === 'boolean' ? { simulateSecureInput: options.simulateSecureInput } : {}),
+          ...(Array.isArray(options.redactRects) ? { redactRects: options.redactRects } : {}),
         }),
         signal,
       ),
@@ -174,7 +202,7 @@ export class DeltaFrameStreamController {
     return this.update({ ...target, forceKeyframe: true }, signal);
   }
 
-  async stop(signal: AbortSignal = AbortSignal.timeout(5000)): Promise<{ stopped: boolean; seq: number; dropped: number; suppressedStatic: number }> {
+  async stop(signal: AbortSignal = AbortSignal.timeout(5000)): Promise<{ stopped: boolean; seq: number; dropped: number; suppressedStatic: number; rssBytes?: number; physFootprintBytes?: number }> {
     const raw = object(
       await this.backend.request(this.nextRequest('stopDeltaFrameStream', {}), signal),
       'stopDeltaFrameStream result',
@@ -187,6 +215,8 @@ export class DeltaFrameStreamController {
       seq: typeof raw.seq === 'number' ? raw.seq : this.lastSeq,
       dropped: typeof raw.dropped === 'number' ? raw.dropped : 0,
       suppressedStatic: typeof raw.suppressedStatic === 'number' ? raw.suppressedStatic : 0,
+      ...(typeof raw.rssBytes === 'number' ? { rssBytes: raw.rssBytes } : {}),
+      ...(typeof raw.physFootprintBytes === 'number' ? { physFootprintBytes: raw.physFootprintBytes } : {}),
     };
   }
 
@@ -205,6 +235,8 @@ export class DeltaFrameStreamController {
       streamId: typeof raw.streamId === 'string' ? raw.streamId : (this.activeStreamId ?? ''),
       displayId: typeof raw.displayId === 'number' ? raw.displayId : 0,
       windowId: typeof raw.windowId === 'number' ? raw.windowId : 0,
+      captureWidth: typeof raw.captureWidth === 'number' ? raw.captureWidth : 0,
+      captureHeight: typeof raw.captureHeight === 'number' ? raw.captureHeight : 0,
       seq: typeof raw.seq === 'number' ? raw.seq : this.lastSeq,
       dropped: typeof raw.dropped === 'number' ? raw.dropped : 0,
       suppressedStatic: typeof raw.suppressedStatic === 'number' ? raw.suppressedStatic : 0,
@@ -215,6 +247,8 @@ export class DeltaFrameStreamController {
       receivedFrames: this.receivedFrames,
       duplicateSeqCount: this.duplicateSeqCount,
       outOfOrderSeqCount: this.outOfOrderSeqCount,
+      ...(typeof raw.rssBytes === 'number' ? { rssBytes: raw.rssBytes } : {}),
+      ...(typeof raw.physFootprintBytes === 'number' ? { physFootprintBytes: raw.physFootprintBytes } : {}),
     };
   }
 }

@@ -3526,6 +3526,152 @@ export class ComputerUseConnector {
     }
     return Boolean(activeTurnId);
   }
+  /**
+   * Executes a single compact-DSL streaming action through the full Computer Use
+   * policy and safety pipeline (`sessionSettings`, `refusal`, `deniedApps`,
+   * `guardInteraction` / quota guard, `softYield`, `classifyHighRiskAction`, and
+   * `http(s):` URL allow-listing) rather than calling the native backend raw.
+   */
+  async executeCompanionDslAction(
+    sessionId: string,
+    action: { kind: string; payload: Row; requiresConfirmation?: boolean; rawLine?: string },
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (signal.aborted) throw new Error('Streaming DSL action aborted');
+    const settings = this.deps.policy.sessionSettings(sessionId);
+    if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) {
+      throw new Error('Computer Use is unavailable or disabled');
+    }
+    const refused = this.deps.refusal?.(sessionId);
+    if (refused) throw new Error(refused);
+    if (this.deps.policy.taskScope(sessionId) !== undefined) {
+      throw new Error('Restricted friend tasks cannot execute streaming companion DSL actions');
+    }
+    let owner = this.owners.get(sessionId);
+    if (!owner) {
+      this.attachSession(sessionId);
+      owner = this.owners.get(sessionId);
+    }
+    if (!owner || owner.closing || owner.desktopClosed) {
+      throw new Error('Desktop control surface is closed');
+    }
+    const p = action.payload ?? {};
+
+    if (action.kind === 'open_url') {
+      const rawUrl = typeof p.url === 'string' ? p.url.trim() : '';
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new Error(`Invalid URL: ${rawUrl}`);
+      }
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+        throw new Error(`Unsupported URL protocol "${parsed.protocol}": only http and https URLs are allowed`);
+      }
+      if (!this.deps.openUrl) {
+        throw new Error('External URL opener is unavailable on this host');
+      }
+      await this.deps.guardInteraction?.(sessionId, signal);
+      await this.deps.openUrl(parsed.toString());
+      return;
+    }
+
+    if (action.kind === 'open_app') {
+      const input = typeof p.app === 'string' ? p.app.trim() : '';
+      if (!input) throw new Error('An application name, bundle ID, or path is required');
+      this.deps.policy.guardInput(sessionId, input);
+      await this.deps.guardInteraction?.(sessionId, signal);
+      await this.deps.waitIfSoftYielding?.(sessionId, signal);
+      if (signal.aborted) throw new Error('Streaming DSL action aborted');
+      await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'activate',
+        args: { input },
+      }, signal);
+      return;
+    }
+
+    if (action.kind === 'confirm') {
+      return;
+    }
+
+    // All direct desktop input steps must pass interaction/quota, soft-yield, and foreground app policy guards.
+    await this.deps.guardInteraction?.(sessionId, signal);
+    await this.deps.waitIfSoftYielding?.(sessionId, signal);
+    if (signal.aborted) throw new Error('Streaming DSL action aborted');
+
+    if (action.kind !== 'wait') {
+      const fg = await this.captureForegroundContext().catch(() => undefined);
+      if (fg) {
+        if (fg.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
+        if (fg.appName) this.deps.policy.guardInput(sessionId, fg.appName);
+      }
+      const keyStr = action.kind === 'key'
+        ? (typeof p.combo === 'string' ? p.combo : (typeof p.key === 'string' ? p.key : undefined))
+        : undefined;
+      const risk = classifyHighRiskAction({
+        action: action.kind === 'key' ? 'desktop_press_key'
+          : action.kind === 'click' ? 'desktop_click'
+            : action.kind === 'type' ? 'desktop_type_text'
+              : action.kind,
+        key: keyStr,
+      });
+      if (risk.highRisk && !action.requiresConfirmation && this.deps.requestInPlaceConfirm) {
+        const decision = await this.deps.requestInPlaceConfirm({
+          sessionId,
+          turnId: owner.desktop?.turnId ?? 'companion-dsl',
+          actionLabel: risk.actionLabel,
+          reason: risk.reason,
+          riskCategory: risk.category,
+          targetPoint: {
+            x: typeof p.x === 'number' ? p.x : 480,
+            y: typeof p.y === 'number' ? p.y : 320,
+            space: this.deps.screenGuideCoordinateSpace ?? 'physical',
+          },
+          mode: 'confirm',
+          signal,
+        });
+        if (decision.decision !== 'allow') {
+          throw new Error(`Streaming DSL action denied (${decision.method}): ${risk.reason}`);
+        }
+      }
+    }
+
+    const step: Row = (() => {
+      switch (action.kind) {
+        case 'move': return { kind: 'move', x: p.x, y: p.y };
+        case 'click': return { kind: 'click', ...(typeof p.x === 'number' ? { x: p.x, y: p.y } : {}), button: p.button ?? 'left', clickCount: p.clickCount ?? 1 };
+        case 'drag': return { kind: 'drag', x: p.fromX, y: p.fromY, toX: p.toX, toY: p.toY };
+        case 'scroll': return { kind: 'scroll', x: p.x, y: p.y, deltaX: p.deltaX ?? 0, deltaY: p.deltaY ?? 0 };
+        case 'type': return { kind: 'type', text: p.text ?? '' };
+        case 'key': return { kind: 'key', key: p.combo ?? p.key ?? '' };
+        case 'wait': return { kind: 'wait', durationMs: p.durationMs ?? 50 };
+        default: return { kind: 'wait', durationMs: 10 };
+      }
+    })();
+
+    if (action.kind === 'move' && typeof p.x === 'number' && typeof p.y === 'number') {
+      this.deps.onPointerActivity?.({ kind: 'move', point: { x: p.x, y: p.y }, space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
+    } else if (action.kind === 'click' && typeof p.x === 'number' && typeof p.y === 'number') {
+      this.deps.onPointerActivity?.({ kind: 'click', point: { x: p.x, y: p.y }, button: p.button === 'right' ? 'right' : 'left', space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
+    }
+
+    await this.deps.backend.request({
+      resourceId: owner.resourceId,
+      operationId: randomUUID(),
+      generation: owner.generation,
+      sequence: ++owner.sequence,
+      method: 'batchExecute',
+      args: {
+        steps: [step],
+        pointerBackend: 'auto',
+        captureTailFrame: false,
+      },
+    }, signal);
+  }
   private resolveTurnDesktop(sessionId: string, owner: Owner, turnId: string): Owner['desktop'] {
     if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
     const pre = owner.pendingPreFrame;

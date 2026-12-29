@@ -3898,6 +3898,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       };
       void companionRealtime?.updateSession(sessionPatch).catch(() => {});
       broadcaster.emit('screen-companion:realtime-session-update', { session: sessionPatch } as unknown as Json);
+      if (process.platform === 'darwin' && process.env.KLAUS_TEST !== '1' && !process.env.VITEST) {
+        if (cuSettings.companionEnabled) {
+          void computerUse?.startHotkeyDaemon({ hotkey: keymap.globalSlotValue('toggleScreenCompanion') || 'Alt+Space' }).catch(err => {
+            log.write('hotkey-daemon', `autostart failed: ${String(err)}`);
+          });
+        } else {
+          void computerUse?.stopHotkeyDaemon().catch(() => {});
+        }
+      }
     },
     pickArchiveDirectory: async () => {
       const picked = await dialog.showOpenDialog(focusedMainWindow(), {
@@ -3908,6 +3917,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     openCompanion: () => quickInputRef ? quickInputRef.show() : Promise.resolve({ ok: false, error: 'Quick input is unavailable' }),
     interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
+    onCancelStreamingDsl: (_sessionId, reason) => companionRealtime?.cancelCompanionDsl(reason),
+    onCompanionHotkeyTriggered: event => {
+      log.write('hotkey-daemon', `handling companion hotkey=${event.hotkey} coldStart=${event.coldStart}`);
+      if (computerUse?.isControlling()) {
+        const sid = lastCompanionSessionId;
+        if (sid) {
+          computerUse.preemptPendingActions(sid);
+          void sessions.interrupt(sid, undefined, 'user-stop').catch(() => {});
+        }
+        return;
+      }
+      if (quickInputRef) {
+        void quickInputRef.show().catch(err => log.write('hotkey-daemon-wake', String(err)));
+      }
+    },
     onClearCompletedHistory: protectedSessions => {
       if (lastCompanionSessionId && !protectedSessions.has(lastCompanionSessionId)) {
         lastCompanionSessionId = undefined;
@@ -4358,6 +4382,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
   });
   keymap.loadSync();
+  if (
+    process.platform === 'darwin'
+    && process.env.KLAUS_TEST !== '1'
+    && !process.env.VITEST
+    && computerUse?.policy.get().companionEnabled
+  ) {
+    void computerUse.startHotkeyDaemon({
+      hotkey: keymap.globalSlotValue('toggleScreenCompanion') || 'Alt+Space',
+    }).catch(err => log.write('hotkey-daemon', `startup failed: ${String(err)}`));
+  }
   // Carry a pre-existing custom system-hotkey choice from the legacy KV rows into
   // keybindings.json on first run, so upgrading does not silently reset it.
   void keymap.migrateLegacyGlobalShortcuts(key => setting(key) ?? null)
@@ -5068,12 +5102,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!live) {
         companionVoicePhase = 'idle';
         lastSyncedRealtimeContextDigest = '';
+        void computerUse?.stopCompanionDeltaStream().catch(() => {});
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
           realtimeContextSyncTimer = undefined;
         }
       } else {
         companionVoicePhase = 'listening';
+        if (phase === 'active' && lastCompanionSessionId) {
+          void computerUse?.ensureCompanionDeltaStream(lastCompanionSessionId).catch(() => {});
+        }
         if (phase === 'active' && !realtimeContextSyncTimer) {
           realtimeContextSyncTimer = setInterval(() => {
             syncCompanionRealtimeContext?.();

@@ -267,6 +267,20 @@ export class DesktopPetRealtime {
       return false;
     }
   }
+  /** Cancels any in-flight streaming companion DSL actions on the engine side (e.g. Esc / preempt / disconnect). */
+  async cancelCompanionDsl(_reason = 'emergency_stop'): Promise<boolean> {
+    const call = this.call;
+    if (!call || !call.engineId) return false;
+    try {
+      await this.deps.request('session/realtimeInterrupt', {
+        sessionId: call.engineId,
+        requestId: call.requestId,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   private transcript(item: PetVoiceTranscript): boolean {
     const index = this.value.transcript.findIndex(previous => previous.id === item.id);
     if (index < 0 && this.call?.finalTranscriptIds.has(item.id)) return false;

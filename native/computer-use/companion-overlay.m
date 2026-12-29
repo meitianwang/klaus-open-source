@@ -317,7 +317,10 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> receiptCardPipeline;
 @property(nonatomic, copy, nullable) NSString *compileError;
 @property(nonatomic, assign) BOOL ready;
+@property(nonatomic, assign) BOOL pipelinesValidated;
 + (instancetype)shared;
+- (BOOL)ensurePipelines;
+- (void)releaseIdlePipelines;
 - (NSDictionary *)statusDictionary;
 @end
 
@@ -365,50 +368,82 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
         return self;
     }
     self.queue = [self.device newCommandQueue];
-    NSError *err = nil;
-    NSData *mlb = LoadEmbeddedMetallibData();
-    if (mlb.length > 0) {
-        dispatch_data_t dd = dispatch_data_create(mlb.bytes, mlb.length, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        self.library = [self.device newLibraryWithData:dd error:&err];
-    }
-    if (!self.library) {
-        NSString *msl = LoadEmbeddedMetalSource();
-        if (!msl.length) {
-            self.compileError = @"Embedded companion-shaders.metal section missing";
-            return self;
-        }
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        self.library = [self.device newLibraryWithSource:msl options:opts error:&err];
-    }
-    if (!self.library) {
-        self.compileError = err.localizedDescription ?: @"Metal library compile failed";
+    if (![self buildAllPipelines]) {
         return self;
     }
-    self.haloPipeline = [self buildPipelineWithVertex:@"haloVertex" fragment:@"haloFragment" error:&err];
-    if (!self.haloPipeline) { self.compileError = err.localizedDescription; return self; }
-    self.motionBlurPipeline = [self buildPipelineWithVertex:@"motionBlurVertex" fragment:@"motionBlurFragment" error:&err];
-    if (!self.motionBlurPipeline) { self.compileError = err.localizedDescription; return self; }
-    self.inkTrailPipeline = [self buildPipelineWithVertex:@"inkTrailVertex" fragment:@"inkTrailFragment" error:&err];
-    if (!self.inkTrailPipeline) { self.compileError = err.localizedDescription; return self; }
-    self.receiptCardPipeline = [self buildPipelineWithVertex:@"receiptCardVertex" fragment:@"receiptCardFragment" error:&err];
-    if (!self.receiptCardPipeline) { self.compileError = err.localizedDescription; return self; }
-    // Release intermediate MTLLibrary IR once all 4 pipeline states are compiled.
-    self.library = nil;
-    malloc_zone_pressure_relief(NULL, 0);
+    self.pipelinesValidated = YES;
     self.ready = YES;
     return self;
 }
 
+- (BOOL)buildAllPipelines {
+    if (!self.device) return NO;
+    if (self.queue && self.haloPipeline && self.motionBlurPipeline && self.inkTrailPipeline && self.receiptCardPipeline) {
+        return YES;
+    }
+    @autoreleasepool {
+        if (!self.queue) self.queue = [self.device newCommandQueue];
+        NSError *err = nil;
+        NSData *mlb = LoadEmbeddedMetallibData();
+        if (mlb.length > 0) {
+            dispatch_data_t dd = dispatch_data_create(mlb.bytes, mlb.length, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            self.library = [self.device newLibraryWithData:dd error:&err];
+        }
+        if (!self.library) {
+            NSString *msl = LoadEmbeddedMetalSource();
+            if (!msl.length) {
+                self.compileError = @"Embedded companion-shaders.metal section missing";
+                return NO;
+            }
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            self.library = [self.device newLibraryWithSource:msl options:opts error:&err];
+        }
+        if (!self.library) {
+            self.compileError = err.localizedDescription ?: @"Metal library compile failed";
+            return NO;
+        }
+        self.haloPipeline = [self buildPipelineWithVertex:@"haloVertex" fragment:@"haloFragment" error:&err];
+        if (!self.haloPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
+        self.motionBlurPipeline = [self buildPipelineWithVertex:@"motionBlurVertex" fragment:@"motionBlurFragment" error:&err];
+        if (!self.motionBlurPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
+        self.inkTrailPipeline = [self buildPipelineWithVertex:@"inkTrailVertex" fragment:@"inkTrailFragment" error:&err];
+        if (!self.inkTrailPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
+        self.receiptCardPipeline = [self buildPipelineWithVertex:@"receiptCardVertex" fragment:@"receiptCardFragment" error:&err];
+        if (!self.receiptCardPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
+        self.library = nil;
+    }
+    malloc_zone_pressure_relief(NULL, 0);
+    return YES;
+}
+
+- (BOOL)ensurePipelines {
+    if (!self.ready) return NO;
+    return [self buildAllPipelines];
+}
+
+- (void)releaseIdlePipelines {
+    if (!self.pipelinesValidated) return;
+    @autoreleasepool {
+        self.haloPipeline = nil;
+        self.motionBlurPipeline = nil;
+        self.inkTrailPipeline = nil;
+        self.receiptCardPipeline = nil;
+        self.library = nil;
+        self.queue = nil;
+    }
+}
+
 - (NSDictionary *)statusDictionary {
+    BOOL ok = self.ready && self.pipelinesValidated;
     return @{
         @"available": self.device ? @YES : @NO,
         @"deviceName": self.device.name ?: @"",
-        @"shadersCompiled": self.ready ? @YES : @NO,
+        @"shadersCompiled": ok ? @YES : @NO,
         @"pipelines": @{
-            @"halo": self.haloPipeline ? @YES : @NO,
-            @"motionBlur": self.motionBlurPipeline ? @YES : @NO,
-            @"inkTrail": self.inkTrailPipeline ? @YES : @NO,
-            @"receiptCard": self.receiptCardPipeline ? @YES : @NO,
+            @"halo": (self.haloPipeline || ok) ? @YES : @NO,
+            @"motionBlur": (self.motionBlurPipeline || ok) ? @YES : @NO,
+            @"inkTrail": (self.inkTrailPipeline || ok) ? @YES : @NO,
+            @"receiptCard": (self.receiptCardPipeline || ok) ? @YES : @NO,
         },
         @"compileError": self.compileError ?: @"",
     };
@@ -501,19 +536,25 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 
 - (void)releaseDrawableBacking {
     if (self.singleSurfaceMode) {
-        self.layer.contents = nil;
-        if (_singleSurface) {
-            IOSurfaceSetPurgeable(_singleSurface, kIOSurfacePurgeableEmpty, NULL);
-        }
+        [self destroyDrawableBacking];
         return;
+    }
+    CAMetalLayer *ml = self.metalLayer;
+    if (ml) {
+        ml.contents = nil;
+        ml.drawableSize = CGSizeMake(1.0, 1.0);
     }
 }
 
 - (void)destroyDrawableBacking {
     if (self.singleSurfaceMode) {
         self.layer.contents = nil;
-        _singleTexture = nil;
+        if (_singleTexture) {
+            [_singleTexture setPurgeableState:MTLPurgeableStateEmpty];
+            _singleTexture = nil;
+        }
         if (_singleSurface) {
+            IOSurfaceSetPurgeable(_singleSurface, kIOSurfacePurgeableEmpty, NULL);
             CFRelease(_singleSurface);
             _singleSurface = NULL;
             _singleW = 0;
@@ -526,7 +567,7 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 - (void)drawNow {
     @autoreleasepool {
         KlausMetalRegistry *reg = [KlausMetalRegistry shared];
-        if (!reg.ready || !reg.device) return;
+        if (![reg ensurePipelines] || !reg.device) return;
         CGFloat rawScale = self.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 2.0;
         CGFloat scale = MIN(rawScale, self.maxRenderScale > 0.0 ? self.maxRenderScale : 2.0);
         CGSize sz = self.bounds.size;
@@ -604,7 +645,7 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 - (nullable NSData *)renderSnapshotPngData {
     @autoreleasepool {
     KlausMetalRegistry *reg = [KlausMetalRegistry shared];
-    if (!reg.ready || !reg.device) return nil;
+    if (![reg ensurePipelines] || !reg.device) return nil;
     CGFloat rawScale = self.window.backingScaleFactor ?: 2.0;
     CGFloat scale = MIN(rawScale, 2.0);
     NSUInteger w = (NSUInteger)MAX(1.0, floor(self.bounds.size.width * scale));
@@ -2946,8 +2987,15 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         self.pointerActive = NO;
         [self.guideInkView.segmentsBuffer setLength:0];
         self.guideInkView.segmentCount = 0;
+        if (self.guideInkView.gpuSegmentBuffer) {
+            [self.guideInkView.gpuSegmentBuffer setPurgeableState:MTLPurgeableStateEmpty];
+            self.guideInkView.gpuSegmentBuffer = nil;
+        }
         for (NSView *v in self.guidePlatterViews) v.hidden = YES;
         [self.guideInkView releaseDrawableBacking];
+        if (self.guidePanel) {
+            [self.guidePanel setFrame:NSMakeRect(0, 0, 1, 1) display:NO];
+        }
         KlausHideOverlayPanel(self.guidePanel);
         self.guideActive = NO;
         [self hideConfirmPill];
@@ -2960,6 +3008,15 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
             self.displayLinkRunning = NO;
         }
         [CATransaction flush];
+        [[KlausMetalRegistry shared] releaseIdlePipelines];
+        vm_address_t *zones = NULL;
+        unsigned zoneCount = 0;
+        if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &zoneCount) == KERN_SUCCESS && zones) {
+            for (unsigned i = 0; i < zoneCount; i++) {
+                malloc_zone_t *z = (malloc_zone_t *)zones[i];
+                if (z) malloc_zone_pressure_relief(z, 0);
+            }
+        }
         malloc_zone_pressure_relief(NULL, 0);
     }
 }

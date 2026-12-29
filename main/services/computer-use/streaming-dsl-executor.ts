@@ -53,13 +53,77 @@ export interface StreamingDslExecutorDeps {
   }): void;
 }
 
-const HIGH_RISK_KEYS = new Set([
-  'cmd+q', 'command+q', 'meta+q',
-  'cmd+w', 'command+w', 'meta+w',
-  'alt+f4',
-  'cmd+backspace', 'cmd+delete', 'command+backspace', 'command+delete',
-  'cmd+shift+backspace', 'cmd+shift+delete',
-]);
+const MAX_LINE_BYTES = 4096;
+const MAX_RESPONSE_BUFFER_BYTES = 64 * 1024;
+
+/**
+ * Canonicalizes modifier aliases and key names into an order-independent set so
+ * permutations (`shift+cmd+delete`), platform aliases (`super+q`, `option+f4`,
+ * `controlormeta+q`), and whitespace/tabs (`Cmd\t+\tQ`) cannot bypass confirmation.
+ */
+export function isHighRiskKeyCombo(rawCombo: string): boolean {
+  const cleaned = rawCombo.replace(/\s+/g, '').toLowerCase();
+  if (!cleaned) return false;
+  const mods = new Set<string>();
+  let mainKey: string | null = null;
+  for (const part of cleaned.split('+').filter(Boolean)) {
+    const stripped = part.replace(/_l$|_r$/, '');
+    if (
+      stripped === 'cmd' || stripped === 'command' || stripped === 'meta'
+      || stripped === 'super' || stripped === 'win' || stripped === 'windows'
+      || stripped === 'controlormeta' || stripped === 'cmdorctrl' || stripped === 'commandorcontrol'
+    ) {
+      mods.add('cmd');
+    } else if (stripped === 'ctrl' || stripped === 'control') {
+      mods.add('ctrl');
+    } else if (stripped === 'alt' || stripped === 'option' || stripped === 'opt') {
+      mods.add('alt');
+    } else if (stripped === 'shift') {
+      mods.add('shift');
+    } else if (stripped === 'return' || stripped === 'enter' || stripped === 'kp_enter') {
+      mainKey = 'return';
+    } else if (
+      stripped === 'backspace' || stripped === 'delete' || stripped === 'del'
+      || stripped === 'forwarddelete' || stripped === 'back'
+    ) {
+      mainKey = 'delete';
+    } else {
+      mainKey = stripped;
+    }
+  }
+  if (!mainKey) return false;
+  if (mods.has('cmd') && (mainKey === 'q' || mainKey === 'w')) return true;
+  if (mods.has('alt') && mainKey === 'f4') return true;
+  if (mainKey === 'delete' && (mods.has('cmd') || mods.has('shift'))) return true;
+  if (mainKey === 'return' && (mods.has('cmd') || mods.has('ctrl'))) return true;
+  return false;
+}
+
+/** Strictly allows only `http:` and `https:` URLs without control characters or whitespace. */
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Host-side independent security classification for any incoming DSL action. */
+export function dslActionRequiresConfirmation(action: CompactDslActionDescriptor): boolean {
+  if (action.requiresConfirmation) return true;
+  if (action.kind === 'confirm') return true;
+  if (action.kind === 'key') {
+    const combo = typeof action.payload.combo === 'string'
+      ? action.payload.combo
+      : (typeof action.payload.key === 'string' ? action.payload.key : '');
+    if (isHighRiskKeyCombo(combo)) return true;
+  }
+  return false;
+}
 
 function parsePoint(token: string): [number, number] | null {
   const parts = token.split(',');
@@ -162,8 +226,7 @@ export function parseCompactDslLine(line: string): CompactDslActionDescriptor | 
     }
     case 'key': {
       if (!rest || rest.length > 64) return null;
-      const keyNorm = rest.toLowerCase().replace(/\s+/g, '');
-      return { kind: 'key', payload: { combo: rest }, requiresConfirmation: HIGH_RISK_KEYS.has(keyNorm), rawLine: normalized };
+      return { kind: 'key', payload: { combo: rest }, requiresConfirmation: isHighRiskKeyCombo(rest), rawLine: normalized };
     }
     case 'wait': {
       const ms = Number(rest.replace(/ms$/i, '').trim());
@@ -171,8 +234,8 @@ export function parseCompactDslLine(line: string): CompactDslActionDescriptor | 
       return { kind: 'wait', payload: { durationMs: ms }, requiresConfirmation: false, rawLine: normalized };
     }
     case 'open': {
-      if (/^https?:\/\//i.test(rest)) {
-        return { kind: 'open_url', payload: { url: rest }, requiresConfirmation: false, rawLine: normalized };
+      if (isSafeHttpUrl(rest)) {
+        return { kind: 'open_url', payload: { url: rest.trim() }, requiresConfirmation: false, rawLine: normalized };
       }
       if (/^app\s+/i.test(rest)) {
         const app = rest.replace(/^app\s+/i, '').trim();
@@ -230,6 +293,7 @@ interface ResponseExecutionState {
   responseId: string;
   controller: AbortController;
   buffer: string;
+  discardingUntilNewline: boolean;
   nextSeq: number;
   emittedRawLines: string[];
   seenActionIds: Set<string>;
@@ -261,6 +325,7 @@ export class StreamingDslExecutor {
         responseId,
         controller: new AbortController(),
         buffer: '',
+        discardingUntilNewline: false,
         nextSeq: 0,
         emittedRawLines: [],
         seenActionIds: new Set(),
@@ -405,14 +470,37 @@ export class StreamingDslExecutor {
     if (!delta) return 0;
     const state = this.ensureState(responseId);
     if (state.cancelled) return 0;
-    state.buffer += delta;
     let dispatched = 0;
-    while (true) {
-      const nl = state.buffer.indexOf('\n');
-      if (nl === -1) break;
-      const line = state.buffer.slice(0, nl).replace(/\r$/, '');
-      state.buffer = state.buffer.slice(nl + 1);
-      if (this.dispatchParsedLine(state, line)) dispatched += 1;
+    let rest = delta;
+    while (rest.length > 0) {
+      const nl = rest.indexOf('\n');
+      if (nl !== -1) {
+        const segment = rest.slice(0, nl);
+        rest = rest.slice(nl + 1);
+        if (state.discardingUntilNewline) {
+          state.buffer = '';
+          state.discardingUntilNewline = false;
+          continue;
+        }
+        if (state.buffer.length + segment.length > MAX_LINE_BYTES) {
+          state.buffer = '';
+          continue;
+        }
+        const line = (state.buffer + segment).replace(/\r$/, '');
+        state.buffer = '';
+        if (this.dispatchParsedLine(state, line)) dispatched += 1;
+      } else {
+        if (state.discardingUntilNewline) {
+          break;
+        }
+        if (state.buffer.length + rest.length > MAX_LINE_BYTES || state.buffer.length + rest.length > MAX_RESPONSE_BUFFER_BYTES) {
+          state.buffer = '';
+          state.discardingUntilNewline = true;
+          break;
+        }
+        state.buffer += rest;
+        break;
+      }
     }
     return dispatched;
   }
@@ -439,12 +527,13 @@ export class StreamingDslExecutor {
   markResponseCompleted(responseId: string, options?: { completedAtMs?: number; fullText?: string }): void {
     const state = this.ensureState(responseId);
     state.responseCompletedAtMs = options?.completedAtMs ?? Date.now();
-    if (!state.cancelled && state.buffer.trim()) {
+    if (!state.cancelled && !state.discardingUntilNewline && state.buffer.trim()) {
       const tail = state.buffer;
       state.buffer = '';
       this.dispatchParsedLine(state, tail);
     } else {
       state.buffer = '';
+      state.discardingUntilNewline = false;
     }
     if (!state.cancelled && options?.fullText) {
       const parsedLines = options.fullText
@@ -475,18 +564,31 @@ export class StreamingDslExecutor {
       const responseId = typeof event.responseId === 'string' ? event.responseId : 'default';
       const seq = typeof event.seq === 'number' ? event.seq : 0;
       const actionId = typeof event.actionId === 'string' ? event.actionId : `${responseId}:${seq || randomUUID()}`;
+      const payload = rawAction.payload && typeof rawAction.payload === 'object' ? rawAction.payload as Row : {};
+      const kind = rawAction.kind as CompactDslActionDescriptor['kind'];
+      if (kind === 'open_url') {
+        const url = typeof payload.url === 'string' ? payload.url : '';
+        if (!isSafeHttpUrl(url)) {
+          this.deps.onStatusChange?.({ phase: 'denied', responseId, actionId, reason: 'unsafe_url_scheme' });
+          return false;
+        }
+      }
+      const descriptor: CompactDslActionDescriptor = {
+        kind,
+        payload,
+        requiresConfirmation: rawAction.requiresConfirmation === true || event.requiresConfirmation === true,
+        rawLine: typeof rawAction.rawLine === 'string' ? rawAction.rawLine : rawAction.kind,
+      };
+      // Host-side independent security verification: never trust a forged `requiresConfirmation: false`.
+      const enforcedConfirm = dslActionRequiresConfirmation(descriptor);
+      descriptor.requiresConfirmation = enforcedConfirm;
       return this.enqueueEnvelope({
         responseId,
         actionId,
         seq,
         dispatchedAtMs: typeof event.dispatchedAtMs === 'number' ? event.dispatchedAtMs : Date.now(),
-        requiresConfirmation: event.requiresConfirmation === true || rawAction.requiresConfirmation === true,
-        action: {
-          kind: rawAction.kind as CompactDslActionDescriptor['kind'],
-          payload: rawAction.payload && typeof rawAction.payload === 'object' ? rawAction.payload as Row : {},
-          requiresConfirmation: rawAction.requiresConfirmation === true || event.requiresConfirmation === true,
-          rawLine: typeof rawAction.rawLine === 'string' ? rawAction.rawLine : rawAction.kind,
-        },
+        requiresConfirmation: enforcedConfirm,
+        action: descriptor,
       });
     }
     if (type === 'companion.dsl.completed') {
@@ -515,6 +617,7 @@ export class StreamingDslExecutor {
     if (!state || state.cancelled) return false;
     state.cancelled = true;
     state.buffer = '';
+    state.discardingUntilNewline = false;
     state.controller.abort(new Error(`Streaming DSL cancelled: ${reason}`));
     this.deps.onStatusChange?.({ phase: 'cancelled', responseId, reason });
     return true;
@@ -527,6 +630,7 @@ export class StreamingDslExecutor {
       if (!state.cancelled) {
         state.cancelled = true;
         state.buffer = '';
+        state.discardingUntilNewline = false;
         state.controller.abort(new Error(`Streaming DSL cancelled: ${reason}`));
         this.deps.onStatusChange?.({ phase: 'cancelled', responseId: id, reason });
         count += 1;
