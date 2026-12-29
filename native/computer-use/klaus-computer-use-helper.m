@@ -3980,8 +3980,8 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             @"width": @((NSInteger)llround(frame.size.width)),
             @"height": @((NSInteger)llround(frame.size.height)),
             @"scaleFactor": scaleFactor,
-            @"isPrimary": @(isPrimary),
-            @"isPointerDisplay": @(isPointer),
+            @"isPrimary": isPrimary ? @YES : @NO,
+            @"isPointerDisplay": isPointer ? @YES : @NO,
         }];
     }
     if (!activeDisplays.count || CGRectIsNull(virtualBounds)) Fail(@"No active displays are available");
@@ -6751,29 +6751,41 @@ static void RunSessionWorkerLoop(NSData *leftover) {
 }
 
 static void RunSessionLoop(NSData *leftover) {
-    // Switch to Accessory (LSUIElement: no Dock icon, allows non-activating NSPanel overlays).
+    // Initialize AppKit lazily as Accessory (no Dock icon, allows non-activating NSPanel overlays).
+    // Pump NSEvent/RunLoop directly without [NSApp finishLaunching] so the helper avoids
+    // loading menu-bar/LaunchServices/SCIM resources that bloat resident memory.
+    [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [NSApp finishLaunching];
+    __block BOOL keepRunning = YES;
     dispatch_queue_t rpcQueue = dispatch_queue_create("com.klaus.computer-use.rpc", DISPATCH_QUEUE_SERIAL);
     dispatch_async(rpcQueue, ^{
         @autoreleasepool {
             RunSessionWorkerLoop(leftover);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [NSApp stop:nil];
+            keepRunning = NO;
             NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                 location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0
                 context:nil subtype:0 data1:0 data2:0];
             [NSApp postEvent:wake atStart:YES];
         });
     });
-    [NSApp run];
+    while (keepRunning) {
+        @autoreleasepool {
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                untilDate:[NSDate distantFuture]
+                inMode:NSDefaultRunLoopMode
+                dequeue:YES];
+            if (event) {
+                [NSApp sendEvent:event];
+            }
+        }
+    }
 }
 
 int main(void) {
     @autoreleasepool {
         Parent = getppid(); StartedAt = CFAbsoluteTimeGetCurrent(); signal(SIGTERM, Stop); signal(SIGINT, Stop); signal(SIGPIPE, SIG_IGN);
-        [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         NSMutableData *input = [NSMutableData data]; NSMutableData *leftover = [NSMutableData data]; unsigned char chunk[8192]; ssize_t count;
         const unsigned char newlineByte = '\n'; NSData *newline = [NSData dataWithBytes:&newlineByte length:1];
         while ((count = read(STDIN_FILENO, chunk, sizeof(chunk))) > 0) {

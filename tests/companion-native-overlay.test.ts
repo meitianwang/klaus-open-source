@@ -210,9 +210,11 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(pillRes.progressRing, true, 'confirmPill renders progress ring');
     assertEqual(pillRes.hoverPauseSupported, false, 'confirmPill does not expose fake hover pause');
     assertEqual(typeof pillRes.hasShadow, 'boolean', 'confirmPill.hasShadow is strict boolean');
-    assertEqual(pillRes.hasShadow, true, 'confirmPill enables native floating shadow');
+    assertEqual(pillRes.hasShadow, true, 'confirmPill enables rounded floating shadow');
+    assertEqual(pillRes.roundedShadow, true, 'confirmPill renders rounded CALayer shadowPath');
+    assertEqual(pillRes.windowShadow, false, 'confirmPill disables rectangular WindowServer shadow');
     assertEqual(typeof pillRes.backgroundBlurApplied, 'boolean', 'confirmPill.backgroundBlurApplied is strict boolean');
-    assertEqual(pillRes.backgroundBlurApplied, true, 'confirmPill applies native CGS background blur');
+    assertEqual(pillRes.backgroundBlurApplied, true, 'confirmPill applies corner-clipped backdrop blur');
 
     for (const [desc, keyEv] of [
       ['Cmd+Tab', { keyCode: 48, modifiers: MOD_CMD, isRepeat: false }],
@@ -261,9 +263,11 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(permRes.microphone, true, 'permissionGuide respects host microphone=granted');
     assertEqual(permRes.restartButton, true, 'permissionGuide exposes restart button');
     assertEqual(typeof permRes.hasShadow, 'boolean', 'permissionGuide.hasShadow is strict boolean');
-    assertEqual(permRes.hasShadow, true, 'permissionGuide enables native floating shadow');
+    assertEqual(permRes.hasShadow, true, 'permissionGuide enables rounded floating shadow');
+    assertEqual(permRes.roundedShadow, true, 'permissionGuide renders rounded CALayer shadowPath');
+    assertEqual(permRes.windowShadow, false, 'permissionGuide disables rectangular WindowServer shadow');
     assertEqual(typeof permRes.backgroundBlurApplied, 'boolean', 'permissionGuide.backgroundBlurApplied is strict boolean');
-    assertEqual(permRes.backgroundBlurApplied, true, 'permissionGuide applies native CGS background blur');
+    assertEqual(permRes.backgroundBlurApplied, true, 'permissionGuide applies corner-clipped backdrop blur');
     assertEqual(permRes.accessibilityStatus, 'denied', 'permissionGuide echoes raw accessibilityStatus');
     assertEqual(permRes.screenRecordingStatus, 'granted', 'permissionGuide echoes raw screenRecordingStatus');
 
@@ -329,7 +333,7 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
   }
 });
 
-h.test('native overlay 5-round panel reuse stress test stays <= 45 MB RSS without monotonic leak', async () => {
+h.test('native overlay 10-round panel reuse + permissionGuide stress test stays <= 45 MB RSS without monotonic leak', async () => {
   if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
     return;
   }
@@ -372,7 +376,7 @@ h.test('native overlay 5-round panel reuse stress test stays <= 45 MB RSS withou
       { kind: 'ring', x: 340, y: 230, radius: 44, color: '#0ea5e9', label: 'Click Submit', symbol: 'hand.tap.fill' },
       { kind: 'box', x: 210, y: 340, width: 190, height: 46, color: '#d97706', label: 'Review Field', symbol: 'sparkles' },
     ];
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 10; i++) {
       const theme = i % 2 === 1 ? 'dark' : 'light';
       await native.request(req('overlayCompanionIsland', {
         visible: true,
@@ -409,8 +413,24 @@ h.test('native overlay 5-round panel reuse stress test stays <= 45 MB RSS withou
     const settledSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     const settledRss = settledSt.rssBytes as number;
     assert(settledRss <= RSS_LIMIT_BYTES, `post-1.5s settled RSS <= 45 MB (got ${(settledRss / 1048576).toFixed(2)} MB)`);
-    const tailDriftMb = (fullAfterCloseRssBytes[4]! - fullAfterCloseRssBytes[1]!) / 1048576;
-    assert(tailDriftMb <= 1.5, `no monotonic RSS leak across cycles 2..5 (delta ${tailDriftMb.toFixed(2)} MB <= 1.5 MB)`);
+
+    // Overlay PermissionGuide on the same reused session after 10 cycles and confirm RSS stays <= 45 MB.
+    await native.request(req('overlayPermissionGuide', {
+      visible: true,
+      language: 'en',
+      focusedKind: 'accessibility',
+      screenRecording: 'granted',
+      accessibility: 'denied',
+      microphone: 'granted',
+      theme: 'dark',
+    }, seq++), AbortSignal.timeout(5000));
+    const permSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const permRss = permSt.rssBytes as number;
+    assert(permRss <= RSS_LIMIT_BYTES, `post-10-cycle permissionGuide RSS <= 45 MB (got ${(permRss / 1048576).toFixed(2)} MB)`);
+    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
+
+    const tailDriftMb = (fullAfterCloseRssBytes[9]! - fullAfterCloseRssBytes[1]!) / 1048576;
+    assert(tailDriftMb <= 1.5, `no monotonic RSS leak across cycles 2..10 (delta ${tailDriftMb.toFixed(2)} MB <= 1.5 MB)`);
   } finally {
     await native.close();
   }
