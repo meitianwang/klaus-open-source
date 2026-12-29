@@ -142,14 +142,22 @@ export function isHighRiskKeyCombo(rawCombo: string): boolean {
   return false;
 }
 
-/** Strictly allows only `http:` and `https:` URLs without control characters or whitespace. */
+/** Strictly allows only `http:` and `https:` URLs with a valid host and no control chars, whitespace, or backslashes. */
 export function isSafeHttpUrl(rawUrl: string): boolean {
+  if (/[\x00-\x1f\x7f\\]/.test(rawUrl)) return false;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) return false;
-  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+  if (/[\s\x00-\x1f\x7f\\]/.test(trimmed)) return false;
+  const schemeMatch = /^https?:\/\//i.exec(trimmed);
+  if (!schemeMatch) return false;
+  const afterScheme = trimmed.slice(schemeMatch[0].length);
+  if (!afterScheme || /^[/?#\\]/.test(afterScheme)) return false;
   try {
     const parsed = new URL(trimmed);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.trim();
+    if (!host || host === '.' || host === '..') return false;
+    return true;
   } catch {
     return false;
   }

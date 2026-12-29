@@ -3563,11 +3563,11 @@ export class ComputerUseConnector {
     const p = action.payload ?? {};
 
     if (action.kind === 'open_url') {
-      const rawUrl = typeof p.url === 'string' ? p.url.trim() : '';
+      const rawUrl = typeof p.url === 'string' ? p.url : '';
       if (!isSafeHttpUrl(rawUrl)) {
-        throw new Error(`Unsupported URL "${rawUrl}": only http and https URLs with a valid host are allowed`);
+        throw new Error(`Unsupported URL "${rawUrl.trim()}": only http and https URLs with a valid host are allowed`);
       }
-      const parsed = new URL(rawUrl);
+      const parsed = new URL(rawUrl.trim());
       if (!this.deps.openUrl) {
         throw new Error('External URL opener is unavailable on this host');
       }

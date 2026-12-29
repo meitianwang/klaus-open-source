@@ -33,7 +33,7 @@ const HELPER_PATH = join(
   `${process.platform}-${process.arch}`,
   process.platform === 'win32' ? 'klaus-computer-use-helper.exe' : 'klaus-computer-use-helper',
 );
-const LOG_DIR = resolve(__dirname, '../../dist/skydive-re-batch-cfix2-logs');
+const LOG_DIR = resolve(__dirname, '../../dist/skydive-re-batch-cfix3-logs');
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
@@ -713,11 +713,15 @@ h.test('RC-NEW-02: real helper delta-frame stream suppresses frames on SecureInp
     await controller.update({
       simulateSecureInput: false,
       forceKeyframe: true,
+      activeFps: 21,
       redactRects: [{ x: -10000, y: -10000, width: 30000, height: 30000 }],
     });
     const redDeadline = Date.now() + 2500;
-    while (receivedFrames.length <= preRedactedCount && Date.now() < redDeadline) await sleep(25);
-    const redFrame = receivedFrames.slice(preRedactedCount).find(f => f.secureInputProtected === false && f.redactedCount >= 1);
+    let redFrame: DeltaFrameEvent | undefined;
+    while (!redFrame && Date.now() < redDeadline) {
+      redFrame = receivedFrames.slice(preRedactedCount).find(f => f.secureInputProtected === false && f.redactedCount >= 1);
+      if (!redFrame) await sleep(25);
+    }
     assert(redFrame !== undefined, 'privacy redaction update must emit a redacted frame with redactedCount >= 1');
     assert(redFrame!.imageBytes > 0 && typeof redFrame!.imageBase64 === 'string', 'redacted frame must still produce a valid JPEG');
     // A uniformly redacted JPEG compresses extremely tightly (< 12 KB for 640x400 solid fill)
@@ -1290,6 +1294,7 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
   const policy = new ComputerUsePolicyService({ configRoot: isoRoot, availability: () => avail, enabledChanged: async () => {} });
   await policy.setEnabled({ enabled: true });
   const backendCalls: string[] = [];
+  const openedUrls: string[] = [];
   const connector = new ComputerUseConnector({
     policy,
     backend: {
@@ -1302,8 +1307,83 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
     },
     saveScreenshot: () => '',
     desktopAvailable: true,
+    openUrl: async url => { openedUrls.push(url); },
   });
   try {
+    // RC3-NEW-01: Adversarial URL bypass vectors blocked by isSafeHttpUrl, StreamingDslExecutor, and connector
+    const blockedUrls = [
+      'https:///path',
+      'http:///etc/passwd',
+      'https://.',
+      'https://..',
+      'https:\\\\evil.com',
+      'https://',
+      'http://?q=1',
+      'https://#frag',
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+    ];
+    for (const badUrl of blockedUrls) {
+      assertEqual(isSafeHttpUrl(badUrl), false, `isSafeHttpUrl must reject ${badUrl}`);
+    }
+    assertEqual(isSafeHttpUrl('https://example.com/a?b=1'), true, 'isSafeHttpUrl must allow https://example.com/a?b=1');
+
+    const urlExecuted: string[] = [];
+    const urlExecutor = new StreamingDslExecutor({
+      executeAction: async env => {
+        urlExecuted.push(String(env.action.payload.url ?? ''));
+      },
+    });
+    let urlSeq = 1;
+    for (const badUrl of blockedUrls) {
+      const env: CompactDslDispatchEnvelope = {
+        responseId: 'resp-rc3-urls',
+        actionId: `resp-rc3-urls:${urlSeq}`,
+        seq: urlSeq++,
+        action: { kind: 'open_url', payload: { url: badUrl }, requiresConfirmation: false, rawLine: `open_url ${badUrl}` },
+        requiresConfirmation: false,
+        dispatchedAtMs: Date.now(),
+      };
+      urlExecutor.enqueueEnvelope(env);
+    }
+    urlExecutor.enqueueEnvelope({
+      responseId: 'resp-rc3-urls',
+      actionId: `resp-rc3-urls:${urlSeq}`,
+      seq: urlSeq++,
+      action: { kind: 'open_url', payload: { url: 'https://example.com/a?b=1' }, requiresConfirmation: false, rawLine: 'open_url https://example.com/a?b=1' },
+      requiresConfirmation: false,
+      dispatchedAtMs: Date.now(),
+    });
+    const urlMetrics = await urlExecutor.waitForResponse('resp-rc3-urls');
+    assertEqual(urlExecuted.length, 1, 'StreamingDslExecutor must only execute the single safe URL');
+    assertEqual(urlExecuted[0], 'https://example.com/a?b=1', 'StreamingDslExecutor must allow https://example.com/a?b=1');
+    assertEqual(
+      urlMetrics.records.filter(r => r.status === 'denied').length,
+      blockedUrls.length,
+      'StreamingDslExecutor must deny every adversarial URL',
+    );
+
+    for (const badUrl of blockedUrls) {
+      let threw = false;
+      try {
+        await connector.executeCompanionDslAction(
+          'sess-rc2-conn',
+          { kind: 'open_url', payload: { url: badUrl }, requiresConfirmation: false, rawLine: `open_url ${badUrl}` },
+          AbortSignal.timeout(2000),
+        );
+      } catch {
+        threw = true;
+      }
+      assertEqual(threw, true, `connector.executeCompanionDslAction must reject unsafe URL ${badUrl}`);
+    }
+    await connector.executeCompanionDslAction(
+      'sess-rc2-conn',
+      { kind: 'open_url', payload: { url: 'https://example.com/a?b=1' }, requiresConfirmation: false, rawLine: 'open_url https://example.com/a?b=1' },
+      AbortSignal.timeout(2000),
+    );
+    assertEqual(openedUrls.length, 1, 'connector must only open the single safe URL');
+    assertEqual(openedUrls[0], 'https://example.com/a?b=1', 'connector must pass https://example.com/a?b=1 to openUrl');
+
     for (const combo of allBlockedCombos) {
       let threw = false;
       try {
