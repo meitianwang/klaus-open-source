@@ -299,6 +299,21 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+const DESTRUCTIVE_KEY_CHORDS = new Set([
+  'cmd+backspace', 'super+backspace', 'meta+backspace', 'command+backspace',
+  'cmd+delete', 'super+delete', 'meta+delete', 'shift+delete',
+  'cmd+return', 'super+return', 'ctrl+return', 'control+return',
+  'cmd+q', 'super+q', 'cmd+w', 'super+w', 'alt+f4',
+]);
+
+function isDestructiveKeyChord(action: string, validated: Row): boolean {
+  if (action !== 'press_key' && action !== 'desktop_press_key') return false;
+  const rawKey = typeof validated.key === 'string' ? validated.key.trim().toLowerCase() : '';
+  if (!rawKey) return false;
+  const normalized = rawKey.split('+').map(part => part.trim()).filter(Boolean).join('+');
+  return DESTRUCTIVE_KEY_CHORDS.has(normalized);
+}
+
 function isRiskyKeyStep(action: string, validated: Row): boolean {
   if (action !== 'press_key' && action !== 'desktop_press_key') return false;
   const rawKey = typeof validated.key === 'string' ? validated.key.trim().toLowerCase() : '';
@@ -379,7 +394,7 @@ function summarizeBatchStepPayload(
   return { summary: action, redactedInput: false };
 }
 const DESKTOP_PLATFORM_ERROR = 'The full desktop surface is available only on macOS and Windows';
-const POST_ACTION_SETTLE_MS = 180;
+const POST_ACTION_SETTLE_MS = 0;
 const SECURE_INPUT_BLOCK_ERROR = 'macOS Secure Input is currently active (for example in a password field); keyboard input is blocked until Secure Input ends.';
 const SECURE_DESKTOP_BLOCK_ERROR = 'Windows Secure Desktop (UAC or lock screen) is currently active; Computer Use cannot observe or control a secure desktop.';
 const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn before sending input';
@@ -832,6 +847,17 @@ export class ComputerUseConnector {
   private closing = false;
   private lastCapturedForegroundSelector?: string;
   constructor(private readonly deps: ComputerUseDependencies) {}
+  private persistScreenshotIfNeeded(sessionId: string, data: string, mimeType: string): string {
+    if (this.deps.policy.isCompanionSession(sessionId)) {
+      return '';
+    }
+    return this.deps.saveScreenshot(data, mimeType);
+  }
+  private savedImageNotice(path: string, mode: 'leading' | 'trailing'): string {
+    if (!path) return '';
+    const line = `Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}`;
+    return mode === 'leading' ? `\n${line}` : `${line}\n`;
+  }
   attachSession(sessionId: string): void {
     string(sessionId, 'sessionId');
     if (this.closing || this.owners.has(sessionId)) throw new Error('Computer Use previous session owner must finish closing');
@@ -1034,7 +1060,7 @@ export class ComputerUseConnector {
           }
           return turnEntries[turnEntries.length - 1]![1].snapshot;
         };
-        const currentDesktop = this.resolveTurnDesktop(owner, turnId);
+        const currentDesktop = this.resolveTurnDesktop(context.sessionId, owner, turnId);
         const currentApp = findAppSnapshot();
         const chosenSource: 'app' | 'desktop' = sourceArg
           ?? (appArg ? 'app'
@@ -1231,7 +1257,7 @@ export class ComputerUseConnector {
             };
             // Only geometry and identity are needed for the next input. Retaining
             // base64 frames here would multiply image memory by sessions.
-            const path = this.deps.saveScreenshot(state.screenshot.data, state.screenshot.mimeType);
+            const path = this.persistScreenshotIfNeeded(context.sessionId, state.screenshot.data, state.screenshot.mimeType);
             current();
             owner.desktop = {
               turnId,
@@ -1442,7 +1468,7 @@ export class ComputerUseConnector {
               : '';
             const content: Array<Row> = [{
               type: 'text',
-              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\nFull desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${thumbnailNote}${secureInputNotice}${redactedNotice}${selectedTextNotice}${displaySwitchResumeNotice}${omittedNote}${axFallbackNotice}`,
+              text: `${telemetryLine}\n${rulesPrefix}${notesPrefix}${visionPrefix}${guideDismissalPrefix}${visualFastTrackPrefix}${this.savedImageNotice(path, 'trailing')}Full desktop across ${state.displays.length} display(s): ${state.sourceWidth}x${state.sourceHeight} ${sourceUnits}, screenshot ${state.screenshot.width}x${state.screenshot.height}${focus}. Desktop input tools use screenshot pixel coordinates.${pointerNote}${multiDisplaySummary}${displaySwitchNotice}${thumbnailNote}${secureInputNotice}${redactedNotice}${selectedTextNotice}${displaySwitchResumeNotice}${omittedNote}${axFallbackNotice}`,
             }];
             if (!omitImage) {
               content.push({ type: 'image', data: state.screenshot.data, mimeType: state.screenshot.mimeType });
@@ -1508,7 +1534,7 @@ export class ComputerUseConnector {
           }
         }
         const action = validateDesktopAction(name, args);
-        const pinned = this.resolveTurnDesktop(owner, turnId);
+        const pinned = this.resolveTurnDesktop(context.sessionId, owner, turnId);
         if (!pinned || pinned.turnId !== turnId) throw new Error(DESKTOP_TURN_GATE);
         if (!pinned.app) throw new Error(DESKTOP_IDENTITY_REQUIRED);
         const app = pinned.app;
@@ -1566,9 +1592,6 @@ export class ComputerUseConnector {
             if (values.confirmedByUser !== true && this.deps.shouldRestoreTargetFocus?.(context.sessionId)) {
               values.restoreTargetFocus = true;
               values.steerAtMs = Date.now();
-            }
-            if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
-              values.presenceIdleFloorSec = 0.8;
             }
             if (name === 'desktop_click' && typeof values.x === 'number' && typeof values.y === 'number') {
               this.deps.onPointerActivity?.({
@@ -1774,7 +1797,7 @@ export class ComputerUseConnector {
           if (args.app !== undefined) throw new Error('batch_actions in desktop mode does not accept app');
           if (!this.deps.desktopAvailable) throw new Error(DESKTOP_PLATFORM_ERROR);
           if (restricted) throw new Error('Friend tasks cannot operate on the full desktop');
-          const pinned = this.resolveTurnDesktop(owner, turnId);
+          const pinned = this.resolveTurnDesktop(context.sessionId, owner, turnId);
           if (!pinned || pinned.turnId !== turnId) throw new Error(DESKTOP_TURN_GATE);
           if (!pinned.app) throw new Error(DESKTOP_IDENTITY_REQUIRED);
           const targetApp = pinned.app;
@@ -1846,7 +1869,10 @@ export class ComputerUseConnector {
                 'desktop_press_key', 'desktop_paste', 'desktop_drag', 'wait',
               ]);
               const hasMidBatchRiskyKey = steps.some((s, idx) =>
-                idx < steps.length - 1 && s.action !== 'wait' && s.validated && isRiskyKeyStep(s.action, s.validated),
+                idx < steps.length - 1
+                && s.action !== 'wait'
+                && s.validated
+                && isDestructiveKeyChord(s.action, s.validated),
               );
               const hasSymbolicKeyStep = steps.some(s =>
                 s.action === 'desktop_press_key'
@@ -1904,10 +1930,11 @@ export class ComputerUseConnector {
                       isolateCursor: true,
                       guardDisplaySwitch: true,
                       pointerSpeed: this.deps.policy.pointerSpeed(),
-                      clickPacingMs: 35,
+                      clickPacingMs: 4,
                       textEventDelayMs: this.deps.policy.textEventDelayMs(),
                       observeAfter: observeAfter && !owner.desktopClosed,
                       settleMs: POST_ACTION_SETTLE_MS,
+                      eventDrivenCapMs: 120,
                       imageDetail,
                       captureFps: this.deps.policy.get().companionCaptureFps,
                       tailCaptureFps: 60,
@@ -2069,9 +2096,6 @@ export class ComputerUseConnector {
                   values.restoreTargetFocus = true;
                   values.steerAtMs = Date.now();
                 }
-                if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
-                  values.presenceIdleFloorSec = 0.8;
-                }
                 if (step.action === 'desktop_click' && typeof values.x === 'number' && typeof values.y === 'number') {
                   this.deps.onPointerActivity?.({
                     kind: 'click',
@@ -2227,7 +2251,7 @@ export class ComputerUseConnector {
                 scaleX: image.width / postState.screenshot.width,
                 scaleY: image.height / postState.screenshot.height,
               };
-              const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+              const shotPath = this.persistScreenshotIfNeeded(context.sessionId, postState.screenshot.data, postState.screenshot.mimeType);
               if (canSyncSnapshot) {
                 owner.desktop = {
                   turnId,
@@ -2275,7 +2299,7 @@ export class ComputerUseConnector {
               const pointerNote = !omitImage && postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
                 ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
                 : '';
-              const textBody = `${header}${focusNote}${pointerNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
+              const textBody = `${header}${focusNote}${pointerNote}${this.savedImageNotice(shotPath, 'leading')}`;
               return {
                 content: omitImage
                   ? [{ type: 'text', text: textBody }]
@@ -2394,13 +2418,11 @@ export class ComputerUseConnector {
                 await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
               }
             }
-            const pointerGraceFloor = this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer' ? 0.8 : undefined;
             const activateResult = await native('activate', {
               app: resolved,
               inputAction: true,
               windowId: cached.snapshot.windowId,
               ...(axBatchConfirmedAtMs !== undefined ? { confirmedByUser: true, confirmedAtMs: axBatchConfirmedAtMs } : {}),
-              ...(pointerGraceFloor !== undefined ? { presenceIdleFloorSec: pointerGraceFloor } : {}),
             });
             if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
             const active = appIdentity(activateResult);
@@ -2515,9 +2537,6 @@ export class ComputerUseConnector {
                 values.confirmedByUser = true;
                 values.confirmedAtMs = axBatchConfirmedAtMs;
                 values.restoreTargetFocus = true;
-              }
-              if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
-                values.presenceIdleFloorSec = 0.8;
               }
               if (step.action === 'click') {
                 const pt = clickedElement?.bounds
@@ -2648,7 +2667,7 @@ export class ComputerUseConnector {
               scaleY: image.height / postState.screenshot.height,
             };
             await this.deps.approvedWindow?.(context.sessionId, epoch, { app: postState.app, windowId: postState.windowId, mapping }, lease.signal); check();
-            const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+            const shotPath = this.persistScreenshotIfNeeded(context.sessionId, postState.screenshot.data, postState.screenshot.mimeType);
             check();
             for (const [k, entry] of owner.states) {
               if (sameApp(entry.snapshot.app, postState.app)) owner.states.delete(k);
@@ -2674,7 +2693,7 @@ export class ComputerUseConnector {
             owner.appFrameGates.set(stateKey, gate.nextState);
             const visionFallback = modelCaps?.supportsVision === false;
             const omitImage = gate.skipImage || visionFallback;
-            const observationText = `${header}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}\n${stateText(postState, cached.snapshot, { imageOmitted: omitImage })}`;
+            const observationText = `${header}${this.savedImageNotice(shotPath, 'leading')}\n${stateText(postState, cached.snapshot, { imageOmitted: omitImage })}`;
             return {
               content: omitImage
                 ? [{ type: 'text', text: observationText }]
@@ -2849,7 +2868,7 @@ export class ComputerUseConnector {
               scaleX: image.width / postState.screenshot.width,
               scaleY: image.height / postState.screenshot.height,
             };
-            const shotPath = this.deps.saveScreenshot(postState.screenshot.data, postState.screenshot.mimeType);
+            const shotPath = this.persistScreenshotIfNeeded(context.sessionId, postState.screenshot.data, postState.screenshot.mimeType);
             owner.desktop = {
               turnId,
               app: observedApp,
@@ -2897,7 +2916,7 @@ export class ComputerUseConnector {
             const pointerNote = postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
               ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
               : '';
-            const bodyText = `${summaryLine} Desktop observation synced (${postState.screenshot.width}x${postState.screenshot.height}); ready for batch_actions or input.${pointerNote}\nSaved: ${JSON.stringify(shotPath)}\nEmbed: ${savedImageMarkdown(shotPath)}`;
+            const bodyText = `${summaryLine} Desktop observation synced (${postState.screenshot.width}x${postState.screenshot.height}); ready for batch_actions or input.${pointerNote}${this.savedImageNotice(shotPath, 'leading')}`;
             return {
               content: visionFallback
                 ? [{ type: 'text', text: bodyText }]
@@ -2959,12 +2978,10 @@ export class ComputerUseConnector {
           if (action) {
             await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal); check();
           }
-          const pointerGraceFloor = action && this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer' ? 0.8 : undefined;
           const activateResult = await native('activate', {
             app: resolved,
             inputAction: !!action,
             ...(action && cached ? { windowId: cached.snapshot.windowId } : {}),
-            ...(pointerGraceFloor !== undefined ? { presenceIdleFloorSec: pointerGraceFloor } : {}),
           });
           if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
           const active = appIdentity(activateResult);
@@ -3041,9 +3058,6 @@ export class ComputerUseConnector {
               values.restoreTargetFocus = true;
               owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
             }
-            if (this.deps.recentSoftYieldResume?.(context.sessionId)?.category === 'pointer') {
-              values.presenceIdleFloorSec = 0.8;
-            }
             if (name === 'click') {
               const pt = targetElement?.bounds
                 ? { x: targetElement.bounds.x + targetElement.bounds.width / 2, y: targetElement.bounds.y + targetElement.bounds.height / 2 }
@@ -3111,7 +3125,7 @@ export class ComputerUseConnector {
           await this.deps.approvedWindow?.(context.sessionId, epoch, { app: state.app, windowId: state.windowId, mapping }, lease.signal); check();
           // Only dimensions and the element tree are needed for the next action.
           // Retaining base64 captures here would multiply image memory by sessions.
-          const path = this.deps.saveScreenshot(state.screenshot.data, state.screenshot.mimeType);
+          const path = this.persistScreenshotIfNeeded(context.sessionId, state.screenshot.data, state.screenshot.mimeType);
           check();
           for (const [key, entry] of owner.states) {
             if (sameApp(entry.snapshot.app, state.app)) owner.states.delete(key);
@@ -3197,7 +3211,7 @@ export class ComputerUseConnector {
             axMetaParts.push(`incremental=${state.axDiff.incremental}${state.axDiff.cacheHit ? ' cacheHit=true' : ''} changed=${state.axDiff.changedCount} removed=${state.axDiff.removedCount}`);
           }
           const axMetaPrefix = axMetaParts.length > 0 ? `[ax_state ${axMetaParts.join(' ')}]\n` : '';
-          const observationText = `${axMetaPrefix}Saved: ${JSON.stringify(path)}\nEmbed: ${savedImageMarkdown(path)}\n${stateText(state, previous, { imageOmitted: omitImage })}`;
+          const observationText = `${axMetaPrefix}${this.savedImageNotice(path, 'trailing')}${stateText(state, previous, { imageOmitted: omitImage })}`;
           // First-visit app guidance rides along with the observation text, once
           // per app per session, so the know-how arrives with the first look.
           const guidance = state.app.bundleId !== undefined && !owner.guidesSent.has(state.app.bundleId) ? appGuidanceFor(state.app) : undefined;
@@ -3467,12 +3481,23 @@ export class ComputerUseConnector {
     }
     return Boolean(activeTurnId);
   }
-  private resolveTurnDesktop(owner: Owner, turnId: string): Owner['desktop'] {
+  private resolveTurnDesktop(sessionId: string, owner: Owner, turnId: string): Owner['desktop'] {
     if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
     const pre = owner.pendingPreFrame;
     if (pre && Date.now() - pre.capturedAtMs <= COMPANION_PREFRAME_TTL_MS) {
       owner.pendingPreFrame = undefined;
       owner.desktop = { ...pre.desktop, turnId, capturedAtMs: pre.capturedAtMs };
+      owner.lastCaptureKind = 'desktop';
+      return owner.desktop;
+    }
+    if (
+      owner.desktop
+      && this.deps.policy.isCompanionSession(sessionId)
+      && typeof owner.desktop.capturedAtMs === 'number'
+      && Date.now() - owner.desktop.capturedAtMs <= 2500
+      && (!this.deps.isFrameFresh || this.deps.isFrameFresh(sessionId, owner.desktop.capturedAtMs))
+    ) {
+      owner.desktop = { ...owner.desktop, turnId };
       owner.lastCaptureKind = 'desktop';
       return owner.desktop;
     }
@@ -3513,7 +3538,7 @@ export class ComputerUseConnector {
         windowTitle: result.windowTitle ?? result.app?.windowTitle,
       });
       if (privacy) return undefined;
-      const savedPath = this.deps.saveScreenshot(result.screenshot.data, result.screenshot.mimeType);
+      const savedPath = this.persistScreenshotIfNeeded(sessionId, result.screenshot.data, result.screenshot.mimeType);
       const image = result.screenshot.bounds ?? result.virtualBounds;
       let owner = this.owners.get(sessionId);
       if (!owner) {

@@ -35,22 +35,29 @@ export interface AiCursorRenderState {
  * Short distances take fewer steps; long distances use a smooth logarithmic
  * progression so cursor motion feels natural and legible without sluggishness.
  */
+export const POINTER_SPEED_PTS_PER_SEC = {
+  fast: Infinity,
+  balanced: 5200,
+  deliberate: 2600,
+} as const;
+
 export function computeLogarithmicPointerPath(
   from: { x: number; y: number },
   to: { x: number; y: number },
-  options?: { speedPtsPerSec?: number; maxSteps?: number },
+  options?: { speedPtsPerSec?: number; maxSteps?: number; preset?: 'fast' | 'balanced' | 'deliberate' },
 ): Array<{ x: number; y: number; delayMs: number }> {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
-  if (!Number.isFinite(dist) || dist <= 2) {
+  if (!Number.isFinite(dist) || dist <= 2 || options?.preset === 'fast' || options?.speedPtsPerSec === Infinity) {
     return [{ x: to.x, y: to.y, delayMs: 0 }];
   }
-  const speed = Math.max(120, Math.min(6000, options?.speedPtsPerSec ?? 1600));
-  const rawSteps = Math.round(4 + Math.log2(1 + dist / 40) * 3.5);
-  const steps = Math.max(3, Math.min(options?.maxSteps ?? 16, rawSteps));
-  const totalMs = Math.max(45, Math.min(380, Math.round((dist / speed) * 1000)));
-  const stepDelayMs = Math.max(8, Math.round(totalMs / steps));
+  const presetSpeed = options?.preset ? POINTER_SPEED_PTS_PER_SEC[options.preset] : undefined;
+  const speed = Math.max(200, Math.min(10000, options?.speedPtsPerSec ?? presetSpeed ?? POINTER_SPEED_PTS_PER_SEC.balanced));
+  const rawSteps = Math.round(3 + Math.log2(1 + dist / 60) * 2.5);
+  const steps = Math.max(2, Math.min(options?.maxSteps ?? 12, rawSteps));
+  const totalMs = Math.max(16, Math.min(260, Math.round((dist / speed) * 1000)));
+  const stepDelayMs = Math.max(4, Math.round(totalMs / steps));
   const points: Array<{ x: number; y: number; delayMs: number }> = [];
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;

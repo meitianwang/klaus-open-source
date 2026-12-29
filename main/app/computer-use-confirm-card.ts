@@ -14,18 +14,12 @@ export const CONFIRM_CARD_DENY_PREFIX = 'https://klaus-confirm.invalid/deny/';
 export const CONFIRM_CARD_COPY = {
   en: {
     badge: 'Confirm action',
-    guardianChecking: 'Guardian reviewing',
-    guardianApproved: 'Guardian approved',
-    guardianBlocked: 'Guardian check',
     allow: 'Allow',
     cancel: 'Cancel',
     hint: 'Click / Tab to allow · Voice ok · Esc to cancel',
   },
   zh: {
     badge: '高危操作确认',
-    guardianChecking: '自动风控审查中',
-    guardianApproved: '风控已放行',
-    guardianBlocked: '风控人工确认',
     allow: '允许一次',
     cancel: '取消',
     hint: '点击 / Tab 确认 · 语音可放行 · Esc 取消',
@@ -36,8 +30,6 @@ export interface ComputerUseConfirmCardDependencies {
   language(): string | undefined;
   log(message: string): void;
   onDecision(requestId: string, decision: InPlaceConfirmDecision, method: InPlaceConfirmMethod): void;
-  /** Called when the cursor enters or leaves an active pacing countdown ring so the host pauses/resumes timeout. */
-  onHoverPauseChange?(requestId: string, paused: boolean): void;
   /**
    * Returns true when the companion quick-input / voice confirmation surface
    * holds focus. Prevents blur auto-deny while the user opens voice confirmation.
@@ -146,7 +138,6 @@ export function pacingReviewRingHtml(
     stroke-dasharray: 163.4; stroke-dashoffset: 0;
     animation: pacing-drain ${durationMs}ms linear forwards;
   }
-  body:hover .ring-progress { animation-play-state: paused; }
   .ring-dot {
     position: absolute; width: 14px; height: 14px; border-radius: 999px;
     background: ${accent}; border: 2.5px solid #ffffff;
@@ -204,21 +195,10 @@ export function confirmCardHtml(
   const encodedId = encodeURIComponent(card.requestId);
   const allowUrl = `${CONFIRM_CARD_ALLOW_PREFIX}${encodedId}?method=click`;
   const denyUrl = `${CONFIRM_CARD_DENY_PREFIX}${encodedId}?method=cancel`;
-  const guardianState = card.mode === 'guardian' ? (card.guardianState ?? 'checking') : undefined;
-  const badgeText = guardianState === 'checking'
-    ? copy.guardianChecking
-    : guardianState === 'approved'
-      ? copy.guardianApproved
-      : guardianState === 'blocked'
-        ? copy.guardianBlocked
-        : copy.badge;
-  const accent = guardianState === 'approved'
-    ? '#16a34a'
-    : guardianState === 'checking'
-      ? '#2563eb'
-      : card.riskCategory === 'delete' || card.riskCategory === 'payment'
-        ? '#dc2626'
-        : '#d97706';
+  const badgeText = copy.badge;
+  const accent = card.riskCategory === 'delete' || card.riskCategory === 'payment'
+    ? '#dc2626'
+    : '#d97706';
 
   return `<!doctype html>
 <html lang="${language}">
@@ -288,7 +268,7 @@ export function confirmCardHtml(
 </style>
 </head>
 <body>
-  <div class="card" role="alertdialog" aria-modal="false" data-mode="${escapeHtml(card.mode ?? 'confirm')}" data-guardian-state="${escapeHtml(guardianState ?? '')}" data-request-id="${escapeHtml(card.requestId)}" data-risk="${escapeHtml(card.riskCategory)}">
+  <div class="card" role="alertdialog" aria-modal="false" data-mode="${escapeHtml(card.mode ?? 'confirm')}" data-request-id="${escapeHtml(card.requestId)}" data-risk="${escapeHtml(card.riskCategory)}">
     <div class="head">
       <span class="dot"></span>
       <span class="badge">${escapeHtml(badgeText)}</span>
@@ -345,10 +325,6 @@ export function parseConfirmCardNavigation(url: string): {
 export class ComputerUseConfirmCard {
   private window?: BrowserWindow;
   private activeRequestId?: string;
-  private activeMode: 'confirm' | 'pacing' | 'guardian' = 'confirm';
-  private activeBounds?: { x: number; y: number; width: number; height: number };
-  private hoverPoller?: NodeJS.Timeout;
-  private hoverPaused = false;
   private destroyed = false;
   private blurTimer?: NodeJS.Timeout;
   private deferredBlurRequestId?: string;
@@ -384,14 +360,12 @@ export class ComputerUseConfirmCard {
       this.clearBlurGrace();
       const win = this.ensureWindow();
       this.activeRequestId = card.requestId;
-      this.activeMode = card.mode ?? 'confirm';
-      this.activeBounds = {
+      win.setBounds({
         x: Math.round(card.bounds.x),
         y: Math.round(card.bounds.y),
         width: Math.max(120, Math.round(card.bounds.width)),
         height: Math.max(72, Math.round(card.bounds.height)),
-      };
-      win.setBounds(this.activeBounds);
+      });
       const html = confirmCardHtml(card, resolveLanguage(this.deps.language()));
       void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(error => {
         this.deps.log(`confirm card render failed: ${String(error)}`);
@@ -399,7 +373,6 @@ export class ComputerUseConfirmCard {
       // Non-focus-stealing panel: never hijack foreground focus from the target app.
       win.showInactive();
       this.bindScopedKeyShortcuts();
-      this.startPacingHoverPoller();
     } catch (error) {
       this.deps.log(`confirm card present failed: ${String(error)}`);
       this.deps.onDecision(card.requestId, 'deny', 'aborted');
@@ -420,10 +393,8 @@ export class ComputerUseConfirmCard {
   dismiss(requestId: string): void {
     if (this.activeRequestId && this.activeRequestId !== requestId) return;
     this.clearBlurGrace();
-    this.stopPacingHoverPoller();
     this.unbindScopedKeyShortcuts();
     this.activeRequestId = undefined;
-    this.activeBounds = undefined;
     const win = this.window;
     if (!win || win.isDestroyed()) return;
     try { if (win.isVisible()) win.hide(); } catch { /* already hidden */ }
@@ -432,50 +403,15 @@ export class ComputerUseConfirmCard {
   destroy(): void {
     this.destroyed = true;
     this.clearBlurGrace();
-    this.stopPacingHoverPoller();
     this.unbindScopedKeyShortcuts();
     const pendingId = this.activeRequestId;
     this.activeRequestId = undefined;
-    this.activeBounds = undefined;
     if (pendingId) this.deps.onDecision(pendingId, 'deny', 'aborted');
     const win = this.window;
     this.window = undefined;
     if (win && !win.isDestroyed()) {
       try { win.destroy(); } catch { /* already gone */ }
     }
-  }
-
-  private startPacingHoverPoller(): void {
-    this.stopPacingHoverPoller();
-    if (this.activeMode !== 'pacing' || !this.deps.onHoverPauseChange) return;
-    this.hoverPaused = false;
-    this.hoverPoller = setInterval(() => {
-      const reqId = this.activeRequestId;
-      const bounds = this.activeBounds;
-      if (!reqId || !bounds || !this.window || this.window.isDestroyed() || !this.window.isVisible()) {
-        this.stopPacingHoverPoller();
-        return;
-      }
-      try {
-        const pt = screen.getCursorScreenPoint();
-        const over = isPointInsideRect(pt, bounds);
-        if (over !== this.hoverPaused) {
-          this.hoverPaused = over;
-          this.deps.onHoverPauseChange?.(reqId, over);
-        }
-      } catch {
-        /* ignore cursor query error */
-      }
-    }, 60);
-    this.hoverPoller.unref?.();
-  }
-
-  private stopPacingHoverPoller(): void {
-    if (this.hoverPoller) {
-      clearInterval(this.hoverPoller);
-      this.hoverPoller = undefined;
-    }
-    this.hoverPaused = false;
   }
 
   private shortcutsBound = false;

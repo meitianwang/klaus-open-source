@@ -79,6 +79,8 @@ export interface NativeRequest {
     | 'desktopAction'
     | 'batchExecute'
     | 'triggerSymbolicHotKey'
+    | 'borrowSymbolicHotKey'
+    | 'restoreSymbolicHotKey'
     | 'axState'
     | 'releaseAxAssertions'
     | 'setCursorIsolation'

@@ -68,30 +68,17 @@ describe('Screen Companion Batch 4A host fixes', () => {
     });
 
     assert.ok(presentedId.length > 0);
-    await new Promise(r => setTimeout(r, 200));
-    assert.equal(coordinator.setHoverPaused(presentedId, true), true);
-    const pauseState = coordinator.getHoverPauseState(presentedId);
-    assert.equal(pauseState?.paused, true);
-    assert.ok((pauseState?.remainingMs ?? 0) >= 400 && (pauseState?.remainingMs ?? 0) <= 950);
-
-    // Wait longer than the entire 1000 ms timeout while hovered: must NOT auto-approve!
-    await new Promise(r => setTimeout(r, 1100));
-    assert.equal(settled, false, 'Hovering over pacing ring must hold the host timer indefinitely');
-
-    // Resume on mouseleave: must settle with auto-approve after remaining ms.
-    const resumeAt = Date.now();
+    // Clean countdown pill resolves cleanly on timeout (or immediate Tab confirm) without hover-pause stalls.
     const keepAlive = setInterval(() => {}, 100);
     let result;
     try {
-      assert.equal(coordinator.setHoverPaused(presentedId, false), true);
       result = await promise;
     } finally {
       clearInterval(keepAlive);
     }
-    const afterResumeMs = Date.now() - resumeAt;
+    assert.equal(settled, true);
     assert.equal(result.decision, 'allow');
     assert.equal(result.method, 'timeout');
-    assert.ok(afterResumeMs >= 350 && afterResumeMs <= 1500, `expected resume settlement ~remainingMs, got ${afterResumeMs}ms`);
     assert.equal(isPointInsideRect({ x: 110, y: 110 }, { x: 100, y: 100, width: 80, height: 80 }), true);
     assert.equal(isPointInsideRect({ x: 20, y: 20 }, { x: 100, y: 100, width: 80, height: 80 }), false);
   });

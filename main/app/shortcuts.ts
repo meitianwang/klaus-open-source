@@ -42,6 +42,29 @@ const BORROW_TARGETS: Record<ShortcutBorrowSource, { domain: string; key: string
   claude: { domain: 'com.anthropic.claudefordesktop', key: 'quickEntryShortcut', disableArgs: ['-string', ''] },
 };
 
+type NativeSymbolicHotKeyHandler = (action: 'borrow' | 'restore', symbolicId: number, enabled?: boolean) => boolean;
+let nativeSymbolicHotKeyHandler: NativeSymbolicHotKeyHandler | null = null;
+
+/**
+ * Registers a native WindowServer CoreGraphics symbolic-hotkey toggle callback
+ * (CGSSetSymbolicHotKeyEnabled) so macOS applies Spotlight/system hotkey borrows
+ * immediately without waiting for plist reloads.
+ */
+export function setNativeSymbolicHotKeyHandler(handler: NativeSymbolicHotKeyHandler | null): void {
+  nativeSymbolicHotKeyHandler = handler;
+}
+
+function notifySymbolicHotKeysChanged(): void {
+  try {
+    execFileSync('/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings', ['-u'], {
+      timeout: 500,
+      stdio: 'ignore',
+    });
+  } catch {
+    // Best-effort notification for fallback plist updates.
+  }
+}
+
 /**
  * Temporarily borrow a conflicting macOS launcher hotkey while Screen Companion
  * holds it, saving the prior preference so it can be restored cleanly on exit
@@ -59,29 +82,34 @@ export function borrowConflictingShortcut(
   if (!target) return { ok: false, error: `Unknown shortcut source: ${source}` };
   let previousValue: string | null = null;
   if (!options?.dryRun) {
-    try {
-      previousValue = execFileSync('defaults', ['read', target.domain, target.key], {
-        timeout: 400,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-    } catch {
-      previousValue = null;
-    }
-    try {
-      if (source === 'spotlight') {
-        execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled false', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+    if (source === 'spotlight' && nativeSymbolicHotKeyHandler?.('borrow', 64)) {
+      previousValue = 'cgs:true';
+    } else {
+      try {
+        previousValue = execFileSync('defaults', ['read', target.domain, target.key], {
           timeout: 400,
-          stdio: 'ignore',
-        });
-      } else if (target.disableArgs.length > 0) {
-        execFileSync('defaults', ['write', target.domain, target.key, ...target.disableArgs], {
-          timeout: 400,
-          stdio: 'ignore',
-        });
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        previousValue = null;
       }
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      try {
+        if (source === 'spotlight') {
+          execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled false', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+            timeout: 400,
+            stdio: 'ignore',
+          });
+          notifySymbolicHotKeysChanged();
+        } else if (target.disableArgs.length > 0) {
+          execFileSync('defaults', ['write', target.domain, target.key, ...target.disableArgs], {
+            timeout: 400,
+            stdio: 'ignore',
+          });
+        }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
     }
   }
   const record: BorrowedShortcutRecord = {
@@ -108,11 +136,14 @@ export function restoreBorrowedShortcuts(
   for (const rec of targets) {
     if (platform === 'darwin' && !options?.dryRun) {
       try {
-        if (rec.source === 'spotlight') {
+        if (rec.source === 'spotlight' && rec.previousValue === 'cgs:true' && nativeSymbolicHotKeyHandler?.('restore', 64, true)) {
+          // Restored immediately via CoreGraphics WindowServer.
+        } else if (rec.source === 'spotlight') {
           execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled true', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
             timeout: 400,
             stdio: 'ignore',
           });
+          notifySymbolicHotKeysChanged();
         } else if (rec.previousValue !== null) {
           execFileSync('defaults', ['write', rec.domain, rec.key, '-string', rec.previousValue], {
             timeout: 400,

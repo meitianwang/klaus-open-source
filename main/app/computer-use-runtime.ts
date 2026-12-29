@@ -16,6 +16,8 @@ import { ComputerUseTelemetry, COMPUTER_USE_TELEMETRY_EVENTS } from '../services
 import type { ComputerUseTaskScope } from '../services/computer-use/policy';
 import type { ComputerUseBackend } from '../services/computer-use/types';
 import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
+import { COMPANION_CORE_TOOLS } from '../services/computer-use/tools';
+import { setNativeSymbolicHotKeyHandler } from './shortcuts';
 import { ComputerUseActionLedger, type ComputerUseUndoResult } from '../services/computer-use/action-ledger';
 import {
   ComputerUseFastTrack,
@@ -54,7 +56,6 @@ import type { PipService } from '../services/pip';
 import { RecorderPanel } from './recorder-panel';
 import { AiCursorOverlay } from './ai-cursor-overlay';
 import { CompanionNotesWindow } from './companion-notes-window';
-import { CompanionScreenVeil, type CompanionVeilPhase } from './companion-screen-veil';
 import { ComputerUseConfirmCard } from './computer-use-confirm-card';
 import { ComputerUseDiagnosticsHud } from './computer-use-diagnostics-hud';
 import { ComputerUseOverlay } from './computer-use-overlay';
@@ -263,6 +264,20 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         }
       : undefined,
   });
+  if (process.platform === 'darwin') {
+    setNativeSymbolicHotKeyHandler((op, hotKeyId, enabled) => {
+      if (!native.availability().available) return false;
+      void native.request({
+        resourceId: 'symbolic-hotkey',
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: 1,
+        method: op === 'borrow' ? 'borrowSymbolicHotKey' : 'restoreSymbolicHotKey',
+        args: op === 'borrow' ? { hotKeyId } : { hotKeyId, enabled: enabled !== false },
+      }, AbortSignal.timeout(1500)).catch(() => {});
+      return true;
+    });
+  }
   const diagnostics = new ComputerUseDiagnosticsCollector(deps.configRoot);
   const diagnosticsHud = new ComputerUseDiagnosticsHud({
     language: () => resolvedLanguage(),
@@ -291,9 +306,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       }
       signal.throwIfAborted(); await deps.enabledChanged(signal);
     },
-  });
-  const companionVeil = new CompanionScreenVeil({
-    log: message => deps.log('companion-screen-veil', message),
   });
   const desktopCanvases = new DesktopCanvasWindowManager({
     log: message => deps.log('desktop-canvas-windows', message),
@@ -357,8 +369,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const lang = deps.language?.();
     return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   };
-  let companionVeilVoicePhase: CompanionVeilPhase = 'idle';
-  let guardConfirmActive = false;
   let cursorDepartedTurn: string | undefined;
   let virtualInputRoutingActive = false;
   let virtualInputRoutingSeq = 0;
@@ -404,22 +414,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       && policy.get().companionFocusLock === true;
     setVirtualInputRoutingNative(want);
   };
-  const syncCompanionVeil = (): void => {
-    const current = policy.get();
-    const phase: CompanionVeilPhase = guardConfirmActive
-      ? 'guard'
-      : yieldBarOwner
-        ? 'paused'
-        : overlayOwner
-          ? 'controlling'
-          : companionVeilVoicePhase;
-    companionVeil.setState({
-      phase,
-      style: current.companionVeilStyle,
-      targetDisplayId: current.companionDisplayId !== undefined ? String(current.companionDisplayId) : 'auto',
-      allowCapture: current.companionAllowModelSeeUi,
-    });
-  };
   const syncWorkspaceSettings = (): void => {
     const current = policy.get();
     sessionArchive.configure({
@@ -437,7 +431,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       keyboard: current.softYieldKeyboardMs,
       click: current.softYieldClickMs,
     });
-    syncCompanionVeil();
     if (process.platform === 'darwin' && native.availability().available) {
       void native.request({
         resourceId: 'companion-gesture-tap',
@@ -601,19 +594,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onDecision: (requestId, decision, method) => {
       confirmCoordinator.respond(requestId, decision, method);
     },
-    onHoverPauseChange: (requestId, paused) => {
-      confirmCoordinator.setHoverPaused(requestId, paused);
-    },
   });
   confirmCoordinator = new InPlaceConfirmCoordinator({
     present: card => {
-      guardConfirmActive = true;
-      syncCompanionVeil();
       confirmCard.present(card);
     },
     dismiss: requestId => {
-      guardConfirmActive = false;
-      syncCompanionVeil();
       confirmCard.dismiss(requestId);
     },
     displays: () => confirmCard.displays(),
@@ -687,12 +673,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           phase: event.kind === 'click' ? 'clicking' : 'moving',
           button: event.button ?? 'left',
         });
-        if (event.kind === 'click') companionVeil.pulseAt(dip, 'click');
         return;
       }
       if (event.kind === 'click') {
         aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left' });
-        companionVeil.pulseAt(dip, 'click');
       } else if (event.kind === 'drag' && event.to) {
         aiCursorOverlay.animateDrag(event.point, event.to, { space: event.space });
       } else {
@@ -729,7 +713,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   // escape watch itself could arm; that session's turn end or release hides it.
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;
-    syncCompanionVeil();
     syncVirtualInputRouting();
     if (yieldBarOwner) {
       overlay.hide();
@@ -759,7 +742,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (closing || overlayOwner || yieldBarOwner || screenGuide.list().length > 0) return;
       // Release idle Chromium overlay renderers after 60s of inactivity to keep background RSS low.
       aiCursorOverlay.hide();
-      companionVeil.hide();
     }, 60_000);
     idleOverlayDisposeTimer.unref?.();
   };
@@ -777,7 +759,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
     if (changed) {
-      syncCompanionVeil();
       syncVirtualInputRouting();
       deps.onControlStateChange?.();
       scheduleIdleOverlayDisposal();
@@ -1226,7 +1207,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
-      syncCompanionVeil();
       setVirtualInputRoutingNative(false);
       void escapeWatcher.stop();
       void userYieldWatcher.stop();
@@ -1247,7 +1227,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
-      syncCompanionVeil();
       setVirtualInputRoutingNative(false);
       void lockedUseWatcher.stop();
       void userYieldWatcher.stop();
@@ -1285,14 +1264,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         return s.enabled || s.companionEnabled;
       } catch { return false; }
     },
-    tools: () => {
+    tools: (sessionId?: string) => {
       try {
-        if (policy.get().enabled) return [...connector.tools, ...RECORDING_TOOLS];
+        const isCompanion = Boolean(sessionId && policy.isCompanionSession(sessionId));
+        if (policy.get().enabled) {
+          return isCompanion ? [...COMPANION_CORE_TOOLS] : [...connector.tools, ...RECORDING_TOOLS];
+        }
         for (const id of owners.keys()) {
           try { if (policy.taskScope(id) && policy.sessionSettings(id).enabled) return [...connector.tools, ...RECORDING_TOOLS]; } catch { /* ignore */ }
         }
         if (policy.get().companionEnabled) {
-          return connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
+          return isCompanion
+            ? COMPANION_CORE_TOOLS.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name))
+            : connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
         }
       } catch { /* fall through */ }
       return [...connector.tools, ...RECORDING_TOOLS];
@@ -1568,14 +1552,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     syncBannerVisibility(): void {
       syncControlBannerVisibility();
     },
-    setVeilPhase(phase: CompanionVeilPhase): void {
-      companionVeilVoicePhase = phase;
-      syncCompanionVeil();
-    },
-    setCompanionVeilVoicePhase(phase: CompanionVeilPhase): void {
-      companionVeilVoicePhase = phase;
-      syncCompanionVeil();
-    },
     appendReviewAudio(sessionId: string, pcmBase64: string, options?: { sampleRate?: number; channels?: number; direction?: 'uplink' | 'downlink' }): Promise<boolean> {
       return sessionArchive.appendVideoAudio(sessionId, pcmBase64, options);
     },
@@ -1808,6 +1784,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     shutdown(): Promise<{ complete: boolean }> {
       if (shutdownFlight) return shutdownFlight;
       closing = true;
+      setNativeSymbolicHotKeyHandler(null);
       setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }
       lastCompanionSteerAt.clear();
@@ -1824,7 +1801,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         confirmCoordinator.cancelSession(undefined, 'aborted');
         confirmCard.destroy();
         diagnosticsHud.destroy();
-        companionVeil.destroy();
         desktopCanvases.destroy();
         companionNotesWindow.destroy();
         aiCursorOverlay.destroy();

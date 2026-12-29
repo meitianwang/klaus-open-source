@@ -9,9 +9,9 @@ export interface SoftYieldQuietPeriodsMs {
 }
 
 export const DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS: Readonly<SoftYieldQuietPeriodsMs> = {
-  pointer: 900,
-  keyboard: 1800,
-  click: 1600,
+  pointer: 0,
+  keyboard: 0,
+  click: 0,
 };
 
 export const DEFAULT_SOFT_YIELD_ESCALATION_EVENTS = 3;

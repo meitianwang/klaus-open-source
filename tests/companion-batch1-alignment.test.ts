@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { Harness } from './harness';
-import { companionScreenVeilHtml, COMPANION_VEIL_WINDOW_TITLE } from '../main/app/companion-screen-veil';
 import { HOST_OVERLAY_WINDOW_TITLES } from '../main/app/computer-use-overlay';
 import { desktopCanvasHtml, DESKTOP_CANVAS_MAX_WINDOWS, DESKTOP_CANVAS_WINDOW_TITLE } from '../main/app/desktop-canvas-windows';
 import { aiCursorOverlayHtml, computeBezierDeparturePath, type AiCursorStyle } from '../main/app/ai-cursor-overlay';
@@ -17,16 +16,11 @@ import { diagnoseShortcutConflict } from '../main/app/shortcuts';
 
 const h = new Harness();
 
-h.test('companion screen veil renders all active phases and styles cleanly', () => {
-  assert.equal(COMPANION_VEIL_WINDOW_TITLE, 'Klaus Screen Veil');
-  assert.ok(HOST_OVERLAY_WINDOW_TITLES.includes(COMPANION_VEIL_WINDOW_TITLE));
-  for (const phase of ['listening', 'controlling', 'paused', 'guard'] as const) {
-    const html = companionScreenVeilHtml({ phase, style: 'glow' });
-    assert.match(html, new RegExp(`data-phase="${phase}"`));
-    assert.match(html, /data-style="glow"/);
-    assert.match(html, /__klausSetVeil/);
-    assert.match(html, /__klausPulseVeil/);
-  }
+h.test('overlay window allowlist registers active floating companion surfaces', () => {
+  assert.ok(HOST_OVERLAY_WINDOW_TITLES.includes(DESKTOP_CANVAS_WINDOW_TITLE));
+  assert.ok(HOST_OVERLAY_WINDOW_TITLES.includes(PERMISSION_VEIL_WINDOW_TITLE));
+  assert.ok(HOST_OVERLAY_WINDOW_TITLES.includes(PERMISSION_ARROW_WINDOW_TITLE));
+  assert.ok(HOST_OVERLAY_WINDOW_TITLES.includes(COMPANION_NOTES_WINDOW_TITLE));
 });
 
 h.test('screen guide supports 11 ink tools, 11 typography tiers, icon tokens, and full-clear notice', () => {
@@ -160,7 +154,7 @@ h.test('soft-yield updates quiet periods, holds while user is busy, and enforces
 h.test('prompts, per-frame telemetry header, and shortcut conflict diagnostics match spec', () => {
   assert.ok(SCREEN_COMPANION_BASE_PROMPT.includes('[frame_telemetry]'));
   assert.ok(SCREEN_COMPANION_BASE_PROMPT.includes('batch_actions'));
-  assert.ok(SCREEN_COMPANION_BASE_PROMPT.includes('ink_tool'));
+  assert.ok(SCREEN_COMPANION_BASE_PROMPT.includes('show_screen_guide'));
 
   const rtPrompt = buildCompanionRealtimeInstructions({
     appName: 'Google Chrome',

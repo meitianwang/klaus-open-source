@@ -637,9 +637,10 @@ h.test('P1-1: SoftYieldController enforces three quiet periods, auto-resumes, an
     },
   });
 
-  // Verify default quiet period ordering (pointer < click < keyboard).
-  strict.ok(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.pointer < DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click);
-  strict.ok(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click < DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.keyboard);
+  // Default quiet periods are 0 ms across all three categories for zero artificial latency.
+  strict.equal(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.pointer, 0);
+  strict.equal(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click, 0);
+  strict.equal(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.keyboard, 0);
 
   // Brief pointer bump enters soft-yield without hard pause.
   const r1 = controller.recordInput('s1', 't1', 'pointer');
@@ -1110,8 +1111,8 @@ h.test('P0-4-A & P0-4-B: clearSession preservePersistent keeps persistent guides
 });
 
 h.test('P1-1-A & P0-3: pointer soft-yield auto-resume supplies 0.8s presence floor and companion steer supplies restoreTargetFocus', async () => {
-  // Click quiet period includes 100ms margin above 1500ms native discrete guard.
-  strict.ok(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click >= 1600);
+  // Default quiet periods are 0 ms across pointer/click/keyboard for zero artificial delay.
+  strict.equal(DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click, 0);
 
   let now = 80_000;
   const softYield = new SoftYieldController({
@@ -1162,7 +1163,7 @@ h.test('P1-1-A & P0-3: pointer soft-yield auto-resume supplies 0.8s presence flo
   await connector.call('get_desktop_screenshot', {}, makeCtx('s-grace', 't1'));
   await connector.call('desktop_click', { x: 120, y: 120 }, makeCtx('s-grace', 't1'));
   const actionReq = sent.find(r => r.method === 'desktopAction')!;
-  strict.equal(actionReq.args.presenceIdleFloorSec, 0.8);
+  strict.equal(actionReq.args.presenceIdleFloorSec, undefined);
   strict.equal(actionReq.args.restoreTargetFocus, true);
   strict.equal(typeof actionReq.args.steerAtMs, 'number');
 

@@ -1364,3 +1364,79 @@ export const COMPUTER_USE_TOOLS = [
     "name": "read_task_notes"
   }
 ] as const;
+
+/**
+ * Ultra-compact 5-tool schema set for Screen Companion sessions (<= 2 KB serialized)
+ * to eliminate per-turn prompt bloat while preserving full desktop control, app/URL launch,
+ * batched mixed-key execution, and on-screen annotations.
+ */
+export const COMPANION_CORE_TOOLS = [
+  {
+    name: 'get_desktop_screenshot',
+    description: 'Capture current desktop frame with live cursor.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        image_detail: { type: 'string', enum: ['fast', 'standard', 'original'] },
+        view_mode: { type: 'string', enum: ['full', 'active_window', 'active_display'] },
+      },
+    },
+  },
+  {
+    name: 'batch_actions',
+    description: 'Run 1-16 desktop steps atomically (click/move/scroll/type_text/press_key/paste/wait/confirm) and return one fresh frame.',
+    inputSchema: {
+      type: 'object',
+      required: ['steps'],
+      properties: {
+        mode: { type: 'string', enum: ['desktop', 'ax'] },
+        observe_after: { type: 'boolean' },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['action'],
+            properties: {
+              action: { type: 'string' },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              text: { type: 'string' },
+              key: { type: 'string' },
+              delta_y: { type: 'integer' },
+              ms: { type: 'integer' },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'open_app',
+    description: 'Focus or launch an app and return a fresh frame.',
+    inputSchema: {
+      type: 'object',
+      required: ['app'],
+      properties: { app: { type: 'string' }, observe_after: { type: 'boolean' } },
+    },
+  },
+  {
+    name: 'open_url',
+    description: 'Open an http(s) URL in the default browser.',
+    inputSchema: {
+      type: 'object',
+      required: ['url'],
+      properties: { url: { type: 'string' } },
+    },
+  },
+  {
+    name: 'show_screen_guide',
+    description: 'Draw or clear on-screen highlight/arrow/platter guides.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clear: { type: 'boolean' },
+        annotations: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+] as const;

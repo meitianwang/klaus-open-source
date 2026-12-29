@@ -18,7 +18,7 @@ export interface HostMcpCallContext {
 }
 export interface HostMcpServerDeps {
   name: string;
-  tools(): unknown[];
+  tools(sessionId?: string): unknown[];
   currentTurn(sessionId: string): string | undefined;
   call(name: string, args: Row, context: HostMcpCallContext): Promise<unknown>;
   enabled?(): boolean;
@@ -173,7 +173,7 @@ export class HostMcpServer {
     const result = (value: unknown) => this.send(response, 200, { jsonrpc: '2.0', id, result: value });
     switch (body.method) {
       case 'ping': result({}); return;
-      case 'tools/list': result({ tools: this.deps.tools() }); return;
+      case 'tools/list': result({ tools: this.deps.tools(owner.id) }); return;
       case 'resources/list': result({ resources: [] }); return;
       case 'resources/templates/list': result({ resourceTemplates: [] }); return;
       case 'prompts/list': result({ prompts: [] }); return;
@@ -185,7 +185,7 @@ export class HostMcpServer {
     const ownedCalls = [...connection.owner.sessions.values()].reduce((sum, session) => sum + session.calls.size, 0);
     if (connection.calls.has(id) || ownedCalls >= 16 || this.operations.size >= 64) { this.send(response, 429); return Promise.resolve(); }
     const turnId = this.deps.currentTurn(connection.owner.id), name = params.name;
-    if (!turnId || typeof name !== 'string' || !this.deps.tools().some(tool => record(tool)?.name === name) || (params.arguments !== undefined && !record(params.arguments))) {
+    if (!turnId || typeof name !== 'string' || !this.deps.tools(connection.owner.id).some(tool => record(tool)?.name === name) || (params.arguments !== undefined && !record(params.arguments))) {
       this.send(response, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'A known tool and active conversation turn are required' } }); return Promise.resolve();
     }
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' }); response.flushHeaders();

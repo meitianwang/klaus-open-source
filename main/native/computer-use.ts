@@ -48,6 +48,8 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'desktopAction',
   'batchExecute',
   'triggerSymbolicHotKey',
+  'borrowSymbolicHotKey',
+  'restoreSymbolicHotKey',
   'axState',
   'releaseAxAssertions',
   'setCursorIsolation',

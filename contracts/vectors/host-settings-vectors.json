@@ -32,11 +32,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -47,7 +46,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": false,
@@ -80,11 +79,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -95,7 +93,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -128,11 +126,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -143,7 +140,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -176,11 +173,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -191,7 +187,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -229,11 +225,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -244,7 +239,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -277,11 +272,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -292,7 +286,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -325,11 +319,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -340,7 +333,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -373,11 +366,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -388,7 +380,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       },
       {
         "enabled": true,
@@ -424,11 +416,10 @@
         "companionSoundCue": true,
         "companionTtsSummary": false,
         "companionFocusLock": true,
-        "companionVeilStyle": "glow",
         "companionCursorStyle": "companion",
-        "softYieldPointerMs": 900,
-        "softYieldKeyboardMs": 1800,
-        "softYieldClickMs": 1600,
+        "softYieldPointerMs": 0,
+        "softYieldKeyboardMs": 0,
+        "softYieldClickMs": 0,
         "companionDisplayId": "auto",
         "companionCaptureQuality": "fast",
         "companionVoiceSpeed": 1,
@@ -439,7 +430,7 @@
         "companionBlossomBrightenMs": 220,
         "companionBlossomDimMs": 480,
         "companionWaveformFallSpeed": 0.32,
-        "companionCaptureFps": 5
+        "companionCaptureFps": 30
       }
     ],
     "mutations": [
@@ -475,11 +466,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -490,7 +480,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.enabled": "0"
@@ -528,11 +518,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -543,7 +532,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.enabled": "1"
@@ -586,11 +575,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -601,7 +589,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.allowed_apps": "[\"Notes\",\"Mail\"]",
@@ -640,11 +628,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -655,7 +642,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.pointer_speed": "medium"
@@ -693,11 +680,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -708,7 +694,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.yield_on_input": "0"
@@ -749,11 +735,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -764,7 +749,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "feature_models.computer_use_fast": "antigravity:gemini-2.5-flash",
@@ -804,11 +789,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -819,7 +803,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.quota_guard_enabled": "1",
@@ -859,11 +843,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -874,7 +857,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.custom_rules": "Stay inside the active tab.",
@@ -913,11 +896,10 @@
           "companionSoundCue": true,
           "companionTtsSummary": false,
           "companionFocusLock": true,
-          "companionVeilStyle": "glow",
           "companionCursorStyle": "companion",
-          "softYieldPointerMs": 900,
-          "softYieldKeyboardMs": 1800,
-          "softYieldClickMs": 1600,
+          "softYieldPointerMs": 0,
+          "softYieldKeyboardMs": 0,
+          "softYieldClickMs": 0,
           "companionDisplayId": "auto",
           "companionCaptureQuality": "fast",
           "companionVoiceSpeed": 1,
@@ -928,7 +910,7 @@
           "companionBlossomBrightenMs": 220,
           "companionBlossomDimMs": 480,
           "companionWaveformFallSpeed": 0.32,
-          "companionCaptureFps": 5
+          "companionCaptureFps": 30
         },
         "kv": {
           "computer_use.custom_rules": "",

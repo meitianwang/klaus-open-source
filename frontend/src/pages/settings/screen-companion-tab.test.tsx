@@ -126,15 +126,25 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     expect(scHost.querySelector('#screen-companion-keep-active')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-shortcut-title')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-pointer-speed-title')).not.toBeNull()
-    expect(scHost.querySelector('#screen-companion-custom-rules-input')).not.toBeNull()
-    expect(scHost.querySelector('#screen-companion-notes-title')).not.toBeNull()
-    const advanced = scHost.querySelector('details[data-screen-companion-advanced="true"]') as HTMLDetailsElement | null
+    // Top-level settings stay focused (<= 8 controls); internal/tuning knobs stay hidden under Developer Settings.
+    const advanced = scHost.querySelector('details[data-screen-companion-advanced="true"][data-developer-settings="true"]') as HTMLDetailsElement | null
     expect(advanced).not.toBeNull()
     expect(advanced?.open).toBe(false)
-    // Must not carry onboarding or allowed-apps whitelist on Screen Companion page.
+    expect(scHost.querySelector('#screen-companion-custom-rules-input')).toBeNull()
+    expect(scHost.querySelector('#screen-companion-notes-title')).toBeNull()
+    expect(scHost.querySelector('#screen-companion-focus-lock')).toBeNull()
+    expect(scHost.textContent).not.toContain('Ambient Screen Veil')
+    expect(scHost.textContent).not.toContain('屏幕边缘环境光蒙版')
+    // Must not carry onboarding or allowed-apps whitelist from Computer Use page.
     expect(scHost.querySelector('#computer-use-launch-onboarding')).toBeNull()
     expect(scHost.querySelector('#computer-use-apps-title')).toBeNull()
-    // Focus lock defaults to true (keeps foreground app focused during passive background updates).
+    // Opening Developer Settings reveals the tuning & debug controls (including Focus Lock = true).
+    flushSync(() => {
+      advanced!.open = true
+      advanced!.dispatchEvent(new domWindow.Event('toggle') as unknown as Event)
+    })
+    expect(scHost.querySelector('#screen-companion-custom-rules-input')).not.toBeNull()
+    expect(scHost.querySelector('#screen-companion-notes-title')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-focus-lock')?.getAttribute('aria-checked')).toBe('true')
     scRoot.unmount()
 

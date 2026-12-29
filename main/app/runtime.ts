@@ -5016,7 +5016,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (event.kind === 'input_audio_buffer.speech_started') {
         if (companionVoicePhase !== 'listening') {
           companionVoicePhase = 'listening';
-          computerUse?.setVeilPhase('listening');
           syncTrayStateRef?.();
         }
         if (computerUse?.isControlling(event.sessionId)) {
@@ -5029,13 +5028,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (event.kind === 'response.audio.delta' || event.kind === 'response.output_audio.delta') {
         if (companionVoicePhase !== 'speaking') {
           companionVoicePhase = 'speaking';
-          computerUse?.setVeilPhase('listening');
           syncTrayStateRef?.();
         }
       } else if (event.kind === 'response.done' || event.kind === 'response.audio.done' || event.kind === 'response.output_audio.done') {
         if (companionVoicePhase === 'speaking') {
           companionVoicePhase = 'listening';
-          computerUse?.setVeilPhase('listening');
           syncTrayStateRef?.();
         }
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
@@ -5063,7 +5060,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       quickInput.setBackgroundThrottling(!live);
       if (!live) {
         companionVoicePhase = 'idle';
-        computerUse?.setCompanionVeilVoicePhase('idle');
         lastSyncedRealtimeContextDigest = '';
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
@@ -5071,7 +5067,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else {
         companionVoicePhase = 'listening';
-        computerUse?.setCompanionVeilVoicePhase('listening');
         if (phase === 'active' && !realtimeContextSyncTimer) {
           realtimeContextSyncTimer = setInterval(() => {
             syncCompanionRealtimeContext?.();

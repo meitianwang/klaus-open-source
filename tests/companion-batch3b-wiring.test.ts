@@ -3,7 +3,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness } from './harness';
-import { COMPANION_VEIL_PALETTE, companionScreenVeilHtml } from '../main/app/companion-screen-veil';
 import { screenGuideOverlayHtml } from '../main/app/screen-guide-overlay';
 import { desktopCanvasHtml } from '../main/app/desktop-canvas-windows';
 import { aiCursorOverlayHtml } from '../main/app/ai-cursor-overlay';
@@ -45,16 +44,16 @@ function makeCtx(sessionId: string, turnId: string): ComputerUseContext {
   };
 }
 
-h.test('R2-06: companion veil palette distinguishes controlling, listening, paused, and guard accurately', () => {
-  strict.ok(COMPANION_VEIL_PALETTE.controlling.primary.includes('16, 185, 129'), 'controlling is emerald green');
-  strict.ok(COMPANION_VEIL_PALETTE.listening.primary.includes('6, 182, 212'), 'listening is cyan blue');
-  strict.ok(COMPANION_VEIL_PALETTE.paused.primary.includes('245, 158, 11'), 'paused is amber');
-  strict.ok(COMPANION_VEIL_PALETTE.guard.primary.includes('239, 68, 68'), 'guard is crimson');
-  for (const phase of ['controlling', 'listening', 'paused', 'guard'] as const) {
-    const html = companionScreenVeilHtml({ phase, style: 'glow' });
-    strict.ok(html.includes(`data-phase="${phase}"`));
-    strict.ok(html.includes(COMPANION_VEIL_PALETTE[phase].primary));
-  }
+h.test('pacing review pill uses clean countdown without hover-pause CSS', () => {
+  const html = pacingReviewRingHtml({
+    requestId: 'req-pill',
+    actionLabel: 'Click button',
+    reason: 'Review step',
+    riskCategory: 'send',
+    timeoutMs: 2000,
+  }, 'en');
+  strict.ok(html.includes('data-confirm-mode="pacing"'));
+  strict.equal(html.includes('animation-play-state: paused'), false, 'no fake hover-pause CSS');
 });
 
 h.test('R2-07 & R2-19: guide overlay parses Markdown, uses destination-out eraser, honors preserveOnInterrupt, and persists platter drag', () => {
@@ -121,7 +120,7 @@ h.test('R2-08 & R2-16: confirm card never denies on blur, renders aligned footer
   }, 'zh');
   strict.ok(zhHtml.includes('点击 / Tab 确认 · 语音可放行 · Esc 取消'));
   strict.ok(zhHtml.includes('data-mode="guardian"'));
-  strict.ok(zhHtml.includes('data-guardian-state="blocked"'));
+  strict.equal(zhHtml.includes('data-guardian-state'), false);
   const ringHtml = pacingReviewRingHtml({
     requestId: 'req-2',
     actionLabel: 'Confirm step',
@@ -129,7 +128,8 @@ h.test('R2-08 & R2-16: confirm card never denies on blur, renders aligned footer
     riskCategory: 'explicit',
     timeoutMs: 3000,
   }, 'zh');
-  strict.ok(ringHtml.includes('hover') || ringHtml.includes('paused'));
+  strict.ok(ringHtml.includes('data-confirm-mode="pacing"'));
+  strict.equal(ringHtml.includes('animation-play-state: paused'), false);
 
   const styles = (['companion', 'system', 'black', 'cua', 'clickEffects'] as const).map(style => aiCursorOverlayHtml({
     phase: 'clicking',

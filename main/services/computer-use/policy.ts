@@ -43,7 +43,6 @@ const COMPANION_AUTO_VOICE = 'computer_use.companion_auto_voice';
 const COMPANION_SOUND_CUE = 'computer_use.companion_sound_cue';
 const COMPANION_TTS_SUMMARY = 'computer_use.companion_tts_summary';
 const COMPANION_FOCUS_LOCK = 'computer_use.companion_focus_lock';
-const COMPANION_VEIL_STYLE = 'computer_use.companion_veil_style';
 const COMPANION_CURSOR_STYLE = 'computer_use.companion_cursor_style';
 const SOFT_YIELD_POINTER_MS = 'computer_use.soft_yield_pointer_ms';
 const SOFT_YIELD_KEYBOARD_MS = 'computer_use.soft_yield_keyboard_ms';
@@ -64,13 +63,11 @@ export type CompanionModelSpeed = 'fast' | 'balanced' | 'deliberate';
 export const DEFAULT_COMPANION_MODEL_SPEED: CompanionModelSpeed = 'fast';
 export type CompanionDefaultInput = 'voice' | 'text';
 export const DEFAULT_COMPANION_DEFAULT_INPUT: CompanionDefaultInput = 'voice';
-export type CompanionVeilStyleSetting = 'glow' | 'subtle' | 'off';
 export type CompanionCursorStyleSetting = 'companion' | 'system' | 'black' | 'cua' | 'clickEffects';
 export type CompanionCaptureQualitySetting = 'fast' | 'balanced' | 'high';
 export type CompanionWaveformPresetSetting = 'calm' | 'balanced' | 'reactive' | 'vivid';
 const COMPANION_MODEL_SPEEDS = new Set<CompanionModelSpeed>(['fast', 'balanced', 'deliberate']);
 const COMPANION_DEFAULT_INPUTS = new Set<CompanionDefaultInput>(['voice', 'text']);
-const COMPANION_VEIL_STYLES = new Set<CompanionVeilStyleSetting>(['glow', 'subtle', 'off']);
 const COMPANION_CURSOR_STYLES = new Set<CompanionCursorStyleSetting>(['companion', 'system', 'black', 'cua', 'clickEffects']);
 const COMPANION_CAPTURE_QUALITIES = new Set<CompanionCaptureQualitySetting>(['fast', 'balanced', 'high']);
 const COMPANION_WAVEFORM_PRESETS = new Set<CompanionWaveformPresetSetting>(['calm', 'balanced', 'reactive', 'vivid']);
@@ -147,15 +144,13 @@ export interface ComputerUseSettings {
   companionTtsSummary: boolean;
   /** Keep foreground target app focused during passive island background updates (default true). */
   companionFocusLock: boolean;
-  /** Ambient full-screen visual veil style during listening/control/paused states (default glow). */
-  companionVeilStyle: CompanionVeilStyleSetting;
   /** Independent AI visual cursor treatment (default companion). */
   companionCursorStyle: CompanionCursorStyleSetting;
-  /** Soft-yield quiet period in ms for physical pointer movement (300..5000, default 900). */
+  /** Soft-yield quiet period in ms for physical pointer movement (0..5000, default 0). */
   softYieldPointerMs: number;
-  /** Soft-yield quiet period in ms for physical keyboard input (500..6000, default 1800). */
+  /** Soft-yield quiet period in ms for physical keyboard input (0..6000, default 0). */
   softYieldKeyboardMs: number;
-  /** Soft-yield quiet period in ms for physical mouse clicks (500..6000, default 1600). */
+  /** Soft-yield quiet period in ms for physical mouse clicks (0..6000, default 0). */
   softYieldClickMs: number;
   /** Preferred target display ID (`'auto'` follows pointer display). */
   companionDisplayId: string;
@@ -177,7 +172,7 @@ export interface ComputerUseSettings {
   companionBlossomDimMs: number;
   /** 12-band FFT waveform fall/decay speed (0.05..1.0, default 0.32). */
   companionWaveformFallSpeed: number;
-  /** Target capture / review frame rate in FPS (1..15, default 5). */
+  /** Target capture / review frame rate in FPS (1..60, default 30). */
   companionCaptureFps: number;
 }
 export interface ComputerUseApp {
@@ -599,17 +594,13 @@ export class ComputerUsePolicyService {
       companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
       companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
       companionFocusLock: readBoolFlag(db, COMPANION_FOCUS_LOCK, true),
-      companionVeilStyle: (() => {
-        const raw = read(db, COMPANION_VEIL_STYLE);
-        return raw && COMPANION_VEIL_STYLES.has(raw as CompanionVeilStyleSetting) ? raw as CompanionVeilStyleSetting : 'glow';
-      })(),
       companionCursorStyle: (() => {
         const raw = read(db, COMPANION_CURSOR_STYLE);
         return raw && COMPANION_CURSOR_STYLES.has(raw as CompanionCursorStyleSetting) ? raw as CompanionCursorStyleSetting : 'companion';
       })(),
-      softYieldPointerMs: readClampedInt(db, SOFT_YIELD_POINTER_MS, 900, 300, 5000),
-      softYieldKeyboardMs: readClampedInt(db, SOFT_YIELD_KEYBOARD_MS, 1800, 500, 6000),
-      softYieldClickMs: readClampedInt(db, SOFT_YIELD_CLICK_MS, 1600, 500, 6000),
+      softYieldPointerMs: readClampedInt(db, SOFT_YIELD_POINTER_MS, 0, 0, 5000),
+      softYieldKeyboardMs: readClampedInt(db, SOFT_YIELD_KEYBOARD_MS, 0, 0, 6000),
+      softYieldClickMs: readClampedInt(db, SOFT_YIELD_CLICK_MS, 0, 0, 6000),
       companionDisplayId: (read(db, COMPANION_DISPLAY_ID) ?? 'auto').trim() || 'auto',
       companionCaptureQuality: (() => {
         const raw = read(db, COMPANION_CAPTURE_QUALITY);
@@ -633,7 +624,7 @@ export class ComputerUsePolicyService {
         const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
         return Number.isFinite(parsed) ? Math.max(0.05, Math.min(1.0, Math.round(parsed * 100) / 100)) : 0.32;
       })(),
-      companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 5, 1, 15),
+      companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 30, 1, 60),
     };
   }
   get(): ComputerUseSettings { return withSettingsDb(this.deps.configRoot, db => this.settings(db)); }
@@ -732,17 +723,13 @@ export class ComputerUsePolicyService {
         companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
         companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
         companionFocusLock: readBoolFlag(db, COMPANION_FOCUS_LOCK, true),
-        companionVeilStyle: (() => {
-          const raw = read(db, COMPANION_VEIL_STYLE);
-          return raw && COMPANION_VEIL_STYLES.has(raw as CompanionVeilStyleSetting) ? raw as CompanionVeilStyleSetting : 'glow';
-        })(),
         companionCursorStyle: (() => {
           const raw = read(db, COMPANION_CURSOR_STYLE);
           return raw && COMPANION_CURSOR_STYLES.has(raw as CompanionCursorStyleSetting) ? raw as CompanionCursorStyleSetting : 'companion';
         })(),
-        softYieldPointerMs: readClampedInt(db, SOFT_YIELD_POINTER_MS, 900, 300, 5000),
-        softYieldKeyboardMs: readClampedInt(db, SOFT_YIELD_KEYBOARD_MS, 1800, 500, 6000),
-        softYieldClickMs: readClampedInt(db, SOFT_YIELD_CLICK_MS, 1600, 500, 6000),
+        softYieldPointerMs: readClampedInt(db, SOFT_YIELD_POINTER_MS, 0, 0, 5000),
+        softYieldKeyboardMs: readClampedInt(db, SOFT_YIELD_KEYBOARD_MS, 0, 0, 6000),
+        softYieldClickMs: readClampedInt(db, SOFT_YIELD_CLICK_MS, 0, 0, 6000),
         companionDisplayId: (read(db, COMPANION_DISPLAY_ID) ?? 'auto').trim() || 'auto',
         companionCaptureQuality: (() => {
           const raw = read(db, COMPANION_CAPTURE_QUALITY);
@@ -766,7 +753,7 @@ export class ComputerUsePolicyService {
           const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
           return Number.isFinite(parsed) ? Math.max(0.05, Math.min(1.0, Math.round(parsed * 100) / 100)) : 0.32;
         })(),
-        companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 5, 1, 15),
+        companionCaptureFps: readClampedInt(db, COMPANION_CAPTURE_FPS, 30, 1, 60),
       };
     });
   }
@@ -1079,20 +1066,17 @@ export class ComputerUsePolicyService {
         if (typeof value.companionSoundCue === 'boolean') write(db, COMPANION_SOUND_CUE, value.companionSoundCue ? '1' : '0');
         if (typeof value.companionTtsSummary === 'boolean') write(db, COMPANION_TTS_SUMMARY, value.companionTtsSummary ? '1' : '0');
         if (typeof value.companionFocusLock === 'boolean') write(db, COMPANION_FOCUS_LOCK, value.companionFocusLock ? '1' : '0');
-        if (typeof value.companionVeilStyle === 'string' && COMPANION_VEIL_STYLES.has(value.companionVeilStyle as CompanionVeilStyleSetting)) {
-          write(db, COMPANION_VEIL_STYLE, value.companionVeilStyle);
-        }
         if (typeof value.companionCursorStyle === 'string' && COMPANION_CURSOR_STYLES.has(value.companionCursorStyle as CompanionCursorStyleSetting)) {
           write(db, COMPANION_CURSOR_STYLE, value.companionCursorStyle);
         }
         if (typeof value.softYieldPointerMs === 'number' && Number.isFinite(value.softYieldPointerMs)) {
-          write(db, SOFT_YIELD_POINTER_MS, String(Math.max(300, Math.min(5000, Math.round(value.softYieldPointerMs)))));
+          write(db, SOFT_YIELD_POINTER_MS, String(Math.max(0, Math.min(5000, Math.round(value.softYieldPointerMs)))));
         }
         if (typeof value.softYieldKeyboardMs === 'number' && Number.isFinite(value.softYieldKeyboardMs)) {
-          write(db, SOFT_YIELD_KEYBOARD_MS, String(Math.max(500, Math.min(6000, Math.round(value.softYieldKeyboardMs)))));
+          write(db, SOFT_YIELD_KEYBOARD_MS, String(Math.max(0, Math.min(6000, Math.round(value.softYieldKeyboardMs)))));
         }
         if (typeof value.softYieldClickMs === 'number' && Number.isFinite(value.softYieldClickMs)) {
-          write(db, SOFT_YIELD_CLICK_MS, String(Math.max(500, Math.min(6000, Math.round(value.softYieldClickMs)))));
+          write(db, SOFT_YIELD_CLICK_MS, String(Math.max(0, Math.min(6000, Math.round(value.softYieldClickMs)))));
         }
         if (typeof value.companionDisplayId === 'string') {
           write(db, COMPANION_DISPLAY_ID, value.companionDisplayId.trim().slice(0, 64) || 'auto');
@@ -1119,7 +1103,7 @@ export class ComputerUsePolicyService {
           write(db, COMPANION_WAVEFORM_FALL_SPEED, String(Math.max(0.05, Math.min(1.0, Math.round(value.companionWaveformFallSpeed * 100) / 100))));
         }
         if (typeof value.companionCaptureFps === 'number' && Number.isFinite(value.companionCaptureFps)) {
-          write(db, COMPANION_CAPTURE_FPS, String(Math.max(1, Math.min(15, Math.round(value.companionCaptureFps)))));
+          write(db, COMPANION_CAPTURE_FPS, String(Math.max(1, Math.min(60, Math.round(value.companionCaptureFps)))));
         }
         return this.settings(db);
       }));

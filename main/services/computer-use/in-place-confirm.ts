@@ -289,9 +289,6 @@ interface PendingConfirm {
   resolve: (result: InPlaceConfirmResult) => void;
   timer?: NodeJS.Timeout;
   timeoutDecision: InPlaceConfirmDecision;
-  remainingMs: number;
-  timerStartedAtMs: number;
-  hoverPaused: boolean;
   cleanup: () => void;
 }
 
@@ -377,9 +374,6 @@ export class InPlaceConfirmCoordinator {
         resolve,
         timer,
         timeoutDecision,
-        remainingMs: timeoutMs,
-        timerStartedAtMs: Date.now(),
-        hoverPaused: false,
         cleanup: () => {
           if (this.active?.requestId === requestId && this.active.timer) {
             clearTimeout(this.active.timer);
@@ -415,41 +409,6 @@ export class InPlaceConfirmCoordinator {
     if (!this.active || this.active.requestId !== requestId) return false;
     this.settle(requestId, decision, method);
     return true;
-  }
-
-  /**
-   * Pause or resume the countdown timer for an active pacing confirmation card
-   * when the user hovers over or leaves the card. Pausing cancels the host timer
-   * and preserves exact remaining time; leaving reschedules only the remaining ms.
-   */
-  setHoverPaused(requestId: string, paused: boolean, nowMs: number = Date.now()): boolean {
-    const active = this.active;
-    if (!active || active.requestId !== requestId) return false;
-    if (active.hoverPaused === paused) return true;
-    if (paused) {
-      if (active.timer) {
-        clearTimeout(active.timer);
-        active.timer = undefined;
-      }
-      const elapsed = Math.max(0, nowMs - active.timerStartedAtMs);
-      active.remainingMs = Math.max(50, active.remainingMs - elapsed);
-      active.hoverPaused = true;
-      return true;
-    }
-    active.hoverPaused = false;
-    active.timerStartedAtMs = nowMs;
-    const handle = setTimeout(() => {
-      this.settle(requestId, active.timeoutDecision, 'timeout');
-    }, Math.max(50, Math.round(active.remainingMs)));
-    handle.unref?.();
-    active.timer = handle;
-    return true;
-  }
-
-  /** Inspect remaining pause state for testing and diagnostics. */
-  getHoverPauseState(requestId: string): { paused: boolean; remainingMs: number } | undefined {
-    if (!this.active || this.active.requestId !== requestId) return undefined;
-    return { paused: this.active.hoverPaused, remainingMs: this.active.remainingMs };
   }
 
   /** Resolve the active confirmation card via a voice fast-command ("confirm" / "cancel"). */
