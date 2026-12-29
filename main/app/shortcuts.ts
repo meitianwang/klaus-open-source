@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const SHORTCUTS = {
   main: { setting: 'global_shortcut', default: 'CommandOrControl+Shift+K', does: 'summon or hide the main Klaus window from any app' },
@@ -27,22 +29,87 @@ export interface BorrowedShortcutRecord {
   key: string;
   previousValue: string | null;
   borrowedAtMs: number;
+  symbolicId?: number;
+  pid?: number;
 }
 
 const borrowedShortcuts = new Map<ShortcutBorrowSource, BorrowedShortcutRecord>();
+const LEDGER_FILENAME = 'borrowed-symbolic-hotkeys.json';
+let borrowedLedgerDir: string | null = null;
+
+export function setBorrowedShortcutLedgerDir(dir: string | null): void {
+  borrowedLedgerDir = dir;
+}
+
+function ledgerFilePath(overrideDir?: string | null): string | null {
+  const dir = overrideDir !== undefined ? overrideDir : borrowedLedgerDir;
+  return dir ? join(dir, LEDGER_FILENAME) : null;
+}
+
+function readLedgerEntries(overrideDir?: string | null): BorrowedShortcutRecord[] {
+  const filePath = ledgerFilePath(overrideDir);
+  if (!filePath || !existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((row): row is BorrowedShortcutRecord => Boolean(row && typeof row === 'object' && typeof row.source === 'string'));
+  } catch {
+    return [];
+  }
+}
+
+function writeLedgerEntries(entries: BorrowedShortcutRecord[], overrideDir?: string | null): void {
+  const filePath = ledgerFilePath(overrideDir);
+  if (!filePath) return;
+  try {
+    if (entries.length === 0) {
+      if (existsSync(filePath)) unlinkSync(filePath);
+      return;
+    }
+    const dir = overrideDir !== undefined ? overrideDir : borrowedLedgerDir;
+    if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const tmp = `${filePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(entries, null, 2), 'utf8');
+    renameSync(tmp, filePath);
+  } catch {
+    // Best-effort ledger persistence; never block shortcut cleanup.
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
 
 export function listBorrowedShortcuts(): BorrowedShortcutRecord[] {
   return [...borrowedShortcuts.values()];
 }
 
-const BORROW_TARGETS: Record<ShortcutBorrowSource, { domain: string; key: string; disableArgs: string[] }> = {
+const BORROW_TARGETS: Record<ShortcutBorrowSource, { domain: string; key: string; disableArgs: string[]; symbolicId?: number }> = {
   raycast: { domain: 'com.raycast.macos', key: 'raycastGlobalHotkey', disableArgs: ['-string', ''] },
   alfred: { domain: 'com.runningwithcrayons.Alfred-Preferences', key: 'hotkey.default', disableArgs: ['-string', ''] },
-  spotlight: { domain: 'com.apple.symbolichotkeys', key: 'AppleSymbolicHotKeys', disableArgs: [] },
+  spotlight: { domain: 'com.apple.symbolichotkeys', key: 'AppleSymbolicHotKeys', disableArgs: [], symbolicId: 64 },
   claude: { domain: 'com.anthropic.claudefordesktop', key: 'quickEntryShortcut', disableArgs: ['-string', ''] },
 };
 
-type NativeSymbolicHotKeyHandler = (action: 'borrow' | 'restore', symbolicId: number, enabled?: boolean) => boolean;
+export interface NativeSymbolicHotKeyResult {
+  ok: boolean;
+  wasEnabled?: boolean;
+  isNowEnabled?: boolean;
+  error?: string;
+}
+
+export type NativeSymbolicHotKeyHandler = (
+  action: 'borrow' | 'restore',
+  symbolicId: number,
+  enabled?: boolean,
+) => Promise<NativeSymbolicHotKeyResult> | NativeSymbolicHotKeyResult;
+
 let nativeSymbolicHotKeyHandler: NativeSymbolicHotKeyHandler | null = null;
 
 /**
@@ -67,13 +134,13 @@ function notifySymbolicHotKeysChanged(): void {
 
 /**
  * Temporarily borrow a conflicting macOS launcher hotkey while Screen Companion
- * holds it, saving the prior preference so it can be restored cleanly on exit
- * or when the user clicks Restore. Never touches system keychain or user data.
+ * holds it, saving the prior preference (and persisting a crash-recovery ledger)
+ * so it can be restored cleanly on exit or after an unexpected crash.
  */
-export function borrowConflictingShortcut(
+export async function borrowConflictingShortcut(
   source: ShortcutBorrowSource,
-  options?: { platform?: NodeJS.Platform; dryRun?: boolean },
-): { ok: boolean; record?: BorrowedShortcutRecord; error?: string } {
+  options?: { platform?: NodeJS.Platform; dryRun?: boolean; ledgerDir?: string | null },
+): Promise<{ ok: boolean; record?: BorrowedShortcutRecord; error?: string }> {
   const platform = options?.platform ?? process.platform;
   if (platform !== 'darwin') {
     return { ok: false, error: 'Shortcut borrowing is only supported on macOS.' };
@@ -82,8 +149,17 @@ export function borrowConflictingShortcut(
   if (!target) return { ok: false, error: `Unknown shortcut source: ${source}` };
   let previousValue: string | null = null;
   if (!options?.dryRun) {
-    if (source === 'spotlight' && nativeSymbolicHotKeyHandler?.('borrow', 64)) {
-      previousValue = 'cgs:true';
+    if (source === 'spotlight' && nativeSymbolicHotKeyHandler) {
+      let nativeRes: NativeSymbolicHotKeyResult;
+      try {
+        nativeRes = await nativeSymbolicHotKeyHandler('borrow', target.symbolicId ?? 64);
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      if (!nativeRes || nativeRes.ok !== true) {
+        return { ok: false, error: nativeRes?.error || 'Native symbolic hotkey borrow failed.' };
+      }
+      previousValue = nativeRes.wasEnabled === false ? 'cgs:false' : 'cgs:true';
     } else {
       try {
         previousValue = execFileSync('defaults', ['read', target.domain, target.key], {
@@ -118,51 +194,117 @@ export function borrowConflictingShortcut(
     key: target.key,
     previousValue,
     borrowedAtMs: Date.now(),
+    ...(target.symbolicId ? { symbolicId: target.symbolicId } : {}),
+    pid: process.pid,
   };
   borrowedShortcuts.set(source, record);
+  const existingLedger = readLedgerEntries(options?.ledgerDir).filter(e => !(e.source === source && e.pid === process.pid));
+  writeLedgerEntries([...existingLedger, record], options?.ledgerDir);
   return { ok: true, record };
+}
+
+async function restoreSingleRecord(
+  rec: BorrowedShortcutRecord,
+  options?: { platform?: NodeJS.Platform; dryRun?: boolean },
+): Promise<{ ok: boolean; error?: string }> {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'darwin' || options?.dryRun) {
+    return { ok: true };
+  }
+  try {
+    if (rec.source === 'spotlight' && (rec.previousValue === 'cgs:true' || rec.previousValue === 'cgs:false')) {
+      const restoreEnabled = rec.previousValue === 'cgs:true';
+      if (nativeSymbolicHotKeyHandler) {
+        const res = await nativeSymbolicHotKeyHandler('restore', rec.symbolicId ?? 64, restoreEnabled);
+        if (!res || res.ok !== true) {
+          return { ok: false, error: res?.error || 'Native symbolic hotkey restore failed.' };
+        }
+        return { ok: true };
+      }
+      execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :AppleSymbolicHotKeys:64:enabled ${restoreEnabled ? 'true' : 'false'}`, `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+        timeout: 400,
+        stdio: 'ignore',
+      });
+      notifySymbolicHotKeysChanged();
+      return { ok: true };
+    }
+    if (rec.source === 'spotlight') {
+      execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled true', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
+        timeout: 400,
+        stdio: 'ignore',
+      });
+      notifySymbolicHotKeysChanged();
+    } else if (rec.previousValue !== null) {
+      execFileSync('defaults', ['write', rec.domain, rec.key, '-string', rec.previousValue], {
+        timeout: 400,
+        stdio: 'ignore',
+      });
+    } else {
+      execFileSync('defaults', ['delete', rec.domain, rec.key], {
+        timeout: 400,
+        stdio: 'ignore',
+      });
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**
  * Restore one or all borrowed conflicting shortcuts back to their prior values.
  */
-export function restoreBorrowedShortcuts(
+export async function restoreBorrowedShortcuts(
   source?: ShortcutBorrowSource,
-  options?: { platform?: NodeJS.Platform; dryRun?: boolean },
-): { ok: boolean; restored: ShortcutBorrowSource[] } {
-  const platform = options?.platform ?? process.platform;
+  options?: { platform?: NodeJS.Platform; dryRun?: boolean; ledgerDir?: string | null },
+): Promise<{ ok: boolean; restored: ShortcutBorrowSource[]; errors?: string[] }> {
   const targets = source ? [borrowedShortcuts.get(source)].filter((r): r is BorrowedShortcutRecord => Boolean(r)) : [...borrowedShortcuts.values()];
   const restored: ShortcutBorrowSource[] = [];
+  const errors: string[] = [];
   for (const rec of targets) {
-    if (platform === 'darwin' && !options?.dryRun) {
-      try {
-        if (rec.source === 'spotlight' && rec.previousValue === 'cgs:true' && nativeSymbolicHotKeyHandler?.('restore', 64, true)) {
-          // Restored immediately via CoreGraphics WindowServer.
-        } else if (rec.source === 'spotlight') {
-          execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled true', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
-            timeout: 400,
-            stdio: 'ignore',
-          });
-          notifySymbolicHotKeysChanged();
-        } else if (rec.previousValue !== null) {
-          execFileSync('defaults', ['write', rec.domain, rec.key, '-string', rec.previousValue], {
-            timeout: 400,
-            stdio: 'ignore',
-          });
-        } else {
-          execFileSync('defaults', ['delete', rec.domain, rec.key], {
-            timeout: 400,
-            stdio: 'ignore',
-          });
-        }
-      } catch {
-        // Best-effort restore when preference domain was removed or reset externally.
-      }
+    const res = await restoreSingleRecord(rec, options);
+    if (res.ok) {
+      borrowedShortcuts.delete(rec.source);
+      restored.push(rec.source);
+    } else if (res.error) {
+      errors.push(`${rec.source}: ${res.error}`);
     }
-    borrowedShortcuts.delete(rec.source);
-    restored.push(rec.source);
   }
-  return { ok: true, restored };
+  const restoredSet = new Set(restored);
+  const remainingLedger = readLedgerEntries(options?.ledgerDir).filter(e => !(e.pid === process.pid && restoredSet.has(e.source)));
+  writeLedgerEntries(remainingLedger, options?.ledgerDir);
+  return { ok: errors.length === 0, restored, ...(errors.length ? { errors } : {}) };
+}
+
+/**
+ * Recover and restore any borrowed symbolic hotkeys left behind by a previously crashed
+ * process (identified by a non-running PID in the crash-recovery ledger).
+ */
+export async function recoverStaleBorrowedShortcuts(
+  options?: { ledgerDir?: string | null; isPidAlive?: (pid: number) => boolean; platform?: NodeJS.Platform; dryRun?: boolean },
+): Promise<{ recovered: ShortcutBorrowSource[]; failed: string[] }> {
+  const entries = readLedgerEntries(options?.ledgerDir);
+  if (entries.length === 0) return { recovered: [], failed: [] };
+  const checkAlive = options?.isPidAlive ?? isProcessAlive;
+  const recovered: ShortcutBorrowSource[] = [];
+  const failed: string[] = [];
+  const keep: BorrowedShortcutRecord[] = [];
+  for (const entry of entries) {
+    const ownerPid = entry.pid ?? 0;
+    if (ownerPid === process.pid || (ownerPid > 0 && checkAlive(ownerPid))) {
+      keep.push(entry);
+      continue;
+    }
+    const res = await restoreSingleRecord(entry, options);
+    if (res.ok) {
+      recovered.push(entry.source);
+    } else {
+      failed.push(`${entry.source}: ${res.error ?? 'restore failed'}`);
+      keep.push(entry);
+    }
+  }
+  writeLedgerEntries(keep, options?.ledgerDir);
+  return { recovered, failed };
 }
 
 export function detectRunningConflictingLaunchers(platform: NodeJS.Platform = process.platform): string[] {

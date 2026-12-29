@@ -9,8 +9,7 @@ const TARGET_CLEARANCE_DIP = 18;
 
 export type InPlaceConfirmDecision = 'allow' | 'deny';
 export type InPlaceConfirmMethod = 'click' | 'tab' | 'voice' | 'escape' | 'blur' | 'timeout' | 'cancel' | 'aborted';
-export type InPlaceConfirmMode = 'confirm' | 'pacing' | 'guardian';
-export type InPlaceConfirmGuardianState = 'checking' | 'approved' | 'blocked';
+export type InPlaceConfirmMode = 'confirm' | 'pacing';
 
 export interface InPlaceConfirmResult {
   decision: InPlaceConfirmDecision;
@@ -34,7 +33,6 @@ export interface InPlaceConfirmRequest {
   targetBounds?: Bounds;
   timeoutMs?: number;
   mode?: InPlaceConfirmMode;
-  guardianState?: InPlaceConfirmGuardianState;
   autoApproveOnTimeout?: boolean;
   signal: AbortSignal;
 }
@@ -56,7 +54,6 @@ export interface InPlaceConfirmCardPresentation {
   targetDip: { x: number; y: number };
   timeoutMs: number;
   mode?: InPlaceConfirmMode;
-  guardianState?: InPlaceConfirmGuardianState;
 }
 
 export interface HighRiskClassification {
@@ -396,7 +393,6 @@ export class InPlaceConfirmCoordinator {
           targetDip,
           timeoutMs,
           mode,
-          ...(req.guardianState ? { guardianState: req.guardianState } : {}),
         });
       } catch {
         this.settle(requestId, 'deny', 'aborted');

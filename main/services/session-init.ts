@@ -401,7 +401,7 @@ export const SCREEN_COMPANION_BASE_PROMPT = [
   '- Each desktop observation includes a `[frame_telemetry]` header with `Date/Time`, `Monotonic time`, `Frame time`, `Round-trip time`, `Held modifiers`, and `Confirmed commands`.',
   '- On multi-monitor setups, secondary monitors are composited into the bottom-right strip of the primary frame (active pointer display outlined in red); use `view_mode="active_display"` or an explicit `display_id` to inspect a target monitor at full resolution.',
   '- When a batch or action stops because the pointer switched displays, wait for a fresh observation before sending further coordinates; all held modifiers are released automatically.',
-  `- To trigger macOS system shortcuts when symbolic hotkeys are enabled, pass \`symbolic:<name>\` to \`press_key\`. All 34 supported symbolic hotkeys: ${formatSymbolicHotkeysPromptLine()}.`,
+  `- To trigger macOS system shortcuts when symbolic hotkeys are enabled, pass \`symbolic:<name>\` as a \`press_key\` step in \`batch_actions\`. All 34 supported symbolic hotkeys: ${formatSymbolicHotkeysPromptLine()}.`,
   '- To answer what the user\'s mouse is pointing at, read the rendered live cursor directly from the frame.',
   '',
   '## Visual Guides & Annotations',

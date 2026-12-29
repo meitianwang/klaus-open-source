@@ -43,8 +43,8 @@ interface CompanionSettings {
   companionCaptureQuality: CompanionCaptureQuality
   companionCaptureFps: number
   companionWaveformPreset: CompanionWaveformPreset
-  companionBlossomBrightenMs: number
-  companionBlossomDimMs: number
+  companionHaloBrightenMs: number
+  companionHaloDimMs: number
   companionWaveformFallSpeed: number
   companionVoiceSpeed: number
   companionNotesAlwaysOnTop: boolean
@@ -178,8 +178,8 @@ function parseCompanionSettings(value: any): CompanionSettings {
       value.companionWaveformPreset === 'calm' || value.companionWaveformPreset === 'reactive' || value.companionWaveformPreset === 'vivid'
         ? value.companionWaveformPreset
         : 'balanced',
-    companionBlossomBrightenMs: typeof value.companionBlossomBrightenMs === 'number' ? Math.round(value.companionBlossomBrightenMs) : 220,
-    companionBlossomDimMs: typeof value.companionBlossomDimMs === 'number' ? Math.round(value.companionBlossomDimMs) : 480,
+    companionHaloBrightenMs: typeof value.companionHaloBrightenMs === 'number' ? Math.round(value.companionHaloBrightenMs) : 220,
+    companionHaloDimMs: typeof value.companionHaloDimMs === 'number' ? Math.round(value.companionHaloDimMs) : 480,
     companionWaveformFallSpeed: typeof value.companionWaveformFallSpeed === 'number' ? Math.round(value.companionWaveformFallSpeed * 100) / 100 : 0.32,
     companionVoiceSpeed: typeof value.companionVoiceSpeed === 'number' ? Math.round(value.companionVoiceSpeed * 100) / 100 : 1.0,
     companionNotesAlwaysOnTop: value.companionNotesAlwaysOnTop !== false,
@@ -239,8 +239,8 @@ export function ScreenCompanionSettingsTab() {
   const [companionCaptureFps, setCompanionCaptureFps] = useState(30)
   const [showDeveloperSettings, setShowDeveloperSettings] = useState(false)
   const [companionWaveformPreset, setCompanionWaveformPreset] = useState<CompanionWaveformPreset>('balanced')
-  const [companionBlossomBrightenMs, setCompanionBlossomBrightenMs] = useState(220)
-  const [companionBlossomDimMs, setCompanionBlossomDimMs] = useState(480)
+  const [companionHaloBrightenMs, setCompanionHaloBrightenMs] = useState(220)
+  const [companionHaloDimMs, setCompanionHaloDimMs] = useState(480)
   const [companionWaveformFallSpeed, setCompanionWaveformFallSpeed] = useState(0.32)
   const [companionVoiceSpeed, setCompanionVoiceSpeed] = useState(1.0)
   const [companionNotesAlwaysOnTop, setCompanionNotesAlwaysOnTop] = useState(true)
@@ -309,8 +309,8 @@ export function ScreenCompanionSettingsTab() {
     setCompanionCaptureQuality(next.companionCaptureQuality)
     setCompanionCaptureFps(next.companionCaptureFps)
     setCompanionWaveformPreset(next.companionWaveformPreset)
-    setCompanionBlossomBrightenMs(next.companionBlossomBrightenMs)
-    setCompanionBlossomDimMs(next.companionBlossomDimMs)
+    setCompanionHaloBrightenMs(next.companionHaloBrightenMs)
+    setCompanionHaloDimMs(next.companionHaloDimMs)
     setCompanionWaveformFallSpeed(next.companionWaveformFallSpeed)
     setCompanionVoiceSpeed(next.companionVoiceSpeed)
     setCompanionNotesAlwaysOnTop(next.companionNotesAlwaysOnTop)
@@ -978,16 +978,6 @@ export function ScreenCompanionSettingsTab() {
         <section aria-labelledby="screen-companion-dev-tuning-title" className={styles.section}>
           <div className={styles.sectionHeader}>
             <h2 id="screen-companion-dev-tuning-title">{isZh ? '执行与交互微调' : 'Execution & Interaction Tuning'}</h2>
-            <StorageButton
-              id="screen-companion-reset-onboarding"
-              disabled={workspaceSaving}
-              onClick={() => {
-                void updateWorkspaceOptions({ companionOnboardingCompleted: false })
-                setOnboardingOpen(true)
-              }}
-            >
-              {isZh ? '重置新手练习' : 'Reset Onboarding'}
-            </StorageButton>
           </div>
           <div className={styles.card}>
             <div className={styles.speedRow}>
@@ -1146,8 +1136,8 @@ export function ScreenCompanionSettingsTab() {
                 <strong>{isZh ? '采集帧率与光晕动效时序' : 'Capture Frame Rate & Glow Timing'}</strong>
                 <p className={styles.speedDesc}>
                   {isZh
-                    ? `帧率 ${companionCaptureFps} 帧/秒 · 点亮 ${companionBlossomBrightenMs} 毫秒 · 衰减 ${companionBlossomDimMs} 毫秒 · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
-                    : `${companionCaptureFps} fps · Brighten ${companionBlossomBrightenMs}ms · Dim ${companionBlossomDimMs}ms · Fall ${companionWaveformFallSpeed.toFixed(2)}`}
+                    ? `帧率 ${companionCaptureFps} 帧/秒 · 点亮 ${companionHaloBrightenMs} 毫秒 · 衰减 ${companionHaloDimMs} 毫秒 · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
+                    : `${companionCaptureFps} fps · Brighten ${companionHaloBrightenMs}ms · Dim ${companionHaloDimMs}ms · Fall ${companionWaveformFallSpeed.toFixed(2)}`}
                 </p>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 220 }}>
@@ -1214,10 +1204,10 @@ export function ScreenCompanionSettingsTab() {
                     min={80}
                     max={800}
                     step={20}
-                    value={companionBlossomBrightenMs}
+                    value={companionHaloBrightenMs}
                     disabled={workspaceSaving}
-                    onChange={e => setCompanionBlossomBrightenMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionBlossomBrightenMs: Number((e.target as HTMLInputElement).value) })}
+                    onChange={e => setCompanionHaloBrightenMs(Number(e.target.value))}
+                    onMouseUp={e => void updateWorkspaceOptions({ companionHaloBrightenMs: Number((e.target as HTMLInputElement).value) })}
                   />
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
@@ -1227,10 +1217,10 @@ export function ScreenCompanionSettingsTab() {
                     min={120}
                     max={1400}
                     step={40}
-                    value={companionBlossomDimMs}
+                    value={companionHaloDimMs}
                     disabled={workspaceSaving}
-                    onChange={e => setCompanionBlossomDimMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionBlossomDimMs: Number((e.target as HTMLInputElement).value) })}
+                    onChange={e => setCompanionHaloDimMs(Number(e.target.value))}
+                    onMouseUp={e => void updateWorkspaceOptions({ companionHaloDimMs: Number((e.target as HTMLInputElement).value) })}
                   />
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>

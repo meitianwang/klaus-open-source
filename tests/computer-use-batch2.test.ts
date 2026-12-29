@@ -289,6 +289,7 @@ h.test('P0-3 negative: companion falls back cleanly if steerActiveSession declin
   let hardPaused = 0;
   const softYield = new SoftYieldController({
     now: () => now,
+    quietPeriodsMs: { pointer: 300, keyboard: 600, click: 800 },
     isSelfCompanionFocused: () => companionFocused,
     onEscalateHardPause: () => { hardPaused++; },
   });

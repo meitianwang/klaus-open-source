@@ -85,7 +85,6 @@ export const HOST_OVERLAY_WINDOW_TITLES: readonly string[] = [
   'Klaus Permission Veil',
   'Klaus Permission Arrow',
   'Klaus Screen Guide',
-  'Klaus Screen Veil',
   'Klaus Desktop Canvas',
   'Klaus Companion Notes',
 ];

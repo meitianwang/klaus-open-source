@@ -107,7 +107,7 @@ h.test('R2-07 & R2-19: guide overlay parses Markdown, uses destination-out erase
   strict.ok(canvasHtml.includes('destination-out'), 'desktop canvas eraser uses destination-out');
 });
 
-h.test('R2-08 & R2-16: confirm card never denies on blur, renders aligned footer & guardian mode, and 5 AI cursor styles differ', () => {
+h.test('R2-08 & R2-16: confirm card never denies on blur, renders aligned footer & compact mode, and 5 AI cursor styles differ', () => {
   strict.equal(shouldDenyConfirmOnBlur(false), false);
   const zhHtml = confirmCardHtml({
     requestId: 'req-1',
@@ -115,11 +115,10 @@ h.test('R2-08 & R2-16: confirm card never denies on blur, renders aligned footer
     reason: 'External send requires confirmation',
     riskCategory: 'send',
     timeoutMs: 12000,
-    mode: 'guardian',
-    guardianState: 'blocked',
+    mode: 'confirm',
   }, 'zh');
   strict.ok(zhHtml.includes('点击 / Tab 确认 · 语音可放行 · Esc 取消'));
-  strict.ok(zhHtml.includes('data-mode="guardian"'));
+  strict.ok(zhHtml.includes('data-mode="confirm"'));
   strict.equal(zhHtml.includes('data-guardian-state'), false);
   const ringHtml = pacingReviewRingHtml({
     requestId: 'req-2',
@@ -164,7 +163,7 @@ h.test('R2-13 & R2-NEW-06: permission overlay computes dynamic arrow bounds, ren
   strict.ok(permissionArrowHtml('zh', 'accessibility').includes('辅助功能'));
 });
 
-h.test('R2-23, R2-NEW-04, R2-NEW-05 & R2-04: task notes toggleDone, Blossom policy knobs, hourly stats, and video archive audio hooks', async () => {
+h.test('R2-23, R2-NEW-04, R2-NEW-05 & R2-04: task notes toggleDone, halo timing policy knobs, hourly stats, and video archive audio hooks', async () => {
   const notes = new ComputerUseTaskNotes(join(tempDir, 'notes.json'));
   const created = notes.upsert({ sessionId: 's1', title: 'Checklist', content: 'Verify payment', author: 'model' });
   strict.equal(Boolean(created.note.done), false);
@@ -175,14 +174,14 @@ h.test('R2-23, R2-NEW-04, R2-NEW-05 & R2-04: task notes toggleDone, Blossom poli
 
   const policy = makePolicy(tempDir);
   await policy.setWorkspaceOptions({
-    companionBlossomBrightenMs: 180,
-    companionBlossomDimMs: 640,
+    companionHaloBrightenMs: 180,
+    companionHaloDimMs: 640,
     companionWaveformFallSpeed: 0.85,
     companionCaptureFps: 10,
   });
   const saved = policy.get();
-  strict.equal(saved.companionBlossomBrightenMs, 180);
-  strict.equal(saved.companionBlossomDimMs, 640);
+  strict.equal(saved.companionHaloBrightenMs, 180);
+  strict.equal(saved.companionHaloDimMs, 640);
   strict.equal(saved.companionWaveformFallSpeed, 0.85);
   strict.equal(saved.companionCaptureFps, 10);
 

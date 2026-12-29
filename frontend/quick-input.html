@@ -617,7 +617,7 @@
       65% { opacity: 1; transform: perspective(860px) rotateX(3deg) translateY(1px) scale(1.005); }
       100% { opacity: 1; transform: perspective(860px) rotateX(0deg) translateY(0) scale(1); }
     }
-    .qi-blossom-canvas {
+    .qi-halo-canvas {
       position: absolute;
       inset: 0;
       width: 100%;
@@ -627,7 +627,7 @@
       opacity: 0.92;
       z-index: 0;
     }
-    .qi-card > :not(.qi-blossom-canvas) {
+    .qi-card > :not(.qi-halo-canvas) {
       position: relative;
       z-index: 1;
     }
@@ -824,7 +824,7 @@
 
     <!-- 3. Expanded liquid-glass Dynamic Island editor -->
     <div id="qi-card" class="qi-card">
-      <canvas id="qi-blossom-canvas" class="qi-blossom-canvas" width="540" height="160" aria-hidden="true"></canvas>
+      <canvas id="qi-halo-canvas" class="qi-halo-canvas" width="540" height="160" aria-hidden="true"></canvas>
       <div class="qi-header">
         <div class="qi-header-left">
           <span id="qi-logo" class="qi-logo" data-status="idle" aria-hidden="true">

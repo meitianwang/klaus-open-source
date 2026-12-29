@@ -17,7 +17,7 @@ import type { ComputerUseTaskScope } from '../services/computer-use/policy';
 import type { ComputerUseBackend } from '../services/computer-use/types';
 import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
 import { COMPANION_CORE_TOOLS } from '../services/computer-use/tools';
-import { setNativeSymbolicHotKeyHandler } from './shortcuts';
+import { recoverStaleBorrowedShortcuts, setBorrowedShortcutLedgerDir, setNativeSymbolicHotKeyHandler } from './shortcuts';
 import { ComputerUseActionLedger, type ComputerUseUndoResult } from '../services/computer-use/action-ledger';
 import {
   ComputerUseFastTrack,
@@ -264,19 +264,33 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         }
       : undefined,
   });
+  setBorrowedShortcutLedgerDir(deps.configRoot);
   if (process.platform === 'darwin') {
-    setNativeSymbolicHotKeyHandler((op, hotKeyId, enabled) => {
-      if (!native.availability().available) return false;
-      void native.request({
-        resourceId: 'symbolic-hotkey',
-        operationId: randomUUID(),
-        generation: 1,
-        sequence: 1,
-        method: op === 'borrow' ? 'borrowSymbolicHotKey' : 'restoreSymbolicHotKey',
-        args: op === 'borrow' ? { hotKeyId } : { hotKeyId, enabled: enabled !== false },
-      }, AbortSignal.timeout(1500)).catch(() => {});
-      return true;
+    setNativeSymbolicHotKeyHandler(async (op, symbolicId, enabled) => {
+      if (!native.availability().available) {
+        return { ok: false, error: 'Native helper unavailable for symbolic hotkey toggle.' };
+      }
+      try {
+        const res = await native.request({
+          resourceId: 'symbolic-hotkey',
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: 1,
+          method: op === 'borrow' ? 'borrowSymbolicHotKey' : 'restoreSymbolicHotKey',
+          args: op === 'borrow' ? { symbolicId } : { symbolicId, enabled: enabled !== false },
+        }, AbortSignal.timeout(1500));
+        const row = res && typeof res === 'object' ? res as Record<string, unknown> : {};
+        return {
+          ok: row.ok === true,
+          wasEnabled: typeof row.wasEnabled === 'boolean' ? row.wasEnabled : undefined,
+          isNowEnabled: typeof row.isNowEnabled === 'boolean' ? row.isNowEnabled : undefined,
+          ...(row.ok !== true ? { error: `Native symbolic hotkey ${op} failed (${String(row.backend ?? row.cgError ?? 'unknown')})` } : {}),
+        };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
     });
+    void recoverStaleBorrowedShortcuts({ ledgerDir: deps.configRoot }).catch(() => {});
   }
   const diagnostics = new ComputerUseDiagnosticsCollector(deps.configRoot);
   const diagnosticsHud = new ComputerUseDiagnosticsHud({
@@ -664,7 +678,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return true;
     },
     onPointerActivity: event => {
-      const dip = screenGuideOverlay.convertPoint(event.point, event.space);
+      const pointerSpeed = policy.get().pointerSpeed;
       const turnKey = `${overlayOwner ?? activeCompanionSessionId ?? ''}:${overlayTurn ?? ''}`;
       if (turnKey !== ':' && cursorDepartedTurn !== turnKey) {
         cursorDepartedTurn = turnKey;
@@ -672,16 +686,20 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           space: event.space,
           phase: event.kind === 'click' ? 'clicking' : 'moving',
           button: event.button ?? 'left',
+          pointerSpeed,
         });
         return;
       }
       if (event.kind === 'click') {
-        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left' });
+        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'clicking', button: event.button ?? 'left', pointerSpeed });
       } else if (event.kind === 'drag' && event.to) {
-        aiCursorOverlay.animateDrag(event.point, event.to, { space: event.space });
+        aiCursorOverlay.animateDrag(event.point, event.to, { space: event.space, pointerSpeed });
       } else {
-        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'moving' });
+        aiCursorOverlay.showAt(event.point, { space: event.space, phase: 'moving', pointerSpeed });
       }
+    },
+    openUrl: async url => {
+      await shell.openExternal(url);
     },
     onLedgerEntry: entry => { actionLedger.record(entry); },
     taskNotes,
@@ -972,8 +990,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     companionTtsSummary?: boolean;
     companionFocusLock?: boolean;
     companionWaveformPreset?: 'calm' | 'balanced' | 'reactive' | 'vivid';
-    companionBlossomBrightenMs?: number;
-    companionBlossomDimMs?: number;
+    companionHaloBrightenMs?: number;
+    companionHaloDimMs?: number;
     companionWaveformFallSpeed?: number;
     lastReceipt?: QuickInputTurnReceipt;
     notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
@@ -1005,8 +1023,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       companionTtsSummary: settingsSnap.companionTtsSummary,
       companionFocusLock: settingsSnap.companionFocusLock,
       companionWaveformPreset: settingsSnap.companionWaveformPreset,
-      companionBlossomBrightenMs: settingsSnap.companionBlossomBrightenMs,
-      companionBlossomDimMs: settingsSnap.companionBlossomDimMs,
+      companionHaloBrightenMs: settingsSnap.companionHaloBrightenMs,
+      companionHaloDimMs: settingsSnap.companionHaloDimMs,
       companionWaveformFallSpeed: settingsSnap.companionWaveformFallSpeed,
       ...(notes.length > 0 ? { notes } : {}),
     };
@@ -1267,16 +1285,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     tools: (sessionId?: string) => {
       try {
         const isCompanion = Boolean(sessionId && policy.isCompanionSession(sessionId));
+        if (isCompanion) {
+          const settings = policy.get();
+          if (settings.enabled) return [...COMPANION_CORE_TOOLS];
+          if (settings.companionEnabled) {
+            return COMPANION_CORE_TOOLS.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
+          }
+          return [...COMPANION_CORE_TOOLS];
+        }
         if (policy.get().enabled) {
-          return isCompanion ? [...COMPANION_CORE_TOOLS] : [...connector.tools, ...RECORDING_TOOLS];
+          return [...connector.tools, ...RECORDING_TOOLS];
         }
         for (const id of owners.keys()) {
           try { if (policy.taskScope(id) && policy.sessionSettings(id).enabled) return [...connector.tools, ...RECORDING_TOOLS]; } catch { /* ignore */ }
         }
         if (policy.get().companionEnabled) {
-          return isCompanion
-            ? COMPANION_CORE_TOOLS.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name))
-            : connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
+          return connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
         }
       } catch { /* fall through */ }
       return [...connector.tools, ...RECORDING_TOOLS];

@@ -170,8 +170,8 @@ interface CompanionState {
   companionTtsSummary?: boolean
   companionFocusLock?: boolean
   companionWaveformPreset?: CompanionWaveformPreset
-  companionBlossomBrightenMs?: number
-  companionBlossomDimMs?: number
+  companionHaloBrightenMs?: number
+  companionHaloDimMs?: number
   companionWaveformFallSpeed?: number
   summonShortcut?: string
   stopShortcut?: string
@@ -902,8 +902,8 @@ async function refreshCompanionState() {
         companionTtsSummary: typeof next.companionTtsSummary === 'boolean' ? next.companionTtsSummary : companionState.companionTtsSummary,
         companionFocusLock: typeof next.companionFocusLock === 'boolean' ? next.companionFocusLock : companionState.companionFocusLock,
         companionWaveformPreset: next.companionWaveformPreset ?? companionState.companionWaveformPreset,
-        companionBlossomBrightenMs: typeof next.companionBlossomBrightenMs === 'number' ? next.companionBlossomBrightenMs : companionState.companionBlossomBrightenMs,
-        companionBlossomDimMs: typeof next.companionBlossomDimMs === 'number' ? next.companionBlossomDimMs : companionState.companionBlossomDimMs,
+        companionHaloBrightenMs: typeof next.companionHaloBrightenMs === 'number' ? next.companionHaloBrightenMs : companionState.companionHaloBrightenMs,
+        companionHaloDimMs: typeof next.companionHaloDimMs === 'number' ? next.companionHaloDimMs : companionState.companionHaloDimMs,
         companionWaveformFallSpeed: typeof next.companionWaveformFallSpeed === 'number' ? next.companionWaveformFallSpeed : companionState.companionWaveformFallSpeed,
         notes: Array.isArray(next.notes) ? next.notes : companionState.notes,
         lastReceipt: next.lastReceipt && typeof next.lastReceipt === 'object' ? next.lastReceipt : companionState.lastReceipt,
@@ -1141,8 +1141,8 @@ function applyCompanionPayload(next: CompanionState | undefined) {
         companionTtsSummary: next.companionTtsSummary,
         companionFocusLock: next.companionFocusLock,
         companionWaveformPreset: next.companionWaveformPreset,
-        companionBlossomBrightenMs: next.companionBlossomBrightenMs,
-        companionBlossomDimMs: next.companionBlossomDimMs,
+        companionHaloBrightenMs: next.companionHaloBrightenMs,
+        companionHaloDimMs: next.companionHaloDimMs,
         companionWaveformFallSpeed: next.companionWaveformFallSpeed,
         summonShortcut: next.summonShortcut,
         stopShortcut: next.stopShortcut,
@@ -1165,7 +1165,7 @@ function applyCompanionPayload(next: CompanionState | undefined) {
   } else {
     stopDeadAirAmbient()
   }
-  syncBlossomShaderState()
+  syncHaloShaderState()
   if (companionState.preferredForm && companionState.preferredForm !== islandForm) {
     setIslandForm(companionState.preferredForm, { focusInput: false })
   }
@@ -1901,16 +1901,16 @@ api?.onCompanionGesture?.((ev: { gesture: 'ptt-start' | 'ptt-end' | 'double-tap'
   }
 })
 
-// Real GPU WebGL liquid-glass Blossom + SubmittedInk fragment shader (with 2D fallback)
-// parametrized by companionBlossomBrightenMs and companionBlossomDimMs.
-const blossomCanvas = document.getElementById('qi-blossom-canvas') as HTMLCanvasElement | null
-let blossomIntensity = 0.28
-let blossomTargetIntensity = 0.28
-let blossomSubmitPulse = 0
-let blossomLastMs = performance.now()
-let blossomRaf: number | undefined
+// Real GPU WebGL ambient halo + submitted-ink fragment shader (with 2D fallback)
+// parametrized by companionHaloBrightenMs and companionHaloDimMs.
+const haloCanvas = document.getElementById('qi-halo-canvas') as HTMLCanvasElement | null
+let haloIntensity = 0.28
+let haloTargetIntensity = 0.28
+let haloSubmitPulse = 0
+let haloLastMs = performance.now()
+let haloRaf: number | undefined
 
-function blossomPhaseRgb(): [number, number, number] {
+function haloPhaseRgb(): [number, number, number] {
   if (companionState.mode === 'control-companion') {
     if (companionState.status === 'paused') return [0.96, 0.62, 0.04]
     return [0.06, 0.72, 0.51]
@@ -1919,9 +1919,9 @@ function blossomPhaseRgb(): [number, number, number] {
   return [0.23, 0.51, 0.96]
 }
 
-function syncBlossomShaderState() {
+function syncHaloShaderState() {
   const active = companionState.mode === 'control-companion' || isRealtimeActive() || state === 'recording'
-  blossomTargetIntensity = active ? 1.0 : 0.32
+  haloTargetIntensity = active ? 1.0 : 0.32
   const cardEl = document.querySelector<HTMLElement>('.qi-card')
   if (cardEl) {
     cardEl.dataset.companionActive = active ? 'true' : 'false'
@@ -1930,14 +1930,14 @@ function syncBlossomShaderState() {
 }
 
 function triggerSubmittedInkPulse() {
-  blossomSubmitPulse = 1.0
+  haloSubmitPulse = 1.0
   playVoiceCue('confirm', cueMuted)
 }
 
-function initBlossomShader() {
-  if (!blossomCanvas) return
-  const gl = blossomCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true })
-    ?? blossomCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: true })
+function initHaloShader() {
+  if (!haloCanvas) return
+  const gl = haloCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true })
+    ?? haloCanvas.getContext('webgl', { alpha: true, premultipliedAlpha: true })
   if (gl) {
     const vsSrc = `attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`
     const fsSrc = `precision mediump float;
@@ -1979,18 +1979,18 @@ function initBlossomShader() {
         const locInt = gl.getUniformLocation(prog, 'uIntensity')
         const locSub = gl.getUniformLocation(prog, 'uSubmit')
         const locCol = gl.getUniformLocation(prog, 'uColor')
-        blossomCanvas.dataset.renderer = 'webgl'
+        haloCanvas.dataset.renderer = 'webgl'
         const renderWebGl = (now: number) => {
-          const dt = Math.max(1, Math.min(100, now - blossomLastMs))
-          blossomLastMs = now
-          const rampMs = blossomTargetIntensity > blossomIntensity
-            ? (companionState.companionBlossomBrightenMs ?? 220)
-            : (companionState.companionBlossomDimMs ?? 480)
+          const dt = Math.max(1, Math.min(100, now - haloLastMs))
+          haloLastMs = now
+          const rampMs = haloTargetIntensity > haloIntensity
+            ? (companionState.companionHaloBrightenMs ?? 220)
+            : (companionState.companionHaloDimMs ?? 480)
           const step = Math.min(1, dt / Math.max(50, rampMs))
-          blossomIntensity += (blossomTargetIntensity - blossomIntensity) * step
-          blossomSubmitPulse = Math.max(0, blossomSubmitPulse - dt / 420)
-          const [r, g, b] = blossomPhaseRgb()
-          gl.viewport(0, 0, blossomCanvas.width, blossomCanvas.height)
+          haloIntensity += (haloTargetIntensity - haloIntensity) * step
+          haloSubmitPulse = Math.max(0, haloSubmitPulse - dt / 420)
+          const [r, g, b] = haloPhaseRgb()
+          gl.viewport(0, 0, haloCanvas.width, haloCanvas.height)
           gl.clearColor(0, 0, 0, 0)
           gl.clear(gl.COLOR_BUFFER_BIT)
           gl.useProgram(prog)
@@ -1998,46 +1998,46 @@ function initBlossomShader() {
           gl.enableVertexAttribArray(locPos)
           gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0)
           gl.uniform1f(locTime, now * 0.001)
-          gl.uniform1f(locInt, blossomIntensity)
-          gl.uniform1f(locSub, blossomSubmitPulse)
+          gl.uniform1f(locInt, haloIntensity)
+          gl.uniform1f(locSub, haloSubmitPulse)
           gl.uniform3f(locCol, r, g, b)
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-          blossomRaf = requestAnimationFrame(renderWebGl)
+          haloRaf = requestAnimationFrame(renderWebGl)
         }
-        blossomRaf = requestAnimationFrame(renderWebGl)
+        haloRaf = requestAnimationFrame(renderWebGl)
         return
       }
     }
   }
-  const ctx2d = blossomCanvas.getContext('2d')
+  const ctx2d = haloCanvas.getContext('2d')
   if (!ctx2d) return
-  blossomCanvas.dataset.renderer = '2d'
+  haloCanvas.dataset.renderer = '2d'
   const render2d = (now: number) => {
-    const dt = Math.max(1, Math.min(100, now - blossomLastMs))
-    blossomLastMs = now
-    const [r, g, b] = blossomPhaseRgb()
-    const w = blossomCanvas.width
-    const h = blossomCanvas.height
+    const dt = Math.max(1, Math.min(100, now - haloLastMs))
+    haloLastMs = now
+    const [r, g, b] = haloPhaseRgb()
+    const w = haloCanvas.width
+    const h = haloCanvas.height
     ctx2d.clearRect(0, 0, w, h)
     const grad = ctx2d.createRadialGradient(w * (0.5 + 0.14 * Math.sin(now * 0.0012)), h * 0.5, 10, w * 0.5, h * 0.5, w * 0.6)
-    grad.addColorStop(0, `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${(0.14 * blossomIntensity).toFixed(3)})`)
+    grad.addColorStop(0, `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${(0.14 * haloIntensity).toFixed(3)})`)
     grad.addColorStop(1, 'rgba(0,0,0,0)')
     ctx2d.fillStyle = grad
     ctx2d.fillRect(0, 0, w, h)
-    blossomSubmitPulse = Math.max(0, blossomSubmitPulse - dt / 420)
-    blossomRaf = requestAnimationFrame(render2d)
+    haloSubmitPulse = Math.max(0, haloSubmitPulse - dt / 420)
+    haloRaf = requestAnimationFrame(render2d)
   }
-  blossomRaf = requestAnimationFrame(render2d)
+  haloRaf = requestAnimationFrame(render2d)
 }
 
-initBlossomShader()
+initHaloShader()
 input.addEventListener('keydown', ev => {
   if (ev.key === 'Enter' && !ev.shiftKey && input.value.trim()) {
     triggerSubmittedInkPulse()
   }
 })
 window.addEventListener('beforeunload', () => {
-  if (blossomRaf !== undefined) cancelAnimationFrame(blossomRaf)
+  if (haloRaf !== undefined) cancelAnimationFrame(haloRaf)
   stopDeadAirAmbient()
 })
 ;(window as unknown as Record<string, unknown>).__klausTestApplyQuickInputState = (payload: {
@@ -2061,7 +2061,7 @@ window.addEventListener('beforeunload', () => {
       bar.style.transform = `scaleY(${h.toFixed(2)})`
     })
   }
-  syncBlossomShaderState()
+  syncHaloShaderState()
 }
 
 input.addEventListener('keydown', event => {

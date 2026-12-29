@@ -3860,12 +3860,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     },
     borrowShortcut: async source => {
-      const result = borrowConflictingShortcut(source);
+      const result = await borrowConflictingShortcut(source);
       if (result.ok) shortcuts?.apply('screenCompanion');
       return { ok: result.ok, ...(result.error ? { error: result.error } : {}) };
     },
     restoreShortcut: async source => {
-      const result = restoreBorrowedShortcuts(source);
+      const result = await restoreBorrowedShortcuts(source);
       shortcuts?.apply('screenCompanion');
       return result;
     },
@@ -4273,7 +4273,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     log: message => log.write('permission-companion', message),
   });
   early.add(() => permissionCompanion?.destroy());
-  early.add(() => { restoreBorrowedShortcuts(); });
+  early.add(async () => { await restoreBorrowedShortcuts(); });
   early.add(() => systemPermissions.close());
   registerAuxiliaryHandlers(registry, { quickInput, clipboard: clipboardFiles, textClipboard: clipboard,
     permissions: systemPermissions, restartForPermissions: async sessionId => {

@@ -113,14 +113,14 @@ describe('Screen Companion Batch 4A host fixes', () => {
     }
   });
 
-  it('borrows and restores conflicting macOS launcher shortcuts cleanly in dry-run mode', () => {
-    restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true });
-    const b1 = borrowConflictingShortcut('raycast', { platform: 'darwin', dryRun: true });
-    const b2 = borrowConflictingShortcut('claude', { platform: 'darwin', dryRun: true });
+  it('borrows and restores conflicting macOS launcher shortcuts cleanly in dry-run mode', async () => {
+    await restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true, ledgerDir: null });
+    const b1 = await borrowConflictingShortcut('raycast', { platform: 'darwin', dryRun: true, ledgerDir: null });
+    const b2 = await borrowConflictingShortcut('claude', { platform: 'darwin', dryRun: true, ledgerDir: null });
     assert.equal(b1.ok, true);
     assert.equal(b2.ok, true);
     assert.equal(listBorrowedShortcuts().length, 2);
-    const restored = restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true });
+    const restored = await restoreBorrowedShortcuts(undefined, { platform: 'darwin', dryRun: true, ledgerDir: null });
     assert.equal(restored.ok, true);
     assert.equal(restored.restored.length, 2);
     assert.equal(listBorrowedShortcuts().length, 0);

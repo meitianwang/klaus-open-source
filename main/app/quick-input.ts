@@ -55,8 +55,8 @@ export type QuickInputCompanionState = {
   companionTtsSummary?: boolean;
   companionFocusLock?: boolean;
   companionWaveformPreset?: 'calm' | 'balanced' | 'reactive' | 'vivid';
-  companionBlossomBrightenMs?: number;
-  companionBlossomDimMs?: number;
+  companionHaloBrightenMs?: number;
+  companionHaloDimMs?: number;
   companionWaveformFallSpeed?: number;
   summonShortcut?: string;
   stopShortcut?: string;

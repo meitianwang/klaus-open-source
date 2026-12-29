@@ -54,8 +54,8 @@ const COMPANION_VOICE_SPEED = 'computer_use.companion_voice_speed';
 const COMPANION_NOTES_ALWAYS_ON_TOP = 'computer_use.companion_notes_always_on_top';
 const COMPANION_ONBOARDING_COMPLETED = 'computer_use.companion_onboarding_completed';
 const COMPANION_ALLOW_MODEL_SEE_UI = 'computer_use.companion_allow_model_see_ui';
-const COMPANION_BLOSSOM_BRIGHTEN_MS = 'computer_use.companion_blossom_brighten_ms';
-const COMPANION_BLOSSOM_DIM_MS = 'computer_use.companion_blossom_dim_ms';
+const COMPANION_HALO_BRIGHTEN_MS = 'computer_use.companion_halo_brighten_ms';
+const COMPANION_HALO_DIM_MS = 'computer_use.companion_halo_dim_ms';
 const COMPANION_WAVEFORM_FALL_SPEED = 'computer_use.companion_waveform_fall_speed';
 const COMPANION_CAPTURE_FPS = 'computer_use.companion_capture_fps';
 
@@ -166,10 +166,10 @@ export interface ComputerUseSettings {
   companionOnboardingCompleted: boolean;
   /** Opt-in: allow model observation screenshots to include companion overlay UI (default false). */
   companionAllowModelSeeUi: boolean;
-  /** Blossom shader brighten ramp duration in ms (50..1000, default 220). */
-  companionBlossomBrightenMs: number;
-  /** Blossom shader dim ramp duration in ms (100..2000, default 480). */
-  companionBlossomDimMs: number;
+  /** Island ambient halo brighten ramp duration in ms (50..1000, default 220). */
+  companionHaloBrightenMs: number;
+  /** Island ambient halo dim ramp duration in ms (100..2000, default 480). */
+  companionHaloDimMs: number;
   /** 12-band FFT waveform fall/decay speed (0.05..1.0, default 0.32). */
   companionWaveformFallSpeed: number;
   /** Target capture / review frame rate in FPS (1..60, default 30). */
@@ -617,8 +617,8 @@ export class ComputerUsePolicyService {
       companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
       companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
       companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
-      companionBlossomBrightenMs: readClampedInt(db, COMPANION_BLOSSOM_BRIGHTEN_MS, 220, 50, 1000),
-      companionBlossomDimMs: readClampedInt(db, COMPANION_BLOSSOM_DIM_MS, 480, 100, 2000),
+      companionHaloBrightenMs: readClampedInt(db, COMPANION_HALO_BRIGHTEN_MS, 220, 50, 1000),
+      companionHaloDimMs: readClampedInt(db, COMPANION_HALO_DIM_MS, 480, 100, 2000),
       companionWaveformFallSpeed: (() => {
         const raw = read(db, COMPANION_WAVEFORM_FALL_SPEED);
         const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
@@ -746,8 +746,8 @@ export class ComputerUsePolicyService {
         companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
         companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
         companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
-        companionBlossomBrightenMs: readClampedInt(db, COMPANION_BLOSSOM_BRIGHTEN_MS, 220, 50, 1000),
-        companionBlossomDimMs: readClampedInt(db, COMPANION_BLOSSOM_DIM_MS, 480, 100, 2000),
+        companionHaloBrightenMs: readClampedInt(db, COMPANION_HALO_BRIGHTEN_MS, 220, 50, 1000),
+        companionHaloDimMs: readClampedInt(db, COMPANION_HALO_DIM_MS, 480, 100, 2000),
         companionWaveformFallSpeed: (() => {
           const raw = read(db, COMPANION_WAVEFORM_FALL_SPEED);
           const parsed = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
@@ -1093,11 +1093,11 @@ export class ComputerUsePolicyService {
         if (typeof value.companionNotesAlwaysOnTop === 'boolean') write(db, COMPANION_NOTES_ALWAYS_ON_TOP, value.companionNotesAlwaysOnTop ? '1' : '0');
         if (typeof value.companionOnboardingCompleted === 'boolean') write(db, COMPANION_ONBOARDING_COMPLETED, value.companionOnboardingCompleted ? '1' : '0');
         if (typeof value.companionAllowModelSeeUi === 'boolean') write(db, COMPANION_ALLOW_MODEL_SEE_UI, value.companionAllowModelSeeUi ? '1' : '0');
-        if (typeof value.companionBlossomBrightenMs === 'number' && Number.isFinite(value.companionBlossomBrightenMs)) {
-          write(db, COMPANION_BLOSSOM_BRIGHTEN_MS, String(Math.max(50, Math.min(1000, Math.round(value.companionBlossomBrightenMs)))));
+        if (typeof value.companionHaloBrightenMs === 'number' && Number.isFinite(value.companionHaloBrightenMs)) {
+          write(db, COMPANION_HALO_BRIGHTEN_MS, String(Math.max(50, Math.min(1000, Math.round(value.companionHaloBrightenMs)))));
         }
-        if (typeof value.companionBlossomDimMs === 'number' && Number.isFinite(value.companionBlossomDimMs)) {
-          write(db, COMPANION_BLOSSOM_DIM_MS, String(Math.max(100, Math.min(2000, Math.round(value.companionBlossomDimMs)))));
+        if (typeof value.companionHaloDimMs === 'number' && Number.isFinite(value.companionHaloDimMs)) {
+          write(db, COMPANION_HALO_DIM_MS, String(Math.max(100, Math.min(2000, Math.round(value.companionHaloDimMs)))));
         }
         if (typeof value.companionWaveformFallSpeed === 'number' && Number.isFinite(value.companionWaveformFallSpeed)) {
           write(db, COMPANION_WAVEFORM_FALL_SPEED, String(Math.max(0.05, Math.min(1.0, Math.round(value.companionWaveformFallSpeed * 100) / 100))));

@@ -86,9 +86,9 @@ export class SoftYieldController {
 
   constructor(private readonly deps: SoftYieldControllerDependencies) {
     this.quietPeriods = {
-      pointer: Math.max(100, Math.min(10_000, Math.round(deps.quietPeriodsMs?.pointer ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.pointer))),
-      keyboard: Math.max(100, Math.min(10_000, Math.round(deps.quietPeriodsMs?.keyboard ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.keyboard))),
-      click: Math.max(100, Math.min(10_000, Math.round(deps.quietPeriodsMs?.click ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click))),
+      pointer: Math.max(0, Math.min(10_000, Math.round(deps.quietPeriodsMs?.pointer ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.pointer))),
+      keyboard: Math.max(0, Math.min(10_000, Math.round(deps.quietPeriodsMs?.keyboard ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.keyboard))),
+      click: Math.max(0, Math.min(10_000, Math.round(deps.quietPeriodsMs?.click ?? DEFAULT_SOFT_YIELD_QUIET_PERIODS_MS.click))),
     };
     this.escalationEvents = Math.max(2, Math.min(20, Math.round(deps.escalationEvents ?? DEFAULT_SOFT_YIELD_ESCALATION_EVENTS)));
     this.escalationWindowMs = Math.max(500, Math.min(30_000, Math.round(deps.escalationWindowMs ?? DEFAULT_SOFT_YIELD_ESCALATION_WINDOW_MS)));
@@ -106,13 +106,13 @@ export class SoftYieldController {
   /** Update the three quiet-period durations live when user preferences change. */
   updateQuietPeriods(partial: Partial<SoftYieldQuietPeriodsMs>): SoftYieldQuietPeriodsMs {
     if (typeof partial.pointer === 'number' && Number.isFinite(partial.pointer)) {
-      this.quietPeriods.pointer = Math.max(300, Math.min(5000, Math.round(partial.pointer)));
+      this.quietPeriods.pointer = Math.max(0, Math.min(5000, Math.round(partial.pointer)));
     }
     if (typeof partial.keyboard === 'number' && Number.isFinite(partial.keyboard)) {
-      this.quietPeriods.keyboard = Math.max(500, Math.min(6000, Math.round(partial.keyboard)));
+      this.quietPeriods.keyboard = Math.max(0, Math.min(6000, Math.round(partial.keyboard)));
     }
     if (typeof partial.click === 'number' && Number.isFinite(partial.click)) {
-      this.quietPeriods.click = Math.max(500, Math.min(6000, Math.round(partial.click)));
+      this.quietPeriods.click = Math.max(0, Math.min(6000, Math.round(partial.click)));
     }
     return { ...this.quietPeriods };
   }

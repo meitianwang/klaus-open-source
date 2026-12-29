@@ -43,12 +43,40 @@ static double Numeric(id value, double minimum, double maximum) {
     if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) Fail(@"Invalid native numeric argument");
     double number = [value doubleValue]; if (!isfinite(number) || number < minimum || number > maximum) Fail(@"Native numeric argument is outside its range"); return number;
 }
+static void HighResSleepSeconds(double seconds) {
+    if (seconds <= 0.0) return;
+    double end = CFAbsoluteTimeGetCurrent() + seconds;
+    for (;;) {
+        double remaining = end - CFAbsoluteTimeGetCurrent();
+        if (remaining <= 0.0) break;
+        Check();
+        double slice = remaining > 0.01 ? 0.01 : remaining;
+        struct timespec ts;
+        ts.tv_sec = (time_t)slice;
+        ts.tv_nsec = (long)((slice - (double)ts.tv_sec) * 1e9);
+        if (ts.tv_sec == 0 && ts.tv_nsec < 50000) ts.tv_nsec = 50000;
+        nanosleep(&ts, NULL);
+    }
+}
 static void WaitUntil(BOOL (^ready)(void), double seconds) {
     double limit = CFAbsoluteTimeGetCurrent() + seconds;
-    while (!ready()) { Check(); if (CFAbsoluteTimeGetCurrent() >= limit) Fail(@"Computer Use OS response timed out");
-        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]]; }
+    while (!ready()) {
+        Check();
+        double remaining = limit - CFAbsoluteTimeGetCurrent();
+        if (remaining <= 0.0) Fail(@"Computer Use OS response timed out");
+        double slice = remaining > 0.0005 ? 0.0005 : remaining;
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:slice]];
+    }
 }
-static void Pause(double seconds) { double end = CFAbsoluteTimeGetCurrent() + seconds; WaitUntil(^BOOL { return CFAbsoluteTimeGetCurrent() >= end; }, seconds + 0.1); }
+static void Pause(double seconds) {
+    if (seconds <= 0.0) return;
+    if (seconds <= 0.05) {
+        HighResSleepSeconds(seconds);
+        return;
+    }
+    double end = CFAbsoluteTimeGetCurrent() + seconds;
+    WaitUntil(^BOOL { return CFAbsoluteTimeGetCurrent() >= end; }, seconds + 0.1);
+}
 static NSString *Clean(id value) {
     NSString *text = [value isKindOfClass:NSString.class] ? value : [value isKindOfClass:NSNumber.class] ? [value stringValue] : @"";
     text = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
@@ -131,7 +159,22 @@ static BOOL IsFocusedElementSecureTextField(void) {
     CFRelease(systemWide);
     return isSecure;
 }
-static NSDictionary *SecureInputStatus(void) {
+static double CachedSecureFieldAt = 0;
+static BOOL CachedSecureFieldFocused = NO;
+static BOOL IsFocusedElementSecureTextFieldCached(BOOL forceFresh) {
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!forceFresh && CachedSecureFieldAt > 0 && (now - CachedSecureFieldAt) < 0.15) {
+        return CachedSecureFieldFocused;
+    }
+    BOOL focused = IsFocusedElementSecureTextField();
+    CachedSecureFieldFocused = focused;
+    CachedSecureFieldAt = now;
+    return focused;
+}
+static NSDictionary *SecureInputStatusEx(BOOL forceFreshAx) {
+    if ([NSProcessInfo.processInfo.environment[@"KLAUS_TEST_SIMULATE_SECURE_INPUT"] isEqualToString:@"1"]) {
+        return @{@"active": @YES, @"secureTextFieldFocused": @YES, @"simulated": @YES};
+    }
     BOOL active = IsSecureEventInputEnabled() ? YES : NO;
     BOOL secureFieldFocused = NO;
     pid_t ownerPid = 0;
@@ -144,7 +187,7 @@ static NSDictionary *SecureInputStatus(void) {
         }
         CFRelease(session);
     }
-    if (!active && IsFocusedElementSecureTextField()) {
+    if (!active && IsFocusedElementSecureTextFieldCached(forceFreshAx)) {
         active = YES;
         secureFieldFocused = YES;
     }
@@ -152,8 +195,17 @@ static NSDictionary *SecureInputStatus(void) {
     if (ownerPid > 0) out[@"pid"] = @(ownerPid);
     return out;
 }
+static NSDictionary *SecureInputStatus(void) {
+    return SecureInputStatusEx(YES);
+}
+static void GuardSecureInputForDesktopInput(void) {
+    NSDictionary *status = SecureInputStatusEx(YES);
+    if ([status[@"active"] boolValue]) {
+        Fail(@"macOS Secure Input is currently active (for example in a password field); desktop input is blocked until Secure Input ends.");
+    }
+}
 static void GuardSecureInputForKeyboard(void) {
-    NSDictionary *status = SecureInputStatus();
+    NSDictionary *status = SecureInputStatusEx(YES);
     if ([status[@"active"] boolValue]) {
         Fail(@"macOS Secure Input is currently active (for example in a password field); keyboard input is blocked until Secure Input ends.");
     }
@@ -431,7 +483,6 @@ static BOOL IsHostOverlayTitle(NSString *title) {
         || [title isEqualToString:@"Klaus Permission Veil"]
         || [title isEqualToString:@"Klaus Permission Arrow"]
         || [title isEqualToString:@"Klaus Screen Guide"]
-        || [title isEqualToString:@"Klaus Screen Veil"]
         || [title isEqualToString:@"Klaus Desktop Canvas"]
         || [title isEqualToString:@"Klaus Companion Notes"];
 }
@@ -682,9 +733,25 @@ static NSRunningApplication *VerifiedApplication(NSDictionary *identity) {
     }
     return app;
 }
+static BOOL RunningSessionLoop = NO;
+static double CachedPermAxOkAt = 0;
+static double CachedPermScreenOkAt = 0;
 static void Permissions(BOOL screenshot) {
-    if (!AXIsProcessTrusted()) Fail(@"Accessibility permission is required. Enable Klaus in System Settings > Privacy & Security > Accessibility");
-    if (screenshot && !CGPreflightScreenCaptureAccess()) Fail(@"Screen Recording permission is required. Enable Klaus in System Settings > Privacy & Security > Screen Recording");
+    double now = CFAbsoluteTimeGetCurrent();
+    if (!RunningSessionLoop || CachedPermAxOkAt <= 0 || (now - CachedPermAxOkAt) >= 1.0) {
+        if (!AXIsProcessTrusted()) {
+            CachedPermAxOkAt = 0;
+            Fail(@"Accessibility permission is required. Enable Klaus in System Settings > Privacy & Security > Accessibility");
+        }
+        CachedPermAxOkAt = now;
+    }
+    if (screenshot && (!RunningSessionLoop || CachedPermScreenOkAt <= 0 || (now - CachedPermScreenOkAt) >= 1.0)) {
+        if (!CGPreflightScreenCaptureAccess()) {
+            CachedPermScreenOkAt = 0;
+            Fail(@"Screen Recording permission is required. Enable Klaus in System Settings > Privacy & Security > Screen Recording");
+        }
+        CachedPermScreenOkAt = now;
+    }
 }
 static double SecondsSinceDiscretePhysicalInput(void) {
     const CGEventType types[] = {kCGEventLeftMouseDown, kCGEventRightMouseDown, kCGEventOtherMouseDown, kCGEventKeyDown};
@@ -1646,7 +1713,6 @@ static const double ResidentCaptureIdleTimeoutSec = 15.0;
 static ResidentCapturePool *ResidentPool = nil;
 static NSData *LastPreActionLumaGrid = nil;
 static NSMutableSet<NSNumber *> *ManualAxAttemptedPids = nil;
-static BOOL RunningSessionLoop = NO;
 
 // --- Multi-display resident SCStream ring buffer (zero-disk-IO frame pool) ---
 static const double ResidentDisplayIdleTimeoutSec = 45.0;
@@ -1751,7 +1817,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
 - (BOOL)ensureRunningForDisplay:(SCDisplay *)display excludingWindows:(NSArray<SCWindow *> *)excluded targetWidth:(NSUInteger)w targetHeight:(NSUInteger)h liveMode:(BOOL)live captureFps:(NSInteger)captureFps {
     NSUInteger clampedW = (w < 64 ? 64 : (w > 3840 ? 3840 : w)) & ~(NSUInteger)1;
     NSUInteger clampedH = (h < 64 ? 64 : (h > 2160 ? 2160 : h)) & ~(NSUInteger)1;
-    NSInteger clampedFps = captureFps >= 1 && captureFps <= 60 ? captureFps : (live ? 15 : 2);
+    NSInteger clampedFps = captureFps >= 1 && captureFps <= 120 ? captureFps : (live ? 60 : 2);
     SCStream *streamToUpdate = nil;
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
@@ -1898,10 +1964,48 @@ static NSString *ActiveDisplayTopologySignature(void) {
     self.cachedDisplaySignature = sig;
     return content;
 }
+static void ReleaseCopyBufferCallback(void *info, const void *data, size_t size) {
+    (void)data;
+    (void)size;
+    if (info) CFRelease((CFTypeRef)info);
+}
+static CGImageRef CreateCGImageFromBGRA32PixelBuffer(CVPixelBufferRef pixels) {
+    if (!pixels) return NULL;
+    if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA) return NULL;
+    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NULL;
+    CGImageRef image = NULL;
+    @try {
+        size_t width = CVPixelBufferGetWidth(pixels);
+        size_t height = CVPixelBufferGetHeight(pixels);
+        size_t srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixels);
+        const uint8_t *src = (const uint8_t *)CVPixelBufferGetBaseAddress(pixels);
+        if (src && width > 0 && height > 0 && srcBytesPerRow >= width * 4) {
+            size_t totalBytes = srcBytesPerRow * height;
+            NSMutableData *copied = [NSMutableData dataWithBytes:src length:totalBytes];
+            if (copied) {
+                CFDataRef cfData = (__bridge_retained CFDataRef)copied;
+                CGDataProviderRef provider = CGDataProviderCreateWithData((void *)cfData, CFDataGetBytePtr(cfData), totalBytes, ReleaseCopyBufferCallback);
+                if (provider) {
+                    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                    image = CGImageCreate(width, height, 8, 32, srcBytesPerRow, cs,
+                        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little,
+                        provider, NULL, false, kCGRenderingIntentDefault);
+                    CGColorSpaceRelease(cs);
+                    CGDataProviderRelease(provider);
+                } else {
+                    CFRelease(cfData);
+                }
+            }
+        }
+    } @finally {
+        CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    }
+    return image;
+}
 - (void)setTargetFps:(NSInteger)fps forDisplayId:(CGDirectDisplayID)displayId {
     ResidentDisplayStream *entry = self.streams[@(displayId)];
     if (!entry) return;
-    NSInteger clampedFps = fps >= 1 && fps <= 60 ? fps : 15;
+    NSInteger clampedFps = fps >= 1 && fps <= 120 ? fps : 60;
     SCStream *liveStream = nil;
     NSUInteger w = 0, h = 0;
     @synchronized(entry) {
@@ -1965,7 +2069,7 @@ static NSString *ActiveDisplayTopologySignature(void) {
             CVPixelBufferRef probe = [entry copyLatestPixelBufferWithSequence:&s timestampMs:&ts];
             if (probe) CVPixelBufferRelease(probe);
             if (ts >= waitAfterMs) break;
-            Pause(0.001);
+            HighResSleepSeconds(0.0005);
         }
     }
     uint64_t seq = 0;
@@ -1976,8 +2080,11 @@ static NSString *ActiveDisplayTopologySignature(void) {
         return NULL;
     }
     @try {
-        CIImage *ci = [CIImage imageWithCVPixelBuffer:pixels];
-        CGImageRef img = [SharedCIContext() createCGImage:ci fromRect:ci.extent];
+        CGImageRef img = CreateCGImageFromBGRA32PixelBuffer(pixels);
+        if (!img) {
+            CIImage *ci = [CIImage imageWithCVPixelBuffer:pixels];
+            img = [SharedCIContext() createCGImage:ci fromRect:ci.extent];
+        }
         if (!img) {
             if (usedResidentOut) *usedResidentOut = NO;
             return NULL;
@@ -2782,33 +2889,43 @@ static NSDictionary *SetCompanionGestureTapRpc(NSDictionary *args) {
     return @{@"enabled": @(CompanionGestureTapEnabled), @"tapActive": @(CompanionGestureTap != NULL)};
 }
 
+static io_connect_t SharedIoHidConn = IO_OBJECT_NULL;
+static io_connect_t AcquireSharedIoHidConnect(void) {
+    if (SharedIoHidConn != IO_OBJECT_NULL) return SharedIoHidConn;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
+    if (service == IO_OBJECT_NULL) return IO_OBJECT_NULL;
+    io_connect_t connect = IO_OBJECT_NULL;
+    kern_return_t openKr = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect);
+    IOObjectRelease(service);
+    if (openKr != KERN_SUCCESS || connect == IO_OBJECT_NULL) return IO_OBJECT_NULL;
+    SharedIoHidConn = connect;
+    return SharedIoHidConn;
+}
+static void ResetSharedIoHidConnect(void) {
+    if (SharedIoHidConn != IO_OBJECT_NULL) {
+        IOServiceClose(SharedIoHidConn);
+        SharedIoHidConn = IO_OBJECT_NULL;
+    }
+}
+
 static double QueryHidPointerAcceleration(void) {
     double accel = -1.0;
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
-    if (service != IO_OBJECT_NULL) {
-        io_connect_t connect = IO_OBJECT_NULL;
-        if (IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect) == KERN_SUCCESS && connect != IO_OBJECT_NULL) {
-            double value = 0.0;
+    io_connect_t connect = AcquireSharedIoHidConnect();
+    if (connect != IO_OBJECT_NULL) {
+        double value = 0.0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            if (IOHIDGetAccelerationWithKey(connect, CFSTR(kIOHIDMouseAccelerationType), &value) == KERN_SUCCESS) {
-                accel = value;
-            }
-#pragma clang diagnostic pop
-            IOServiceClose(connect);
+        if (IOHIDGetAccelerationWithKey(connect, CFSTR(kIOHIDMouseAccelerationType), &value) == KERN_SUCCESS) {
+            accel = value;
         }
-        IOObjectRelease(service);
+#pragma clang diagnostic pop
     }
     return accel;
 }
 
 static BOOL TryPostIoHidPointerEvent(CGEventType type, CGPoint point) {
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
-    if (service == IO_OBJECT_NULL) return NO;
-    io_connect_t connect = IO_OBJECT_NULL;
-    kern_return_t openKr = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect);
-    IOObjectRelease(service);
-    if (openKr != KERN_SUCCESS || connect == IO_OBJECT_NULL) return NO;
+    io_connect_t connect = AcquireSharedIoHidConnect();
+    if (connect == IO_OBJECT_NULL) return NO;
     IOGPoint loc;
     loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
     loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
@@ -2825,7 +2942,15 @@ static BOOL TryPostIoHidPointerEvent(CGEventType type, CGPoint point) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     kern_return_t postKr = IOHIDPostEvent(connect, hidType, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
 #pragma clang diagnostic pop
-    IOServiceClose(connect);
+    if (postKr != KERN_SUCCESS) {
+        ResetSharedIoHidConnect();
+        connect = AcquireSharedIoHidConnect();
+        if (connect == IO_OBJECT_NULL) return NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        postKr = IOHIDPostEvent(connect, hidType, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
+#pragma clang diagnostic pop
+    }
     return postKr == KERN_SUCCESS;
 }
 
@@ -2835,20 +2960,16 @@ static BOOL TryPostIoHidClick(CGPoint point, NSString *button, NSInteger clickCo
     if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) return NO;
     for (NSInteger c = 0; c < MAX(1, clickCount); c++) {
         if (!TryPostIoHidPointerEvent(downType, point)) return NO;
-        Pause(0.015);
+        HighResSleepSeconds(0.001);
         if (!TryPostIoHidPointerEvent(upType, point)) return NO;
-        if (c + 1 < clickCount) Pause(0.035);
+        if (c + 1 < clickCount) HighResSleepSeconds(0.008);
     }
     return YES;
 }
 
 static BOOL TryPostIoHidScroll(CGPoint point, int32_t deltaY, int32_t deltaX) {
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass));
-    if (service == IO_OBJECT_NULL) return NO;
-    io_connect_t connect = IO_OBJECT_NULL;
-    kern_return_t openKr = IOServiceOpen(service, mach_task_self(), kIOHIDParamConnectType, &connect);
-    IOObjectRelease(service);
-    if (openKr != KERN_SUCCESS || connect == IO_OBJECT_NULL) return NO;
+    io_connect_t connect = AcquireSharedIoHidConnect();
+    if (connect == IO_OBJECT_NULL) return NO;
     IOGPoint loc;
     loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
     loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
@@ -2860,14 +2981,16 @@ static BOOL TryPostIoHidScroll(CGPoint point, int32_t deltaY, int32_t deltaX) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     kern_return_t postKr = IOHIDPostEvent(connect, NX_SCROLLWHEELMOVED, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
 #pragma clang diagnostic pop
-    IOServiceClose(connect);
+    if (postKr != KERN_SUCCESS) {
+        ResetSharedIoHidConnect();
+    }
     return postKr == KERN_SUCCESS;
 }
 
 static BOOL TryPostIoHidDrag(CGPoint from, CGPoint to) {
     if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, from)) return NO;
     if (!TryPostIoHidPointerEvent(kCGEventLeftMouseDown, from)) return NO;
-    const int steps = 8;
+    const int steps = 4;
     for (int i = 1; i <= steps; i++) {
         double t = (double)i / (double)steps;
         CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
@@ -2875,7 +2998,7 @@ static BOOL TryPostIoHidDrag(CGPoint from, CGPoint to) {
             (void)TryPostIoHidPointerEvent(kCGEventLeftMouseUp, p);
             return NO;
         }
-        Pause(0.012);
+        HighResSleepSeconds(0.003);
     }
     return TryPostIoHidPointerEvent(kCGEventLeftMouseUp, to);
 }
@@ -3579,7 +3702,12 @@ static NSDictionary *Capture(pid_t pid, CGWindowID windowId, CGRect bounds, BOOL
     return result;
 }
 static NSDictionary *State(NSDictionary *args) {
-    Permissions(YES); NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"]));
+    Permissions(YES);
+    NSDictionary *secureBefore = SecureInputStatusEx(YES);
+    if ([secureBefore[@"active"] boolValue]) {
+        Fail(@"Computer Use is blocked from observing window state while macOS Secure Input is active.");
+    }
+    NSRunningApplication *running = VerifiedApplication(Dict(args[@"app"]));
     AXUIElementRef app = AXUIElementCreateApplication(running.processIdentifier);
     @try {
         // Web renderers expose their document only after accessibility is enabled.
@@ -3893,19 +4021,27 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         }
     }
 
-    // Use live CGWindowListCopyWindowInfo (~1.5 ms) for privacy redaction so cached
+    // Cache pid -> bundleId map for 250 ms to avoid scanning 150+ NSRunningApplications per frame.
+    static NSDictionary<NSNumber *, NSString *> *CachedBundleByPid = nil;
+    static double CachedBundleByPidAt = 0;
+    double nowWall = CFAbsoluteTimeGetCurrent();
+    if (!CachedBundleByPid || (nowWall - CachedBundleByPidAt) > 0.25) {
+        NSMutableDictionary<NSNumber *, NSString *> *freshMap = [NSMutableDictionary dictionary];
+        for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (ra.processIdentifier > 0 && ra.bundleIdentifier.length) freshMap[@(ra.processIdentifier)] = ra.bundleIdentifier;
+        }
+        CachedBundleByPid = freshMap;
+        CachedBundleByPidAt = nowWall;
+    }
+    // Use live CGWindowListCopyWindowInfo (~1 ms) for privacy redaction so cached
     // SCShareableContent never misses a newly opened password manager or private window.
     NSArray *liveWindowInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    NSMutableDictionary<NSNumber *, NSString *> *bundleByPid = [NSMutableDictionary dictionary];
-    for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications) {
-        if (ra.processIdentifier > 0 && ra.bundleIdentifier.length) bundleByPid[@(ra.processIdentifier)] = ra.bundleIdentifier;
-    }
     for (NSDictionary *info in liveWindowInfos) {
         NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
         if (layer < 0) continue;
         pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
         NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
-        NSString *bundleId = bundleByPid[@(ownerPid)] ?: @"";
+        NSString *bundleId = CachedBundleByPid[@(ownerPid)] ?: @"";
         if (IsPrivacyProtectedBundleId(bundleId) || IsPrivateBrowsingTitleForBundle(title, bundleId)) {
             CGRect frame = CGRectZero;
             if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)
@@ -3915,8 +4051,13 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         }
     }
 
+    NSDictionary *secure = SecureInputStatusEx(NO);
+    BOOL secureInputRedacted = [secure[@"active"] boolValue];
+
     double waitAfterMs = [args[@"waitTimestampMs"] isKindOfClass:NSNumber.class] ? [args[@"waitTimestampMs"] doubleValue] : 0.0;
     BOOL liveMode = !([args[@"captureMode"] isKindOfClass:NSString.class] && [args[@"captureMode"] isEqualToString:@"warmupIdle"]);
+    BOOL requireNewFrame = [args[@"requireNewFrame"] isKindOfClass:NSNumber.class] ? [args[@"requireNewFrame"] boolValue] : NO;
+    static uint64_t LastDeliveredDesktopFrameSeq = 0;
     BOOL usedResidentAny = NO;
     uint64_t latestFrameSeq = 0;
     double latestFrameAgeMs = 0.0;
@@ -3958,17 +4099,29 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     @try {
         CGContextSetRGBFillColor(ctx, 0.05, 0.06, 0.08, 1.0);
         CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH));
-        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        if (secureInputRedacted) {
+            // Secure input is active: do NOT read display pixels; return a solid redacted frame.
+            redactedCount += 1;
+        } else {
         for (SCDisplay *display in activeDisplays) {
             Check();
             if (!CGRectIntersectsRect(display.frame, cropRect)) continue;
-            double capW = fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX * 1.5));
-            double capH = fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY * 1.5));
+            BOOL singleExactFit = (activeDisplays.count == 1 && !options.hasCrop && !anchoredDisplay);
+            double capW = singleExactFit ? (double)dstW : fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX));
+            double capH = singleExactFit ? (double)dstH : fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY));
             CGImageRef dispImage = NULL;
             NSInteger captureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
-                ? (NSInteger)Numeric(args[@"captureFps"], 1, 60)
-                : 30;
+                ? (NSInteger)Numeric(args[@"captureFps"], 1, 120)
+                : 60;
             if (useResident && DisplayPool) {
+                if (requireNewFrame && LastDeliveredDesktopFrameSeq > 0) {
+                    double freshDeadline = CFAbsoluteTimeGetCurrent() + 0.025;
+                    while (CFAbsoluteTimeGetCurrent() < freshDeadline) {
+                        if ([DisplayPool latestSequenceForDisplayId:display.displayID] > LastDeliveredDesktopFrameSeq) break;
+                        HighResSleepSeconds(0.00025);
+                    }
+                }
                 BOOL residentHit = NO;
                 uint64_t seq = 0;
                 double age = 0;
@@ -4057,13 +4210,30 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 }
             }
         }
+        if (hasPointerLoc && !pointerRedacted) {
+            // Stash pointer metadata on a local dictionary returned below via args-independent capture.
+            NSMutableDictionary *ptr = [@{
+                @"screenX": @(pointerLoc.x),
+                @"screenY": @(pointerLoc.y),
+                @"composited": @(cursorComposited),
+            } mutableCopy];
+            if (pointerInCrop) {
+                ptr[@"pixelX"] = @(llround(pointerPixelX));
+                ptr[@"pixelY"] = @(llround(pointerPixelY));
+            }
+            pointerMeta = ptr;
+        }
+        } // end !secureInputRedacted
+        if (latestFrameSeq > LastDeliveredDesktopFrameSeq) {
+            LastDeliveredDesktopFrameSeq = latestFrameSeq;
+        }
         lumaGrid = ComputeLumaGridRawBGRA((const uint8_t *)CGBitmapContextGetData(ctx), dstW, dstH, CGBitmapContextGetBytesPerRow(ctx));
         CGImageRef composed = CGBitmapContextCreateImage(ctx);
         if (!composed) Fail(@"Desktop screenshot composition failed");
         double encodeStartMs = NowMs();
         encoderBackend = @"imageio_jpeg";
         @try {
-            if (ActiveReviewRecorder && ActiveReviewRecorder.recording) {
+            if (!secureInputRedacted && ActiveReviewRecorder && ActiveReviewRecorder.recording) {
                 uint64_t beforeVtBytes = ActiveReviewRecorder.vtEncodedBytesTotal;
                 double beforeVtMs = ActiveReviewRecorder.vtEncodeMsTotal;
                 if ([ActiveReviewRecorder appendCGImage:composed] && ActiveReviewRecorder.usesPersistentVtPassthrough) {
@@ -4087,19 +4257,6 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             CGImageRelease(composed);
         }
         encodeElapsedMs = round((NowMs() - encodeStartMs) * 100.0) / 100.0;
-        if (hasPointerLoc && !pointerRedacted) {
-            // Stash pointer metadata on a local dictionary returned below via args-independent capture.
-            NSMutableDictionary *ptr = [@{
-                @"screenX": @(pointerLoc.x),
-                @"screenY": @(pointerLoc.y),
-                @"composited": @(cursorComposited),
-            } mutableCopy];
-            if (pointerInCrop) {
-                ptr[@"pixelX"] = @(llround(pointerPixelX));
-                ptr[@"pixelY"] = @(llround(pointerPixelY));
-            }
-            pointerMeta = ptr;
-        }
     } @finally {
         CGContextRelease(ctx);
     }
@@ -4132,7 +4289,6 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         if (frontTitle.length) frontDict[@"windowTitle"] = frontTitle;
         appPayload = frontDict;
     }
-    NSDictionary *secure = SecureInputStatus();
     NSMutableDictionary *shot = [@{
         @"data": [encoded base64EncodedStringWithOptions:0],
         @"mimeType": @"image/jpeg",
@@ -4150,6 +4306,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"sourceWidth": @(sourceWidth),
         @"sourceHeight": @(sourceHeight),
         @"secureInputActive": secure[@"active"],
+        @"redactedForSecureInput": @(secureInputRedacted),
         @"redactedWindowCount": @(redactedCount),
         @"usedResidentBuffer": @(usedResidentAny),
         @"frameSequence": @(latestFrameSeq),
@@ -4157,7 +4314,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"captureMs": @(round((NowMs() - captureStartedMs) * 100.0) / 100.0),
         @"encodeMs": @(encodeElapsedMs),
         @"encoderBackend": encoderBackend,
-        @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 60) : 30),
+        @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 120) : 60),
         @"multiDisplayCompositedInFrame": @(activeDisplays.count > 1 && capturedImagesByDisplayId.count > 1 && !([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue])),
         @"videoToolboxAvailable": @(ProbeVideoToolboxHardware()),
         @"vtHardwareProbeCached": @YES,
@@ -4220,9 +4377,21 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     if (frontWindowId != kCGNullWindowID) result[@"foregroundWindowId"] = @(frontWindowId);
     if (!CGRectIsNull(frontWindowBounds)) result[@"foregroundWindowBounds"] = Rectangle(frontWindowBounds);
     if (secure[@"pid"]) result[@"secureInputPid"] = secure[@"pid"];
-    NSRunningApplication *frontForSelection = NSWorkspace.sharedWorkspace.frontmostApplication;
-    NSString *desktopSelectedText = frontForSelection ? FocusedSelectedTextForPid(frontForSelection.processIdentifier) : nil;
-    if (desktopSelectedText.length) result[@"selectedText"] = desktopSelectedText;
+    if (!secureInputRedacted && !([args[@"includeSelectedText"] isKindOfClass:NSNumber.class] && ![args[@"includeSelectedText"] boolValue])) {
+        static pid_t CachedSelPid = 0;
+        static double CachedSelAt = 0;
+        static NSString *CachedSelText = nil;
+        pid_t frontPid = front ? front.processIdentifier : 0;
+        double selNow = CFAbsoluteTimeGetCurrent();
+        if (frontPid > 0) {
+            if (frontPid != CachedSelPid || (selNow - CachedSelAt) >= 0.25) {
+                CachedSelPid = frontPid;
+                CachedSelAt = selNow;
+                CachedSelText = FocusedSelectedTextForPid(frontPid);
+            }
+            if (CachedSelText.length) result[@"selectedText"] = CachedSelText;
+        }
+    }
     return result;
 }
 static id ResolveElement(AXUIElementRef app, id windowRoot, NSDictionary *expected, NSString *windowPath, BOOL checkValue) {
@@ -4601,7 +4770,7 @@ static void Paste(NSRunningApplication *app, NSString *value, NSString *format) 
         [board clearContents]; [board writeObjects:@[item]];
         Keyboard(app, @"super+v", 0);
         // Short bounded handoff before restoring the user's clipboard.
-        Pause(0.035);
+        Pause(0.012);
     } @finally {
         [board clearContents];
         NSMutableArray<NSPasteboardItem *> *restore = [NSMutableArray array];
@@ -4796,6 +4965,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     BOOL isRelease = [name isEqualToString:@"mouse_up"];
     BOOL isMoveOnly = [name isEqualToString:@"mouse_move"];
     BOOL unlocked = isRelease ? NO : GuardInteraction(args);
+    if (!isRelease) GuardSecureInputForDesktopInput();
     KlausPointerPacing pacing = PointerPacingForSpeed(args[@"pointerSpeed"]);
     NSRunningApplication *frontBefore = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!isRelease) {
@@ -4864,7 +5034,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
                     PostedAt = NowMs();
                 }
             }
-            if (i < count) Pause(0.05);
+            if (i < count) Pause(0.012);
         }
     } else if ([name isEqualToString:@"move"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
@@ -4885,7 +5055,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
             return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
         }
         PostGlobalMouseEvent(kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
-        Pause(0.02);
+        Pause(0.002);
         CGEventRef ev = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx);
         if (!ev) Fail(@"Could not create desktop scroll event");
         CGEventSetLocation(ev, point);
@@ -5088,7 +5258,8 @@ static void ResolveSymbolicHotKeyToggleFns(CGSIsSymbolicHotKeyEnabledFn *isEnabl
 }
 
 static NSDictionary *BorrowSymbolicHotKeyRpc(NSDictionary *args) {
-    int hotKeyId = (int)Numeric(args[@"symbolicId"], 1, 256);
+    id rawId = args[@"symbolicId"] ?: args[@"hotKeyId"];
+    int hotKeyId = (int)Numeric(rawId, 1, 256);
     CGSIsSymbolicHotKeyEnabledFn isFn = NULL;
     CGSSetSymbolicHotKeyEnabledFn setFn = NULL;
     ResolveSymbolicHotKeyToggleFns(&isFn, &setFn);
@@ -5100,15 +5271,17 @@ static NSDictionary *BorrowSymbolicHotKeyRpc(NSDictionary *args) {
     if (err != kCGErrorSuccess) {
         return @{@"ok": @NO, @"symbolicId": @(hotKeyId), @"wasEnabled": @(wasEnabled), @"cgError": @(err), @"backend": @"cgs"};
     }
+    BOOL isNowEnabled = isFn(hotKeyId) ? YES : NO;
     if (!BorrowedSymbolicHotKeys) BorrowedSymbolicHotKeys = [NSMutableDictionary dictionary];
     if (!BorrowedSymbolicHotKeys[@(hotKeyId)]) {
         BorrowedSymbolicHotKeys[@(hotKeyId)] = @(wasEnabled);
     }
-    return @{@"ok": @YES, @"symbolicId": @(hotKeyId), @"wasEnabled": @(wasEnabled), @"backend": @"cgs"};
+    return @{@"ok": @YES, @"symbolicId": @(hotKeyId), @"wasEnabled": @(wasEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
 }
 
 static NSDictionary *RestoreSymbolicHotKeyRpc(NSDictionary *args) {
-    int hotKeyId = (int)Numeric(args[@"symbolicId"], 1, 256);
+    id rawId = args[@"symbolicId"] ?: args[@"hotKeyId"];
+    int hotKeyId = (int)Numeric(rawId, 1, 256);
     CGSIsSymbolicHotKeyEnabledFn isFn = NULL;
     CGSSetSymbolicHotKeyEnabledFn setFn = NULL;
     ResolveSymbolicHotKeyToggleFns(&isFn, &setFn);
@@ -5122,8 +5295,9 @@ static NSDictionary *RestoreSymbolicHotKeyRpc(NSDictionary *args) {
         restoreEnabled = [BorrowedSymbolicHotKeys[@(hotKeyId)] boolValue];
     }
     CGError err = setFn(hotKeyId, restoreEnabled ? true : false);
+    BOOL isNowEnabled = isFn ? (isFn(hotKeyId) ? YES : NO) : restoreEnabled;
     [BorrowedSymbolicHotKeys removeObjectForKey:@(hotKeyId)];
-    return @{@"ok": @(err == kCGErrorSuccess), @"symbolicId": @(hotKeyId), @"enabled": @(restoreEnabled), @"backend": @"cgs"};
+    return @{@"ok": @(err == kCGErrorSuccess), @"symbolicId": @(hotKeyId), @"enabled": @(restoreEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
 }
 
 static void RestoreAllBorrowedSymbolicHotKeys(void) {
@@ -5192,22 +5366,12 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         double accelFactor = fmax(0.75, fmin(1.25, 1.0 / fmax(0.5, hidAccel)));
         clickPacingSec *= accelFactor;
     }
+    GuardSecureInputForDesktopInput();
     BOOL observeAfter = [args[@"observeAfter"] isKindOfClass:NSNumber.class] ? [args[@"observeAfter"] boolValue] : NO;
     CGDirectDisplayID targetObserveDisplay = initialDisplayId ? initialDisplayId : CGMainDisplayID();
     NSInteger callerCaptureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
-        ? (NSInteger)Numeric(args[@"captureFps"], 1, 60)
-        : 0;
-    NSInteger tailCaptureFps = [args[@"tailCaptureFps"] isKindOfClass:NSNumber.class]
-        ? (NSInteger)Numeric(args[@"tailCaptureFps"], 15, 60)
+        ? (NSInteger)Numeric(args[@"captureFps"], 1, 120)
         : 60;
-    NSInteger priorStreamFps = DisplayPool ? [DisplayPool targetFpsForDisplayId:targetObserveDisplay] : 0;
-    BOOL boostedTailFps = NO;
-    if (observeAfter && DisplayPool && priorStreamFps > 0 && priorStreamFps < tailCaptureFps) {
-        // Temporarily boost the resident SCStream to high-rate cadence before steps run so the
-        // post-action tail frame lands within one refresh interval even when user idle FPS is 5.
-        [DisplayPool setTargetFps:tailCaptureFps forDisplayId:targetObserveDisplay];
-        boostedTailFps = YES;
-    }
     uint64_t preActionFrameSeq = DisplayPool ? [DisplayPool latestSequenceForDisplayId:targetObserveDisplay] : 0;
 
     @try {
@@ -5215,6 +5379,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         @try {
         for (NSUInteger i = 0; i < steps.count; i++) {
             Check();
+            GuardSecureInputForDesktopInput();
             NSDictionary *step = Dict(steps[i]);
             NSString *kind = [Text(step[@"kind"] ?: step[@"name"]) lowercaseString];
             if (!kind.length) Fail(@"Batch step missing kind");
@@ -5374,7 +5539,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                     settledEarly = YES;
                     break;
                 }
-                Pause(0.002);
+                HighResSleepSeconds(0.0005);
             }
         }
         double eventDrivenWaitMs = round((NowMs() - waitStartMs) * 100.0) / 100.0;
@@ -5382,8 +5547,8 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
             @"useResidentPool": @YES,
             @"imageDetail": Text(args[@"imageDetail"]).length ? args[@"imageDetail"] : @"fast",
             @"includeCursor": @YES,
-            @"waitTimestampMs": @(PostedAt),
-            @"captureFps": @(tailCaptureFps),
+            @"waitTimestampMs": settledEarly ? @0 : @(PostedAt),
+            @"captureFps": @(callerCaptureFps),
         } mutableCopy];
         if (args[@"viewMode"]) obsArgs[@"viewMode"] = args[@"viewMode"];
         if (args[@"displayId"]) obsArgs[@"displayId"] = args[@"displayId"];
@@ -5398,17 +5563,17 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
     }
         return out;
     } @finally {
-        // Always restore the user's configured idle captureFps in-place even on exception or early abort.
-        NSInteger restoreFps = callerCaptureFps > 0 ? callerCaptureFps : priorStreamFps;
-        if ((boostedTailFps || observeAfter) && DisplayPool && restoreFps > 0 && restoreFps < tailCaptureFps) {
-            [DisplayPool setTargetFps:restoreFps forDisplayId:targetObserveDisplay];
-        }
+        // Resident SCStream remains warm at configured cadence without per-batch reconfiguration stalls.
     }
 }
 
 // --- Direct compressed AX tree + AXObserver incremental diff (D4-03 / D6-01) ---
 static NSDictionary *AxState(NSDictionary *args) {
     Permissions(NO);
+    NSDictionary *secureAx = SecureInputStatusEx(YES);
+    if ([secureAx[@"active"] boolValue]) {
+        Fail(@"AX inspection is blocked while macOS Secure Input is active.");
+    }
     NSRunningApplication *target = nil;
     if ([args[@"pid"] isKindOfClass:NSNumber.class]) {
         target = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)[args[@"pid"] intValue]];
@@ -6566,6 +6731,7 @@ static void RunSessionLoop(NSData *leftover) {
         ActiveReviewRecorder = nil;
         ReleaseAllAxEnablementAssertions();
         RestoreAllBorrowedSymbolicHotKeys();
+        ResetSharedIoHidConnect();
         SetSystemCursorIsolated(NO);
         SetVirtualInputRoutingRpc(@{@"enabled": @NO});
         SetCompanionGestureTapRpc(@{@"enabled": @NO});

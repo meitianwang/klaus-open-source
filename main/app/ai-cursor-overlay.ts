@@ -338,7 +338,12 @@ export class AiCursorOverlay {
   departFromIsland(
     islandOrigin: { x: number; y: number },
     target: { x: number; y: number },
-    options?: { space?: 'logical' | 'physical'; phase?: AiCursorRenderState['phase']; button?: 'left' | 'right' | 'middle' },
+    options?: {
+      space?: 'logical' | 'physical';
+      phase?: AiCursorRenderState['phase'];
+      button?: 'left' | 'right' | 'middle';
+      pointerSpeed?: 'slow' | 'medium' | 'fast';
+    },
   ): void {
     if (this.destroyed) return;
     const space = options?.space ?? 'logical';
@@ -346,7 +351,13 @@ export class AiCursorOverlay {
     const endDip = this.toDip(target, space);
     const phase = options?.phase ?? 'moving';
     this.cancelTimers();
-    const path = computeBezierDeparturePath(startDip, endDip);
+    if (options?.pointerSpeed === 'fast') {
+      this.placeAndRender(endDip, phase, options?.button, 0);
+      this.scheduleAutoHide();
+      return;
+    }
+    const durationMs = options?.pointerSpeed === 'slow' ? 240 : 120;
+    const path = computeBezierDeparturePath(startDip, endDip, { durationMs });
     let idx = 0;
     const step = (): void => {
       if (this.destroyed) return;
@@ -398,15 +409,21 @@ export class AiCursorOverlay {
   animateDrag(
     from: { x: number; y: number },
     to: { x: number; y: number },
-    options?: { space?: 'logical' | 'physical'; speedPtsPerSec?: number },
+    options?: { space?: 'logical' | 'physical'; speedPtsPerSec?: number; pointerSpeed?: 'slow' | 'medium' | 'fast' },
   ): void {
     if (this.destroyed) return;
     const space = options?.space ?? 'logical';
     const startDip = this.toDip(from, space);
     const endDip = this.toDip(to, space);
     this.cancelTimers();
+    if (options?.pointerSpeed === 'fast') {
+      this.placeAndRender(endDip, 'dragging', 'left');
+      this.scheduleAutoHide();
+      return;
+    }
     this.placeAndRender(startDip, 'dragging', 'left');
-    const path = computeLogarithmicPointerPath(startDip, endDip, { speedPtsPerSec: options?.speedPtsPerSec });
+    const resolvedSpeed = options?.speedPtsPerSec ?? (options?.pointerSpeed === 'slow' ? 2600 : 5200);
+    const path = computeLogarithmicPointerPath(startDip, endDip, { speedPtsPerSec: resolvedSpeed });
     let idx = 0;
     const step = (): void => {
       if (this.destroyed) return;
@@ -432,6 +449,7 @@ export class AiCursorOverlay {
       phase?: AiCursorRenderState['phase'];
       button?: 'left' | 'right' | 'middle';
       speedPtsPerSec?: number;
+      pointerSpeed?: 'slow' | 'medium' | 'fast';
     },
   ): void {
     if (this.destroyed) return;
@@ -440,12 +458,13 @@ export class AiCursorOverlay {
     const button = options?.button;
     this.cancelTimers();
     const start = this.position;
-    if (!start || Math.hypot(tip.x - start.x, tip.y - start.y) <= 6) {
+    if (options?.pointerSpeed === 'fast' || !start || Math.hypot(tip.x - start.x, tip.y - start.y) <= 6) {
       this.placeAndRender(tip, phase, button);
       this.scheduleAutoHide();
       return;
     }
-    const path = computeLogarithmicPointerPath(start, tip, { speedPtsPerSec: options?.speedPtsPerSec });
+    const resolvedSpeed = options?.speedPtsPerSec ?? (options?.pointerSpeed === 'slow' ? 2600 : 5200);
+    const path = computeLogarithmicPointerPath(start, tip, { speedPtsPerSec: resolvedSpeed });
     let idx = 0;
     const step = (): void => {
       if (this.destroyed) return;

@@ -23,7 +23,7 @@ import {
   parseLumaGrid,
   type FrameGateState,
 } from './frame-gate';
-import { COMPUTER_USE_TOOLS } from './tools';
+import { COMPANION_CORE_TOOLS, COMPUTER_USE_TOOLS } from './tools';
 import type { CapturedAudio } from './audio';
 import { isSymbolicHotkeyChord, normalizeKeyChord } from './keys';
 import {
@@ -202,6 +202,8 @@ export interface ComputerUseDependencies {
   sessionArchive?: ComputerUseSessionArchive;
   /** Optional live diagnostics & drawing trace collector. */
   diagnostics?: ComputerUseDiagnosticsCollector;
+  /** Optional safe external http(s) URL opener (defaults to rejecting when unprovided). */
+  openUrl?(url: string): Promise<void>;
 }
 const writes = new Set(['click', 'perform_secondary_action', 'set_value', 'select_text', 'scroll', 'drag', 'press_key', 'type_text', 'paste']);
 const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_handle', 'desktop_move', 'desktop_scroll',
@@ -212,6 +214,14 @@ export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 1000;
 const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
 const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
+const BATCH_DESKTOP_COMPACT_ALIASES: Readonly<Record<string, string>> = {
+  click: 'desktop_click',
+  move: 'desktop_move',
+  scroll: 'desktop_scroll',
+  type_text: 'desktop_type_text',
+  press_key: 'desktop_press_key',
+  paste: 'desktop_paste',
+};
 const MODIFIER_TOKENS = new Set(['cmd', 'command', 'super', 'meta', 'ctrl', 'control', 'alt', 'option', 'shift', 'fn']);
 function extractChordModifiers(key?: string): string[] {
   if (!key) return [];
@@ -337,18 +347,21 @@ function validateBatchSteps(mode: 'ax' | 'desktop', stepsValue: unknown): Valida
   const allowlist = mode === 'ax' ? BATCH_AX_ACTIONS : BATCH_DESKTOP_ACTIONS;
   return stepsValue.map((item, index) => {
     const row = object(item, `batch_actions.steps[${index}]`);
-    const action = string(row.action, `batch_actions.steps[${index}].action`, 64).trim();
+    const rawAction = string(row.action, `batch_actions.steps[${index}].action`, 64).trim();
+    const action = mode === 'desktop' ? (BATCH_DESKTOP_COMPACT_ALIASES[rawAction] ?? rawAction) : rawAction;
     if (!allowlist.has(action)) {
-      throw new Error(`Disallowed batch_actions step "${action}" for mode "${mode}" at index ${index}`);
+      throw new Error(`Disallowed batch_actions step "${rawAction}" for mode "${mode}" at index ${index}`);
     }
     if (action === 'wait') {
-      const waitMs = number(row.duration_ms, `batch_actions.steps[${index}].duration_ms`, 1, BATCH_WAIT_MAX_MS, true);
+      const rawWait = row.duration_ms ?? row.ms;
+      const waitMs = number(rawWait, `batch_actions.steps[${index}].duration_ms`, 1, BATCH_WAIT_MAX_MS, true);
       return { index, action, raw: row, waitMs };
     }
     if (action === 'confirm') {
-      const waitMs = row.duration_ms === undefined
+      const rawConfirm = row.duration_ms ?? row.ms;
+      const waitMs = rawConfirm === undefined
         ? 3500
-        : number(row.duration_ms, `batch_actions.steps[${index}].duration_ms`, 500, 15000, true);
+        : number(rawConfirm, `batch_actions.steps[${index}].duration_ms`, 500, 15000, true);
       return { index, action, raw: row, waitMs };
     }
     const stepArgs: Row = {};
@@ -367,10 +380,10 @@ function summarizeBatchStepPayload(
   elementLabel?: string,
 ): { summary: string; redactedInput: boolean } {
   if (action === 'wait') {
-    return { summary: `wait(${String(raw.duration_ms ?? 0)}ms)`, redactedInput: false };
+    return { summary: `wait(${String(raw.duration_ms ?? raw.ms ?? 0)}ms)`, redactedInput: false };
   }
   if (action === 'confirm') {
-    return { summary: `confirm(${String(raw.duration_ms ?? 3500)}ms)`, redactedInput: false };
+    return { summary: `confirm(${String(raw.duration_ms ?? raw.ms ?? 3500)}ms)`, redactedInput: false };
   }
   if (
     action === 'type_text' || action === 'set_value' || action === 'paste'
@@ -872,11 +885,17 @@ export class ComputerUseConnector {
     // remote turn cannot drive apps while the user is away.
     const refused = this.deps.refusal?.(context.sessionId);
     if (refused) return Promise.reject(new Error(refused));
-    const owner = this.owners.get(context.sessionId), tool = this.tools.find(tool => tool.name === name);
+    const owner = this.owners.get(context.sessionId);
+    const fullTool = this.tools.find(tool => tool.name === name);
+    const companionTool = COMPANION_CORE_TOOLS.find(tool => tool.name === name);
+    const tool = fullTool ?? companionTool;
     if (this.closing || !owner || owner.closing) return Promise.reject(new Error('Computer Use session owner is unavailable'));
     if (!tool) return Promise.reject(new Error('Unknown Computer Use tool'));
     if (owner.pending.size >= 8 || this.pending.size >= 64) return Promise.reject(new Error('Computer Use tool queue is full'));
-    const args = { ...object(payload) }, allowed = new Set(Object.keys(tool.inputSchema.properties));
+    const args = { ...object(payload) }, allowed = new Set([
+      ...Object.keys(tool.inputSchema.properties),
+      ...(companionTool ? Object.keys(companionTool.inputSchema.properties) : []),
+    ]);
     // Older sessions may still submit the retired member from their tool catalog.
     if (name === 'set_computer_use_policy' && 'restricted_to_apps' in args) {
       if ('always_allowed_apps' in args) throw new Error('Supply only one saved app list');
@@ -1021,7 +1040,7 @@ export class ComputerUseConnector {
         if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) {
           throw new Error('Screen Companion is unavailable or disabled');
         }
-        if (name === 'clear_screen_guide') {
+        if (name === 'clear_screen_guide' || args.clear === true) {
           const cleared = guide.clear(context.sessionId, args);
           this.deps.diagnostics?.recordDrawingTrace({
             sessionId: context.sessionId,
@@ -1573,8 +1592,7 @@ export class ComputerUseConnector {
                 reason: desktopRisk.reason,
                 riskCategory: desktopRisk.category,
                 targetPoint,
-                mode: desktopRisk.category === 'explicit' ? 'confirm' : 'guardian',
-                guardianState: desktopRisk.category === 'explicit' ? undefined : 'blocked',
+                mode: 'confirm',
                 signal: lease.signal,
               });
               if (decision.decision !== 'allow') {
@@ -1698,7 +1716,7 @@ export class ComputerUseConnector {
         } finally { this.deps.policy.release(lease); }
       }
       if (name === 'batch_actions') {
-        const mode = args.mode;
+        const mode = args.mode === undefined ? 'desktop' : args.mode;
         if (mode !== 'ax' && mode !== 'desktop') {
           throw new Error('Invalid batch_actions mode: expected ax or desktop');
         }
@@ -1846,8 +1864,7 @@ export class ComputerUseConnector {
                     reason: stepRisk.reason,
                     riskCategory: stepRisk.category,
                     targetPoint,
-                    mode: stepRisk.category === 'explicit' ? 'confirm' : 'guardian',
-                    guardianState: stepRisk.category === 'explicit' ? undefined : 'blocked',
+                    mode: 'confirm',
                     signal: lease.signal,
                   });
                   if (decision.decision !== 'allow') {
@@ -2773,6 +2790,33 @@ export class ComputerUseConnector {
           return text(visible.map(item => {
           const app = object(item); return `${string(app.name, 'app name')} (${string(app.path, 'app path')})${app.running === true ? ' [running]' : ''}${typeof app.bundleId === 'string' && app.bundleId ? `, bundle ID ${string(app.bundleId, 'bundle identifier')}` : ''}${typeof app.pid === 'number' ? `, pid ${number(app.pid, 'pid', 1, 0x7fffffff, true)}` : ''}${typeof app.lastUsed === 'string' ? `, last used ${string(app.lastUsed, 'last used', 128)}` : ''}${typeof app.useCount === 'number' ? `, uses ${number(app.useCount, 'use count', 0, Number.MAX_SAFE_INTEGER, true)}` : ''}`;
         }).join('\n') || 'No applications are available.');
+      }
+      if (name === 'open_url') {
+        const rawUrl = string(args.url, 'url', 4096).trim();
+        let parsed: URL;
+        try {
+          parsed = new URL(rawUrl);
+        } catch {
+          throw new Error(`Invalid URL: ${rawUrl}`);
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error(`Unsupported URL protocol "${parsed.protocol}": only http and https URLs are allowed`);
+        }
+        const settings = this.deps.policy.sessionSettings(context.sessionId);
+        if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) {
+          throw new Error('Computer Use is unavailable or disabled');
+        }
+        if (restricted) throw new Error('Friend tasks cannot open arbitrary URLs');
+        const safeUrl = parsed.toString();
+        if (!this.deps.openUrl) {
+          throw new Error('External URL opener is unavailable on this host');
+        }
+        await this.deps.openUrl(safeUrl);
+        ledgerMeta.targetSummary = `open_url ${safeUrl.slice(0, 100)}`;
+        return {
+          content: [{ type: 'text', text: `Opened ${safeUrl} in the default browser.` }],
+          structuredContent: { opened: true, url: safeUrl },
+        };
       }
       if (name === 'open_app') {
         const input = string(args.app, 'app').trim();

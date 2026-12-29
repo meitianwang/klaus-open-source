@@ -80,7 +80,7 @@ export function classifyConfirmCardKeyInput(input: ConfirmCardKeyInput): 'allow'
 
 /**
  * Non-focus-stealing confirmation cards never auto-deny on blur so the user's
- * foreground application retains focus while reviewing pacing or guardian prompts.
+ * foreground application retains focus while reviewing pacing or confirmation prompts.
  */
 export function shouldDenyConfirmOnBlur(_isVoiceSurfaceFocused: boolean): boolean {
   return false;
@@ -185,7 +185,7 @@ export function pacingReviewRingHtml(
  * signaled through intercepted navigation URLs or host keyboard listeners.
  */
 export function confirmCardHtml(
-  card: Pick<InPlaceConfirmCardPresentation, 'requestId' | 'actionLabel' | 'reason' | 'riskCategory' | 'mode' | 'guardianState' | 'timeoutMs'>,
+  card: Pick<InPlaceConfirmCardPresentation, 'requestId' | 'actionLabel' | 'reason' | 'riskCategory' | 'mode' | 'timeoutMs'>,
   language: ComputerUseOverlayLanguage,
 ): string {
   if (card.mode === 'pacing') {

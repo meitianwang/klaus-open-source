@@ -39,7 +39,17 @@ process.env.KLAUS_TEST = '1';
 // 1. Config root.
 // ---------------------------------------------------------------------------
 
-h.test('the config root follows KLAUS_CONFIG_DIR, and is NOT trimmed', () => {
+function withTempCwd<T>(fn: () => T): T {
+  const prev = process.cwd();
+  process.chdir(tmpdir());
+  try {
+    return fn();
+  } finally {
+    process.chdir(prev);
+  }
+}
+
+h.test('the config root follows KLAUS_CONFIG_DIR, and is NOT trimmed', () => withTempCwd(() => {
   const root = freshRoot();
   assertEqual(configRootFrom({ KLAUS_CONFIG_DIR: root, HOME: '/Users/t' }), root, 'the override wins');
   assertEqual(configRootFrom({ HOME: '/Users/t' }), join('/Users/t', '.klaus'), 'no override: ~/.klaus');
@@ -55,9 +65,9 @@ h.test('the config root follows KLAUS_CONFIG_DIR, and is NOT trimmed', () => {
   // Empty and unset both fall back to the default.
   assertEqual(configRootFrom({ KLAUS_CONFIG_DIR: '', HOME: '/Users/t' }), join('/Users/t', '.klaus'), 'empty falls back');
   assertEqual(configRootFrom({ HOME: '/Users/t' }), join('/Users/t', '.klaus'), 'unset falls back');
-});
+}));
 
-h.test('a ~ prefix in the override is expanded against home', () => {
+h.test('a ~ prefix in the override is expanded against home', () => withTempCwd(() => {
   assertEqual(configRootFrom({ KLAUS_CONFIG_DIR: '~/cfg', HOME: '/Users/t' }), join('/Users/t', 'cfg'), '~/cfg');
   assertEqual(configRootFrom({ KLAUS_CONFIG_DIR: '~', HOME: '/Users/t' }), '/Users/t', 'bare ~');
   // With no home available, expand_home_prefix returns None and config_root_override
@@ -69,7 +79,7 @@ h.test('a ~ prefix in the override is expanded against home', () => {
     join('.', '.klaus'),
     'no home: the override cannot expand, so the default applies',
   );
-});
+}));
 
 h.test('home resolution follows the shell order, including the Windows trio', () => {
   assertEqual(homeFrom({ HOME: '/Users/t' }), '/Users/t', 'HOME first');
@@ -130,8 +140,9 @@ h.test('configRootFrom refuses to hand a test the real profile', () => {
     join('/Users/synthetic', '.klaus'),
     'a synthetic home resolves normally',
   );
-  // No home at all resolves to the process directory, which is also not the real profile.
-  assertEqual(configRootFrom({ HOME: '' }), join('.', '.klaus'), 'no home -> the process directory');
+  // No home at all resolves to the process directory, which is also not the real profile
+  // (run from tmpdir so worktrees nested under ~/.klaus/worktrees/ do not false-trigger).
+  assertEqual(withTempCwd(() => configRootFrom({ HOME: '' })), join('.', '.klaus'), 'no home -> the process directory');
   // A throwaway override resolves normally, which is how every other test here works.
   const root = freshRoot();
   assertEqual(configRootFrom({ KLAUS_CONFIG_DIR: root }), root, 'a temp-dir override resolves');
