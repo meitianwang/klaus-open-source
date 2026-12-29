@@ -741,9 +741,69 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const overlay = new ComputerUseOverlay({ language: () => deps.language?.(), log: message => deps.log('computer-use-overlay', message) });
   // The banner belongs to the session whose call armed it, independent of whether the
   // escape watch itself could arm; that session's turn end or release hides it.
+  let lastShownReceiptKey = '';
+  let lastVoicePhase: 'idle' | 'listening' | 'speaking' | undefined;
+  const syncNativeIslandInternal = (options?: { voicePhase?: 'idle' | 'listening' | 'speaking' }): void => {
+    if (!nativeOverlay.available) return;
+    if (options && 'voicePhase' in options) lastVoicePhase = options.voicePhase;
+    const voicePhase = options?.voicePhase ?? lastVoicePhase;
+    const quickInputOpen = deps.isCompanionIslandVisible?.() === true;
+    const state = currentControlState();
+    const isControl = state.mode === 'control-companion';
+    const active = isControl || voicePhase === 'listening' || voicePhase === 'speaking';
+    if (quickInputOpen) {
+      // Suppress the native collapsed capsule whenever the expanded input popover is visible
+      // so two floating islands never overlap at the top-center anchor.
+      void nativeOverlay.companionIsland({ visible: false });
+      return;
+    }
+    if (!active) {
+      void nativeOverlay.companionIsland({ visible: false });
+      if (state.lastReceipt) {
+        const receiptKey = `${state.lastReceipt.completedAt}:${state.lastReceipt.stepCount}:${state.lastReceipt.summaryText}`;
+        if (receiptKey !== lastShownReceiptKey) {
+          lastShownReceiptKey = receiptKey;
+          void nativeOverlay.receiptCard({
+            visible: true,
+            title: `${state.lastReceipt.stepCount} steps · ${(state.lastReceipt.totalDurationMs / 1000).toFixed(1)}s`,
+            summary: state.lastReceipt.summaryText || state.lastReceipt.appName || 'Completed',
+            foldProgress: 1,
+            animate: true,
+            autoDismissMs: 5000,
+          });
+        }
+      }
+      return;
+    }
+    const phase = state.status === 'paused'
+      ? 'paused'
+      : voicePhase === 'listening'
+        ? 'listening'
+        : voicePhase === 'speaking'
+          ? 'thinking'
+          : 'controlling';
+    void nativeOverlay.receiptCard({ visible: false });
+    void nativeOverlay.companionIsland({
+      visible: true,
+      form: 'collapsed',
+      phase,
+      label: state.activeStepLabel || state.appName || (resolvedLanguage() === 'zh' ? '屏幕协作中' : 'Screen Companion'),
+      audioLevel: voicePhase === 'listening' ? 0.65 : voicePhase === 'speaking' ? 0.52 : 0.28,
+      animate: phase === 'listening' || phase === 'thinking',
+    });
+  };
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;
     syncVirtualInputRouting();
+    if (nativeOverlay.available) {
+      // On macOS with the native AppKit/Metal overlay active, never spawn overlapping
+      // transparent Electron BrowserWindows for yieldBar or control banner; route both
+      // control and soft-yield pause states to the native CompanionIsland surface.
+      overlay.hide();
+      yieldBar.hide();
+      syncNativeIslandInternal();
+      return;
+    }
     if (yieldBarOwner) {
       overlay.hide();
       // Keep the compact yield resume/stop bar visible whenever paused by user intervention
@@ -1559,6 +1619,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
   nativeOverlay.onAction(ev => {
+    if (ev.surface === 'receiptCard' && (ev.action === 'dismiss' || ev.action === 'autoDismiss')) {
+      const latest = currentControlState().lastReceipt;
+      if (latest) {
+        lastShownReceiptKey = `${latest.completedAt}:${latest.stepCount}:${latest.summaryText}`;
+      }
+      return;
+    }
     if (ev.surface !== 'companionIsland') return;
     if (ev.action === 'stop') {
       stopActiveControl();
@@ -1573,39 +1640,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   return {
     policy, recording, actionLedger, taskNotes, sessionArchive, diagnostics, quotaGuard, fastTrack, nativeOverlay,
     syncNativeCompanionIsland(options?: { voicePhase?: 'idle' | 'listening' | 'speaking' }): void {
-      if (!nativeOverlay.available) return;
-      const state = currentControlState();
-      const isControl = state.mode === 'control-companion';
-      const active = isControl || options?.voicePhase === 'listening' || options?.voicePhase === 'speaking';
-      if (!active) {
-        void nativeOverlay.companionIsland({ visible: false });
-        if (state.lastReceipt) {
-          void nativeOverlay.receiptCard({
-            visible: true,
-            title: `${state.lastReceipt.stepCount} steps · ${(state.lastReceipt.totalDurationMs / 1000).toFixed(1)}s`,
-            summary: state.lastReceipt.summaryText || state.lastReceipt.appName || 'Completed',
-            foldProgress: 1,
-            animate: true,
-          });
-        }
-        return;
-      }
-      const phase = state.status === 'paused'
-        ? 'paused'
-        : options?.voicePhase === 'listening'
-          ? 'listening'
-          : options?.voicePhase === 'speaking'
-            ? 'thinking'
-            : 'controlling';
-      void nativeOverlay.receiptCard({ visible: false });
-      void nativeOverlay.companionIsland({
-        visible: true,
-        form: 'collapsed',
-        phase,
-        label: state.activeStepLabel || state.appName || (resolvedLanguage() === 'zh' ? '屏幕协作中' : 'Screen Companion'),
-        audioLevel: options?.voicePhase === 'listening' ? 0.65 : options?.voicePhase === 'speaking' ? 0.52 : 0.28,
-        animate: phase === 'listening' || phase === 'thinking',
-      });
+      syncNativeIslandInternal(options);
     },
     controlState: currentControlState,
     fastCommand: dispatchFastCommand,

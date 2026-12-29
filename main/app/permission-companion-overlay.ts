@@ -459,6 +459,9 @@ export class PermissionCompanionOverlay {
         if (ev.action === 'dismiss') {
           this.nativeVisible = false;
           this.stopPolling();
+        } else if (ev.action === 'restart') {
+          this.hide();
+          this.deps.onRestart();
         }
       });
     }
@@ -481,6 +484,9 @@ export class PermissionCompanionOverlay {
         focusedKind: this.focusedKind,
         language: lang,
         appBundlePath: resolveAppBundlePath(),
+        screenRecording: perms.screenRecording,
+        accessibility: perms.accessibility,
+        microphone: perms.microphone,
         settingsBounds,
       });
       this.startPolling();
@@ -657,6 +663,9 @@ export class PermissionCompanionOverlay {
           focusedKind: this.focusedKind,
           language: this.deps.language(),
           appBundlePath: resolveAppBundlePath(),
+          screenRecording: perms.screenRecording,
+          accessibility: perms.accessibility,
+          microphone: perms.microphone,
           settingsBounds,
         });
         return;

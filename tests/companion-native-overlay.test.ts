@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,17 @@ const HELPER_PATH = join(
 );
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const RSS_LIMIT_BYTES = 45 * 1024 * 1024;
+
+// macOS NSEventModifierFlags bits
+const MOD_SHIFT = 1 << 17;
+const MOD_CTRL = 1 << 18;
+const MOD_OPT = 1 << 19;
+const MOD_CMD = 1 << 20;
+
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
 
 function req(method: any, args: Record<string, unknown>, seq: number) {
   return {
@@ -32,7 +44,7 @@ function req(method: any, args: Record<string, unknown>, seq: number) {
   };
 }
 
-h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, strict JSON booleans, and real PNG snapshots', async () => {
+h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, strict fields, key guards, and distinct light/dark guide renders', async () => {
   if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
     return;
   }
@@ -46,21 +58,22 @@ h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, st
     await native.initialize();
     assertEqual(native.supportsNativeOverlay(), true, 'real compiled helper reports capabilities.nativeOverlay === true');
 
-    const status = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(typeof status.ok, 'boolean', 'overlayStatus.ok is strict boolean');
-    assertEqual(status.ok, true, 'overlayStatus.ok === true');
-    assertEqual(typeof status.sharingNoneEnforced, 'boolean', 'sharingNoneEnforced is strict boolean');
-    assertEqual(status.sharingNoneEnforced, true, 'NSWindowSharingNone enforced');
-    assertEqual(typeof status.reducedMotion, 'boolean', 'reducedMotion is strict boolean');
-    assertEqual(typeof status.displayLinkRunning, 'boolean', 'displayLinkRunning is strict boolean');
-    assert(typeof status.rssBytes === 'number' && status.rssBytes > 0, 'rssBytes is positive');
-    assert((status.rssBytes as number) <= 45 * 1024 * 1024, `native helper RSS <= 45 MB (got ${status.rssBytes})`);
-    const surfaces = status.surfaces as Record<string, unknown>;
+    // 1. Cold status & Metal pipelines
+    const coldStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(typeof coldStatus.ok, 'boolean', 'overlayStatus.ok is strict boolean');
+    assertEqual(coldStatus.ok, true, 'overlayStatus.ok === true');
+    assertEqual(typeof coldStatus.sharingNoneEnforced, 'boolean', 'sharingNoneEnforced is strict boolean');
+    assertEqual(coldStatus.sharingNoneEnforced, true, 'NSWindowSharingNone enforced');
+    assertEqual(typeof coldStatus.reducedMotion, 'boolean', 'reducedMotion is strict boolean');
+    assertEqual(typeof coldStatus.displayLinkRunning, 'boolean', 'displayLinkRunning is strict boolean');
+    assert(typeof coldStatus.rssBytes === 'number' && coldStatus.rssBytes > 0, 'rssBytes is positive');
+    assert((coldStatus.rssBytes as number) <= RSS_LIMIT_BYTES, `cold RSS <= 45 MB (got ${((coldStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`);
+    const surfaces = coldStatus.surfaces as Record<string, unknown>;
     for (const skey of ['companionIsland', 'receiptCard', 'pointer', 'guide', 'confirmPill', 'permissionGuide']) {
       assertEqual(typeof surfaces[skey], 'boolean', `surfaces.${skey} is strict boolean`);
     }
 
-    const metal = status.metal as Record<string, unknown>;
+    const metal = coldStatus.metal as Record<string, unknown>;
     assert(metal && typeof metal === 'object', 'metal status object present');
     assertEqual(typeof metal.shadersCompiled, 'boolean', 'metal.shadersCompiled is strict boolean');
     assertEqual(metal.shadersCompiled, true, 'all Metal shaders compiled cleanly');
@@ -70,6 +83,7 @@ h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, st
       assertEqual(pipelines[key], true, `pipeline.${key} === true`);
     }
 
+    // 2. Active Companion Island + ACTIVE RSS <= 45 MB check
     const islandRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       form: 'collapsed',
@@ -81,9 +95,14 @@ h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, st
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(typeof islandRes.ok, 'boolean', 'overlayCompanionIsland.ok is strict boolean');
     assertEqual(islandRes.ok, true, 'overlayCompanionIsland succeeded');
-    assertEqual(typeof islandRes.visible, 'boolean', 'overlayCompanionIsland.visible is strict boolean');
     assertEqual(islandRes.visible, true, 'overlayCompanionIsland visible');
+    assertEqual(islandRes.sharingNone, true, 'island sharingNone === true');
+    assertEqual(islandRes.nonActivating, true, 'island nonActivating === true');
 
+    const islandStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assert((islandStatus.rssBytes as number) <= RSS_LIMIT_BYTES, `active CompanionIsland RSS <= 45 MB (got ${((islandStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`);
+
+    // 3. Receipt Card with autoDismissMs
     const receiptRes = await native.request(req('overlayReceiptCard', {
       visible: true,
       title: '3 steps · 0.4s',
@@ -91,70 +110,190 @@ h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, st
       foldProgress: 1.0,
       theme: 'dark',
       animate: false,
+      autoDismissMs: 5000,
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(receiptRes.ok, true, 'overlayReceiptCard succeeded');
+    assertEqual(receiptRes.autoDismissMs, 5000, 'overlayReceiptCard reports autoDismissMs');
 
-    const ptrRes = await native.request(req('overlayPointer', {
+    // 4. Pointer: verify all 5 TS AiCursorStyle enum values map cleanly (no silent fold to 0)
+    const expectedStyles: Array<[string, number]> = [
+      ['companion', 0],
+      ['system', 1],
+      ['black', 2],
+      ['cua', 3],
+      ['clickEffects', 4],
+    ];
+    for (const [styleName, expectedCode] of expectedStyles) {
+      const ptrRes = await native.request(req('overlayPointer', {
+        visible: true,
+        fromX: 300,
+        fromY: 220,
+        x: 420,
+        y: 280,
+        velocityX: 4200,
+        velocityY: 1600,
+        phase: 'clicking',
+        style: styleName,
+        pointerSpeed: 'balanced',
+        ripple: true,
+        rippleProgress: 0.34,
+        animate: false,
+        theme: 'dark',
+      }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assertEqual(ptrRes.ok, true, `overlayPointer(${styleName}) succeeded`);
+      assertEqual(ptrRes.styleCode, expectedCode, `overlayPointer(${styleName}) mapped to styleCode ${expectedCode}`);
+      assertEqual(ptrRes.pointerSpeed, 'balanced', 'pointerSpeed echoed accurately');
+    }
+
+    // 5. Guide: verify real items -> segmentCount > 0, platterCount > 0, active RSS <= 45 MB, and distinct light/dark PNGs
+    const guideItems = [
+      {
+        kind: 'ring',
+        x: 340,
+        y: 240,
+        radius: 42,
+        color: '#0ea5e9',
+        width: 4.5,
+        label: 'Target Control',
+        labelX: 400,
+        labelY: 224,
+        symbol: 'hand.tap.fill',
+      },
+      {
+        kind: 'arrow',
+        points: [{ x: 200, y: 310 }, { x: 260, y: 285 }, { x: 300, y: 255 }],
+        color: '#10b981',
+        width: 4.5,
+      },
+      {
+        kind: 'box',
+        x: 240,
+        y: 340,
+        width: 170,
+        height: 46,
+        color: '#d97706',
+        strokeWidth: 3.5,
+        label: 'Inspect Area',
+        labelX: 424,
+        labelY: 346,
+        symbol: 'sparkles',
+      },
+    ];
+    const guideDarkRes = await native.request(req('overlayGuide', {
       visible: true,
-      x: 420,
-      y: 280,
-      phase: 'clicking',
-      style: 'companion',
-      speedPreset: 'balanced',
-      ripple: true,
       theme: 'dark',
+      items: guideItems,
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(ptrRes.ok, true, 'overlayPointer succeeded');
+    assertEqual(guideDarkRes.ok, true, 'overlayGuide(dark) succeeded');
+    assert(typeof guideDarkRes.segmentCount === 'number' && guideDarkRes.segmentCount >= 6, `overlayGuide segmentCount >= 6 (got ${guideDarkRes.segmentCount})`);
+    assertEqual(guideDarkRes.platterCount, 2, 'overlayGuide rendered 2 frosted platters');
+    assertEqual(guideDarkRes.ignoresMouseEvents, true, 'guide ignoresMouseEvents === true');
 
-    const guideRes = await native.request(req('overlayGuide', {
-      visible: true,
-      theme: 'dark',
-      annotations: [
-        {
-          id: 'g1',
-          kind: 'circle',
-          x: 420,
-          y: 280,
-          radius: 44,
-          color: '#0ea5e9',
-          label: 'Target Control',
-        },
-        {
-          id: 'g2',
-          kind: 'ink',
-          color: '#38bdf8',
-          strokeWidth: 4,
-          points: [{ x: 300, y: 240 }, { x: 360, y: 260 }, { x: 410, y: 278 }],
-        },
-      ],
-    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(guideRes.ok, true, 'overlayGuide succeeded');
+    const guideStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assert((guideStatus.rssBytes as number) <= RSS_LIMIT_BYTES, `active Island+Guide RSS <= 45 MB (got ${((guideStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`);
 
+    // 6. Confirm Pill: exact schema + security key guard (Cmd+Tab, Shift+Tab, Alt+Tab, Ctrl+Tab, repeat Tab ALL rejected)
     const pillRes = await native.request(req('overlayConfirmPill', {
       visible: true,
       requestId: 'pill-1',
-      title: 'Send Message',
-      subtitle: 'Tab Allow · Esc Cancel',
-      countdownMs: 3000,
-      remainingMs: 2400,
+      label: 'Send Message',
+      timeoutMs: 3000,
+      autoCountdown: false,
       x: 500,
       y: 340,
       theme: 'dark',
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(pillRes.ok, true, 'overlayConfirmPill succeeded');
+    assertEqual(pillRes.label, 'Send Message', 'confirmPill echoes label');
+    assertEqual(pillRes.timeoutMs, 3000, 'confirmPill echoes timeoutMs');
+    assertEqual(pillRes.autoCountdown, false, 'confirmPill echoes strict boolean autoCountdown');
+    assertEqual(pillRes.progressRing, true, 'confirmPill renders progress ring');
+    assertEqual(pillRes.hoverPauseSupported, false, 'confirmPill does not expose fake hover pause');
 
+    for (const [desc, keyEv] of [
+      ['Cmd+Tab', { keyCode: 48, modifiers: MOD_CMD, isRepeat: false }],
+      ['Shift+Tab', { keyCode: 48, modifiers: MOD_SHIFT, isRepeat: false }],
+      ['Alt+Tab', { keyCode: 48, modifiers: MOD_OPT, isRepeat: false }],
+      ['Ctrl+Tab', { keyCode: 48, modifiers: MOD_CTRL, isRepeat: false }],
+      ['repeat Tab', { keyCode: 48, modifiers: 0, isRepeat: true }],
+      ['Cmd+Esc', { keyCode: 53, modifiers: MOD_CMD, isRepeat: false }],
+    ] as const) {
+      const guardRes = await native.request(req('overlayConfirmPill', { testKeyEvent: keyEv }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assertEqual(guardRes.accepted, false, `${desc} must NOT approve or cancel confirm pill`);
+      assertEqual(guardRes.stillActive, true, `confirm pill remains active after ${desc}`);
+    }
+    const pureTabRes = await native.request(req('overlayConfirmPill', { testKeyEvent: { keyCode: 48, modifiers: 0, isRepeat: false } }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(pureTabRes.accepted, true, 'pure single Tab approves confirm pill');
+    assertEqual(pureTabRes.action, 'allow', 'pure single Tab action === allow');
+    assertEqual(pureTabRes.stillActive, false, 'confirm pill hides after pure Tab');
+
+    // Re-open confirm pill and test pure Esc
+    await native.request(req('overlayConfirmPill', { visible: true, requestId: 'pill-2', label: 'Delete Draft', timeoutMs: 3000, autoCountdown: false }, seq++), AbortSignal.timeout(5000));
+    const pureEscRes = await native.request(req('overlayConfirmPill', { testKeyEvent: { keyCode: 53, modifiers: 0, isRepeat: false } }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(pureEscRes.accepted, true, 'pure single Esc cancels confirm pill');
+    assertEqual(pureEscRes.action, 'deny', 'pure single Esc action === deny');
+
+    // 7. Close live-control surfaces and verify idle RSS remains <= 45 MB
+    const closeRes = await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(typeof closeRes.ok, 'boolean', 'overlayCloseAll.ok is strict boolean');
+    assertEqual(closeRes.ok, true, 'overlayCloseAll succeeded');
+    const idleStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(idleStatus.displayLinkRunning, false, 'CVDisplayLink stopped when idle');
+    assert((idleStatus.rssBytes as number) <= RSS_LIMIT_BYTES, `idle RSS after live-control closeAll <= 45 MB (got ${((idleStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`);
+
+    // 8. Permission Guide: verify host-reported status + microphone + restart button (and <= 45 MB in onboarding helper session)
     const permRes = await native.request(req('overlayPermissionGuide', {
       visible: true,
       language: 'en',
-      focusedKind: 'accessibility',
+      focusedKind: 'microphone',
       screenRecording: 'granted',
       accessibility: 'denied',
       microphone: 'granted',
       theme: 'dark',
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(permRes.ok, true, 'overlayPermissionGuide succeeded');
+    assertEqual(permRes.screenRecording, true, 'permissionGuide respects host screenRecording=granted');
+    assertEqual(permRes.accessibility, false, 'permissionGuide respects host accessibility=denied');
+    assertEqual(permRes.microphone, true, 'permissionGuide respects host microphone=granted');
+    assertEqual(permRes.restartButton, true, 'permissionGuide exposes restart button');
 
-    // Render real PNG snapshot from native AppKit/Metal surface
+    const permOnlyHelper = new NativeComputerUse({ command: { executable: HELPER_PATH, args: [] }, platform: 'darwin' });
+    try {
+      await permOnlyHelper.initialize();
+      await permOnlyHelper.request(req('overlayPermissionGuide', {
+        visible: true,
+        language: 'en',
+        focusedKind: 'accessibility',
+        screenRecording: 'granted',
+        accessibility: 'denied',
+        microphone: 'granted',
+        theme: 'dark',
+      }, 1), AbortSignal.timeout(5000));
+      const permSt = await permOnlyHelper.request(req('overlayStatus', {}, 2), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assert((permSt.rssBytes as number) <= RSS_LIMIT_BYTES, `active PermissionGuide RSS <= 45 MB (got ${((permSt.rssBytes as number) / 1048576).toFixed(2)} MB)`);
+      await permOnlyHelper.request(req('overlayCloseAll', {}, 3), AbortSignal.timeout(5000));
+    } finally {
+      await permOnlyHelper.close();
+    }
+
+    // 9. Test-only PNG snapshot checks (verifying distinct light/dark guide renders + island snapshot + error path)
+    await native.request(req('overlayGuide', { visible: true, theme: 'dark', items: guideItems }, seq++), AbortSignal.timeout(5000));
+    const guideDarkPngPath = join(dir, 'guide-dark.png');
+    const guideLightPngPath = join(dir, 'guide-light.png');
+    const snapDarkRes = await native.request(req('overlaySnapshot', { surface: 'guide', outputPath: guideDarkPngPath, theme: 'dark' }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(snapDarkRes.ok, true, 'guide dark snapshot succeeded');
+
+    const guideLightRes = await native.request(req('overlayGuide', { visible: true, theme: 'light', items: guideItems }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(guideLightRes.ok, true, 'overlayGuide(light) succeeded');
+    const snapLightRes = await native.request(req('overlaySnapshot', { surface: 'guide', outputPath: guideLightPngPath, theme: 'light' }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(snapLightRes.ok, true, 'guide light snapshot succeeded');
+
+    const darkBytes = readFileSync(guideDarkPngPath);
+    const lightBytes = readFileSync(guideLightPngPath);
+    assert(darkBytes.subarray(0, 8).equals(PNG_SIG) && lightBytes.subarray(0, 8).equals(PNG_SIG), 'guide light & dark snapshots are valid PNGs');
+    assert(sha256Hex(darkBytes) !== sha256Hex(lightBytes), 'guide light & dark PNG SHA256 must differ');
+
+    await native.request(req('overlayCompanionIsland', { visible: true, form: 'collapsed', phase: 'controlling', label: 'Working · Native Metal Island', audioLevel: 0.42, theme: 'dark', animate: false }, seq++), AbortSignal.timeout(5000));
     const snapPath = join(dir, 'island-snap.png');
     const snapRes = await native.request(req('overlaySnapshot', {
       surface: 'companionIsland',
@@ -163,30 +302,24 @@ h.test('Batch B: real compiled darwin helper exposes Metal overlay pipelines, st
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(typeof snapRes.ok, 'boolean', 'overlaySnapshot.ok is strict boolean');
     assertEqual(snapRes.ok, true, 'overlaySnapshot succeeded');
-    assert(existsSync(snapPath), 'snapshot PNG exists on disk');
     const pngBytes = readFileSync(snapPath);
-    assert(pngBytes.length > 500 && pngBytes.subarray(0, 8).equals(PNG_SIG), 'snapshot is a valid non-empty PNG');
+    assert(pngBytes.length > 500 && pngBytes.subarray(0, 8).equals(PNG_SIG), 'island snapshot is a valid non-empty PNG');
 
-    // Error handling: missing outputPath must return ok === false (strict boolean) with error message
     const badSnap = await native.request(req('overlaySnapshot', { surface: 'companionIsland' }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(typeof badSnap.ok, 'boolean', 'overlaySnapshot error ok is strict boolean');
     assertEqual(badSnap.ok, false, 'overlaySnapshot rejects missing outputPath');
     assert(typeof badSnap.error === 'string' && badSnap.error.length > 0, 'overlaySnapshot returns descriptive error');
 
-    // RA3-NOTE-01 boolean round-trip checks
     const vrRes = await native.request(req('setVirtualInputRouting', { enabled: false }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(typeof vrRes.enabled, 'boolean', 'setVirtualInputRouting.enabled is strict boolean');
-
-    const closeRes = await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(typeof closeRes.ok, 'boolean', 'overlayCloseAll.ok is strict boolean');
-    assertEqual(closeRes.ok, true, 'overlayCloseAll succeeded');
+    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
   } finally {
     await native.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-h.test('Batch B: TS overlay managers delegate to NativeOverlayBridge with zero BrowserWindow creation', async () => {
+h.test('Batch B-Fix: TS overlay managers preserve semantic colors, timeout method, microphone/restart, and zero BrowserWindow creation', async () => {
   const calls: Array<{ method: string; args: Record<string, unknown> }> = [];
   const fakeBackend: ComputerUseBackend = {
     availability: () => ({ available: true }),
@@ -198,7 +331,7 @@ h.test('Batch B: TS overlay managers delegate to NativeOverlayBridge with zero B
   };
   const bridge = new NativeOverlayBridge(fakeBackend, () => true);
 
-  const cursor = new AiCursorOverlay({ log: () => {}, nativeOverlay: bridge });
+  const cursor = new AiCursorOverlay({ log: () => {}, nativeOverlay: bridge, style: () => 'cua' });
   const guide = new ScreenGuideOverlay({ log: () => {}, nativeOverlay: bridge });
   const decisions: Array<{ id: string; decision: string; method: string }> = [];
   const confirm = new ComputerUseConfirmCard({
@@ -207,17 +340,19 @@ h.test('Batch B: TS overlay managers delegate to NativeOverlayBridge with zero B
     nativeOverlay: bridge,
     onDecision: (id, decision, method) => { decisions.push({ id, decision, method }); },
   });
+  let restarted = 0;
   const perm = new PermissionCompanionOverlay({
     language: () => 'en',
     checkPermissions: async () => ({ screenRecording: 'granted', accessibility: 'denied', microphone: 'granted' }),
     onAllGranted: () => {},
-    onRestart: () => {},
+    onRestart: () => { restarted += 1; },
     nativeOverlay: bridge,
   });
 
   try {
     cursor.showAt({ x: 300, y: 200 }, { phase: 'moving', pointerSpeed: 'fast' });
     cursor.showAt({ x: 300, y: 200 }, { phase: 'clicking', button: 'left', pointerSpeed: 'fast' });
+    const expiresAtMs = Date.now() + 8000;
     guide.render([
       {
         id: 'ann-1',
@@ -226,10 +361,10 @@ h.test('Batch B: TS overlay managers delegate to NativeOverlayBridge with zero B
         x: 300,
         y: 200,
         radius: 36,
-        color: '#2563eb',
+        color: 'warning',
         label: 'Native Ink',
         createdAtMs: Date.now(),
-        expiresAtMs: Date.now() + 8000,
+        expiresAtMs,
       } as any,
     ]);
     confirm.present({
@@ -239,18 +374,29 @@ h.test('Batch B: TS overlay managers delegate to NativeOverlayBridge with zero B
       timeoutMs: 2500,
       bounds: { x: 400, y: 300, width: 220, height: 40 },
     } as any);
-    // Simulate async native overlay button click back from helper
-    bridge.dispatchAction({ surface: 'confirmPill', action: 'allow', requestId: 'req-native-1' });
-    perm.show('accessibility');
-    await new Promise(resolve => setTimeout(resolve, 30));
+    bridge.dispatchAction({ surface: 'confirmPill', action: 'allow', requestId: 'req-native-1', method: 'timeout' });
 
-    const methods = new Set(calls.map(c => c.method));
-    assert(methods.has('overlayPointer'), 'AiCursorOverlay routed to overlayPointer RPC');
-    assert(methods.has('overlayGuide'), 'ScreenGuideOverlay routed to overlayGuide RPC');
-    assert(methods.has('overlayConfirmPill'), 'ComputerUseConfirmCard routed to overlayConfirmPill RPC');
-    assert(methods.has('overlayPermissionGuide'), 'PermissionCompanionOverlay routed to overlayPermissionGuide RPC');
-    assertEqual(decisions.length, 1, 'native confirmPill action resolved callback');
+    await perm.show('microphone');
+    bridge.dispatchAction({ surface: 'permissionGuide', action: 'restart' });
+
+    const ptrCall = calls.find(c => c.method === 'overlayPointer');
+    assert(ptrCall && ptrCall.args.style === 'cua', 'AiCursorOverlay forwards style enum to native overlay');
+
+    const guideCall = calls.find(c => c.method === 'overlayGuide');
+    const guideItem = ((guideCall?.args.items as Array<Record<string, unknown>>) ?? [])[0];
+    assert(guideItem && guideItem.color === '#d97706', `ScreenGuideOverlay maps semantic color "warning" to "#d97706" (got ${String(guideItem?.color)})`);
+    assertEqual(guideItem?.symbol, 'hand.tap.fill', 'ScreenGuideOverlay forwards symbol for ring');
+    assertEqual(guideItem?.expiresAtMs, expiresAtMs, 'ScreenGuideOverlay forwards expiresAtMs');
+
+    assertEqual(decisions.length, 1, 'native confirmPill timeout resolved callback');
     assertEqual(decisions[0]!.decision, 'allow', 'confirmPill decision === allow');
+    assertEqual(decisions[0]!.method, 'timeout', 'confirmPill preserves timeout method (not mis-mapped to click)');
+
+    const permCall = calls.find(c => c.method === 'overlayPermissionGuide');
+    assertEqual(permCall?.args.screenRecording, 'granted', 'PermissionCompanionOverlay forwards screenRecording');
+    assertEqual(permCall?.args.accessibility, 'denied', 'PermissionCompanionOverlay forwards accessibility');
+    assertEqual(permCall?.args.microphone, 'granted', 'PermissionCompanionOverlay forwards microphone');
+    assertEqual(restarted, 1, 'PermissionCompanionOverlay handles native restart action');
 
     // Verify ZERO Electron BrowserWindows were constructed on any manager!
     assertEqual((cursor as any).window, undefined, 'AiCursorOverlay created 0 BrowserWindows');

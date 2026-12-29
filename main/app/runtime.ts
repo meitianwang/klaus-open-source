@@ -4189,6 +4189,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onShow: () => {
       computerUse?.syncBannerVisibility();
+      syncTrayStateRef?.();
       prewarmCompanionSession();
       const sessionId = lastCompanionSessionId;
       if (sessionId) {
@@ -4199,10 +4200,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onHide: ownerId => {
       computerUse?.syncBannerVisibility();
+      syncTrayStateRef?.();
       void companionRealtime?.release(ownerId).catch(error => log.write('companion-realtime-hide', String(error)));
     },
     onVisibilityChange: () => {
       computerUse?.syncBannerVisibility();
+      syncTrayStateRef?.();
     },
     isVoiceActive: () => companionRealtime?.reserved() === true,
     log: message => log.write('quick-input', message),

@@ -346,7 +346,7 @@ export class ComputerUseConfirmCard {
         const method: InPlaceConfirmMethod = ev.method === 'keyboard'
           ? (decision === 'allow' ? 'tab' : 'escape')
           : ev.method === 'timeout'
-            ? 'click'
+            ? 'timeout'
             : (decision === 'allow' ? 'click' : 'cancel');
         this.deps.onDecision(reqId, decision, method);
       });

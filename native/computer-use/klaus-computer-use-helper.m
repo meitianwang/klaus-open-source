@@ -192,7 +192,7 @@ static NSDictionary *SecureInputStatusEx(BOOL forceFreshAx) {
         active = YES;
         secureFieldFocused = YES;
     }
-    NSMutableDictionary *out = [@{@"active": @(active), @"secureTextFieldFocused": @(secureFieldFocused)} mutableCopy];
+    NSMutableDictionary *out = [@{@"active": active ? @YES : @NO, @"secureTextFieldFocused": secureFieldFocused ? @YES : @NO} mutableCopy];
     if (ownerPid > 0) out[@"pid"] = @(ownerPid);
     return out;
 }
@@ -1086,7 +1086,7 @@ static NSDictionary *InspectUnavailableAppWindows(AXUIElementRef app, pid_t pid,
         AXUIElementRef axWindow = (__bridge AXUIElementRef)window;
         CGRect bounds = ElementBounds(axWindow);
         BOOL minimized = [CopyAttribute(axWindow, kAXMinimizedAttribute) isEqual:@YES];
-        NSMutableDictionary *desc = [@{@"windowId": @(WindowIdentifier(axWindow)), @"minimized": @(minimized), @"axWindow": window} mutableCopy];
+        NSMutableDictionary *desc = [@{@"windowId": @(WindowIdentifier(axWindow)), @"minimized": minimized ? @YES : @NO, @"axWindow": window} mutableCopy];
         if (bounds.size.width > 0 && bounds.size.height > 0) desc[@"bounds"] = Rectangle(bounds);
         [descriptors addObject:desc];
     }
@@ -1346,7 +1346,7 @@ static NSMutableDictionary *Describe(AXUIElementRef element, NSString *path, NSU
         if ([value isKindOfClass:NSNumber.class]) node[name] = @([value boolValue]);
     }
     id busy = CopyAttribute(element, CFSTR("AXElementBusy"));
-    if ([busy isKindOfClass:NSNumber.class]) node[@"busy"] = @([busy boolValue]);
+    if ([busy isKindOfClass:NSNumber.class]) node[@"busy"] = [busy boolValue] ? @YES : @NO;
     CFArrayRef raw = NULL; NSMutableArray *actions = [NSMutableArray array];
     if (AXUIElementCopyActionNames(element, &raw) == kAXErrorSuccess && raw) {
         NSArray *values = CFBridgingRelease(raw);
@@ -1657,10 +1657,14 @@ static const double ResidentCaptureIdleTimeoutSec = 15.0;
     }
     // Single-window SCContentFilter excludes floating overlays and yield bars (0 self-capture leak).
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
-    double scale = 1.0;
-    for (NSScreen *screen in NSScreen.screens) {
-        if (CGRectIntersectsRect(screen.frame, frame)) scale = fmax(scale, screen.backingScaleFactor);
-    }
+    __block double scale = 1.0;
+    void (^measureScale)(void) = ^{
+        for (NSScreen *screen in NSScreen.screens) {
+            if (CGRectIntersectsRect(screen.frame, frame)) scale = fmax(scale, screen.backingScaleFactor);
+        }
+    };
+    if ([NSThread isMainThread]) measureScale();
+    else dispatch_sync(dispatch_get_main_queue(), measureScale);
     double pixelWidth = fmax(1.0, frame.size.width * scale);
     double pixelHeight = fmax(1.0, frame.size.height * scale);
     double ratio = fmin(1.0, maxDimension / fmax(pixelWidth, pixelHeight));
@@ -2749,7 +2753,7 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
         @"keyCode": @(keyCode),
         @"text": text ?: @"",
         @"modifiers": mods,
-        @"isRepeat": @(isRepeat),
+        @"isRepeat": isRepeat ? @YES : @NO,
         @"atMs": @(NowMs()),
     });
     return NULL;
@@ -3396,10 +3400,10 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
         @"fps": @(clampedFps),
         @"codec": @"h264",
         @"videoEncoder": usesVtPassthrough ? @"persistent_videotoolbox_h264" : @"avassetwriter_h264",
-        @"vtSessionReused": @(vtReused),
+        @"vtSessionReused": vtReused ? @YES : @NO,
         @"audioCodec": audioCodecName,
         @"audioSampleRate": @(audioRate),
-        @"hardwareAccelerated": @(self.hardwareAccelerated),
+        @"hardwareAccelerated": self.hardwareAccelerated ? @YES : @NO,
     };
 }
 - (BOOL)appendCGImage:(CGImageRef)image {
@@ -3518,7 +3522,7 @@ static NSData *EncodeJpegFastImageIO(CGImageRef image, double quality) {
         @"durationMs": @(llround(durationMs)),
         @"codec": @"h264",
         @"videoEncoder": vtPassthrough ? @"persistent_videotoolbox_h264" : @"avassetwriter_h264",
-        @"vtSessionReused": @(vtReused),
+        @"vtSessionReused": vtReused ? @YES : @NO,
         @"vtEncodedBytesTotal": @(vtBytes),
         @"vtAvgEncodeMs": @(vtAvgMs),
         @"audioCodec": audioCodec,
@@ -4307,7 +4311,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"sourceWidth": @(sourceWidth),
         @"sourceHeight": @(sourceHeight),
         @"secureInputActive": secure[@"active"],
-        @"redactedForSecureInput": @(secureInputRedacted),
+        @"redactedForSecureInput": secureInputRedacted ? @YES : @NO,
         @"redactedWindowCount": @(redactedCount),
         @"usedResidentBuffer": (usedResidentAny ? @YES : @NO),
         @"frameSequence": @(latestFrameSeq),
@@ -5270,14 +5274,14 @@ static NSDictionary *BorrowSymbolicHotKeyRpc(NSDictionary *args) {
     BOOL wasEnabled = isFn(hotKeyId) ? YES : NO;
     CGError err = setFn(hotKeyId, false);
     if (err != kCGErrorSuccess) {
-        return @{@"ok": @NO, @"symbolicId": @(hotKeyId), @"wasEnabled": @(wasEnabled), @"cgError": @(err), @"backend": @"cgs"};
+        return @{@"ok": @NO, @"symbolicId": @(hotKeyId), @"wasEnabled": wasEnabled ? @YES : @NO, @"cgError": @(err), @"backend": @"cgs"};
     }
     BOOL isNowEnabled = isFn(hotKeyId) ? YES : NO;
     if (!BorrowedSymbolicHotKeys) BorrowedSymbolicHotKeys = [NSMutableDictionary dictionary];
     if (!BorrowedSymbolicHotKeys[@(hotKeyId)]) {
-        BorrowedSymbolicHotKeys[@(hotKeyId)] = @(wasEnabled);
+        BorrowedSymbolicHotKeys[@(hotKeyId)] = wasEnabled ? @YES : @NO;
     }
-    return @{@"ok": @YES, @"symbolicId": @(hotKeyId), @"wasEnabled": @(wasEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
+    return @{@"ok": @YES, @"symbolicId": @(hotKeyId), @"wasEnabled": wasEnabled ? @YES : @NO, @"isNowEnabled": isNowEnabled ? @YES : @NO, @"backend": @"cgs"};
 }
 
 static NSDictionary *RestoreSymbolicHotKeyRpc(NSDictionary *args) {
@@ -5298,7 +5302,7 @@ static NSDictionary *RestoreSymbolicHotKeyRpc(NSDictionary *args) {
     CGError err = setFn(hotKeyId, restoreEnabled ? true : false);
     BOOL isNowEnabled = isFn ? (isFn(hotKeyId) ? YES : NO) : restoreEnabled;
     [BorrowedSymbolicHotKeys removeObjectForKey:@(hotKeyId)];
-    return @{@"ok": (err == kCGErrorSuccess) ? @YES : @NO, @"symbolicId": @(hotKeyId), @"enabled": @(restoreEnabled), @"isNowEnabled": @(isNowEnabled), @"backend": @"cgs"};
+    return @{@"ok": (err == kCGErrorSuccess) ? @YES : @NO, @"symbolicId": @(hotKeyId), @"enabled": restoreEnabled ? @YES : @NO, @"isNowEnabled": isNowEnabled ? @YES : @NO, @"backend": @"cgs"};
 }
 
 static void RestoreAllBorrowedSymbolicHotKeys(void) {
@@ -5521,7 +5525,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         @"executedCount": @(executed.count),
         @"steps": executed,
         @"pointerBackend": usedIoHidBackend ? @"ioHIDPostEvent" : pointerBackend,
-        @"displayChanged": @(displayChangedAborted),
+        @"displayChanged": displayChangedAborted ? @YES : @NO,
     } mutableCopy];
     if (hidAccel >= 0.0) out[@"hidPointerAcceleration"] = @(hidAccel);
     if (displayChangedAborted) {
@@ -5672,7 +5676,7 @@ static NSDictionary *AxState(NSDictionary *args) {
         if (AxRevisionCacheByPid[@(target.processIdentifier)]) {
             NSMutableDictionary *enriched = [AxRevisionCacheByPid[@(target.processIdentifier)] mutableCopy];
             enriched[@"stats"] = stats ?: @{};
-            enriched[@"truncated"] = @(truncated);
+            enriched[@"truncated"] = truncated ? @YES : @NO;
             enriched[@"webMarkdown"] = webMarkdown;
             AxRevisionCacheByPid[@(target.processIdentifier)] = enriched;
         }
@@ -5739,7 +5743,7 @@ static NSDictionary *AppendReviewFrameRpc(NSDictionary *args) {
         (void)snap;
         appended = ActiveReviewRecorder.frameCount > 0;
     }
-    return @{@"appended": @(appended), @"frameCount": @(ActiveReviewRecorder.frameCount)};
+    return @{@"appended": appended ? @YES : @NO, @"frameCount": @(ActiveReviewRecorder.frameCount)};
 }
 
 static NSDictionary *AppendReviewAudioRpc(NSDictionary *args) {
@@ -5754,7 +5758,7 @@ static NSDictionary *AppendReviewAudioRpc(NSDictionary *args) {
     int ch = args[@"channels"] ? (int)Numeric(args[@"channels"], 1, 2) : ActiveReviewRecorder.audioChannels;
     NSString *direction = [args[@"direction"] isKindOfClass:NSString.class] ? args[@"direction"] : @"uplink";
     BOOL ok = [ActiveReviewRecorder appendPcm16Bytes:pcm.bytes byteLength:pcm.length sampleRate:rate channels:ch direction:direction];
-    return @{@"appended": @(ok), @"audioSampleCount": @(ActiveReviewRecorder.audioSampleCount), @"mixedSamples": @(ActiveReviewRecorder.mixSamples.length / sizeof(int32_t))};
+    return @{@"appended": ok ? @YES : @NO, @"audioSampleCount": @(ActiveReviewRecorder.audioSampleCount), @"mixedSamples": @(ActiveReviewRecorder.mixSamples.length / sizeof(int32_t))};
 }
 
 static NSDictionary *StopReviewRecordingRpc(void) {
@@ -5804,7 +5808,7 @@ static NSDictionary *Appshot(NSDictionary *args) {
                 if (parts.count) [lines addObject:[parts componentsJoinedByString:@" · "]];
             }
             NSString *tree = [lines componentsJoinedByString:@"\n"]; if (tree.length > 50000) { tree = [tree substringToIndex:50000]; truncated = YES; }
-            context[@"accessibilityText"] = tree; context[@"treeTruncated"] = @(truncated);
+            context[@"accessibilityText"] = tree; context[@"treeTruncated"] = truncated ? @YES : @NO;
             NSString *document = Attribute((__bridge AXUIElementRef)root, kAXDocumentAttribute);
             if (document.length) context[@"url"] = document;
             id focused = CopyAttribute(application, kAXFocusedUIElementAttribute);
@@ -6578,7 +6582,8 @@ static NSDictionary *ListApps(void) {
     return @{@"apps": [apps.allValues sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedCaseInsensitiveCompare:)]]]};
 }
 static BOOL WriteFramedJson(NSDictionary *payload) {
-    if (!StdoutWriteLock) StdoutWriteLock = [NSObject new];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ StdoutWriteLock = [NSObject new]; });
     NSData *output = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     if (!output || output.length > 24 * 1024 * 1024) return NO;
     NSMutableData *framed = [NSMutableData dataWithCapacity:output.length + 1];
@@ -6833,7 +6838,7 @@ int main(void) {
         } @catch (NSException *error) { response[@"ok"] = @NO; response[@"error"] = [error.name isEqualToString:@"ComputerUse"] ? error.reason : @"Computer Use native operation failed"; }
         @finally { if (InputSource) { CFRelease(InputSource); InputSource = NULL; } }
         response[@"postedAt"] = @(PostedAt);
-        response[@"actionStarted"] = @(ActionStarted);
+        response[@"actionStarted"] = ActionStarted ? @YES : @NO;
         if (CooldownUntil > 0) response[@"cooldownUntil"] = @(CooldownUntil);
         NSData *output = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
         if (!output || output.length > 24 * 1024 * 1024) return 3;

@@ -58,11 +58,14 @@ fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [
     float rim = exp(-rimDist * 0.65) * (0.42 + 0.45 * u.audioLevel) * shimmer;
     float3 rimColor = mix(u.primaryColor.rgb, u.accentColor.rgb, sweep);
 
-    // Subtle interior ambient mist that keeps NSVisualEffectView glass crisp and legible.
+    // Pure Metal translucent frosted-glass capsule surface (no NSVisualEffectView backdrop overhead).
+    float verticalSheen = smoothstep(0.0, 1.0, 1.0 - in.uv.y);
     float3 baseTint = u.darkTheme > 0.5
-        ? float3(0.09, 0.11, 0.15)
-        : float3(0.97, 0.98, 1.0);
-    float baseAlpha = u.darkTheme > 0.5 ? 0.22 : 0.16;
+        ? mix(float3(0.08, 0.10, 0.14), float3(0.14, 0.17, 0.23), verticalSheen * 0.65)
+        : mix(float3(0.93, 0.95, 0.98), float3(0.99, 0.995, 1.0), verticalSheen * 0.75);
+    float baseAlpha = u.darkTheme > 0.5 ? 0.88 : 0.92;
+    float innerBorder = smoothstep(1.8, 0.3, abs(d + 0.8)) * (u.darkTheme > 0.5 ? 0.28 : 0.22);
+    float3 borderCol = u.darkTheme > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.15, 0.22, 0.34);
 
     // Left status orb + audio-reactive glow.
     float2 orbCenter = float2(26.0, center.y);
@@ -94,11 +97,11 @@ fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [
         }
     }
 
-    float3 col = baseTint;
-    float alpha = baseAlpha * edgeMask;
+    float3 col = mix(baseTint, borderCol, innerBorder);
+    float alpha = clamp((baseAlpha + innerBorder * 0.1) * edgeMask, 0.0, 0.96);
 
-    col = mix(col, rimColor, clamp(rim, 0.0, 0.85));
-    alpha = clamp(alpha + rim * 0.65 * edgeMask, 0.0, 0.95);
+    col = mix(col, rimColor, clamp(rim * 0.78, 0.0, 0.85));
+    alpha = clamp(alpha + rim * 0.12 * edgeMask, 0.0, 0.97);
 
     col = mix(col, mix(u.primaryColor.rgb, u.accentColor.rgb, 0.35), clamp(orbHalo, 0.0, 0.8));
     alpha = clamp(alpha + orbHalo * 0.55 * edgeMask, 0.0, 0.96);
@@ -187,14 +190,18 @@ fragment float4 motionBlurFragment(QuadOut in [[stage_in]], constant MotionBlurU
         alpha = max(alpha, clamp(accum, 0.0, 0.65));
     }
 
-    // Click ripple ring
+    // Click ripple ring (dual concentric wave for clear visual feedback)
     if (u.rippleProgress > 0.001 && u.rippleProgress < 1.0 && u.reducedMotion < 0.5) {
-        float rippleR = mix(10.0, 38.0, u.rippleProgress);
+        float rippleR = mix(12.0, 46.0, u.rippleProgress);
         float rippleDist = abs(length(delta) - rippleR);
-        float rippleFade = (1.0 - u.rippleProgress) * (1.0 - u.rippleProgress);
-        float rippleMask = smoothstep(2.6, 0.6, rippleDist) * rippleFade * 0.85;
-        color = mix(color, u.accentColor.rgb, rippleMask);
-        alpha = max(alpha, rippleMask);
+        float rippleFade = (1.0 - u.rippleProgress * 0.75) * (1.0 - u.rippleProgress * 0.75);
+        float rippleMask = smoothstep(3.2, 0.7, rippleDist) * rippleFade * 0.92;
+        float innerR = mix(8.0, 28.0, u.rippleProgress);
+        float innerDist = abs(length(delta) - innerR);
+        float innerMask = smoothstep(2.2, 0.5, innerDist) * rippleFade * 0.55;
+        float combined = max(rippleMask, innerMask);
+        color = mix(color, u.accentColor.rgb, combined);
+        alpha = max(alpha, combined);
     }
 
     // Main cursor silhouette
@@ -309,9 +316,15 @@ fragment float4 inkTrailFragment(
             segAlpha = smoothstep(1.0, -1.0, d);
         }
 
-        float a = clamp((segAlpha + glowAlpha) * seg.opacity * seg.fade, 0.0, 1.0);
+        bool isDark = u.darkTheme > 0.5;
+        float glowBoost = isDark ? 1.45 : 0.55;
+        float a = clamp((segAlpha + glowAlpha * glowBoost) * seg.opacity * seg.fade, 0.0, 1.0);
         if (a > 0.002) {
-            float3 premulSrc = seg.color.rgb * a;
+            // Light theme deepens ink contrast; dark theme adds luminous specular lift.
+            float3 themedColor = isDark
+                ? mix(seg.color.rgb, float3(1.0, 1.0, 1.0), 0.18 * segAlpha)
+                : seg.color.rgb * 0.76;
+            float3 premulSrc = themedColor * a;
             outCol.rgb = premulSrc + outCol.rgb * (1.0 - a);
             outCol.a = a + outCol.a * (1.0 - a);
         }

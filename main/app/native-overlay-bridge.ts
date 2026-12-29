@@ -110,6 +110,7 @@ export class NativeOverlayBridge {
     summary?: string;
     foldProgress?: number;
     animate?: boolean;
+    autoDismissMs?: number;
     theme?: 'light' | 'dark' | 'system';
     reducedMotion?: boolean;
     captureVisible?: boolean;
@@ -129,6 +130,8 @@ export class NativeOverlayBridge {
     style?: string;
     phase?: 'idle' | 'moving' | 'clicking' | 'dragging';
     ripple?: boolean;
+    rippleProgress?: number;
+    animate?: boolean;
     theme?: 'light' | 'dark' | 'system';
     reducedMotion?: boolean;
     captureVisible?: boolean;
@@ -148,13 +151,15 @@ export class NativeOverlayBridge {
   }
 
   confirmPill(args: {
-    visible: boolean;
+    visible?: boolean;
     requestId?: string;
     label?: string;
     x?: number;
     y?: number;
     timeoutMs?: number;
     autoCountdown?: boolean;
+    progress?: number;
+    testKeyEvent?: { keyCode: number; modifiers: number; isRepeat: boolean };
     theme?: 'light' | 'dark' | 'system';
     captureVisible?: boolean;
   }): Promise<Row | null> {
@@ -166,6 +171,9 @@ export class NativeOverlayBridge {
     focusedKind?: string;
     language?: 'zh' | 'en';
     appBundlePath?: string;
+    screenRecording?: 'granted' | 'denied' | 'unknown';
+    accessibility?: 'granted' | 'denied' | 'unknown';
+    microphone?: 'granted' | 'denied' | 'unknown';
     settingsBounds?: { x: number; y: number; width: number; height: number } | null;
     theme?: 'light' | 'dark' | 'system';
     reducedMotion?: boolean;

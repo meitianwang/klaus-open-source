@@ -17,7 +17,7 @@ export interface CompanionGestureEvent {
   atMs: number;
 }
 export interface NativeOverlayActionEvent {
-  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide';
+  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard';
   action: string;
   requestId?: string;
   method?: string;
@@ -33,7 +33,7 @@ export function parseOverlayActionLine(line: string): NativeOverlayActionEvent |
     const parsed = object(JSON.parse(line), 'overlayAction event');
     if (
       parsed.event === 'overlayAction'
-      && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide')
+      && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide' || parsed.surface === 'receiptCard')
       && typeof parsed.action === 'string'
     ) {
       return {

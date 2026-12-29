@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -23,9 +23,20 @@ const fingerprint = () => sha(Buffer.concat([source, overlay, overlayHeader, sha
 const sourceHash = fingerprint(), compiler = execFileSync('xcrun', ['clang', '--version'], { encoding: 'utf8' }).trim();
 mkdirSync(output, { recursive: true });
 const target = resolve(output, 'klaus-computer-use-helper'), temporary = target + '.tmp';
+const airPath = target + '.air', metallibPath = target + '.metallib';
+let shaderSectionArgs = ['-Wl,-sectcreate,__TEXT,__companion_msl,' + shaders];
+try {
+  execFileSync('xcrun', ['-sdk', 'macosx', 'metal', '-c', shaders, '-o', airPath], { stdio: 'pipe' });
+  execFileSync('xcrun', ['-sdk', 'macosx', 'metallib', airPath, '-o', metallibPath], { stdio: 'pipe' });
+  shaderSectionArgs = ['-Wl,-sectcreate,__TEXT,__companion_mlb,' + metallibPath, '-Wl,-sectcreate,__TEXT,__companion_msl,' + shaders];
+} catch {
+  // MetalToolchain is an optional Xcode component; fall back to embedded MSL source when unavailable.
+}
 execFileSync('xcrun', ['clang', '-arch', machine, '-O2', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=13.0',
   '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'Carbon', '-framework', 'ScreenCaptureKit', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'VideoToolbox', '-framework', 'AVFoundation', '-framework', 'Security', '-framework', 'LocalAuthentication', '-framework', 'Metal', '-framework', 'QuartzCore',
-  '-Wl,-sectcreate,__TEXT,__info_plist,' + plist, '-Wl,-sectcreate,__TEXT,__companion_msl,' + shaders, source, overlay, lockscreen, '-o', temporary], { stdio: 'inherit' });
+  '-Wl,-sectcreate,__TEXT,__info_plist,' + plist, ...shaderSectionArgs, source, overlay, lockscreen, '-o', temporary], { stdio: 'inherit' });
+try { if (existsSync(airPath)) unlinkSync(airPath); } catch {}
+try { if (existsSync(metallibPath)) unlinkSync(metallibPath); } catch {}
 // A translated parent can still spawn a native compiler; verify the actual Mach-O.
 const compiled = readFileSync(temporary);
 if (compiled.length < 32 || compiled.readUInt32LE(0) !== 0xfeedfacf

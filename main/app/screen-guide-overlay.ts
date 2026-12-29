@@ -833,6 +833,7 @@ export class ScreenGuideOverlay {
 
   render(annotations: readonly ScreenGuideAnnotation[], nowMs: number = Date.now()): void {
     if (this.destroyed) return;
+    this.bindTopologyListeners();
     if (this.deps.nativeOverlay?.available) {
       if (annotations.length === 0) {
         this.hideAll();
@@ -841,8 +842,17 @@ export class ScreenGuideOverlay {
       const items = annotations
         .filter(item => !item.obscured)
         .map(item => {
-          const color = typeof item.color === 'string' && item.color.startsWith('#') ? item.color : '#2563eb';
+          const color = resolveColorTokens(item.color).stroke;
           const isBroadPen = item.inkTool === 'pen6' || item.inkTool === 'pen7' || item.inkTool === 'bg';
+          const symbol = item.shape === 'arrow'
+            ? 'arrow.up.right'
+            : item.shape === 'circle' || item.shape === 'arc'
+              ? 'hand.tap.fill'
+              : 'sparkles';
+          const extra = {
+            ...(item.expiresAtMs !== undefined ? { expiresAtMs: item.expiresAtMs } : {}),
+            symbol,
+          };
           if (item.points && item.points.length >= 2) {
             return {
               kind: item.shape === 'arrow' ? 'arrow' : 'stroke',
@@ -850,6 +860,7 @@ export class ScreenGuideOverlay {
               color,
               width: item.strokeWidthPx ?? (isBroadPen ? 14 : 4.5),
               opacity: isBroadPen ? 0.42 : 0.95,
+              ...extra,
               ...(item.label ? { label: item.label, labelX: item.points[0]!.x, labelY: item.points[0]!.y - 26 } : {}),
             };
           }
@@ -863,6 +874,7 @@ export class ScreenGuideOverlay {
               radius: item.radius ?? Math.max(18, Math.max(w, h) / 2),
               color,
               width: item.strokeWidthPx ?? 4.0,
+              ...extra,
               ...(item.label ? { label: item.label, labelX: item.x, labelY: Math.max(12, item.y - 36) } : {}),
             };
           }
@@ -874,6 +886,7 @@ export class ScreenGuideOverlay {
             height: Math.max(24, item.height ?? 44),
             color,
             strokeWidth: item.strokeWidthPx ?? 3.5,
+            ...extra,
             ...(item.label ? { label: item.label, labelX: item.x, labelY: Math.max(12, item.y - 36) } : {}),
           };
         });
@@ -881,7 +894,6 @@ export class ScreenGuideOverlay {
       void this.deps.nativeOverlay.guide({ visible: this.nativeVisible, items });
       return;
     }
-    this.bindTopologyListeners();
     if (annotations.length === 0) {
       this.hideAll();
       return;
