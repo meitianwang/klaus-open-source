@@ -11,6 +11,7 @@ import { createRoot } from 'react-dom/client'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
 import { icon } from '../../icons'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { RawHtml } from '../../components/RawHtml'
 import { renderMarkdownHtml } from '../markdown'
 import type { ComposerReferenceToken } from './reference-token'
@@ -433,48 +434,21 @@ export function RowMenu({ row, handlers, queueingEnabled, disabled, initialOpen 
   // resizing the window would leave a body-level panel hanging over unrelated
   // content, so closing on either stays the cheapest correct answer — the menu is
   // a transient affordance, and re-opening it costs one click.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || !triggerRef.current || !panelRef.current) return
     const trigger = triggerRef.current
     const panel = panelRef.current
-    const rect = trigger.getBoundingClientRect()
-    panel.style.left = '0px'
-    panel.style.top = '0px'
-    panel.style.right = 'auto'
-    panel.style.bottom = 'auto'
-    const panelRect = panel.getBoundingClientRect()
-    // Right-align to the trigger, then pull it back inside the viewport.
-    let left = rect.right - panelRect.width
-    if (left < 8) left = 8
-    const maxRight = effectiveViewportRight(rect.left) - 8
-    if (left + panelRect.width > maxRight) left = Math.max(8, maxRight - panelRect.width)
-    // The queue sits at the bottom of the window, so the menu opens UPWARD unless
-    // there is no room above it either.
-    let top = rect.top - panelRect.height - 4
-    if (top < 8) top = Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - panelRect.height - 8))
-    panel.style.left = `${left}px`
-    panel.style.top = `${top}px`
-
     const close = () => setOpen(false)
-    // Close when a scroll moves the row out from under the panel. The listener
-    // must NOT sit on `window` in the capture phase: scroll does not bubble, but
-    // capture still walks the whole chain from window down, so the transcript's
-    // sticky-to-bottom auto-scroll during a running turn fired it and closed the
-    // menu in the same frame the click opened it — the menu looked dead. Only
-    // scrollers that actually contain the trigger can move the row, so listen on
-    // exactly that ancestor chain.
-    const scrollers: EventTarget[] = []
-    for (let el: HTMLElement | null = trigger.parentElement; el; el = el.parentElement) {
-      const style = getComputedStyle(el)
-      if (/(auto|scroll)/.test(style.overflowY + style.overflowX)) scrollers.push(el)
-    }
-    const onScroll = (event: Event) => { if (scrollers.includes(event.target as EventTarget)) close() }
-    for (const scroller of scrollers) scroller.addEventListener('scroll', onScroll)
-    window.addEventListener('resize', close)
-    return () => {
-      for (const scroller of scrollers) scroller.removeEventListener('scroll', onScroll)
-      window.removeEventListener('resize', close)
-    }
+    const handle = autoUpdateFloating(trigger, panel, {
+      placement: 'top',
+      align: 'end',
+      offset: 4,
+      margin: 8,
+      scrollBehavior: 'close',
+      onAnchorScroll: close,
+      onDisconnect: close,
+    })
+    return () => handle.dispose()
   }, [open])
 
   const choose = (action: () => void) => () => { if (!disabled) { close(); action() } }
@@ -542,7 +516,8 @@ export function RowMenu({ row, handlers, queueingEnabled, disabled, initialOpen 
         // block can hide it; see the positioning effect above. `typeof document`
         // keeps `renderToStaticMarkup` (the tests' renderer, no DOM) working: it
         // renders the panel inline, where the markup assertions can see it.
-        return typeof document !== 'undefined' ? createPortal(panel, document.body) : panel
+        const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot() ?? document.body) : null
+        return portalTarget ? createPortal(panel, portalTarget) : panel
       })() : null}
     </span>
   )

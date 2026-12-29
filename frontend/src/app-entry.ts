@@ -46,11 +46,13 @@ import './chat'
 // evaluated.
 import { bootKeybindings } from './app/keybindings/boot'
 import { bootPowerSavePolicy } from './app/power-save'
+import { installDisplayMetricsBridge } from './app/floating-position'
 import { mountUpdateNotices } from './app/update/mount'
 import { mountSessionRecovery } from './app/recovery/mount'
 
 bootKeybindings()
 bootPowerSavePolicy()
+installDisplayMetricsBridge()
 // One store owns every update surface, so the sidebar card and the modal
 // surfaces always describe the same transfer.
 mountUpdateNotices()

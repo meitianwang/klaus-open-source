@@ -12,6 +12,7 @@ import { parseDeviceIdentity } from '../../bridge/remote-identity'
 import { matchingDeviceTarget, type DeviceProjectContext, type DeviceRoot } from './device-location-model'
 import { DeviceDraftRevision } from './device-draft-selection'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../app/overlay-registry'
+import { autoUpdateFloating, ensureFloatingRoot, type FloatingAutoUpdateHandle } from '../app/floating-position'
 import './device-location.css'
 
 export type DeviceTargetSelection = {
@@ -283,22 +284,29 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     if (menu && changed) renderMenu()
   }
 
+  let floatingHandle: FloatingAutoUpdateHandle | null = null
+
   function positionMenu(): void {
     if (!menu) return
-    const rect = location.getBoundingClientRect()
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8))
-    const topAbove = rect.top - menu.offsetHeight - 8
-    const topBelow = rect.bottom + 8
-    const top = topAbove >= 8
-      ? topAbove
-      : Math.min(topBelow, Math.max(8, window.innerHeight - menu.offsetHeight - 8))
-    menu.style.left = `${left}px`
-    menu.style.top = `${top}px`
+    if (floatingHandle) {
+      floatingHandle.update()
+      return
+    }
+    floatingHandle = autoUpdateFloating(location, menu, {
+      placement: 'top',
+      align: 'start',
+      offset: 8,
+      margin: 8,
+      scrollBehavior: 'reposition',
+      onDisconnect: close,
+    })
   }
 
   function close(): void {
     discoveryController?.abort()
     discoveryController = null
+    floatingHandle?.dispose()
+    floatingHandle = null
     menu?.remove()
     menu = null
     location.setAttribute('aria-expanded', 'false')
@@ -489,7 +497,7 @@ export function mountDeviceLocation(hooks: DeviceLocationHooks) {
     menu.className = 'project-picker-popover device-menu'
     menu.setAttribute('role', 'dialog')
     menu.setAttribute('aria-label', t('device_work_location'))
-    document.body.appendChild(menu)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
     location.setAttribute('aria-expanded', 'true')
     location.classList.add('open')
     // Render synchronously in 0ms from cachedDevices(), then refresh in background.

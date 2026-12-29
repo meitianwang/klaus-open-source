@@ -276,6 +276,8 @@ export function KlsSelect({ id, className, items, value, disabled, bindKey, labe
   return <div id={id} className={className} ref={hostRef} onKeyDown={event => {
     if (!labelId || disabled) return
     const host = event.currentTarget
+    const selectApi = (host as any).__klsSelect
+    const panel: HTMLElement | null = selectApi?.panel ?? host.querySelector('.kls-select-panel')
     const item = (event.target as HTMLElement).closest<HTMLButtonElement>('.kls-select-item')
     if ((event.key === 'Enter' || event.key === ' ') && item) {
       event.preventDefault()
@@ -285,8 +287,8 @@ export function KlsSelect({ id, className, items, value, disabled, bindKey, labe
     }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
-    ;(host as any).__klsSelect?.open()
-    const choices = Array.from(host.querySelectorAll<HTMLButtonElement>('.kls-select-item:not([aria-disabled="true"])'))
+    selectApi?.open()
+    const choices = Array.from((panel ?? host).querySelectorAll<HTMLButtonElement>('.kls-select-item:not([aria-disabled="true"])'))
     const index = choices.indexOf(document.activeElement as HTMLButtonElement)
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1
       : event.key === 'ArrowDown' ? (index + 1) % choices.length

@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
 import { Icon } from '../../components/Icon'
-import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot, isInsideFloatingTarget } from '../../app/floating-position'
 import type { FriendMessageIntent } from '../../../../shared/friends'
 
 const w = () => window as any
@@ -53,44 +54,36 @@ export function FriendIntentSelectMenu({ store, rootEl, onIntentChange }: {
   useEffect(() => {
     if (!open) return
     const onDocClick = (event: MouseEvent) => {
-      if (event.target instanceof Node && rootEl.contains(event.target)) return
+      if (isInsideFloatingTarget(event.target, rootEl, panelRef.current)) return
       close()
     }
     const onKeydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') close()
     }
-    const onScroll = (event: Event) => {
-      if (event.target instanceof Node && rootEl.contains(event.target)) return
-      close()
-    }
     document.addEventListener('click', onDocClick)
     document.addEventListener('keydown', onKeydown)
-    window.addEventListener('scroll', onScroll, true)
     return () => {
       document.removeEventListener('click', onDocClick)
       document.removeEventListener('keydown', onKeydown)
-      window.removeEventListener('scroll', onScroll, true)
     }
   }, [open])
 
   useLayoutEffect(() => {
     if (!open || !panelRef.current || !triggerRef.current) return
     const panel = panelRef.current
-    const place = () => {
-      const rect = triggerRef.current!.getBoundingClientRect()
-      panel.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`
-      panel.style.left = `${Math.max(8, Math.min(rect.left, effectiveViewportRight(rect.left) - panel.offsetWidth - 8))}px`
-      panel.style.right = 'auto'
-      const above = rect.top - panel.offsetHeight - 4
-      panel.style.top = `${above >= 8 ? above : Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - panel.offsetHeight - 8))}px`
-    }
-    place()
+    const handle = autoUpdateFloating(triggerRef.current, panel, {
+      placement: 'top',
+      align: 'start',
+      offset: 4,
+      margin: 8,
+      scrollBehavior: 'reposition',
+      onDisconnect: close,
+    })
     if (keyboardOpenRef.current) {
       ;(panel.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? panel.querySelector<HTMLButtonElement>('[role="menuitemradio"]'))?.focus()
       keyboardOpenRef.current = false
     }
-    window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
+    return () => handle.dispose()
   }, [open, value])
 
   const triggerOpen = () => {
@@ -120,6 +113,35 @@ export function FriendIntentSelectMenu({ store, rootEl, onIntentChange }: {
     if (intent !== value) onIntentChange(intent)
   }
 
+  const panelNode = (
+      <div
+        ref={panelRef}
+        className="kls-select-panel kls-select--flat friend-intent-panel"
+        data-select-owner-id={rootEl?.id || undefined}
+        role="menu"
+        aria-label={tt('chat_friend_intent')}
+        hidden={!open}
+        onKeyDown={onMenuKeyDown}
+      >
+        {INTENTS.map(intent => (
+          <button
+            key={intent}
+            type="button"
+            data-intent={intent}
+            className={`kls-select-item${intent === value ? ' is-selected' : ''}`}
+            role="menuitemradio"
+            aria-checked={intent === value}
+            onClick={() => choose(intent)}
+          >
+            <span className="kls-select-item-copy">
+              <span className="kls-select-item-label">{tt(friendIntentLabelKey(intent))}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+  )
+  const portalTarget = open && rootEl?.ownerDocument?.body ? ensureFloatingRoot(rootEl.ownerDocument) : null
+
   return (
     <>
       <button
@@ -142,30 +164,7 @@ export function FriendIntentSelectMenu({ store, rootEl, onIntentChange }: {
         <span className="kls-select-text">{tt(friendIntentLabelKey(value))}</span>
         <Icon name="chevron-down" cls="kls-select-caret" size={12} />
       </button>
-      <div
-        ref={panelRef}
-        className="kls-select-panel friend-intent-panel"
-        role="menu"
-        aria-label={tt('chat_friend_intent')}
-        hidden={!open}
-        onKeyDown={onMenuKeyDown}
-      >
-        {INTENTS.map(intent => (
-          <button
-            key={intent}
-            type="button"
-            data-intent={intent}
-            className={`kls-select-item${intent === value ? ' is-selected' : ''}`}
-            role="menuitemradio"
-            aria-checked={intent === value}
-            onClick={() => choose(intent)}
-          >
-            <span className="kls-select-item-copy">
-              <span className="kls-select-item-label">{tt(friendIntentLabelKey(intent))}</span>
-            </span>
-          </button>
-        ))}
-      </div>
+      {portalTarget ? createPortal(panelNode, portalTarget) : panelNode}
     </>
   )
 }

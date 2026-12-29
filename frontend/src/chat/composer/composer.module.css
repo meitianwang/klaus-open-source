@@ -64,7 +64,8 @@
 
 /* 合一面板：模型列表固定高度内滚动，底部常驻「推理强度 当前值 ›」行，
    档位在侧边子菜单里选；窗口矮时列表先让高。 */
-:is(:global(#main-model-select), :global(#side-model-select)) .main-model-menu-panel {
+:is(:global(#main-model-select), :global(#side-model-select)) .main-model-menu-panel,
+.main-model-menu-panel {
   min-width: 188px;
   display: flex;
   flex-direction: column;
@@ -72,9 +73,11 @@
   overflow: hidden;
 }
 
-:is(:global(#main-model-select), :global(#side-model-select)) .main-model-menu-panel[hidden] { display: none; }
+:is(:global(#main-model-select), :global(#side-model-select)) .main-model-menu-panel[hidden],
+.main-model-menu-panel[hidden] { display: none; }
 
-:is(:global(#main-model-select), :global(#side-model-select)) .main-model-submenu-panel {
+:is(:global(#main-model-select), :global(#side-model-select)) .main-model-submenu-panel,
+.main-model-submenu-panel {
   min-width: 148px;
 }
 

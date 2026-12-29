@@ -16,6 +16,7 @@ import { createPortal } from 'react-dom'
 import { useT } from '../../i18n'
 import { showToast } from '../../app/ui-shared'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { currentDevicePixelRatio, ensureFloatingRoot, snapFloorToDevicePixel, snapToDevicePixel } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import styles from './transcript.module.css'
 
@@ -275,15 +276,19 @@ export function QuoteSelectionToolbar({
   // Anchor the bar above the selection, centered on the last selected line.
   // The horizontal clamp keeps both edges inside the viewport with an 8px
   // margin while still allowing the bar to grow wider than the selection.
+  const dpr = currentDevicePixelRatio(win)
   const rightLimit = effectiveViewportRight(rect.left, win)
-  const anchor = rect.left + rect.width / 2
-  const minLeft = 8 - anchor
-  const maxLeft = rightLimit - 8 - anchor
+  const anchor = snapToDevicePixel(rect.left + rect.width / 2, dpr)
+  const minLeft = snapToDevicePixel(8 - anchor, dpr)
+  const maxLeft = snapToDevicePixel(rightLimit - 8 - anchor, dpr)
+  const placeBelow = rect.top < 44
   const position = {
     left: `${anchor}px`,
-    top: `${rect.top - 8}px`,
-    maxWidth: `${Math.max(120, rightLimit - 16)}px`,
-    transform: `translateX(clamp(${minLeft}px, -50%, calc(${maxLeft}px - 100%))) translateY(-100%)`,
+    top: `${snapToDevicePixel(placeBelow ? rect.bottom + 8 : rect.top - 8, dpr)}px`,
+    maxWidth: `${snapFloorToDevicePixel(Math.max(120, rightLimit - 16), dpr)}px`,
+    transform: placeBelow
+      ? `translateX(clamp(${minLeft}px, -50%, calc(${maxLeft}px - 100%)))`
+      : `translateX(clamp(${minLeft}px, -50%, calc(${maxLeft}px - 100%))) translateY(-100%)`,
   } as const
 
   return createPortal(
@@ -317,6 +322,6 @@ export function QuoteSelectionToolbar({
         </>
       ) : null}
     </div>,
-    container.ownerDocument.body,
+    ensureFloatingRoot(container.ownerDocument) ?? container.ownerDocument.body,
   )
 }

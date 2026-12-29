@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import styles from './diff.module.css'
@@ -18,39 +19,49 @@ export function ReviewMenu({ label, icon, children, className = '', text, presse
   label: string; icon?: string; text?: ReactNode; className?: string; pressed?: boolean
   children: (close: () => void) => ReactNode
 }) {
-  const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
+  const [open, setOpen] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
-  const close = () => { setPosition(null); trigger.current?.focus({ preventScroll: true }) }
+  const close = () => { setOpen(false); trigger.current?.focus({ preventScroll: true }) }
+  useLayoutEffect(() => {
+    if (!open || !trigger.current || !menu.current) return
+    const handle = autoUpdateFloating(trigger.current, menu.current, {
+      placement: 'bottom',
+      align: 'start',
+      offset: 5,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => setOpen(false),
+      onDisconnect: () => setOpen(false),
+    })
+    return () => handle.dispose()
+  }, [open])
   useEffect(() => {
-    if (!position) return
+    if (!open) return
     menu.current?.querySelector<HTMLElement>('[role^="menuitem"]:not(:disabled), input')?.focus()
     const outside = (event: PointerEvent) => {
-      if (!menu.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) setPosition(null)
+      if (!menu.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) setOpen(false)
     }
-    const dismiss = () => setPosition(null)
     document.addEventListener('pointerdown', outside)
-    window.addEventListener('resize', dismiss)
-    return () => { document.removeEventListener('pointerdown', outside); window.removeEventListener('resize', dismiss) }
-  }, [position])
+    return () => { document.removeEventListener('pointerdown', outside) }
+  }, [open])
   return <>
-    <button ref={trigger} type="button" aria-label={label} aria-haspopup="menu" aria-expanded={Boolean(position)}
+    <button ref={trigger} type="button" aria-label={label} aria-haspopup="menu" aria-expanded={open}
       aria-pressed={pressed} className={`${styles['review-button']} ${className}`}
       onClick={() => {
-        if (position) { close(); return }
-        const box = trigger.current!.getBoundingClientRect()
-        setPosition({ top: box.bottom + 5, left: Math.max(8, Math.min(box.left, innerWidth - 288)) })
+        if (open) { close(); return }
+        setOpen(true)
       }}>
       {icon ? <Icon name={icon} size={16} /> : null}{text}
     </button>
-    {position ? createPortal(<div ref={menu} role="menu" aria-label={label} className={styles['review-menu']}
-      style={{ top: position.top, left: position.left, maxHeight: Math.max(120, innerHeight - position.top - 12) }}
+    {open ? createPortal(<div ref={menu} role="menu" aria-label={label} className={styles['review-menu']}
       onKeyDown={event => {
         if (event.key === 'Escape') { event.preventDefault(); close(); return }
         if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && (event.target as HTMLElement).tagName === 'SUMMARY') {
           event.preventDefault(); (event.target as HTMLElement).closest('details')!.open = event.key === 'ArrowRight'; return
         }
-        if (event.key === 'Tab') { setPosition(null); return }
+        if (event.key === 'Tab') { setOpen(false); return }
         if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || (event.target as HTMLElement).tagName === 'INPUT') return
         const items = Array.from(menu.current!.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')).filter(item => {
           const details = item.closest('details')
@@ -63,7 +74,7 @@ export function ReviewMenu({ label, icon, children, className = '', text, presse
         event.preventDefault(); items[next].focus()
       }}>
       {children(close)}
-    </div>, document.body) : null}
+    </div>, ensureFloatingRoot(document) ?? document.body) : null}
   </>
 }
 

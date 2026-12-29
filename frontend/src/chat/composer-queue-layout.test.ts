@@ -131,7 +131,8 @@ describe('composer status layout', () => {
     // defence is that the panel renders through a portal into `document.body`,
     // where no ancestor's mask, overflow or containing block can reach it; these
     // assertions are what keep it from moving back into the row.
-    expect(QUEUE_TSX).toContain('createPortal(panel, document.body)')
+    expect(QUEUE_TSX).toContain('ensureFloatingRoot() ?? document.body')
+    expect(QUEUE_TSX).toContain('createPortal(panel, portalTarget)')
     expect(QUEUE_TSX).toContain('className="follow-up-menu-panel"')
     const inner = cssRule(STYLES_CSS, '.follow-up-queue-inner {')
     expect(inner).toContain('mask-image:')

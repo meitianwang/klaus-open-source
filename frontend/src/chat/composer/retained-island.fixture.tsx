@@ -113,14 +113,14 @@ test('model and permission confirmations cannot survive hiding or publish an old
     permission.setValue('default')
   })
   await click(modelRoot.querySelector('button[aria-haspopup="menu"]'))
-  await click(modelRoot.querySelector('.kls-select-panel button[aria-haspopup="menu"]'))
-  expect((modelRoot.querySelector('[role="menu"]') as HTMLElement | null)?.hidden).toBe(false)
+  await click(document.querySelector('.kls-select-panel button[aria-haspopup="menu"]'))
+  expect((document.querySelector('[role="menu"]') as HTMLElement | null)?.hidden).toBe(false)
   await act(async () => { model.setVisible(false); model.setVisible(true) })
-  expect((modelRoot.querySelector('.kls-select-panel') as HTMLElement | null)?.hidden).toBe(true)
-  expect((modelRoot.querySelector('[role="menu"]') as HTMLElement | null)?.hidden).toBe(true)
+  expect((document.querySelector('.kls-select-panel') as HTMLElement | null)?.hidden ?? true).toBe(true)
+  expect((document.querySelector('[role="menu"]') as HTMLElement | null)?.hidden ?? true).toBe(true)
   expect(modelRoot.textContent).toContain('Retained model')
   await click(permissionRoot.querySelector('button[aria-haspopup="menu"]'))
-  await click(permissionRoot.querySelector('[data-preset="bypassPermissions"]'))
+  await click(document.querySelector('[data-preset="bypassPermissions"]'))
   expect(document.querySelector('[role="dialog"]')).not.toBeNull()
   await act(async () => { permission.setVisible(false); permission.setVisible(true) })
   expect(document.querySelector('[role="dialog"]')).toBeNull()
@@ -195,14 +195,14 @@ test('long model lists render a search box that filters, handles Escape/Enter, a
     model.setItems(makeItems(modelModule.MODEL_SEARCH_THRESHOLD - 1), { value: 'custom:provider/model-0' })
   })
   await click(root.querySelector('button.kls-select-trigger'))
-  expect(root.querySelector('input[data-model-search="true"]')).toBeNull()
+  expect(document.querySelector('input[data-model-search="true"]')).toBeNull()
   await click(root.querySelector('button.kls-select-trigger'))
 
   await act(async () => {
     model.setItems(makeItems(modelModule.MODEL_SEARCH_THRESHOLD), { value: 'custom:provider/model-0' })
   })
   await click(root.querySelector('button.kls-select-trigger'))
-  const input = root.querySelector('input[data-model-search="true"]') as HTMLInputElement | null
+  const input = document.querySelector('input[data-model-search="true"]') as HTMLInputElement | null
   expect(input).not.toBeNull()
   expect(document.activeElement).toBe(input)
 
@@ -219,20 +219,20 @@ test('long model lists render a search box that filters, handles Escape/Enter, a
   }
 
   await setSearch('deepseek')
-  const matched = [...root.querySelectorAll('button[data-model-value]')]
+  const matched = [...document.querySelectorAll('button[data-model-value]')]
   expect(matched.map(el => el.getAttribute('data-model-value'))).toEqual(['custom:provider/model-7'])
 
   await setSearch('no-such-model')
-  expect(root.querySelectorAll('button[data-model-value]').length).toBe(0)
-  expect(root.textContent).toContain('no_matching_models')
+  expect(document.querySelectorAll('button[data-model-value]').length).toBe(0)
+  expect(document.querySelector('.kls-select-panel')?.textContent).toContain('no_matching_models')
 
   // First Escape clears the search query without closing the menu.
   await act(async () => {
     input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   })
   expect(input!.value).toBe('')
-  expect((root.querySelector('.kls-select-panel') as HTMLElement).hidden).toBe(false)
-  expect(root.querySelectorAll('button[data-model-value]').length).toBe(modelModule.MODEL_SEARCH_THRESHOLD)
+  expect((document.querySelector('.kls-select-panel') as HTMLElement).hidden).toBe(false)
+  expect(document.querySelectorAll('button[data-model-value]').length).toBe(modelModule.MODEL_SEARCH_THRESHOLD)
 
   // Enter selects the first matching enabled model.
   await setSearch('reasoner')
@@ -246,7 +246,7 @@ test('long model lists render a search box that filters, handles Escape/Enter, a
   await act(async () => {
     input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   })
-  expect((root.querySelector('.kls-select-panel') as HTMLElement).hidden).toBe(true)
+  expect((document.querySelector('.kls-select-panel') as HTMLElement | null)?.hidden ?? true).toBe(true)
 
   await act(async () => { model.dispose() })
   root.remove()

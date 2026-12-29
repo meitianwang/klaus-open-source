@@ -1,6 +1,7 @@
 // Voice preferences expose personalization and a shared correction dictionary.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { useLang, useT } from '../../i18n'
 import { SettingsPage, boolChecked, kvGet, kvSet, PrefToggleRow } from './kv'
 import { VOICE_DICTIONARY_TERM_MAX_LENGTH } from '../../../../shared/voice-input'
@@ -23,27 +24,38 @@ let wordsRevision = 0
 
 function ActionMenu({ label, disabled, items }: { label: string; disabled?: boolean; items: Array<{ label: string; run(): void; danger?: boolean }> }) {
   const button = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null)
-  const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
+  const [open, setOpen] = useState(false)
+  useLayoutEffect(() => {
+    if (!open || !button.current || !menu.current) return
+    const handle = autoUpdateFloating(button.current, menu.current, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 4,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => setOpen(false),
+      onDisconnect: () => setOpen(false),
+    })
+    return () => handle.dispose()
+  }, [open, items.length])
   useEffect(() => {
-    if (!position) return
+    if (!open) return
     menu.current?.querySelector<HTMLButtonElement>('button')?.focus()
     const close = (event: Event) => {
       if (event.type === 'keydown' && (event as KeyboardEvent).key !== 'Escape') return
       if (event.type === 'pointerdown' && (button.current?.contains(event.target as Node) || menu.current?.contains(event.target as Node))) return
-      setPosition(null)
+      setOpen(false)
       if (event.type === 'keydown') button.current?.focus()
     }
-    document.addEventListener('pointerdown', close); document.addEventListener('keydown', close); window.addEventListener('resize', close)
-    return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', close); window.removeEventListener('resize', close) }
-  }, [position])
+    document.addEventListener('pointerdown', close); document.addEventListener('keydown', close)
+    return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', close) }
+  }, [open])
   return <>
-    <button type="button" className="btn-sm" ref={button} aria-label={label} aria-haspopup="menu" aria-expanded={!!position} disabled={disabled} onClick={() => {
-      const rect = button.current!.getBoundingClientRect()
-      setPosition(current => current ? null : { top: Math.min(window.innerHeight - items.length * 36 - 20, rect.bottom + 4), left: Math.max(8, Math.min(window.innerWidth - 204, rect.right - 196)) })
-    }}>⋯</button>
-    {position ? createPortal(<div className={voiceStyles.menu} role="menu" ref={menu} style={position}>
-      {items.map(item => <button type="button" role="menuitem" className={item.danger ? voiceStyles.danger : ''} key={item.label} onClick={() => { setPosition(null); item.run() }}>{item.label}</button>)}
-    </div>, document.body) : null}
+    <button type="button" className="btn-sm" ref={button} aria-label={label} aria-haspopup="menu" aria-expanded={open} disabled={disabled} onClick={() => setOpen(prev => !prev)}>⋯</button>
+    {open ? createPortal(<div className={voiceStyles.menu} role="menu" ref={menu}>
+      {items.map(item => <button type="button" role="menuitem" className={item.danger ? voiceStyles.danger : ''} key={item.label} onClick={() => { setOpen(false); item.run() }}>{item.label}</button>)}
+    </div>, ensureFloatingRoot(document) ?? document.body) : null}
   </>
 }
 

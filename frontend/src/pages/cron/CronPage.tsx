@@ -3,7 +3,9 @@
 // 点击行在右侧详情面板打开（编辑字段 + Previous runs 按日分组 + Open chat +
 // Retry）；工具行 = 状态筛选（All/Active/Paused）+ 搜索 + Create 下拉
 // （Set up manually / Create via Klaus）。运行历史不再独立成 tab。
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { ensureFloatingRoot, positionFloatingRect } from '../../app/floating-position'
 import { useT } from '../../i18n'
 import { PageHeader } from '../../components/PageHeader'
 import { ModalPortal } from '../../components/ModalPortal'
@@ -42,7 +44,7 @@ function Raw({ name }: { name: string }) {
   return <span style={{ display: 'contents' }} dangerouslySetInnerHTML={{ __html: rawIconHtml(name) }} />
 }
 
-/** 行 kebab 菜单（body 传送门 + 视口定位，右缘对齐锚点）。 */
+/** Row kebab menu rendered in the shared floating root and right-aligned to its anchor. */
 function CardMenu({ state, onClose, onAct }: {
   state: KebabState
   onClose: () => void
@@ -51,14 +53,16 @@ function CardMenu({ state, onClose, onAct }: {
   const t = useT()
   const popRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pop = popRef.current
     if (!pop) return
-    const rect = state.anchorRect
-    const maxTop = Math.max(8, window.innerHeight - pop.offsetHeight - 8)
-    const maxLeft = Math.max(8, window.innerWidth - pop.offsetWidth - 8)
-    pop.style.top = `${Math.min(rect.bottom + 4, maxTop)}px`
-    pop.style.left = `${Math.max(8, Math.min(rect.right - pop.offsetWidth, maxLeft))}px`
+    positionFloatingRect(state.anchorRect, pop, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 4,
+      margin: 8,
+      respectNativeOverlayInset: false,
+    })
   }, [state])
 
   useEffect(() => {
@@ -70,16 +74,18 @@ function CardMenu({ state, onClose, onAct }: {
       document.addEventListener('click', close)
       document.addEventListener('contextmenu', close)
       document.addEventListener('keydown', onKeyDown)
+      window.addEventListener('resize', close)
     }, 0)
     return () => {
       clearTimeout(timer)
       document.removeEventListener('click', close)
       document.removeEventListener('contextmenu', close)
       document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', close)
     }
   }, [onClose])
 
-  return (
+  const menuNode = (
     <div className={styles['cron-popover']} ref={popRef}>
       <button onClick={(e) => { e.stopPropagation(); onClose(); onAct('run') }}>{t('cron_run_now')}</button>
       <button onClick={(e) => { e.stopPropagation(); onClose(); onAct('toggle') }}>{state.task.enabled ? t('cron_disable') : t('cron_enable')}</button>
@@ -87,6 +93,8 @@ function CardMenu({ state, onClose, onAct }: {
       <button className={styles['cron-popover-danger']} onClick={(e) => { e.stopPropagation(); onClose(); onAct('delete') }}>{t('delete_title')}</button>
     </div>
   )
+  const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot(document) ?? document.body) : null
+  return portalTarget ? createPortal(menuNode, portalTarget) : menuNode
 }
 
 export function CronPage() {

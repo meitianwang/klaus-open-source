@@ -1,7 +1,7 @@
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useT } from '../../i18n'
-import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import {
   END_RESOURCE_COLLAPSED_COUNT, END_RESOURCE_VISIBLE_LIMIT, endResourceFileKind, isLocalWebUrl, isUrlTarget, resourceDirectoryLabel,
@@ -38,26 +38,31 @@ interface MenuItem {
   message?: boolean
 }
 
-/** Dropdown anchored to its trigger's end edge, rendered at the body so the transcript never clips it. */
+/** Dropdown anchored to its trigger's end edge, rendered in the shared floating root so the transcript never clips it. */
 function ResourceMenu({ anchor, items, label, onClose }: { anchor: HTMLElement; items: MenuItem[]; label: string; onClose: () => void }) {
   const menu = useRef<HTMLDivElement>(null)
-  const box = anchor.getBoundingClientRect()
-  const rightLimit = effectiveViewportRight(box.left)
-  const minRight = Math.max(8, window.innerWidth - rightLimit + 8)
-  const position = { top: Math.min(box.bottom + 8, window.innerHeight - 8), right: Math.max(minRight, window.innerWidth - box.right) }
+  useLayoutEffect(() => {
+    const el = menu.current
+    if (!el) return
+    const handle = autoUpdateFloating(anchor, el, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 8,
+      margin: 8,
+      scrollBehavior: 'close',
+      onAnchorScroll: onClose,
+      onDisconnect: onClose,
+    })
+    return () => handle.dispose()
+  }, [anchor, items.length, onClose])
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       if (!menu.current?.contains(event.target as Node) && !anchor.contains(event.target as Node)) onClose()
     }
-    const dismiss = () => onClose()
     document.addEventListener('pointerdown', outside)
-    window.addEventListener('resize', dismiss)
-    window.addEventListener('scroll', dismiss, true)
     menu.current?.focus()
     return () => {
       document.removeEventListener('pointerdown', outside)
-      window.removeEventListener('resize', dismiss)
-      window.removeEventListener('scroll', dismiss, true)
     }
   }, [anchor, onClose])
   const firstItem = items.findIndex(item => !item.message)
@@ -65,7 +70,6 @@ function ResourceMenu({ anchor, items, label, onClose }: { anchor: HTMLElement; 
     if (firstItem >= 0) menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[0]?.focus()
   }, [firstItem, items.length])
   return createPortal(<div className={styles.menu} ref={menu} role="menu" tabIndex={-1} aria-label={label}
-    style={{ top: position.top, right: position.right }}
     onKeyDown={event => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -91,7 +95,7 @@ function ResourceMenu({ anchor, items, label, onClose }: { anchor: HTMLElement; 
             <span className={styles.menuItemLabel}>{item.label}</span>
           </button>}
     </div>)}
-  </div>, document.body)
+  </div>, ensureFloatingRoot(document) ?? document.body)
 }
 
 function AppIcon({ app }: { app: EndResourceApp }) {

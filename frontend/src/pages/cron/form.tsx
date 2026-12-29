@@ -3,8 +3,10 @@ import { modelOptionsForValue, type CursorModelMetadata } from '../../../../shar
 // 频率下拉 + 一次性日期日历 + 滚轮时间 + 时区自动完成 + 通道绑定。
 // cron-modal / cron-dd / cron-date / cron-time / cron-tz 类名与旧版逐一对应；
 // 弹层全部 position:fixed（escape modal overflow），单开语义由 openPopup 态承担。
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { ReactNode, RefObject } from 'react'
+import { autoUpdateFloating, ensureFloatingRoot, positionFloatingElement } from '../../app/floating-position'
 import { useT } from '../../i18n'
 import { rawIconHtml } from '../../components/Icon'
 import { AUTH_MODE_ORDER, sourceLabel } from '../settings/model-shared'
@@ -23,22 +25,15 @@ const w = () => window as any
 
 interface ModelOption extends CursorModelMetadata { value: string; label: string; description?: string; supportedThinkingLevels?: string[]; defaultThinkingLevel?: string }
 
-// Position a popup below its anchor using viewport coords (the popups use
-// `position: fixed` so they escape the modal's overflow clipping). Flips to
-// align right edge when the popup would spill off-screen.
+// Position a popup below its anchor using viewport coords and device-pixel
+// snapping. Flips above or shifts horizontally when near viewport edges.
 export function positionPopup(anchor: HTMLElement, popup: HTMLElement): void {
-  const rect = anchor.getBoundingClientRect()
-  popup.style.top = (rect.bottom + 4) + 'px'
-  popup.style.left = rect.left + 'px'
-  popup.style.right = 'auto'
-  requestAnimationFrame(() => {
-    const pr = popup.getBoundingClientRect()
-    if (pr.right > window.innerWidth - 8) {
-      popup.style.left = Math.max(8, rect.right - pr.width) + 'px'
-    }
-    if (pr.bottom > window.innerHeight - 8) {
-      popup.style.top = Math.max(8, rect.top - pr.height - 4) + 'px'
-    }
+  positionFloatingElement(anchor, popup, {
+    placement: 'bottom',
+    align: 'start',
+    offset: 4,
+    margin: 8,
+    respectNativeOverlayInset: false,
   })
 }
 
@@ -58,44 +53,65 @@ function CronDd({ id, cls, value, items, hidden, open, onToggle, onPick }: {
   onPick: (value: string) => void
 }) {
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const current = items.find(item => item.value === value)
 
-  useEffect(() => {
-    if (!open) return
-    const trigger = rootRef.current?.querySelector<HTMLElement>(`.${styles['cron-dd-trigger']}`)
-    if (trigger && panelRef.current) positionPopup(trigger, panelRef.current)
-  }, [open])
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !panelRef.current) return
+    const handle = autoUpdateFloating(triggerRef.current, panelRef.current, {
+      placement: 'bottom',
+      align: 'start',
+      offset: 4,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'reposition',
+    })
+    return () => handle.dispose()
+  }, [open, items.length])
+
+  const panelNode = open ? (
+    <div
+      className={`${styles['cron-dd-panel']} ${cls}`.trim()}
+      data-cron-dd-owner={id}
+      role="listbox"
+      ref={panelRef}
+      onClick={(e) => {
+        const item = (e.target as Element).closest(`.${styles['cron-dd-item']}`) as HTMLElement | null
+        if (!item) return
+        e.stopPropagation()
+        onPick(item.dataset.value || '')
+      }}
+    >
+      {items.map(item => (
+        <button
+          type="button"
+          key={item.value}
+          className={`${styles['cron-dd-item']}${item.value === value ? ' is-selected' : ''}`}
+          data-value={item.value}
+          role="option"
+        >
+          {item.leading && (
+            <span className={styles['cron-dd-leading']} aria-hidden="true">{item.leading}</span>
+          )}
+          <span className={styles['cron-dd-item-label']}>{item.label}</span>
+        </button>
+      ))}
+    </div>
+  ) : null
+
+  const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot(document) ?? document.body) : null
 
   return (
     <div className={`${styles['cron-dd']} ${cls}${open ? ' open' : ''}`} id={id} data-value={value} hidden={hidden} ref={rootRef}>
-      <button type="button" className={styles['cron-dd-trigger']} onClick={(e) => { e.stopPropagation(); onToggle() }}>
+      <button type="button" ref={triggerRef} className={styles['cron-dd-trigger']} onClick={(e) => { e.stopPropagation(); onToggle() }}>
         {current?.leading && (
           <span className={styles['cron-dd-leading']} aria-hidden="true">{current.leading}</span>
         )}
         <span className="cron-dd-text">{current?.label ?? value}</span>
         <span style={{ display: 'contents' }} dangerouslySetInnerHTML={{ __html: rawIconHtml('cron-dd-caret') }} />
       </button>
-      <div className={styles['cron-dd-panel']} hidden={!open} role="listbox" ref={panelRef} onClick={(e) => {
-        const item = (e.target as Element).closest(`.${styles['cron-dd-item']}`) as HTMLElement | null
-        if (!item) return
-        onPick(item.dataset.value || '')
-      }}>
-        {items.map(item => (
-          <button
-            type="button"
-            key={item.value}
-            className={`${styles['cron-dd-item']}${item.value === value ? ' is-selected' : ''}`}
-            data-value={item.value}
-            role="option"
-          >
-            {item.leading && (
-              <span className={styles['cron-dd-leading']} aria-hidden="true">{item.leading}</span>
-            )}
-            <span className={styles['cron-dd-item-label']}>{item.label}</span>
-          </button>
-        ))}
-      </div>
+      {panelNode && (portalTarget ? createPortal(panelNode, portalTarget) : panelNode)}
     </div>
   )
 }
@@ -489,14 +505,29 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
     setOpenPopup(prev => (prev === id ? null : id))
   }
 
-  // 打开日期/时间浮层时定位 + 滚轮就位（hidden 时 scrollTop 写入无效，必须开后 rAF）。
-  useEffect(() => {
+  // Position date/time/timezone popups synchronously before paint and track anchor movement.
+  useLayoutEffect(() => {
+    let floating: { dispose: () => void } | null = null
+    let wheelRaf = 0
     if (openPopup === 'date' && dateTriggerRef.current && datePopupRef.current) {
-      positionPopup(dateTriggerRef.current, datePopupRef.current)
-    }
-    if (openPopup === 'time' && timeTriggerRef.current && timePopupRef.current) {
-      positionPopup(timeTriggerRef.current, timePopupRef.current)
-      requestAnimationFrame(() => {
+      floating = autoUpdateFloating(dateTriggerRef.current, datePopupRef.current, {
+        placement: 'bottom',
+        align: 'start',
+        offset: 4,
+        margin: 8,
+        respectNativeOverlayInset: false,
+        scrollBehavior: 'reposition',
+      })
+    } else if (openPopup === 'time' && timeTriggerRef.current && timePopupRef.current) {
+      floating = autoUpdateFloating(timeTriggerRef.current, timePopupRef.current, {
+        placement: 'bottom',
+        align: 'start',
+        offset: 4,
+        margin: 8,
+        respectNativeOverlayInset: false,
+        scrollBehavior: 'reposition',
+      })
+      wheelRaf = requestAnimationFrame(() => {
         const setWheel = (el: HTMLElement | null, n: number) => {
           if (!el) return
           el.scrollTop = n * WHEEL_ITEM_H
@@ -506,11 +537,21 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
         setWheel(wheelHourRef.current, time.h)
         setWheel(wheelMinuteRef.current, time.m)
       })
+    } else if (openPopup === 'tz' && tzInputRef.current && tzPanelRef.current && tzMatches.length > 0) {
+      floating = autoUpdateFloating(tzInputRef.current, tzPanelRef.current, {
+        placement: 'bottom',
+        align: 'start',
+        offset: 4,
+        margin: 8,
+        respectNativeOverlayInset: false,
+        scrollBehavior: 'reposition',
+      })
     }
-    if (openPopup === 'tz' && tzInputRef.current && tzPanelRef.current) {
-      positionPopup(tzInputRef.current, tzPanelRef.current)
+    return () => {
+      floating?.dispose()
+      if (wheelRaf) cancelAnimationFrame(wheelRaf)
     }
-  }, [openPopup])
+  }, [openPopup, tzMatches.length])
 
   // Written after user scroll — wheel positions drive the trigger text.
   const settleTimeFromWheels = () => {
@@ -681,26 +722,29 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
                   <span className={styles['cron-date-text']}>{isoDate || t('cron_form_pick_date')}</span>
                   {icon('cron-date-icon')}
                 </button>
-                <div className={styles['cron-date-popup']} hidden={openPopup !== 'date'} ref={datePopupRef} onClick={(e) => e.stopPropagation()}>
-                  <div className={styles['cron-date-header']}>
-                    <button type="button" className="cron-date-nav" data-dir="-1" aria-label="Previous month" onClick={() => {
-                      setDateView(v => (v.m === 0 ? { y: v.y - 1, m: 11 } : { y: v.y, m: v.m - 1 }))
-                    }}>{icon('cron-date-nav-prev')}</button>
-                    <span className={styles['cron-date-title']}>{`${MONTH_NAMES[dateView.m]} ${dateView.y}`}</span>
-                    <button type="button" className="cron-date-nav" data-dir="1" aria-label="Next month" onClick={() => {
-                      setDateView(v => (v.m === 11 ? { y: v.y + 1, m: 0 } : { y: v.y, m: v.m + 1 }))
-                    }}>{icon('cron-date-nav-next')}</button>
-                  </div>
-                  <div className={styles['cron-date-weekdays']}>
-                    {DAY_SHORT.map(d => <span key={d}>{d}</span>)}
-                  </div>
-                  <CalendarGrid viewY={dateView.y} viewM={dateView.m} selected={isoDate} onPick={(iso) => {
-                    setIsoDate(iso)
-                    const [y, m] = iso.split('-').map(Number)
-                    setDateView({ y, m: m - 1 })
-                    setOpenPopup(null)
-                  }} />
-                </div>
+                {openPopup === 'date' && createPortal(
+                  <div className={styles['cron-date-popup']} ref={datePopupRef} onClick={(e) => e.stopPropagation()}>
+                    <div className={styles['cron-date-header']}>
+                      <button type="button" className="cron-date-nav" data-dir="-1" aria-label="Previous month" onClick={() => {
+                        setDateView(v => (v.m === 0 ? { y: v.y - 1, m: 11 } : { y: v.y, m: v.m - 1 }))
+                      }}>{icon('cron-date-nav-prev')}</button>
+                      <span className={styles['cron-date-title']}>{`${MONTH_NAMES[dateView.m]} ${dateView.y}`}</span>
+                      <button type="button" className="cron-date-nav" data-dir="1" aria-label="Next month" onClick={() => {
+                        setDateView(v => (v.m === 11 ? { y: v.y + 1, m: 0 } : { y: v.y, m: v.m + 1 }))
+                      }}>{icon('cron-date-nav-next')}</button>
+                    </div>
+                    <div className={styles['cron-date-weekdays']}>
+                      {DAY_SHORT.map(d => <span key={d}>{d}</span>)}
+                    </div>
+                    <CalendarGrid viewY={dateView.y} viewM={dateView.m} selected={isoDate} onPick={(iso) => {
+                      setIsoDate(iso)
+                      const [y, m] = iso.split('-').map(Number)
+                      setDateView({ y, m: m - 1 })
+                      setOpenPopup(null)
+                    }} />
+                  </div>,
+                  ensureFloatingRoot(document) ?? document.body,
+                )}
               </div>
 
               {/* weekly: weekday dropdown */}
@@ -734,11 +778,14 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
                   <span className="cron-time-text">{`${pad2(time.h)}:${pad2(time.m)}`}</span>
                   {icon('cron-time-icon')}
                 </button>
-                <div className={styles['cron-time-popup']} hidden={openPopup !== 'time'} ref={timePopupRef} onClick={(e) => e.stopPropagation()}>
-                  <div className={styles['cron-time-band']} aria-hidden="true" />
-                  <Wheel kind="hour" values={HOUR_VALUES} wheelRef={wheelHourRef} onSettle={settleTimeFromWheels} />
-                  <Wheel kind="minute" values={MINUTE_VALUES} wheelRef={wheelMinuteRef} onSettle={settleTimeFromWheels} />
-                </div>
+                {openPopup === 'time' && createPortal(
+                  <div className={styles['cron-time-popup']} ref={timePopupRef} onClick={(e) => e.stopPropagation()}>
+                    <div className={styles['cron-time-band']} aria-hidden="true" />
+                    <Wheel kind="hour" values={HOUR_VALUES} wheelRef={wheelHourRef} onSettle={settleTimeFromWheels} />
+                    <Wheel kind="minute" values={MINUTE_VALUES} wheelRef={wheelMinuteRef} onSettle={settleTimeFromWheels} />
+                  </div>,
+                  ensureFloatingRoot(document) ?? document.body,
+                )}
               </div>
             </div>
 
@@ -757,21 +804,24 @@ export function CronTaskFormModal({ existing, onClose, onSaved }: {
                   onBlur={() => setTimeout(() => setOpenPopup(prev => (prev === 'tz' ? null : prev)), 120)}
                   onClick={(e) => e.stopPropagation()}
                 />
-                <div
-                  className={styles['cron-tz-panel']} hidden={openPopup !== 'tz' || !tzMatches.length} role="listbox" ref={tzPanelRef}
-                  onMouseDown={(e) => {
-                    // mousedown (not click) so blur doesn't fire first and close the panel.
-                    const item = (e.target as Element).closest(`.${styles['cron-tz-item']}`) as HTMLElement | null
-                    if (!item) return
-                    e.preventDefault()
-                    if (tzInputRef.current) tzInputRef.current.value = item.dataset.value || ''
-                    setOpenPopup(null)
-                  }}
-                >
-                  {tzMatches.map(z => (
-                    <button type="button" className={styles['cron-tz-item']} data-value={z} role="option" key={z}>{z}</button>
-                  ))}
-                </div>
+                {openPopup === 'tz' && tzMatches.length > 0 && createPortal(
+                  <div
+                    className={styles['cron-tz-panel']} role="listbox" ref={tzPanelRef}
+                    onMouseDown={(e) => {
+                      // mousedown (not click) so blur doesn't fire first and close the panel.
+                      const item = (e.target as Element).closest(`.${styles['cron-tz-item']}`) as HTMLElement | null
+                      if (!item) return
+                      e.preventDefault()
+                      if (tzInputRef.current) tzInputRef.current.value = item.dataset.value || ''
+                      setOpenPopup(null)
+                    }}
+                  >
+                    {tzMatches.map(z => (
+                      <button type="button" className={styles['cron-tz-item']} data-value={z} role="option" key={z}>{z}</button>
+                    ))}
+                  </div>,
+                  ensureFloatingRoot(document) ?? document.body,
+                )}
               </div>
             </div>
 

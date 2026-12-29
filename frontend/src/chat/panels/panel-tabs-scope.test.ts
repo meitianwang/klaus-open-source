@@ -49,6 +49,7 @@ function createScopeFixture(
     '../subagent-state': { subscribeSubagents() {} }, './panels.module.css': {},
     './side-task-cross-reference': sideTaskCrossRef,
     './browser-tab-audio': browserTabAudio,
+    '../../app/floating-position': { autoUpdateFloating: () => ({ update() { return null }, dispose() {} }), ensureFloatingRoot: () => null, isInsideFloatingTarget: () => false, positionFloatingAtPoint: () => null },
   }
   const api = runInNewContext(script, {
     window, CustomEvent, exports: {}, require: (name: string) => {

@@ -14,7 +14,7 @@ import {
 import { authErrorTextForMode } from '../pages/settings/subscription-card'
 import { openModelSettings } from '../pages/settings/shell'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../app/overlay-registry'
-import { effectiveViewportRight } from '../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot, isInsideFloatingTarget } from '../app/floating-position'
 import { AuthMenuRequests, type AuthMenuState } from './auth-menu-state'
 
 const w = () => window as any
@@ -117,32 +117,26 @@ function AuthModeMenu({ anchor, state, requests, onClose }: { anchor: HTMLElemen
   const t = useT()
   const menuRef = useRef<HTMLDivElement>(null)
 
-  // The composer menu opens upward and follows resize/scroll. Width comes from
-  // the shared select-panel styling; only viewport clamping is measured here.
-  const reposition = useCallback(() => {
+  useLayoutEffect(() => {
     const menu = menuRef.current
     if (!menu) return
-    const rect = anchor.getBoundingClientRect()
-    const width = menu.offsetWidth
-    const height = menu.offsetHeight || 0
-    const aboveTop = rect.top - height - 8
-    const top = Math.max(8, aboveTop)
-    menu.style.top = `${top}px`
-    menu.style.left = `${Math.max(8, Math.min(rect.left, effectiveViewportRight(rect.left) - width - 8))}px`
-  }, [anchor])
-
-  // 首帧就位（layoutEffect 在 paint 前跑）：旧版 appendChild 后同步定位，菜单
-  // 从不以错位帧扫过鼠标（否则 tooltip.js 会被 mouseover 重新唤起气泡）。
-  useLayoutEffect(() => {
-    reposition()
-  }, [reposition])
+    const handle = autoUpdateFloating(anchor, menu, {
+      placement: 'top',
+      align: 'start',
+      offset: 8,
+      margin: 8,
+      scrollBehavior: 'reposition',
+      onDisconnect: onClose,
+    })
+    return () => handle.dispose()
+  }, [anchor, onClose])
 
   useEffect(() => {
     const overlayId = overlayIdForElement(anchor, 'auth-mode-select')
     const unregisterOverlay = registerOverlay(overlayId, onClose)
     anchor.setAttribute('aria-expanded', 'true')
     const onPointerDown = (event: PointerEvent) => {
-      if (menuRef.current?.contains(event.target as Node) || anchor.contains(event.target as Node)) return
+      if (isInsideFloatingTarget(event.target, menuRef.current, anchor)) return
       onClose()
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -150,17 +144,13 @@ function AuthModeMenu({ anchor, state, requests, onClose }: { anchor: HTMLElemen
     }
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown)
-    window.addEventListener('resize', reposition)
-    window.addEventListener('scroll', reposition, true)
     return () => {
       unregisterOverlay()
       anchor.setAttribute('aria-expanded', 'false')
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('resize', reposition)
-      window.removeEventListener('scroll', reposition, true)
     }
-  }, [anchor, onClose, reposition])
+  }, [anchor, onClose])
 
   const chooseMode = async (nextMode: string) => {
     if (!requests.isCurrent(state)) { onClose(); return }
@@ -178,7 +168,7 @@ function AuthModeMenu({ anchor, state, requests, onClose }: { anchor: HTMLElemen
   }
 
   return createPortal(
-    <div className={`${styles['auth-mode-menu']} kls-select-panel`} role="menu" aria-label={t('auth_mode_menu_label')} ref={menuRef} style={{ top: '-9999px', left: '-9999px' }}>
+    <div className={`${styles['auth-mode-menu']} kls-select-panel`} role="menu" aria-label={t('auth_mode_menu_label')} ref={menuRef}>
       <div className={`${styles['auth-mode-menu-list']}`}>
         {CHAT_AUTH_MODE_ORDER.map(mode => {
           const active = mode === state.activeMode
@@ -208,7 +198,7 @@ function AuthModeMenu({ anchor, state, requests, onClose }: { anchor: HTMLElemen
         <span className={`${styles['auth-mode-menu-label']}`}>{t('model_source_manage_and_connect')}</span>
       </button>
     </div>,
-    document.body,
+    ensureFloatingRoot(anchor.ownerDocument) ?? document.body,
   )
 }
 

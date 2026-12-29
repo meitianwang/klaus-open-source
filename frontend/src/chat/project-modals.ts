@@ -1,6 +1,7 @@
 import { readClipboardText, writeClipboardText } from '../clipboard'
 import { tt } from '../app/i18n'
 import { escapeHtml } from '../app/ui-shared'
+import { autoUpdateFloating, ensureFloatingRoot, type FloatingAutoUpdateHandle } from '../app/floating-position'
 import { icon as klausIcon } from '../icons'
 import { buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'
 import { extractLocalFilePath, hideGlobalDropOverlay } from './composer/file-drop'
@@ -111,14 +112,16 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
   let projectPickerSearch = ''
   let projectPickerReadOnly = false
 
+  let projectPickerFloating: FloatingAutoUpdateHandle | null = null
+
   function closeProjectPicker() {
     if (projectPickerCloseHandlers) {
       document.removeEventListener('pointerdown', projectPickerCloseHandlers.onPointerDown, true)
       document.removeEventListener('keydown', projectPickerCloseHandlers.onKeyDown, true)
-      window.removeEventListener('resize', projectPickerCloseHandlers.onClose, true)
-      document.removeEventListener('scroll', projectPickerCloseHandlers.onClose, true)
     }
     projectPickerCloseHandlers = null
+    projectPickerFloating?.dispose()
+    projectPickerFloating = null
     projectPickerEl?.remove()
     projectPickerEl = null
     projectPickerSearch = ''
@@ -130,22 +133,18 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
   function positionProjectPicker() {
     const btnWorkdir = deps.getBtnWorkdir()
     if (!projectPickerEl || !btnWorkdir) return
-    const rect = btnWorkdir.getBoundingClientRect()
-    projectPickerEl.style.left = `${Math.max(8, rect.left)}px`
-    projectPickerEl.style.top = `${Math.max(8, rect.bottom + 8)}px`
-    requestAnimationFrame(() => {
-      const currentBtn = deps.getBtnWorkdir()
-      if (!projectPickerEl || !currentBtn) return
-      const panel = projectPickerEl.getBoundingClientRect()
-      const anchor = currentBtn.getBoundingClientRect()
-      const left = Math.min(Math.max(8, anchor.left), Math.max(8, deps.effectiveViewportRight(anchor.left) - panel.width - 8))
-      const topAbove = anchor.top - panel.height - 8
-      const topBelow = anchor.bottom + 8
-      const top = topAbove >= 8
-        ? topAbove
-        : Math.min(topBelow, Math.max(8, window.innerHeight - panel.height - 8))
-      projectPickerEl.style.left = `${left}px`
-      projectPickerEl.style.top = `${top}px`
+    if (projectPickerFloating) {
+      projectPickerFloating.update()
+      return
+    }
+    projectPickerFloating = autoUpdateFloating(btnWorkdir, projectPickerEl, {
+      placement: 'top',
+      align: 'start',
+      offset: 8,
+      margin: 8,
+      scrollBehavior: 'close',
+      onAnchorScroll: closeProjectPicker,
+      onDisconnect: closeProjectPicker,
     })
   }
 
@@ -851,7 +850,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
     projectPickerEl.className = `project-picker-popover${readOnly ? ' is-readonly' : ''}`
     projectPickerEl.setAttribute('role', 'dialog')
     projectPickerEl.setAttribute('aria-label', tt('project_picker_label'))
-    document.body.appendChild(projectPickerEl)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(projectPickerEl)
     btnWorkdir.classList.add('open')
     btnWorkdir.setAttribute('aria-expanded', 'true')
     renderProjectPicker()
@@ -872,8 +871,6 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
       if (!projectPickerEl) return
       document.addEventListener('pointerdown', onPointerDown, true)
       document.addEventListener('keydown', onKeyDown, true)
-      window.addEventListener('resize', onClose, true)
-      document.addEventListener('scroll', onClose, true)
     }, 0)
   }
 

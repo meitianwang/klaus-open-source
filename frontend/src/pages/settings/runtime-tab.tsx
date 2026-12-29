@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { RuntimeConfigScope, RuntimeConfigSnapshot, RuntimeSettingKey } from '../../../../contracts/runtime-settings'
 import { WORKSPACE_DEPENDENCIES_ENABLED_KEY, type WorkspaceDependenciesResponse } from '../../../../contracts/workspace-dependency-settings'
 import { claimOverlay, registerOverlay } from '../../app/overlay-registry'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { desktopSiteUrl } from '../../app/distribution'
 import { showToast } from '../../app/ui-shared'
 import { Icon } from '../../components/Icon'
@@ -78,37 +79,31 @@ export function RuntimeChoice({ id, label, descriptionId, options, value, valueL
       const node = event.target as Node
       if (!triggerRef.current?.contains(node) && !panelRef.current?.contains(node)) close()
     }
-    const scroll = (event: Event) => {
-      if (event.target instanceof Node && panelRef.current?.contains(event.target)) return
-      close()
-    }
     document.addEventListener('pointerdown', outside)
-    window.addEventListener('scroll', scroll, true)
     return () => {
       document.removeEventListener('pointerdown', outside)
-      window.removeEventListener('scroll', scroll, true)
     }
   }, [open])
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current || !panelRef.current) return
-    const place = () => {
-      const rect = triggerRef.current!.getBoundingClientRect()
-      const panel = panelRef.current!
-      panel.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`
-      panel.style.left = `${Math.max(8, Math.min(scope ? rect.left : rect.right - panel.offsetWidth, window.innerWidth - panel.offsetWidth - 8))}px`
-      const below = rect.bottom + 4
-      panel.style.top = `${below + panel.offsetHeight <= window.innerHeight - 8 ? below : Math.max(8, rect.top - panel.offsetHeight - 4)}px`
-    }
-    place()
+    const handle = autoUpdateFloating(triggerRef.current, panelRef.current, {
+      placement: 'bottom',
+      align: scope ? 'start' : 'end',
+      offset: 4,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => close(),
+      onDisconnect: () => close(),
+    })
     if (keyboardRef.current) {
       const items = panelRef.current.querySelectorAll<HTMLButtonElement>('[role="option"]')
       const selectedItem = panelRef.current.querySelector<HTMLButtonElement>('[aria-selected="true"]')
       ;(keyboardRef.current === 'last' ? items[items.length - 1] : selectedItem ?? items[0])?.focus()
       keyboardRef.current = null
     }
-    window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
+    return () => handle.dispose()
   }, [open, scope, options])
 
   const openMenu = (keyboard: 'selected' | 'last' | null = null) => {
@@ -166,7 +161,7 @@ export function RuntimeChoice({ id, label, descriptionId, options, value, valueL
           {option.value === value && <Icon name="check" size={14} />}
         </button>
       </div>)}
-    </div>, document.body)}
+    </div>, ensureFloatingRoot(document) ?? document.body)}
   </>
 }
 

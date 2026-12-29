@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import styles from './bots.module.css'
@@ -26,7 +27,6 @@ export function FieldInfoButton({
 }) {
   const t = useT()
   const [open, setOpen] = useState(false)
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const cardRef = useRef<HTMLDivElement | null>(null)
   const popoverId = useId()
@@ -36,33 +36,18 @@ export function FieldInfoButton({
     .filter(entry => entry.body.length > 0)
 
   useLayoutEffect(() => {
-    if (!open || typeof window === 'undefined') return
-    const updatePosition = () => {
-      const btn = triggerRef.current
-      if (!btn) return
-      const rect = btn.getBoundingClientRect()
-      const cardEl = cardRef.current
-      const cardWidth = cardEl?.offsetWidth || Math.min(276, window.innerWidth - 16)
-      const cardHeight = cardEl?.offsetHeight || 88
-      const margin = 8
-      const gap = 6
-
-      let left = rect.left
-      if (left + cardWidth > window.innerWidth - margin) {
-        left = window.innerWidth - cardWidth - margin
-      }
-      if (left < margin) left = margin
-
-      let top = rect.bottom + gap
-      if (top + cardHeight > window.innerHeight - margin && rect.top - gap - cardHeight >= margin) {
-        top = rect.top - gap - cardHeight
-      }
-      setCoords({ top, left })
-    }
-
-    updatePosition()
-    const raf = window.requestAnimationFrame(updatePosition)
-    return () => window.cancelAnimationFrame(raf)
+    if (!open || typeof window === 'undefined' || !triggerRef.current || !cardRef.current) return
+    const handle = autoUpdateFloating(triggerRef.current, cardRef.current, {
+      placement: 'bottom',
+      align: 'start',
+      offset: 6,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => setOpen(false),
+      onDisconnect: () => setOpen(false),
+    })
+    return () => handle.dispose()
   }, [open])
 
   useEffect(() => {
@@ -86,23 +71,15 @@ export function FieldInfoButton({
         triggerRef.current?.focus()
       }
     }
-    const onScrollOrResize = (e: Event) => {
-      if (cardRef.current && e.target instanceof Node && cardRef.current.contains(e.target)) return
-      setOpen(false)
-    }
 
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('scroll', onScrollOrResize, true)
-    window.addEventListener('resize', onScrollOrResize)
     return () => {
       if (closeActiveFieldInfo === closeSelf) {
         closeActiveFieldInfo = null
       }
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('keydown', onKeyDown, true)
-      window.removeEventListener('scroll', onScrollOrResize, true)
-      window.removeEventListener('resize', onScrollOrResize)
     }
   }, [open])
 
@@ -136,11 +113,6 @@ export function FieldInfoButton({
               role="note"
               data-bot-field-info-popover={infoKey ?? 'true'}
               className={styles.fieldInfoPopover}
-              style={{
-                top: coords ? `${coords.top}px` : '-9999px',
-                left: coords ? `${coords.left}px` : '-9999px',
-                visibility: coords ? 'visible' : 'hidden',
-              }}
             >
               {normalized.map((item, idx) => (
                 <div key={idx} className={styles.fieldInfoItem}>
@@ -149,7 +121,7 @@ export function FieldInfoButton({
                 </div>
               ))}
             </div>,
-            document.body,
+            ensureFloatingRoot(document) ?? document.body,
           )
         : null}
     </>

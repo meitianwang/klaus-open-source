@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { approvalReviewActionSummary, type ApprovalReview, type ApprovalReviewAction } from '../../../../contracts/approval-review'
 import { useT } from '../../i18n'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { ensureFloatingRoot, snapFloorToDevicePixel, snapToDevicePixel, watchDevicePixelRatio, DISPLAY_METRICS_CHANGED_EVENT } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import styles from './approval-review.module.css'
 import menuStyles from '../composer/composer.module.css'
@@ -120,26 +121,39 @@ export function openApprovalReviewDenials(sessionId: string, currentSessionId: (
     if (!anchor.isConnected) { close(); return }
     const rect = anchor.getBoundingClientRect()
     const rightLimit = effectiveViewportRight(rect.left)
-    const width = Math.min(560, Math.max(240, rightLimit - 16))
+    const width = snapFloorToDevicePixel(Math.min(560, Math.max(240, rightLimit - 16)))
+    const left = snapToDevicePixel(Math.max(8, Math.min(rect.left, rightLimit - width - 8)))
+    const bottom = snapToDevicePixel(Math.max(8, innerHeight - rect.top + 6))
+    const maxHeight = snapFloorToDevicePixel(Math.max(0, rect.top - 16))
     host.style.width = `${width}px`
-    host.style.left = `${Math.max(8, Math.min(rect.left, rightLimit - width - 8))}px`
-    host.style.bottom = `${Math.max(8, innerHeight - rect.top + 6)}px`
-    host.style.maxHeight = `${Math.max(0, rect.top - 16)}px`
+    host.style.left = `${left}px`
+    host.style.bottom = `${bottom}px`
+    host.style.maxHeight = `${maxHeight}px`
   }
-  document.body.appendChild(host)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(host)
   const root = createRoot(host)
   let closed = false
+  let stopDprWatch: (() => void) | null = null
   const close = () => {
     if (closed) return
     closed = true
     if (closeActiveReviewMenu === close) closeActiveReviewMenu = undefined
     observer.disconnect()
+    stopDprWatch?.()
+    stopDprWatch = null
     document.removeEventListener('keydown', onKey, true)
     document.removeEventListener('pointerdown', onPointer, true)
     window.removeEventListener('klaus:session-change', onSession)
     window.removeEventListener('resize', position)
-    window.removeEventListener('scroll', position, true)
+    window.removeEventListener('scroll', onScroll, true)
+    window.removeEventListener(DISPLAY_METRICS_CHANGED_EVENT, position)
+    window.visualViewport?.removeEventListener('resize', position)
+    window.visualViewport?.removeEventListener('scroll', position)
     queueMicrotask(() => { root.unmount(); host.remove() })
+  }
+  const onScroll = (event: Event) => {
+    if (event.target instanceof Node && host.contains(event.target)) return
+    position()
   }
   const onSession = () => { if (currentSessionId() !== sessionId) close() }
   const onPointer = (event: PointerEvent) => { if (!host.contains(event.target as Node) && !anchor.contains(event.target as Node)) close() }
@@ -160,12 +174,16 @@ export function openApprovalReviewDenials(sessionId: string, currentSessionId: (
   }
   const observer = new ResizeObserver(position)
   observer.observe(anchor)
+  stopDprWatch = watchDevicePixelRatio(position)
   closeActiveReviewMenu = close
   document.addEventListener('keydown', onKey, true)
   document.addEventListener('pointerdown', onPointer, true)
   window.addEventListener('klaus:session-change', onSession)
   window.addEventListener('resize', position)
-  window.addEventListener('scroll', position, true)
+  window.addEventListener('scroll', onScroll, true)
+  window.addEventListener(DISPLAY_METRICS_CHANGED_EVENT, position)
+  window.visualViewport?.addEventListener('resize', position)
+  window.visualViewport?.addEventListener('scroll', position)
   position()
   root.render(<ApprovalReviewDenialsMenu sessionId={sessionId} currentSessionId={currentSessionId} close={close} />)
 }

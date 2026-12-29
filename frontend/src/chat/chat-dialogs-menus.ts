@@ -6,6 +6,12 @@ import type { PendingComposerSubmission } from './composer/pending-submission'
 import type { FeedbackAttachment, SessionInfo } from './engine-events'
 import { openImagePreview } from './image-preview'
 import { computeUserSubmenuPosition, readNativeOverlayInsetRight } from './user-submenu-layout'
+import {
+  ensureFloatingRoot,
+  positionFloatingAtPoint,
+  snapFloorToDevicePixel,
+  snapToDevicePixel,
+} from '../app/floating-position'
 
 const SUGGESTION_MAX_ATTACHMENTS = 8
 const SUGGESTION_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
@@ -283,17 +289,21 @@ export function createUserMenuSubmenusController(deps: UserMenuSubmenusDeps) {
     submenu.style.overflowY = ''
     submenu.style.left = '0px'
     submenu.style.top = '0px'
+    const rect = submenu.getBoundingClientRect()
     const layout = computeUserSubmenuPosition({
       anchorRect: anchor.getBoundingClientRect(),
       menuRect: document.getElementById('user-menu')?.getBoundingClientRect() ?? null,
-      submenuSize: { width: submenu.offsetWidth, height: submenu.offsetHeight },
+      submenuSize: {
+        width: rect.width > 0 ? rect.width : submenu.offsetWidth,
+        height: rect.height > 0 ? rect.height : submenu.offsetHeight,
+      },
       viewport: { width: window.innerWidth, height: window.innerHeight },
       nativeInsetRight: resumeNativeForUserSubmenu ? 0 : readNativeOverlayInsetRight(),
     })
     if (layout.suspendNative) suspendNativeViewsForUserSubmenu()
-    submenu.style.left = `${layout.left}px`
-    submenu.style.top = `${layout.top}px`
-    submenu.style.maxHeight = layout.maxHeight !== null ? `${layout.maxHeight}px` : ''
+    submenu.style.left = `${snapToDevicePixel(layout.left)}px`
+    submenu.style.top = `${snapToDevicePixel(layout.top)}px`
+    submenu.style.maxHeight = layout.maxHeight !== null ? `${snapFloorToDevicePixel(layout.maxHeight)}px` : ''
     submenu.style.overflowY = layout.maxHeight !== null ? 'auto' : ''
   }
 
@@ -647,7 +657,7 @@ export function createSessionContextMenuController(deps: SessionContextMenuDeps)
       }
     }
 
-    document.body.appendChild(menu)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
     sessionContextMenu = menu
 
     for (const btn of menu.querySelectorAll('button[data-action]')) {
@@ -673,12 +683,7 @@ export function createSessionContextMenuController(deps: SessionContextMenuDeps)
       })
     }
 
-    const rect = menu.getBoundingClientRect()
-    const margin = 8
-    const left = Math.min(e.clientX, deps.effectiveViewportRight(e.clientX) - rect.width - margin)
-    const top = Math.min(e.clientY, window.innerHeight - rect.height - margin)
-    menu.style.left = Math.max(margin, left) + 'px'
-    menu.style.top = Math.max(margin, top) + 'px'
+    positionFloatingAtPoint({ x: e.clientX, y: e.clientY }, menu, { margin: 8 })
 
     const onPointerDown = (ev: PointerEvent) => {
       if (menu.contains(ev.target as Node) || !!(ev.target as HTMLElement | null)?.closest?.('.sidebar-submenu-panel')) return

@@ -1,5 +1,6 @@
 import { t } from '../../i18n'
 import { showToast } from '../../app/ui-shared'
+import { ensureFloatingRoot, positionFloatingElement } from '../../app/floating-position'
 
 export type ControlPillPhase = 'idle' | 'controlling' | 'guiding' | 'paused'
 
@@ -145,12 +146,13 @@ export function mountComputerUseStatusPill(bridge?: ControlStatusBridge): () => 
       addItem(t('screen_companion_menu_settings'), () => { resolved.openSettings?.() })
     }
 
-    const rect = button.getBoundingClientRect()
-    const left = Math.max(8, Math.round(rect.right + 8))
-    const bottomOffset = Math.max(8, Math.round((window.innerHeight || 720) - rect.bottom))
-    menu.style.left = `${left}px`
-    menu.style.bottom = `${bottomOffset}px`
-    document.body.appendChild(menu)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
+    positionFloatingElement(button, menu, {
+      placement: 'right',
+      align: 'end',
+      offset: 8,
+      margin: 8,
+    })
     menuEl = menu
     document.addEventListener('mousedown', onOutsidePointer, true)
     document.addEventListener('keydown', onEscape, true)

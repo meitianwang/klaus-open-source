@@ -190,6 +190,14 @@ export class NovelStudioService {
     }
   }
 
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window) {
+      this.resizeWindow(window.webContents.id);
+      return;
+    }
+    for (const windowId of this.trackedWindows.keys()) this.resizeWindow(windowId);
+  }
+
   private canonicalizePath(target: string): string {
     const resolved = resolve(target);
     const trailing: string[] = [];

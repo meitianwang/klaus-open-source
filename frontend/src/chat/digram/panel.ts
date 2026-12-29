@@ -13,6 +13,7 @@ import { makeTheme, type DigramTheme } from './theme'
 import { canvasMeasurer, type TextMeasurer } from './measure'
 import { exportScaleFromPercent, rasterize, scaleSvgDimensions, toBase64 } from './export'
 import type { DigramDocument } from './types'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { initDigramEditing, type DigramEditingHandle } from './edit'
 import { isRemoteScope } from '../remote-surface-capabilities'
 
@@ -412,11 +413,19 @@ function openExportMenu(anchor: HTMLElement) {
     close()
   })
 
-  const box = anchor.getBoundingClientRect()
   menu.style.position = 'fixed'
-  menu.style.top = `${box.bottom + 4}px`
-  menu.style.right = `${window.innerWidth - box.right}px`
-  document.body.appendChild(menu)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
+  const floating = autoUpdateFloating(anchor, menu, {
+    placement: 'bottom',
+    align: 'end',
+    offset: 4,
+    margin: 8,
+    respectNativeOverlayInset: false,
+    scrollBehavior: 'close',
+    onAnchorScroll: close,
+    onDisconnect: close,
+  })
+  listeners.signal.addEventListener('abort', () => floating.dispose(), { once: true })
   formatSelect.focus()
   setTimeout(() => {
     document.addEventListener('mousedown', (event) => {

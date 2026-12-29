@@ -3,6 +3,7 @@ import { showToast } from '../app/ui-shared'
 import './image-preview.css'
 import { icon } from '../icons/registry'
 import { parseDeviceIdentity } from '../../bridge/remote-identity'
+import { ensureFloatingRoot, positionFloatingAtPoint } from '../app/floating-position'
 
 export interface PreviewImage {
   src: string
@@ -152,11 +153,12 @@ export function showImageMenu(image: PreviewImage, x: number, y: number, opener?
     button.addEventListener('click', () => { close(true); void performImageAction(action, image) })
     menu.appendChild(button)
   }
-  document.body.appendChild(menu)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
   imageMenus.set(menu, opener)
-  const bounds = menu.getBoundingClientRect()
-  menu.style.left = Math.max(8, Math.min(x, innerWidth - bounds.width - 8)) + 'px'
-  menu.style.top = Math.max(8, Math.min(y, innerHeight - bounds.height - 8)) + 'px'
+  positionFloatingAtPoint({ x, y }, menu, {
+    margin: 8,
+    respectNativeOverlayInset: false,
+  })
   document.addEventListener('pointerdown', outside, true)
   document.addEventListener('keydown', key, true)
   menu.querySelector<HTMLButtonElement>('button')?.focus()

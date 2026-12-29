@@ -2,6 +2,7 @@ import { requireInterruptConfirmation } from '../sessions/turn-interrupt';
 import { autoUpdater, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, webContents, type App, type WebContents } from 'electron';
 import { VoiceChatPresentationRuntime } from './voice-chat-presentation';
 import { createPowerSaveRuntime } from './power-save-runtime';
+import { createDisplayMetricsCoordinator } from './display-metrics';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { createSystemPathOpener } from './system-path-opener.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -5077,7 +5078,29 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return result;
   }, roleOf: windows.resolver(), windowOp };
   invokeLease.bind(binding);
+  const displayMetrics = createDisplayMetricsCoordinator<BrowserWindow>({
+    screen,
+    onDisplayMetricsChanged: (owner, payload) => {
+      browser.syncDisplayMetrics(owner);
+      canvasByWindow.get(owner.webContents.id)?.syncDisplayMetrics(owner);
+      prototype.syncDisplayMetrics(owner);
+      videoEditing.syncDisplayMetrics(owner);
+      ppt.syncDisplayMetrics();
+      design.syncDisplayMetrics();
+      photoEditing.syncDisplayMetrics(owner);
+      motionGraphics.syncDisplayMetrics(owner);
+      equityResearch.syncDisplayMetrics(owner);
+      novelStudio.syncDisplayMetrics(owner);
+      sendToMainWindow(owner, 'app:display-metrics-changed', {
+        scaleFactor: payload.scaleFactor,
+        reason: payload.reason,
+        ...(payload.changedMetrics ? { changedMetrics: payload.changedMetrics } : {}),
+      });
+    },
+  });
+  early.add(() => displayMetrics.dispose());
   const attachMainWindow = (owner: BrowserWindow, primary = false, logicalWindowId = primary ? 'primary' : randomUUID()): void => {
+    const detachDisplayMetrics = displayMetrics.attachWindow(owner);
     owner.webContents.on('console-message', (_event, _level, message) => {
       if (isTrustedAppUrl(owner.webContents.mainFrame.url)) cursorDiagnostics.renderer(message);
     });
@@ -5154,6 +5177,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     owner.on('blur', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
     owner.on('focus', () => { voicePresentation?.changed(); emitMainWindowFocused(owner); });
     owner.on('closed', () => {
+      detachDisplayMetrics();
       closeTextContextMenu(); textContextMenusByWindow.delete(id);
       detachQuestions(); subscriptions.clearOwner(id); delivery.closeOwner(id); windows.unregister(id); broadcaster.removeTarget(id);
       mainWindows.delete(id); nativeMenuStates.delete(id); browser.forgetWindow(id);

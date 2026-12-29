@@ -309,9 +309,9 @@ body:global(.artifacts-maximized) :global(.panel-resizer) {
    that needs a sentence (why an entry is unavailable) goes to the tooltip, so
    the menu never stretches to fit prose. */
 .artifacts-menu {
-  position: absolute;
-  top: calc(var(--panel-tabbar-height, 34px) + 4px);
-  left: 8px;
+  position: fixed;
+  top: 0;
+  left: 0;
   min-width: 132px;
   max-width: 220px;
   max-height: 320px;

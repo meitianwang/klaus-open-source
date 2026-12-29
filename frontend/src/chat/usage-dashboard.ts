@@ -5,6 +5,7 @@ import { tt as defaultTt } from '../app/i18n'
 import { knownKiroAuthErrorText } from '../app/kiro-errors'
 import { knownModelSourceErrorText } from '../app/model-source-errors'
 import { registerOverlay, unregisterOverlay } from '../app/overlay-registry'
+import { autoUpdateFloating, ensureFloatingRoot } from '../app/floating-position'
 import { escapeHtml as defaultEscapeHtml } from '../app/ui-shared'
 import { icon as klausIcon } from '../icons'
 import { formatPrivacyAccountLabel } from './sidebar/privacy-mode'
@@ -559,10 +560,17 @@ export function createUsageDashboardController(deps: UsageDashboardDeps) {
       </button>
     </div>
     <div class="usage-popover-body" id="usage-popover-body"></div>`
-    document.body.appendChild(pop)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(pop)
     anchorBtn.setAttribute('aria-expanded', 'true')
-    pop.style.bottom = `${Math.max(10, Math.round(window.innerHeight - rect.bottom))}px`
-    pop.style.left = `${popoverLeft}px`
+    const usageFloating = autoUpdateFloating(anchorBtn, pop, {
+      placement: 'right',
+      align: 'end',
+      offset: 12,
+      margin: 10,
+      respectNativeOverlayInset: !pop.hasAttribute('data-klaus-native-suspend'),
+      scrollBehavior: 'reposition',
+      onDisconnect: () => close(),
+    })
     const body = pop.querySelector('#usage-popover-body') as HTMLElement
     const onAuthChange = () => { void loadUsageDashboardInto(body, pop, 'auth-change') }
     const onSessionChange = () => { void loadUsageDashboardInto(body, pop, 'session-change') }
@@ -571,6 +579,7 @@ export function createUsageDashboardController(deps: UsageDashboardDeps) {
       else if (key === 'composer.main_model') onSessionChange()
     })
     const close = () => {
+      usageFloating.dispose()
       unregisterOverlay('usage-popover')
       pop.remove()
       anchorBtn.setAttribute('aria-expanded', 'false')

@@ -1,4 +1,12 @@
 import { loadComposerMcpCatalog, rememberComposerMcpVisuals, rememberComposerSkillVisuals, renderCapabilityMiniTileHtml } from './composer/capability-chip-visuals'
+import {
+  autoUpdateFloating,
+  ensureFloatingRoot,
+  positionFloatingAtPoint,
+  positionFloatingElement,
+  positionFloatingRect,
+  type FloatingAutoUpdateHandle,
+} from '../app/floating-position'
 import { botReferenceValue } from '../../../shared/composer-reference-scan'
 import { attachPanelQuoteToolbar } from './panel-quote-toolbar'
 import { friendDispatchAttempts } from './composer/friend-dispatch-attempt'
@@ -6776,17 +6784,20 @@ async function toggleFriendMuted(friendId: string) {
 /** Shared chrome for the sidebar popover menus: clamp into the viewport and
  *  close on outside press, Escape or resize. */
 function attachSidebarMenuChrome(menu: HTMLElement, anchor: HTMLElement | null, point: { x: number; y: number } | null) {
-  document.body.appendChild(menu)
-  const rect = anchor?.getBoundingClientRect()
-  const width = Math.max(menu.offsetWidth, 168)
-  const height = menu.offsetHeight
-  const anchorLeft = point ? point.x : rect?.left
-  const maxLeft = Math.max(8, effectiveViewportRight(anchorLeft) - width - 8)
-  const maxTop = Math.max(8, window.innerHeight - height - 8)
-  const rawLeft = point ? point.x : (rect ? rect.right - width : 8)
-  const rawTop = point ? point.y : (rect ? rect.bottom + 6 : 8)
-  menu.style.left = `${Math.min(Math.max(8, rawLeft), maxLeft)}px`
-  menu.style.top = `${Math.min(Math.max(8, rawTop), maxTop)}px`
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
+  if (point) {
+    positionFloatingAtPoint(point, menu, { margin: 8 })
+  } else if (anchor) {
+    positionFloatingElement(anchor, menu, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 6,
+      margin: 8,
+      minWidth: 168,
+    })
+  } else {
+    positionFloatingAtPoint({ x: 8, y: 8 }, menu, { margin: 8 })
+  }
   projectMenuEl = menu
   const onMouseDown = (e: MouseEvent) => {
     if (
@@ -6912,20 +6923,23 @@ function attachSidebarSubmenu(
     }
     panel.addEventListener('pointerenter', clearHide)
     panel.addEventListener('pointerleave', scheduleHide)
-    document.body.appendChild(panel)
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(panel)
     const rect = trigger.getBoundingClientRect()
     const hostRect = (trigger.parentElement ?? parentMenu).getBoundingClientRect()
     const anchorLeft = hostRect.width > 0 ? hostRect.left : rect.left
     const anchorRight = hostRect.width > 0 ? hostRect.right : rect.right
-    const panelRect = panel.getBoundingClientRect()
-    const margin = 8
-    const rightLimit = effectiveViewportRight(anchorRight)
-    const leftPos = anchorRight + 4 + panelRect.width <= rightLimit - margin
-      ? anchorRight + 4
-      : Math.max(margin, anchorLeft - panelRect.width - 4)
-    const topPos = Math.max(margin, Math.min(rect.top - 4, window.innerHeight - panelRect.height - margin))
-    panel.style.left = `${leftPos}px`
-    panel.style.top = `${topPos}px`
+    positionFloatingRect(
+      {
+        left: anchorLeft,
+        right: anchorRight,
+        width: Math.max(0, anchorRight - anchorLeft),
+        top: rect.top - 4,
+        bottom: rect.bottom,
+        height: rect.height + 4,
+      },
+      panel,
+      { placement: 'right', align: 'start', offset: 4, margin: 8 },
+    )
     trigger.setAttribute('aria-expanded', 'true')
   }
 
@@ -10022,11 +10036,17 @@ function openSidebarSortMenu(anchor: HTMLElement) {
     openCustomSectionModal(null)
   })
   menu.appendChild(newSectionBtn)
-  document.body.appendChild(menu)
-  const rect = anchor.getBoundingClientRect()
-  const margin = 8
-  menu.style.left = `${Math.max(margin, Math.min(rect.left, effectiveViewportRight(rect.left) - menu.offsetWidth - margin))}px`
-  menu.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - menu.offsetHeight - margin)}px`
+  const sortMenuParent = ensureFloatingRoot(document) ?? document.body
+  sortMenuParent.appendChild(menu)
+  const sortFloating = autoUpdateFloating(anchor, menu, {
+    placement: 'bottom',
+    align: 'start',
+    offset: 6,
+    margin: 8,
+    scrollBehavior: 'close',
+    onAnchorScroll: () => closeSidebarSortMenu(),
+    onDisconnect: () => closeSidebarSortMenu(),
+  })
   sidebarSortMenuOpen = true
   renderSessionList()  // React flips the trigger's aria-expanded
   sidebarSortMenu = menu
@@ -10039,10 +10059,11 @@ function openSidebarSortMenu(anchor: HTMLElement) {
   const cleanup = new MutationObserver(() => {
     if (menu.isConnected) return
     cleanup.disconnect()
+    sortFloating.dispose()
     document.removeEventListener('pointerdown', onPointerDown, true)
     document.removeEventListener('keydown', onKeyDown, true)
   })
-  cleanup.observe(document.body, { childList: true })
+  cleanup.observe(sortMenuParent, { childList: true })
 }
 
 function sessionDisplayTitle(s: SessionInfo | undefined) {
@@ -17252,13 +17273,12 @@ function scheduleShowCtxPop() {
 function positionCtxPop() {
   const chip = document.getElementById('ctx-usage-chip')
   if (!ctxPopEl || ctxPopEl.hidden || !chip || chip.hidden) return
-  const rect = chip.getBoundingClientRect()
-  const pr = ctxPopEl.getBoundingClientRect()
-  const centered = rect.left + rect.width / 2 - pr.width / 2
-  ctxPopEl.style.left = `${Math.max(8, Math.min(centered, effectiveViewportRight(rect.left) - pr.width - 8))}px`
-  const above = rect.top - pr.height - 4
-  const top = above >= 8 ? above : rect.bottom + 4
-  ctxPopEl.style.top = `${Math.max(8, Math.min(top, window.innerHeight - pr.height - 8))}px`
+  positionFloatingElement(chip, ctxPopEl, {
+    placement: 'top',
+    align: 'center',
+    offset: 4,
+    margin: 8,
+  })
 }
 
 function ensureCtxPop() {
@@ -17268,7 +17288,7 @@ function ensureCtxPop() {
   ctxPopEl.className = 'ctx-pop'
   ctxPopEl.setAttribute('role', 'tooltip')
   ctxPopEl.hidden = true
-  document.body.appendChild(ctxPopEl)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(ctxPopEl)
   return ctxPopEl
 }
 
@@ -18144,6 +18164,8 @@ function closeBranchPicker() {
     document.removeEventListener('scroll', branchPickerCloseHandlers.onClose, true)
   }
   branchPickerCloseHandlers = null
+  branchPickerFloating?.dispose()
+  branchPickerFloating = null
   branchPickerEl?.remove()
   branchPickerEl = null
   branchPickerSearch = ''
@@ -18151,22 +18173,22 @@ function closeBranchPicker() {
   branchBtn?.setAttribute('aria-expanded', 'false')
 }
 
+let branchPickerFloating: FloatingAutoUpdateHandle | null = null
+
 function positionBranchPicker() {
   if (!branchPickerEl || !branchBtn) return
-  const rect = branchBtn.getBoundingClientRect()
-  branchPickerEl.style.left = `${Math.max(8, rect.left)}px`
-  branchPickerEl.style.top = `${Math.max(8, rect.bottom + 8)}px`
-  requestAnimationFrame(() => {
-    if (!branchPickerEl || !branchBtn) return
-    const panel = branchPickerEl.getBoundingClientRect()
-    const anchor = branchBtn.getBoundingClientRect()
-    const left = Math.min(Math.max(8, anchor.left), Math.max(8, effectiveViewportRight(anchor.left) - panel.width - 8))
-    const topBelow = anchor.bottom + 8
-    const top = topBelow + panel.height <= window.innerHeight - 8
-      ? topBelow
-      : Math.max(8, anchor.top - panel.height - 8)
-    branchPickerEl.style.left = `${left}px`
-    branchPickerEl.style.top = `${top}px`
+  if (branchPickerFloating) {
+    branchPickerFloating.update()
+    return
+  }
+  branchPickerFloating = autoUpdateFloating(branchBtn, branchPickerEl, {
+    placement: 'bottom',
+    align: 'start',
+    offset: 8,
+    margin: 8,
+    scrollBehavior: 'close',
+    onAnchorScroll: closeBranchPicker,
+    onDisconnect: closeBranchPicker,
   })
 }
 
@@ -18357,7 +18379,7 @@ async function openBranchPicker() {
   branchPickerEl.className = 'project-picker-popover'
   branchPickerEl.setAttribute('role', 'dialog')
   branchPickerEl.setAttribute('aria-label', tt('branch_button_title'))
-  document.body.appendChild(branchPickerEl)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(branchPickerEl)
   branchBtn.classList.add('open')
   branchBtn.setAttribute('aria-expanded', 'true')
   renderBranchPicker()
@@ -18377,8 +18399,6 @@ async function openBranchPicker() {
     if (!branchPickerEl) return
     document.addEventListener('pointerdown', onPointerDown, true)
     document.addEventListener('keydown', onKeyDown, true)
-    window.addEventListener('resize', onClose, true)
-    document.addEventListener('scroll', onClose, true)
   }, 0)
 }
 

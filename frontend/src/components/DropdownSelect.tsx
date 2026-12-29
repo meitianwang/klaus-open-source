@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -9,7 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { effectiveViewportRight } from '../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot, isInsideFloatingTarget } from '../app/floating-position'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../app/overlay-registry'
 import { Icon } from './Icon'
 import styles from './DropdownSelect.module.css'
@@ -42,46 +43,6 @@ export interface DropdownSelectProps {
   onChange: (value: string) => void
 }
 
-function positionFloatingPanel(
-  trigger: HTMLElement,
-  panel: HTMLElement,
-  align: 'start' | 'end',
-  minFloor: number,
-): void {
-  const rect = trigger.getBoundingClientRect()
-  if (panel.style.top === '' || panel.style.left === '') {
-    panel.style.top = '0px'
-    panel.style.left = '0px'
-  }
-  const current = panel.getBoundingClientRect()
-  const originX = current.left - (Number.parseFloat(panel.style.left) || 0)
-  const originY = current.top - (Number.parseFloat(panel.style.top) || 0)
-
-  const computedMax = Number.parseFloat(getComputedStyle(panel).maxWidth)
-  const rawFloor = Math.max(rect.width, minFloor)
-  const floor = Number.isFinite(computedMax) && computedMax > 0
-    ? Math.min(rawFloor, computedMax)
-    : rawFloor
-  panel.style.minWidth = `${Math.round(floor)}px`
-
-  let top = rect.bottom + 4 - originY
-  let left = rect.left - originX
-  panel.style.top = `${Math.round(top)}px`
-  panel.style.left = `${Math.round(left)}px`
-  panel.style.right = 'auto'
-
-  const pr = panel.getBoundingClientRect()
-  const maxRight = effectiveViewportRight(rect.left) - 8
-  if (align === 'end' || pr.right > maxRight) {
-    left = Math.max(8, Math.min(rect.right - pr.width, maxRight - pr.width)) - originX
-    panel.style.left = `${Math.round(left)}px`
-  }
-  if (pr.bottom > window.innerHeight - 8) {
-    top = Math.max(8, rect.top - pr.height - 4) - originY
-    panel.style.top = `${Math.round(top)}px`
-  }
-}
-
 export function DropdownSelect({
   id,
   triggerId,
@@ -102,6 +63,7 @@ export function DropdownSelect({
   onChange,
 }: DropdownSelectProps) {
   const [open, setOpen] = useState(false)
+  const panelId = useId()
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -137,35 +99,23 @@ export function DropdownSelect({
     const trigger = triggerRef.current
     const panel = panelRef.current
     if (!trigger || !panel) return
-    positionFloatingPanel(trigger, panel, align, minFloor)
-
-    const sync = () => {
-      if (!trigger.isConnected || !panel.isConnected) {
-        setOpen(false)
-        return
-      }
-      const rect = trigger.getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) {
-        setOpen(false)
-        return
-      }
-      positionFloatingPanel(trigger, panel, align, minFloor)
-    }
-
-    window.addEventListener('resize', sync)
-    document.addEventListener('scroll', sync, true)
-    return () => {
-      window.removeEventListener('resize', sync)
-      document.removeEventListener('scroll', sync, true)
-    }
+    const handle = autoUpdateFloating(trigger, panel, {
+      placement: 'bottom',
+      align,
+      offset: 4,
+      margin: 8,
+      matchAnchorWidth: true,
+      minWidth: minFloor,
+      scrollBehavior: 'reposition',
+      onDisconnect: () => setOpen(false),
+    })
+    return () => handle.dispose()
   }, [open, align, minFloor, items.length, value])
 
   useEffect(() => {
     if (!open) return
     const onPointerDown = (event: MouseEvent) => {
-      const target = event.target
-      if (!(target instanceof Node)) return
-      if (rootRef.current?.contains(target) || panelRef.current?.contains(target)) return
+      if (isInsideFloatingTarget(event.target, rootRef.current, panelRef.current)) return
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
@@ -269,6 +219,7 @@ export function DropdownSelect({
 
   const panelElement = (
     <div
+      id={panelId}
       ref={panelRef}
       className={panelClassName}
       role="listbox"
@@ -314,7 +265,8 @@ export function DropdownSelect({
     </div>
   )
 
-  const canPortal = open && typeof document !== 'undefined' && Boolean(document.body)
+  const portalTarget = open ? ensureFloatingRoot() : null
+  const canPortal = Boolean(open && portalTarget)
 
   return (
     <div id={id} ref={rootRef} className={rootClassName} style={style} data-value={value}>
@@ -326,6 +278,7 @@ export function DropdownSelect({
         style={triggerStyle}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         aria-disabled={disabled ? 'true' : 'false'}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
@@ -349,7 +302,7 @@ export function DropdownSelect({
         </span>
         <Icon name="chevron-down" size={size === 'xs' ? 11 : 12} cls="kls-select-caret" />
       </button>
-      {canPortal ? createPortal(panelElement, document.body) : panelElement}
+      {canPortal && portalTarget ? createPortal(panelElement, portalTarget) : panelElement}
     </div>
   )
 }

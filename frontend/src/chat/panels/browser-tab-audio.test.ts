@@ -93,6 +93,7 @@ function loadPanelTabsHarness() {
     './panels.module.css': {},
     './side-task-cross-reference': sideTaskCrossRef,
     './browser-tab-audio': browserTabAudio,
+    '../../app/floating-position': { autoUpdateFloating: () => ({ update() { return null }, dispose() {} }), ensureFloatingRoot: () => null, isInsideFloatingTarget: () => false, positionFloatingAtPoint: () => null },
   }
 
   const exportsObj: Record<string, unknown> = {}

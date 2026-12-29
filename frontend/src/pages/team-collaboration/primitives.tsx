@@ -1,5 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { ModalPortal } from '../../components/ModalPortal'
+import { autoUpdateFloating, ensureFloatingRoot, isInsideFloatingTarget } from '../../app/floating-position'
 import { Icon } from '../../components/Icon'
 import type { CollaborationMember } from './data'
 import { COVER_COLORS, COVER_PALETTE, coverName } from './data'
@@ -52,44 +54,56 @@ export function Popover({ label, trigger, children, active = false, kind = 'menu
   const root = useRef<HTMLDivElement>(null)
   const button = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
-  const [position, setPosition] = useState({ left: 0, top: 0, maxHeight: 500 })
   const id = useId()
   const close = () => { setOpen(false); button.current?.focus() }
   useLayoutEffect(() => {
-    if (!open) return
-    const place = () => {
-      const anchor = button.current?.getBoundingClientRect(), box = panel.current?.getBoundingClientRect()
-      if (!anchor || !box) return
-      const maxHeight = Math.max(100, window.innerHeight - 16)
-      const height = Math.min(box.height, maxHeight)
-      const below = anchor.bottom + 5
-      const top = below + height <= window.innerHeight - 8 ? below : Math.max(8, anchor.top - height - 5)
-      const left = Math.max(8, Math.min(anchor.right - box.width, window.innerWidth - box.width - 8))
-      setPosition(current => current.left === left && current.top === top && current.maxHeight === maxHeight ? current : { left, top, maxHeight })
-    }
-    place()
-    window.addEventListener('resize', place); window.addEventListener('scroll', place, true)
-    const observer = new ResizeObserver(place)
-    if (panel.current) observer.observe(panel.current)
-    return () => { observer.disconnect(); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
+    if (!open || !button.current || !panel.current) return
+    const handle = autoUpdateFloating(button.current, panel.current, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 5,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'reposition',
+      onDisconnect: () => setOpen(false),
+    })
+    return () => handle.dispose()
   }, [open])
   useEffect(() => {
     if (!open) return
-    root.current?.querySelector<HTMLElement>('[data-popover-content] input, [data-popover-content] button')?.focus()
-    const outside = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false) }
+    panel.current?.querySelector<HTMLElement>('input, button')?.focus()
+    const outside = (event: MouseEvent) => {
+      if (!isInsideFloatingTarget(event.target, root.current, panel.current)) setOpen(false)
+    }
     document.addEventListener('mousedown', outside)
     return () => document.removeEventListener('mousedown', outside)
   }, [open])
-  return <div ref={root} className={styles.popoverRoot} data-tc-popover={open ? 'open' : undefined} onKeyDown={event => {
-    if (event.key === 'Escape' && open) { event.stopPropagation(); close() }
+  const handleKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'Escape' && open) { event.stopPropagation(); close(); return }
     if ((event.target as HTMLElement).matches('input, textarea') || !open || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-    const buttons = [...(root.current?.querySelectorAll<HTMLButtonElement>('[data-popover-content] button:not(:disabled)') || [])]
+    const buttons = [...(panel.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || [])]
     const index = buttons.findIndex(item => item === document.activeElement)
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
     event.preventDefault(); buttons[next]?.focus()
-  }}>
+  }
+  const panelNode = open ? (
+    <div
+      ref={panel}
+      id={id}
+      role={kind}
+      data-popover-content
+      data-tc-popover="open"
+      aria-label={label}
+      className={`${styles.popover} ${kind === 'dialog' ? styles.iconPopover : ''}`}
+      onKeyDown={handleKeyDown}
+    >
+      {typeof children === 'function' ? children(close) : children}
+    </div>
+  ) : null
+  const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot(document) ?? document.body) : null
+  return <div ref={root} className={styles.popoverRoot} data-tc-popover={open ? 'open' : undefined} onKeyDown={handleKeyDown}>
     <button ref={button} type="button" className={`${styles.iconButton} ${active ? styles.activeControl : ''}`} aria-label={label} aria-haspopup={kind} aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>{trigger}</button>
-    {open && <div ref={panel} id={id} role={kind} style={position} data-popover-content aria-label={label} className={`${styles.popover} ${kind === 'dialog' ? styles.iconPopover : ''}`}>{typeof children === 'function' ? children(close) : children}</div>}
+    {panelNode && (portalTarget ? createPortal(panelNode, portalTarget) : panelNode)}
   </div>
 }
 

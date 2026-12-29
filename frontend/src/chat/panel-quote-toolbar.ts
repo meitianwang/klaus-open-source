@@ -1,6 +1,7 @@
 import { rawIconHtml } from '../components/Icon'
 import { t } from '../i18n'
 import type { QuoteSourceMetadata } from './selected-text-envelope'
+import { ensureFloatingRoot, positionFloatingAtPoint, positionFloatingRect } from '../app/floating-position'
 
 export interface PanelQuoteCandidate {
   text: string
@@ -26,12 +27,6 @@ function actionButton(doc: Document, label: string, iconName?: string): HTMLButt
   if (iconName) button.innerHTML = rawIconHtml(iconName)
   button.append(label)
   return button
-}
-
-function position(element: HTMLElement, x: number, y: number): void {
-  const win = element.ownerDocument.defaultView!
-  element.style.left = `${Math.max(8, Math.min(x, win.innerWidth - element.offsetWidth - 8))}px`
-  element.style.top = `${Math.max(8, Math.min(y, win.innerHeight - element.offsetHeight - 8))}px`
 }
 
 let closeCurrentMenu: (() => void) | undefined
@@ -73,8 +68,11 @@ function showMenu(event: MouseEvent, items: MenuItem[]): () => void {
   }, { capture: true, signal })
   win.addEventListener('scroll', close, { capture: true, signal })
   win.addEventListener('blur', close, { signal })
-  doc.body.append(menu)
-  position(menu, event.clientX, event.clientY)
+  ;(ensureFloatingRoot(doc) ?? doc.body).append(menu)
+  positionFloatingAtPoint({ x: event.clientX, y: event.clientY }, menu, {
+    margin: 8,
+    respectNativeOverlayInset: false,
+  })
   menu.querySelector('button')?.focus({ preventScroll: true })
   return close
 }
@@ -168,8 +166,14 @@ export function attachPanelQuoteToolbar(container: HTMLElement, options: PanelQu
       button.addEventListener('click', () => { hide(); item.onSelect() })
       bar.append(button)
     })
-    if (!bar.isConnected) doc.body.append(bar)
-    position(bar, (rect.left + rect.right - bar.offsetWidth) / 2, rect.top < 44 ? rect.bottom + 8 : rect.top - bar.offsetHeight - 8)
+    if (!bar.isConnected) (ensureFloatingRoot(doc) ?? doc.body).append(bar)
+    positionFloatingRect(rect, bar, {
+      placement: 'top',
+      align: 'center',
+      offset: 8,
+      margin: 8,
+      respectNativeOverlayInset: false,
+    })
     if (focusIndex >= 0) bar.querySelectorAll('button')[focusIndex]?.focus({ preventScroll: true })
   }
   bar.addEventListener('mousedown', e => e.preventDefault(), { signal })

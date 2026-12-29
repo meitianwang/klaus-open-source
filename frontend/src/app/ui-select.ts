@@ -17,9 +17,29 @@
 //（迁自 js/ui-select.js，逻辑原样。）
 import { icon } from '../icons/registry'
 import { claimOverlay, overlayIdForElement, registerOverlay, unregisterOverlay } from './overlay-registry'
-import { effectiveViewportRight } from './native-overlay-inset'
+import {
+  autoUpdateFloating,
+  ensureFloatingRoot,
+  isInsideFloatingTarget,
+  type FloatingAutoUpdateHandle,
+} from './floating-position'
 
 const CARET_SVG = `${icon('chevron-down', { cls: 'kls-select-caret', size: 12 })}`
+
+// Contextual root classes mirrored onto a portaled `.kls-select-panel` so
+// descendant-scoped rules in styles.css continue to match after detaching from
+// transformed or overflow-clipped ancestors.
+const PORTALED_PANEL_ROOT_CLASSES = [
+  'kls-select--flat',
+  'kls-select--source',
+  'kls-select-block',
+  'composer-execution-mode-select',
+  'kls-select--model',
+  'kls-select--permission',
+  'kls-select--friend-intent',
+] as const
+
+let nextPanelId = 0
 
 interface SelectItem {
   value: string
@@ -40,6 +60,7 @@ interface SelectItem {
 
 export interface SelectApi {
   el: HTMLElement
+  panel: HTMLElement
   setValue: (v: unknown, opts?: { silent?: boolean }) => void
   getValue: () => string
   setItems: (next: SelectItem[], opts?: { value?: unknown }) => void
@@ -66,124 +87,39 @@ export interface BindOptions {
   ariaLabelWithValue?: boolean
 }
 
-// Position a panel below or above its trigger in viewport coords. Flips horizontally
-// when overflowing right (or aligns right edges when align === 'end'), and vertically
-// when overflowing the chosen edge.
-function positionPanel(
-  trigger: HTMLElement,
-  panel: HTMLElement,
-  align: 'start' | 'end' = 'start',
-  direction: 'down' | 'up' = 'down',
-) {
-  const rect = trigger.getBoundingClientRect()
-  // A transformed or filtered ancestor (a modal's entrance animation carries a
-  // transform; overlays carry backdrop-filter) becomes the containing block
-  // for this position:fixed panel, so style coordinates are relative to that
-  // ancestor's box instead of the viewport. Derive the containing block's
-  // viewport origin from where the panel actually sits for its current style
-  // values — parking it at 0,0 on the very first placement, synchronously
-  // before paint — and write style coordinates in that space. Without this a
-  // dropdown opened inside an animating modal renders offset by the modal's
-  // position until the animation drops its transform.
-  if (panel.style.top === '' || panel.style.left === '') {
-    panel.style.top = '0px'
-    panel.style.left = '0px'
+function syncPortaledPanelContext(root: HTMLElement, panel: HTMLElement): void {
+  if (root.id) panel.dataset.selectOwnerId = root.id
+  else delete panel.dataset.selectOwnerId
+  for (const cls of PORTALED_PANEL_ROOT_CLASSES) {
+    panel.classList.toggle(cls, root.classList.contains(cls))
   }
-  const current = panel.getBoundingClientRect()
-  const originX = current.left - (parseFloat(panel.style.left) || 0)
-  const originY = current.top - (parseFloat(panel.style.top) || 0)
-  // The panel is position:fixed, so it cannot inherit the trigger's width and
-  // would otherwise render at its content width — a menu visibly narrower than
-  // the control it dropped out of. Floor it at the trigger width (a CSS
-  // min-width on the panel still wins when it asks for more). The floor never
-  // exceeds the panel's own CSS max-width: min-width beats max-width in the
-  // cascade, so an unclamped floor on a full-width (block) trigger stretches
-  // the panel across the form row even where the stylesheet capped it.
-  const computedMax = parseFloat(getComputedStyle(panel).maxWidth)
-  const floor = Number.isFinite(computedMax) && computedMax > 0 ? Math.min(rect.width, computedMax) : rect.width
-  panel.style.minWidth = floor + 'px'
-  // Flip synchronously: the panel is already visible and measurable in this
-  // commit, so deferring the flip to a later frame only parks it at the
-  // unflipped spot for a frame and races any transform that moves the trigger
-  // right after open.
-  let top = rect.bottom + 4 - originY
-  let left = rect.left - originX
-  panel.style.top = `${top}px`
-  panel.style.left = `${left}px`
-  panel.style.right = 'auto'
-  const pr = panel.getBoundingClientRect()
-  const maxRight = effectiveViewportRight(rect.left) - 8
-  if (align === 'end' || pr.right > maxRight) {
-    left = Math.max(8, Math.min(rect.right - pr.width, maxRight - pr.width)) - originX
-    panel.style.left = `${left}px`
-  }
-  if (direction === 'up') {
-    const above = rect.top - pr.height - 4
-    const maxTop = Math.max(8, window.innerHeight - pr.height - 8)
-    top = (above >= 8 ? above : Math.min(rect.bottom + 4, maxTop)) - originY
-    panel.style.top = `${top}px`
-  } else if (pr.bottom > window.innerHeight - 8) {
-    top = Math.max(8, rect.top - pr.height - 4) - originY
-    panel.style.top = `${top}px`
+  if (root.closest?.('.composer-context-row')) {
+    panel.dataset.composerContextRow = '1'
+  } else {
+    delete panel.dataset.composerContextRow
   }
 }
 
-// Keep an open panel glued to its trigger. The panel is position:fixed, so an
-// ancestor transform that moves the trigger after open — a modal entrance
-// animation, a layout shift — leaves the panel at its stale coordinates while
-// the trigger sits elsewhere, and clicks aimed at panel rows land on whatever
-// is underneath. Re-position every frame while open; writes happen only when
-// the trigger actually moved or the panel drifted, so an idle open menu costs
-// one rect read per frame.
-function trackPanel(
-  trigger: HTMLElement,
-  panel: HTMLElement,
-  align: () => 'start' | 'end',
-  direction: () => 'down' | 'up',
-): () => void {
-  let last: { x: number; y: number; w: number; h: number; top: string; left: string } | null = null
-  let frame = 0
-  const tick = () => {
-    const rect = trigger.getBoundingClientRect()
-    if (!last || last.x !== rect.left || last.y !== rect.top || last.w !== rect.width || last.h !== rect.height
-      || panel.style.top !== last.top || panel.style.left !== last.left) {
-      positionPanel(trigger, panel, align(), direction())
-      last = { x: rect.left, y: rect.top, w: rect.width, h: rect.height, top: panel.style.top, left: panel.style.left }
-    }
-    frame = requestAnimationFrame(tick)
-  }
-  frame = requestAnimationFrame(tick)
-  return () => cancelAnimationFrame(frame)
-}
-
-// Track every bound instance so outside-click / Escape / scroll close them
-// all at once. Weakly held via the DOM node; detach on element removal.
+// Track every bound instance so outside-click / Escape close them cleanly
+// even when their panel is portaled into `#klaus-floating-root`.
 const instances = new Set<SelectApi>()
 
 document.addEventListener('click', (e) => {
   for (const inst of instances) {
-    if (inst.el.classList.contains('open') && !inst.el.contains(e.target as Node)) inst.close()
+    if (inst.el.classList.contains('open') && !isInsideFloatingTarget(e.target, inst.el, inst.panel)) {
+      inst.close()
+    }
   }
 })
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return
   for (const inst of instances) {
     if (!inst.el.classList.contains('open')) continue
-    const focusInside = inst.el.contains(document.activeElement)
+    const focusInside = isInsideFloatingTarget(document.activeElement, inst.el, inst.panel)
     inst.close()
     if (focusInside) inst.el.querySelector<HTMLElement>('.kls-select-trigger')?.focus?.()
   }
 })
-// Close on scroll — a fixed-position panel would otherwise detach from its
-// trigger when the page scrolls underneath it.
-window.addEventListener('scroll', (e) => {
-  const target = e.target
-  for (const inst of instances) {
-    if (!inst.el.classList.contains('open')) continue
-    if (target instanceof Node && inst.el.contains(target)) continue
-    inst.close()
-  }
-}, true)
 // Re-translate items whose content came from an i18nKey (fired by i18n.js
 // on setLanguage — the static [data-i18n] DOM walk can't reach items we
 // rendered via innerHTML).
@@ -244,8 +180,8 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
   // The live options. Every later read goes through this binding, never through
   // the first `opts` snapshot, so a re-bind swaps behavior wholesale.
   let currentOpts = opts
-  // Per-frame panel tracking while open; cancelled on close/destroy.
-  let stopTracking: (() => void) | null = null
+  // Active floating auto-updater while open; disposed on close/destroy.
+  let floatingHandle: FloatingAutoUpdateHandle | null = null
 
   let trigger = root.querySelector<HTMLElement>('.kls-select-trigger')
   let textEl = root.querySelector<HTMLElement>('.kls-select-text')
@@ -303,10 +239,28 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
     claimOverlay(overlayIdForElement(root, 'ui-select'))
     root.classList.add('open')
     trigger!.setAttribute('aria-expanded', 'true')
+    if (!panel!.id) {
+      panel!.id = `kls-select-panel-${++nextPanelId}`
+    }
+    if (!trigger!.getAttribute('aria-controls')) {
+      trigger!.setAttribute('aria-controls', panel!.id)
+    }
+    syncPortaledPanelContext(root, panel!)
+    const floatingRoot = ensureFloatingRoot(root.ownerDocument)
+    if (floatingRoot && panel!.parentElement !== floatingRoot) {
+      floatingRoot.appendChild(panel!)
+    }
     panel!.hidden = false
-    positionPanel(trigger!, panel!, currentOpts.align ?? 'start', currentOpts.direction ?? 'down')
-    stopTracking?.()
-    stopTracking = trackPanel(trigger!, panel!, () => currentOpts.align ?? 'start', () => currentOpts.direction ?? 'down')
+    floatingHandle?.dispose()
+    floatingHandle = autoUpdateFloating(trigger!, panel!, {
+      placement: (currentOpts.direction ?? 'down') === 'up' ? 'top' : 'bottom',
+      align: currentOpts.align ?? 'start',
+      offset: 4,
+      margin: 8,
+      matchAnchorWidth: true,
+      scrollBehavior: 'reposition',
+      onDisconnect: close,
+    })
     if (!wasOpen) currentOpts.onOpenChange?.(true)
   }
   function closePanel(): boolean {
@@ -314,8 +268,15 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
     root.classList.remove('open')
     trigger!.setAttribute('aria-expanded', 'false')
     panel!.hidden = true
-    stopTracking?.()
-    stopTracking = null
+    floatingHandle?.dispose()
+    floatingHandle = null
+    if (panel!.parentElement !== root) {
+      if (root.isConnected) {
+        root.appendChild(panel!)
+      } else {
+        panel!.remove()
+      }
+    }
     return wasOpen
   }
   function close() {
@@ -323,6 +284,9 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
   }
   function destroy() {
     close()
+    if (panel!.parentElement && panel!.parentElement !== root) {
+      panel!.remove()
+    }
     instances.delete(api)
     unregisterOverlay(overlayIdForElement(root, 'ui-select'))
     delete (root as any).__klsSelect
@@ -354,6 +318,10 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
       triggerIcon.innerHTML = match.iconHtml
     } else if (triggerIcon) {
       triggerIcon.remove()
+    }
+    if (root.classList.contains('open')) {
+      syncPortaledPanelContext(root, panel!)
+      floatingHandle?.update()
     }
   }
   function setValue(v: unknown, { silent = true }: { silent?: boolean } = {}) {
@@ -458,6 +426,7 @@ function bind(root: HTMLElement, opts: BindOptions = {}): SelectApi {
 
   const api: SelectApi = {
     el: root,
+    panel: panel!,
     setValue,
     getValue: () => value,
     setItems,

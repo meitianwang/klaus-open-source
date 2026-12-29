@@ -1,4 +1,5 @@
 import { effectiveViewportRight } from '../app/native-overlay-inset'
+import { positionFloatingElement } from '../app/floating-position'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
@@ -63,9 +64,11 @@ function fixture(deferBudgets = false) {
     getBoundingClientRect: () => ({ left: 200, top: 500, bottom: 512, width: 12, height: 12 }),
   })
   const chip = element(), popovers: ReturnType<typeof element>[] = []
-  const window = { ...target(), currentSessionId: 'active', currentLang: 'en', innerWidth: 1000, innerHeight: 800 }
-  const document = { ...target(), getElementById: () => chip, createElement: element,
+  const window = { ...target(), currentSessionId: 'active', currentLang: 'en', innerWidth: 1000, innerHeight: 800, devicePixelRatio: 1 }
+  const document = { ...target(), defaultView: window, getElementById: () => chip, createElement: element,
     body: { appendChild: (el: any) => popovers.push(el) } }
+  const elementWithDoc = () => ({ ...element(), ownerDocument: document })
+  document.createElement = elementWithDoc
   const advance = (ms: number) => {
     now += ms
     for (const [id, timer] of timers) if (timer.due <= now) { timers.delete(id); timer.run() }
@@ -76,6 +79,8 @@ function fixture(deferBudgets = false) {
   }
   const api = runInNewContext(code, {
     effectiveViewportRight: (left: number) => effectiveViewportRight(left, window),
+    ensureFloatingRoot: () => document.body,
+    positionFloatingElement,
     ctxPanel, window, busy: false, budgetCapUsd: 0, commandStateListeners: new Set(),
     document,
     getSessionStream, isSessionStreamRetired: (id: string) => retired.has(id), isStoppedTurnFrame: () => false,

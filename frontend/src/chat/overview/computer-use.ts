@@ -3,6 +3,7 @@ import { icon } from '../../icons/registry'
 import { browserPanelHidesPip, computerUsePipError, computerUsePipState, currentPipSession, initComputerUsePip, setComputerUsePipVisibility, subscribeComputerUsePip } from '../computer-use-pip'
 import { pipTaskActive, pipTaskShown } from '../computer-use-pip-model'
 import styles from './computer-use.module.css'
+import { ensureFloatingRoot, positionFloatingElement } from '../../app/floating-position'
 
 let disposeMenu: (() => void) | null = null
 let initialized = false
@@ -58,10 +59,14 @@ function openHideMenu(trigger: HTMLButtonElement, sessionId: string): void {
     menu.appendChild(button)
     return button
   })
-  document.body.appendChild(menu)
-  const rect = trigger.getBoundingClientRect()
-  menu.style.left = `${Math.max(8, Math.min(rect.right - menu.offsetWidth, window.innerWidth - menu.offsetWidth - 8))}px`
-  menu.style.top = `${rect.bottom + menu.offsetHeight + 6 < window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - menu.offsetHeight - 6)}px`
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
+  positionFloatingElement(trigger, menu, {
+    placement: 'bottom',
+    align: 'end',
+    offset: 6,
+    margin: 8,
+    respectNativeOverlayInset: false,
+  })
   const unbindPositionChanges = bindPipMenuPositionDismissal(() => close())
 
   function close(restoreFocus = false): void {

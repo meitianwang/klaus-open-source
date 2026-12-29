@@ -139,6 +139,10 @@ export class CanvasService {
     return { x, y, width: Math.max(1, Math.min(width! - x, Math.round(Number(fields.width) * zoom))), height: Math.max(1, Math.min(height! - y, Math.round(Number(fields.height) * zoom))) };
   }
   private readonly resize = (): void => { if (!this.closed && !this.options.window.isDestroyed() && this.bounds && this.panel) this.panel.setBounds(this.rectangle(this.bounds)); };
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window && window !== this.options.window) return;
+    this.resize();
+  }
   setBounds(input: unknown): Data {
     const bounds = this.rectangle(input); this.bounds = record(input);
     this.panel?.setBounds(bounds); return { ok: true };

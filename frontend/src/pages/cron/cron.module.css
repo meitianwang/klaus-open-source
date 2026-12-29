@@ -551,7 +551,8 @@ button.cron-run-open { cursor: pointer; }
 
 /* Day-of-month panel — 7-col grid so 31 entries fit compactly.
    `:not([hidden])` keeps the [hidden] override (display: none) winning. */
-.cron-dd-monthday .cron-dd-panel:not([hidden]) {
+.cron-dd-monthday .cron-dd-panel:not([hidden]),
+.cron-dd-panel.cron-dd-monthday:not([hidden]) {
   display: grid;
   grid-template-columns: repeat(7, 1fr);
   gap: 2px;
@@ -559,18 +560,21 @@ button.cron-run-open { cursor: pointer; }
   padding: 6px;
 }
 
-.cron-dd-monthday .cron-dd-item {
+.cron-dd-monthday .cron-dd-item,
+.cron-dd-panel.cron-dd-monthday .cron-dd-item {
   justify-content: center;
   padding: 6px 0;
   font-variant-numeric: tabular-nums;
 }
 
-.cron-dd-monthday .cron-dd-item:global(.is-selected) {
+.cron-dd-monthday .cron-dd-item:global(.is-selected),
+.cron-dd-panel.cron-dd-monthday .cron-dd-item:global(.is-selected) {
   background: var(--fg);
   color: var(--bg-elevated);
 }
 
-.cron-dd-monthday .cron-dd-item:global(.is-selected)::after { display: none; }
+.cron-dd-monthday .cron-dd-item:global(.is-selected)::after,
+.cron-dd-panel.cron-dd-monthday .cron-dd-item:global(.is-selected)::after { display: none; }
 
 /* Date picker (calendar popover) */
 .cron-date { position: relative; display: inline-block; }

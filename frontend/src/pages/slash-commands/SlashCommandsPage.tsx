@@ -616,11 +616,12 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
 
   useEffect(() => {
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    let selectApi: { destroy?: () => void; open?: () => void; close?: () => void } | undefined
+    let selectApi: { destroy?: () => void; open?: () => void; close?: () => void; panel?: HTMLElement } | undefined
     const syncSelectOptions = () => {
       const host = scopeHost.current
       if (!host) return
-      for (const option of host.querySelectorAll<HTMLElement>('.kls-select-item')) {
+      const panel: HTMLElement | null = selectApi?.panel ?? host.querySelector('.kls-select-panel')
+      for (const option of (panel ?? host).querySelectorAll<HTMLElement>('.kls-select-item')) {
         option.setAttribute('role', 'option')
         option.setAttribute('aria-selected', option.dataset.value === scopeValue.current ? 'true' : 'false')
         option.tabIndex = -1
@@ -641,7 +642,7 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
         },
       })
       const trigger = scopeHost.current.querySelector<HTMLElement>('.kls-select-trigger')
-      const panel = scopeHost.current.querySelector<HTMLElement>('.kls-select-panel')
+      const panel: HTMLElement | null = selectApi?.panel ?? scopeHost.current.querySelector<HTMLElement>('.kls-select-panel')
       trigger?.setAttribute('aria-labelledby', scopeLabelId)
       trigger?.setAttribute('aria-controls', scopePanelId)
       if (panel) panel.id = scopePanelId
@@ -649,7 +650,10 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
     }
     const onSelectKey = (event: KeyboardEvent) => {
       const host = scopeHost.current
-      if (!host || !host.contains(event.target as Node) || isEdit) return
+      const panel: HTMLElement | null = selectApi?.panel ?? host?.querySelector<HTMLElement>('.kls-select-panel') ?? null
+      const target = event.target as Node | null
+      const inside = Boolean(target && (host?.contains(target) || panel?.contains(target)))
+      if (!host || !inside || isEdit) return
       const trigger = host.querySelector<HTMLElement>('.kls-select-trigger')
       const option = (event.target as Element).closest<HTMLElement>('.kls-select-item')
       const navigationKeys = ['ArrowDown', 'ArrowUp', 'Home', 'End']
@@ -657,7 +661,7 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
         event.preventDefault()
         selectApi?.open?.()
         syncSelectOptions()
-        const options = [...host.querySelectorAll<HTMLElement>('.kls-select-item')]
+        const options = [...(panel ?? host).querySelectorAll<HTMLElement>('.kls-select-item')]
         const selected = options.findIndex(item => item.getAttribute('aria-selected') === 'true')
         const next = event.key === 'Home'
           ? 0
@@ -678,7 +682,7 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
         return
       }
       if (!navigationKeys.includes(event.key)) return
-      const options = [...host.querySelectorAll<HTMLElement>('.kls-select-item')]
+      const options = [...(panel ?? host).querySelectorAll<HTMLElement>('.kls-select-item')]
       const index = options.indexOf(option)
       if (index < 0 || !options.length) return
       event.preventDefault()
@@ -690,6 +694,8 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
       options[next]?.focus()
     }
     scopeHost.current?.addEventListener('keydown', onSelectKey)
+    const scopePanelEl: HTMLElement | null = selectApi?.panel ?? null
+    scopePanelEl?.addEventListener('keydown', onSelectKey)
     const onLanguageChange = () => { requestAnimationFrame(syncSelectOptions) }
     window.addEventListener('klaus:lang-change', onLanguageChange)
     requestAnimationFrame(() => nameRef.current?.focus())
@@ -720,6 +726,7 @@ function SlashCommandEditor({ existing, projects, workspaces, defaultScopeValue,
     return () => {
       document.removeEventListener('keydown', onKey, true)
       scopeHost.current?.removeEventListener('keydown', onSelectKey)
+      scopePanelEl?.removeEventListener('keydown', onSelectKey)
       window.removeEventListener('klaus:lang-change', onLanguageChange)
       selectApi?.destroy?.()
       const usefulPreviousFocus = previousFocus

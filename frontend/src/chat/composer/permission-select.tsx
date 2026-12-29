@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { mountRetainedIsland, useRetainedOpenState } from './retained-island'
 import { createVisibilityScope } from '../visibility-scope'
@@ -9,7 +10,7 @@ import type { PermissionPreset } from '../../../../contracts/runtime-settings'
 export type { PermissionPreset } from '../../../../contracts/runtime-settings'
 import { Icon } from '../../components/Icon'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../../app/overlay-registry'
-import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot, isInsideFloatingTarget } from '../../app/floating-position'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -178,7 +179,8 @@ export function PermissionSelectMenu({ store, rootEl, getSessionId }: {
     if (!open) return
     const onDocClick = (e: MouseEvent) => {
       if (confirmingRef.current) return
-      if (!rootEl.contains(e.target as Node)) close()
+      if (isInsideFloatingTarget(e.target, rootEl, panelRef.current)) return
+      close()
     }
     const onKeydown = (e: KeyboardEvent) => {
       if (confirmingRef.current) return
@@ -187,39 +189,30 @@ export function PermissionSelectMenu({ store, rootEl, getSessionId }: {
         close(true)
       } else if (e.key === 'Tab') close(true)
     }
-    const onScroll = (e: Event) => {
-      if (confirmingRef.current) return
-      if (e.target instanceof Node && rootEl.contains(e.target)) return
-      close()
-    }
     document.addEventListener('click', onDocClick)
     document.addEventListener('keydown', onKeydown)
-    window.addEventListener('scroll', onScroll, true)
     return () => {
       document.removeEventListener('click', onDocClick)
       document.removeEventListener('keydown', onKeydown)
-      window.removeEventListener('scroll', onScroll, true)
     }
   }, [open])
 
   useLayoutEffect(() => {
     if (!open || !panelRef.current || !triggerRef.current) return
     const panel = panelRef.current
-    const place = () => {
-      const rect = triggerRef.current!.getBoundingClientRect()
-      panel.style.maxHeight = `${Math.max(0, window.innerHeight - 16)}px`
-      panel.style.left = `${Math.max(8, Math.min(rect.left, effectiveViewportRight(rect.left) - panel.offsetWidth - 8))}px`
-      panel.style.right = 'auto'
-      const above = rect.top - panel.offsetHeight - 4
-      panel.style.top = `${above >= 8 ? above : Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - panel.offsetHeight - 8))}px`
-    }
-    place()
+    const handle = autoUpdateFloating(triggerRef.current, panel, {
+      placement: 'top',
+      align: 'start',
+      offset: 4,
+      margin: 8,
+      scrollBehavior: 'reposition',
+      onDisconnect: () => { if (!confirmingRef.current) close() },
+    })
     if (keyboardOpenRef.current) {
       ;(panel.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? panel.querySelector<HTMLButtonElement>('[role="menuitemradio"]'))?.focus()
       keyboardOpenRef.current = false
     }
-    window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
+    return () => handle.dispose()
   }, [open, error, value])
 
   const triggerOpen = () => {
@@ -249,7 +242,8 @@ export function PermissionSelectMenu({ store, rootEl, getSessionId }: {
   const menuPanel = (
     <div
       ref={panelRef}
-      className="kls-select-panel permission-select-panel"
+      className="kls-select-panel kls-select--flat permission-select-panel"
+      data-select-owner-id={rootEl?.id || undefined}
       role="menu"
       aria-label={tt('perm_menu_title')}
       aria-busy={saving}
@@ -288,6 +282,8 @@ export function PermissionSelectMenu({ store, rootEl, getSessionId }: {
     ? <BypassConfirmDialog onDecision={onBypassDecision} translate={tt} />
     : null
 
+  const portalTarget = open && rootEl?.ownerDocument?.body ? ensureFloatingRoot(rootEl.ownerDocument) : null
+
   return (
     <>
       <button
@@ -311,7 +307,7 @@ export function PermissionSelectMenu({ store, rootEl, getSessionId }: {
         <span className="kls-select-trigger-icon"><Icon name={selectedPreset?.iconKey ?? 'settings-nav-preferences'} size={14} /></span>
         <span className="kls-select-text">{presetLabel}</span>
       </button>
-      {menuPanel}
+      {portalTarget ? createPortal(menuPanel, portalTarget) : menuPanel}
       {bypassDialog}
     </>
   )

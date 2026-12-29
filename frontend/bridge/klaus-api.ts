@@ -2308,6 +2308,8 @@ expose('klaus', {
      */
     appPreferencesChanged: (cb: (payload: { key: string }) => void): Unsubscribe =>
       subscribe('app:preferences-changed', (payload: { key: string }) => cb(payload)),
+    appDisplayMetricsChanged: (cb: (payload: { scaleFactor: number; reason: string; changedMetrics?: string[] }) => void): Unsubscribe =>
+      subscribe('app:display-metrics-changed', (payload: { scaleFactor: number; reason: string; changedMetrics?: string[] }) => cb(payload)),
     appWindowFocused: (cb: (payload: { focused: boolean }) => void): Unsubscribe =>
       subscribe('app:window-focused', (payload: { focused: boolean }) => cb(payload)),
     sessionUnreadChanged: (cb: (payload: { unreadSessionIds: string[]; hostId?: string }) => void): Unsubscribe =>

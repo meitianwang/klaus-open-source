@@ -1,4 +1,5 @@
 import { findPdfQuotePage } from './workspace-pdf-quote'
+import { ensureFloatingRoot, positionFloatingAtPoint } from '../app/floating-position'
 import {
   inspectMemoryIndexBudget,
   isWorkspaceMemoryIndexPath,
@@ -951,7 +952,7 @@ function showWorkspaceTabContextMenu(e: MouseEvent, tabPath: string) {
     workspaceContextMenuButton('close-saved', tt('workspace_tab_close_saved'), workspaceShortcutLabel('workspaceCloseUnsaved', '')),
     workspaceContextMenuButton('close-all', tt('workspace_tab_close_all'), workspaceShortcutLabel('workspaceCloseAll', '')),
   ].join('')
-  document.body.appendChild(menu)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
   workspaceTabContextMenu = menu
 
   for (const btn of menu.querySelectorAll('button[data-action]')) {
@@ -964,12 +965,10 @@ function showWorkspaceTabContextMenu(e: MouseEvent, tabPath: string) {
     })
   }
 
-  const rect = menu.getBoundingClientRect()
-  const margin = 8
-  const left = Math.min(e.clientX, window.innerWidth - rect.width - margin)
-  const top = Math.min(e.clientY, window.innerHeight - rect.height - margin)
-  menu.style.left = Math.max(margin, left) + 'px'
-  menu.style.top = Math.max(margin, top) + 'px'
+  positionFloatingAtPoint({ x: e.clientX, y: e.clientY }, menu, {
+    margin: 8,
+    respectNativeOverlayInset: false,
+  })
 
   const onPointerDown = (ev: PointerEvent) => { if (!menu.contains(ev.target as Node)) closeWorkspaceTabContextMenu() }
   const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeWorkspaceTabContextMenu() }
@@ -2524,7 +2523,7 @@ function showWorkspaceContextMenu(e: MouseEvent, node: WorkspaceNode, row: HTMLE
   menu.innerHTML = items.map(([action, label, tone]) =>
     `<button type="button" role="menuitem" data-action="${action}" class="${tone === 'danger' ? 'danger' : ''}">${escapeHtml(label)}</button>`
   ).join('')
-  document.body.appendChild(menu)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
   workspaceContextMenu = menu
 
   for (const btn of menu.querySelectorAll('button[data-action]')) {
@@ -2537,12 +2536,10 @@ function showWorkspaceContextMenu(e: MouseEvent, node: WorkspaceNode, row: HTMLE
     })
   }
 
-  const rect = menu.getBoundingClientRect()
-  const margin = 8
-  const left = Math.min(e.clientX, window.innerWidth - rect.width - margin)
-  const top = Math.min(e.clientY, window.innerHeight - rect.height - margin)
-  menu.style.left = Math.max(margin, left) + 'px'
-  menu.style.top = Math.max(margin, top) + 'px'
+  positionFloatingAtPoint({ x: e.clientX, y: e.clientY }, menu, {
+    margin: 8,
+    respectNativeOverlayInset: false,
+  })
 
   const onPointerDown = (ev: PointerEvent) => { if (!menu.contains(ev.target as Node)) closeWorkspaceContextMenu() }
   const onKeyDown = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeWorkspaceContextMenu() }

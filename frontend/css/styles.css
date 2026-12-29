@@ -4070,7 +4070,9 @@ spinner (data-chat-timeline-scroll-generating): the affordance then
   color: var(--exec-mode-tint);
 }
 #execution-mode-select .kls-select-panel,
-.composer-execution-mode-select .kls-select-panel {
+.composer-execution-mode-select .kls-select-panel,
+.kls-select-panel.composer-execution-mode-select,
+.kls-select-panel[data-select-owner-id="execution-mode-select"] {
   width: max-content;
   min-width: 300px;
   max-width: min(380px, calc(100vw - 16px));
@@ -6483,11 +6485,13 @@ body.sidebar-collapsed #settings-view {
    friend mention lands; the shared wrapper's inline-block display would
    otherwise win over the hidden attribute. */
 :is(#friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select))[hidden] { display: none; }
-:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-panel {
+:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-panel,
+.kls-select-panel:is([data-select-owner-id="main-model-select"], [data-select-owner-id="side-model-select"], [data-select-owner-id="left-side-model-select"], [data-select-owner-id="friend-intent-select"], [data-select-owner-id="side-friend-intent-select"], [data-select-owner-id="left-side-friend-intent-select"]) {
   min-width: 188px;
   max-width: min(280px, calc(100vw - 16px));
 }
-:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-item-label {
+:is(#main-model-select, :is(#side-model-select, #left-side-model-select), #friend-intent-select, :is(#side-friend-intent-select, #left-side-friend-intent-select)) .kls-select-item-label,
+.kls-select-panel:is([data-select-owner-id="main-model-select"], [data-select-owner-id="side-model-select"], [data-select-owner-id="left-side-model-select"], [data-select-owner-id="friend-intent-select"], [data-select-owner-id="side-friend-intent-select"], [data-select-owner-id="left-side-friend-intent-select"]) .kls-select-item-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -6517,7 +6521,8 @@ body.sidebar-collapsed #settings-view {
 /* Composer run-context dropdown rows carry a 15px glyph to match the project /
    branch picker rows they sit beside (the generic 14px stays for settings
    menus). */
-.composer-context-row .kls-select-icon {
+.composer-context-row .kls-select-icon,
+.kls-select-panel[data-composer-context-row="1"] .kls-select-icon {
   width: 15px;
   height: 15px;
 }
@@ -6542,7 +6547,8 @@ body.sidebar-collapsed #settings-view {
 }
 /* Source menus cap at the chat source menu's width instead of stretching with
    the row copy; labels ellipsize past the cap. */
-.kls-select--source .kls-select-panel {
+.kls-select--source .kls-select-panel,
+.kls-select-panel.kls-select--source {
   min-width: 188px;
   max-width: min(280px, calc(100vw - 16px));
 }
@@ -6550,7 +6556,8 @@ body.sidebar-collapsed #settings-view {
    panel glued to the trigger instead of the chat-menu cap: a panel narrower
    than its own trigger reads as a misaligned dropdown. Row copy still
    ellipsizes past the cap. */
-.kls-select--source.kls-select-block .kls-select-panel {
+.kls-select--source.kls-select-block .kls-select-panel,
+.kls-select-panel.kls-select--source.kls-select-block {
   min-width: 128px;
   max-width: min(480px, calc(100vw - 16px));
 }
@@ -6575,6 +6582,25 @@ body.sidebar-collapsed #settings-view {
   font-weight: var(--weight-regular);
   line-height: 1.25;
 }
+/* Top-level pristine portal container for floating menus, dropdowns, popovers,
+   and tooltips. Always sits directly under body with no transform, filter,
+   backdrop-filter, or contain rules so position:fixed resolves against the true
+   viewport at every DPI scale factor. Zero-specificity :where() restores
+   pointer-events on children without overriding pointer-events:none tooltips. */
+#klaus-floating-root {
+  position: fixed;
+  inset: 0;
+  z-index: 10060;
+  pointer-events: none;
+  transform: none;
+  filter: none;
+  backdrop-filter: none;
+  contain: none;
+}
+:where(#klaus-floating-root > *) {
+  pointer-events: auto;
+}
+
 .kls-select-panel {
   position: fixed;
   min-width: 128px;

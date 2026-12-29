@@ -8,7 +8,8 @@ import { isKiroRoutingAlias, kiroThinkingLevel, kiroThinkingLevels, kiroThinking
 // thinking level; the panel lists models and opens a nested thinking-level menu.
 // Main and side composers keep independent session selections and menu visibility
 // state. React preserves row identity so submenu refs remain valid.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { mountRetainedIsland } from './retained-island'
 import { createVisibilityScope } from '../visibility-scope'
@@ -16,7 +17,13 @@ import { createStore, type StoreApi } from 'zustand/vanilla'
 import { useStore } from 'zustand'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../../app/overlay-registry'
-import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import {
+  autoUpdateFloating,
+  ensureFloatingRoot,
+  isInsideFloatingTarget,
+  positionFloatingRect,
+  watchDevicePixelRatio,
+} from '../../app/floating-position'
 import { knownModelSourceErrorText } from '../../app/model-source-errors'
 import { showToast } from '../../app/ui-shared'
 import { escapeHtml } from '../transcript/factories'
@@ -583,11 +590,12 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
     if (!open || !showSearch) setSearchQuery('')
   }, [open, showSearch])
 
-  // 外点/Escape/滚动关闭（对齐旧版三监听；root 内滚动不关）。
+  // Outside-click and Escape dismissal (recognizes portaled panel and submenu).
   useEffect(() => {
     if (!open) return
     const onDocClick = (event: MouseEvent) => {
-      if (!rootEl.contains(event.target as Node)) close()
+      if (isInsideFloatingTarget(event.target, rootEl, panelRef.current, submenuRef.current)) return
+      close()
     }
     const onKeydown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
@@ -598,61 +606,79 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
       }
       close()
     }
-    const onScroll = (event: globalThis.Event) => {
-      if (event.target instanceof Node && rootEl.contains(event.target)) return
-      close()
-    }
     document.addEventListener('click', onDocClick)
     document.addEventListener('keydown', onKeydown)
-    window.addEventListener('scroll', onScroll, true)
     return () => {
       document.removeEventListener('click', onDocClick)
       document.removeEventListener('keydown', onKeydown)
-      window.removeEventListener('scroll', onScroll, true)
     }
   }, [open])
 
-  // Position above the trigger like the other composer pickers. Fall back below
-  // only when the viewport does not leave enough room above. Measure in the same
-  // commit so the reasoning submenu reads the final panel geometry.
-  useEffect(() => {
+  // Position above the trigger before first paint using the unified floating
+  // engine so entrance animations, short viewports, and multi-DPI scale factors
+  // never cause a jump or clipping.
+  useLayoutEffect(() => {
     if (!open || !panelRef.current || !triggerRef.current) return
     const targetPanel = panelRef.current
-    const rect = triggerRef.current.getBoundingClientRect()
-    targetPanel.style.left = `${rect.left}px`
-    targetPanel.style.right = 'auto'
-    const pr = targetPanel.getBoundingClientRect()
-    const above = rect.top - pr.height - 4
-    targetPanel.style.top = `${above >= 8 ? above : Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - pr.height - 8))}px`
-    const maxRight = effectiveViewportRight(rect.left) - 8
-    if (pr.right > maxRight) {
-      targetPanel.style.left = `${Math.max(8, Math.min(rect.right - pr.width, maxRight - pr.width))}px`
-    }
-    // 打开时让选中模型在固定高度列表里可见。
+    const handle = autoUpdateFloating(triggerRef.current, targetPanel, {
+      placement: 'top',
+      align: 'start',
+      offset: 4,
+      margin: 8,
+      maxHeightCap: Math.max(120, window.innerHeight - 24),
+      scrollBehavior: 'reposition',
+      onDisconnect: close,
+    })
     targetPanel.querySelector(`.${styles['main-model-list']} .kls-select-item.is-selected`)?.scrollIntoView({ block: 'nearest' })
     if (showSearch) {
       searchInputRef.current?.focus({ preventScroll: true })
     }
+    return () => handle.dispose()
   }, [open, items, value, showSearch])
 
-  // 子菜单定位：右侧优先，放不下翻左；纵向对齐锚点行并 clamp 视口。
-  // 锚点每次都从 ref 现取——面板内容随 items/档位重渲，缓存下来的节点会被换掉，
-  // 拿它测 rect 会得到全 0 而把子菜单甩到视口左上角。
-  // 子菜单在本次提交里已可见，尺寸直接同步测量，不留 rAF 期间状态漂移的窗口。
-  useEffect(() => {
+  // Submenu positioning: right of panel first, flipping left when space runs
+  // out, vertically aligned to the hovered row with device-pixel snapping.
+  useLayoutEffect(() => {
     const submenu = submenuRef.current
     const panel = panelRef.current
     const anchor = submenuKind === 'context' ? contextRowRef.current : submenuKind === 'max' ? maxRowRef.current : thinkingRowRef.current
     if (!submenuVisible || !submenu || !panel || !anchor) return
-    const anchorRect = anchor.getBoundingClientRect()
-    const panelRect = panel.getBoundingClientRect()
-    const sr = submenu.getBoundingClientRect()
-    const rightLeft = panelRect.right + 6
-    const leftLeft = panelRect.left - sr.width - 6
-    const maxRight = effectiveViewportRight(panelRect.left) - 8
-    submenu.style.left = `${rightLeft + sr.width <= maxRight ? rightLeft : Math.max(8, leftLeft)}px`
-    submenu.style.top = `${Math.min(Math.max(8, anchorRect.top), Math.max(8, window.innerHeight - sr.height - 8))}px`
-    submenu.style.right = 'auto'
+    const placeSubmenu = () => {
+      if (!submenu.isConnected || !panel.isConnected || !anchor.isConnected) return
+      const anchorRect = anchor.getBoundingClientRect()
+      const panelRect = panel.getBoundingClientRect()
+      positionFloatingRect(
+        {
+          left: panelRect.left,
+          right: panelRect.right,
+          width: panelRect.width,
+          top: anchorRect.top,
+          bottom: anchorRect.bottom,
+          height: anchorRect.height,
+        },
+        submenu,
+        { placement: 'right', align: 'start', offset: 6, margin: 8 },
+      )
+    }
+    placeSubmenu()
+    const onResize = () => placeSubmenu()
+    window.addEventListener('resize', onResize)
+    window.visualViewport?.addEventListener('resize', onResize)
+    const stopDpr = watchDevicePixelRatio(onResize)
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(onResize)
+      try {
+        ro.observe(panel)
+        ro.observe(submenu)
+      } catch {}
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.visualViewport?.removeEventListener('resize', onResize)
+      stopDpr()
+      ro?.disconnect()
+    }
   }, [submenuVisible, submenuKind, items, value, thinkingLevel])
 
   const thinkingRowLabel = thinkingPresentation.showBadge ? thinkingPresentation.label : ''
@@ -683,35 +709,16 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
     tooltipFreeZone,
   })
 
-  return (
-    <>
-      <button
-        type="button" className="kls-select-trigger" aria-haspopup="menu" aria-expanded={open ? 'true' : 'false'}
-        disabled={disabled}
-        ref={triggerRef}
-        {...(titleKey ? { 'data-i18n-title': titleKey } : {})}
-        {...(title && !runningTip ? { title } : {})}
-        {...(runningTip ? { 'data-klaus-tip': runningTip, 'data-klaus-tip-placement': 'top' } : {})}
-        onClick={(event) => {
-          event.stopPropagation()
-          const action = modelSelectTriggerAction(items, open)
-          if (action === 'empty') {
-            onEmptyClick?.()
-            return
-          }
-          if (action === 'close') close()
-          else {
-            // Opening claims the app-wide overlay registry: every other open
-            // popover (permission picker, plus menu, slash menu, sidebar quota
-            // popover, user menu, page dropdowns) closes first.
-            claimOverlay(overlayIdForElement(rootEl, 'model-select'))
-            rootEl.classList.add('open')
-            store.setState({ open: true })
-          }
-        }}
-        dangerouslySetInnerHTML={{ __html: `<span class="kls-select-text ${styles['main-model-trigger-text']}">${triggerHtml}</span>${rawIconHtml('chevron-down', { cls: 'kls-select-caret', size: 12 })}` }}
-      />
-      <div className={`kls-select-panel ${styles['main-model-menu-panel']}`} hidden={!open} ref={panelRef}>
+  const portalTarget = open && rootEl?.ownerDocument?.body ? ensureFloatingRoot(rootEl.ownerDocument) : null
+  const panelOwnerId = rootEl?.id || undefined
+
+  const panelNode = (
+      <div
+        className={`kls-select-panel kls-select--flat ${styles['main-model-menu-panel']}`}
+        data-select-owner-id={panelOwnerId}
+        hidden={!open}
+        ref={panelRef}
+      >
         {showSearch && (
           <div className={styles['main-model-search']} onClick={event => event.stopPropagation()}>
             <span className={styles['main-model-search-icon']} aria-hidden="true">
@@ -867,8 +874,11 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
           </>
         )}
       </div>
+  )
+  const submenuNode = (
       <div
-        className={`kls-select-panel ${styles['main-model-submenu-panel']}`}
+        className={`kls-select-panel kls-select--flat ${styles['main-model-submenu-panel']}`}
+        data-select-owner-id={panelOwnerId}
         hidden={!submenuVisible}
         ref={submenuRef}
         role="menu"
@@ -897,6 +907,35 @@ function ModelSelectMenu({ store, onEmptyClick, saveModel, saveThinkingLevel, sa
           )
         })}
       </div>
+  )
+
+  return (
+    <>
+      <button
+        type="button" className="kls-select-trigger" aria-haspopup="menu" aria-expanded={open ? 'true' : 'false'}
+        disabled={disabled}
+        ref={triggerRef}
+        {...(titleKey ? { 'data-i18n-title': titleKey } : {})}
+        {...(title && !runningTip ? { title } : {})}
+        {...(runningTip ? { 'data-klaus-tip': runningTip, 'data-klaus-tip-placement': 'top' } : {})}
+        onClick={(event) => {
+          event.stopPropagation()
+          const action = modelSelectTriggerAction(items, open)
+          if (action === 'empty') {
+            onEmptyClick?.()
+            return
+          }
+          if (action === 'close') close()
+          else {
+            claimOverlay(overlayIdForElement(rootEl, 'model-select'))
+            rootEl.classList.add('open')
+            store.setState({ open: true })
+          }
+        }}
+        dangerouslySetInnerHTML={{ __html: `<span class="kls-select-text ${styles['main-model-trigger-text']}">${triggerHtml}</span>${rawIconHtml('chevron-down', { cls: 'kls-select-caret', size: 12 })}` }}
+      />
+      {portalTarget ? createPortal(panelNode, portalTarget) : panelNode}
+      {portalTarget ? createPortal(submenuNode, portalTarget) : submenuNode}
     </>
   )
 }

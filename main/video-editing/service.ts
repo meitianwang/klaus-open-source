@@ -142,6 +142,10 @@ export class VideoEditingService {
     if (this.closed || !this.activeId || !this.bounds || this.options.window.isDestroyed()) return;
     this.editors.get(this.activeId)?.view.setBounds(this.rectangle(this.bounds));
   };
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window && window !== this.options.window) return;
+    this.resize();
+  }
   private fail(editor: Editor, error: string): void {
     editor.ready = false;
     editor.failure = error;

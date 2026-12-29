@@ -318,6 +318,7 @@ export class DesignService {
       if (bounds && !editor.window.isDestroyed()) editor.view.setBounds(this.rectangle(bounds, editor.window));
     }
   };
+  syncDisplayMetrics(): void { this.resize(); }
   private key(owner: string, id: string): string { return `${owner}:${id}`; }
   private async editor(owner: string, id: string): Promise<Editor> {
     const key = this.key(owner, id), current = this.editors.get(key);

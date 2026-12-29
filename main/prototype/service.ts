@@ -128,6 +128,10 @@ export class PrototypeService {
     if (this.closed || !this.activeId || !this.bounds || this.options.window.isDestroyed()) return;
     this.editors.get(this.activeId)?.view.setBounds(this.rectangle(this.bounds));
   };
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window && window !== this.options.window) return;
+    this.resize();
+  }
   private waitUntilReady(editor: EditorView): Promise<void> {
     if (editor.failure) return Promise.reject(new Error(editor.failure));
     if (editor.ready) return Promise.resolve();

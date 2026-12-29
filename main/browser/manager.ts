@@ -1113,6 +1113,12 @@ export class BrowserManager {
     return this.ok();
   }
 
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (this.disposed) return;
+    if (window && window !== this.options.window) return;
+    this.present();
+  }
+
   private detach(): void {
     if (!this.shown) return;
     const page = this.shown;

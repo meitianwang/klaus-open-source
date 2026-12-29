@@ -22,6 +22,12 @@ import { useT } from '../../i18n'
 import { queryClient } from '../../app/query-client'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
 import {
+  currentDevicePixelRatio,
+  snapFloorToDevicePixel,
+  snapToDevicePixel,
+  watchDevicePixelRatio,
+} from '../../app/floating-position'
+import {
   botsQueryKey, BOTS_STALE_MS, fetchBotRows, projectBotRows,
   conversationsQueryKey, CONVERSATIONS_STALE_MS, CONVERSATION_QUERY_DEBOUNCE_MS,
   devicesQueryKey, DEVICES_STALE_MS, friendsQueryKey, FRIENDS_STALE_MS, fetchFriendRows, projectFriendRows,
@@ -656,22 +662,24 @@ function SlashMenuBody({ store, actions, container, anchorElements }: {
     if (!wrapper || !anchor) return
     const position = () => {
       const rect = anchor.getBoundingClientRect()
+      const dpr = currentDevicePixelRatio(window)
       const edge = 8, gap = mode === 'workspace' ? 12 : 6
       const above = Math.max(0, rect.top - gap - 48)
       const below = Math.max(0, window.innerHeight - rect.bottom - gap - edge)
       const openAbove = above >= Math.min(120, below)
       const rightLimit = effectiveViewportRight(rect.left)
-      const width = Math.min(Math.max(0, rightLimit - edge * 2), rect.width)
+      const width = snapFloorToDevicePixel(Math.min(Math.max(0, rightLimit - edge * 2), rect.width), dpr)
       container.style.width = `${width}px`
-      container.style.left = `${Math.max(edge, Math.min(rect.left, rightLimit - width - edge))}px`
+      container.style.left = `${snapToDevicePixel(Math.max(edge, Math.min(rect.left, rightLimit - width - edge)), dpr)}px`
       container.style.right = 'auto'
-      const available = openAbove ? above : below
+      const available = snapFloorToDevicePixel(openAbove ? above : below, dpr)
       container.style.setProperty('--composer-overlay-available-height', `${available}px`)
       container.style.maxHeight = mode === 'workspace' ? 'min(var(--context-menu-max-height), var(--composer-overlay-available-height))' : `${Math.min(280, available)}px`
-      container.style.top = openAbove ? 'auto' : `${rect.bottom + gap}px`
-      container.style.bottom = openAbove ? `${window.innerHeight - rect.top + gap}px` : 'auto'
+      container.style.top = openAbove ? 'auto' : `${snapToDevicePixel(rect.bottom + gap, dpr)}px`
+      container.style.bottom = openAbove ? `${snapToDevicePixel(window.innerHeight - rect.top + gap, dpr)}px` : 'auto'
     }
     const onScroll = (event: Event) => {
+      if (event.target instanceof Node && container.contains(event.target)) return
       if (event.target instanceof Element && event.target.contains(anchor)) {
         store.setState({ mode: null, slashItems: [], mentionRequest: null, mentionSelectable: [], activeIdx: -1 })
       }
@@ -686,12 +694,18 @@ function SlashMenuBody({ store, actions, container, anchorElements }: {
     observer.observe(wrapper)
     observer.observe(anchor)
     window.addEventListener('resize', schedulePosition)
+    window.visualViewport?.addEventListener('resize', schedulePosition)
+    window.visualViewport?.addEventListener('scroll', schedulePosition)
     window.addEventListener('scroll', onScroll, true)
+    const stopDpr = watchDevicePixelRatio(schedulePosition)
     return () => {
       observer.disconnect()
       if (positionFrame !== null) cancelAnimationFrame(positionFrame)
       window.removeEventListener('resize', schedulePosition)
+      window.visualViewport?.removeEventListener('resize', schedulePosition)
+      window.visualViewport?.removeEventListener('scroll', schedulePosition)
       window.removeEventListener('scroll', onScroll, true)
+      stopDpr()
     }
   }, [anchorElements, container, mode, store])
 

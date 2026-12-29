@@ -13,6 +13,7 @@
 // native element stays hidden; video shows the native player, which is the
 // only honest control surface for a format with dimensions we do not know.
 import { fileExtension } from '../../../../contracts/file-citation'
+import { autoUpdateFloating, ensureFloatingRoot } from '../../app/floating-position'
 import { writeClipboardText } from '../../clipboard'
 import { claimOverlay, overlayIdForElement, registerOverlay } from '../../app/overlay-registry'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
@@ -243,16 +244,7 @@ function buildMenuButton(name: string, path: string, sessionId: string, src: str
     }
     menu.dataset.mediaSrc = src
     // Keep the popup outside the card and transcript clipping containers.
-    document.body.appendChild(menu)
-    const anchor = button.getBoundingClientRect()
-    const bounds = menu.getBoundingClientRect()
-    const inset = 8
-    const gap = 4
-    const top = anchor.bottom + gap + bounds.height <= window.innerHeight - inset
-      ? anchor.bottom + gap : anchor.top - gap - bounds.height
-    const rightLimit = effectiveViewportRight(anchor.left)
-    menu.style.left = `${Math.max(inset, Math.min(anchor.right - bounds.width, rightLimit - bounds.width - inset))}px`
-    menu.style.top = `${Math.max(inset, Math.min(top, window.innerHeight - bounds.height - inset))}px`
+    ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
     button.setAttribute('aria-expanded', 'true')
     button.setAttribute('aria-controls', menu.id)
 
@@ -262,8 +254,18 @@ function buildMenuButton(name: string, path: string, sessionId: string, src: str
       if (!button.isConnected || !menu.isConnected) closeMenu()
     })
     const unregister = registerOverlay(overlayId, () => closeMenu())
+    const floating = autoUpdateFloating(button, menu, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 4,
+      margin: 8,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => closeMenu(),
+      onDisconnect: () => closeMenu(),
+    })
     activeMenu = { button, close: (restoreFocus = false) => {
       activeMenu = null
+      floating.dispose()
       listeners.abort()
       observer.disconnect()
       unregister()

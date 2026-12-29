@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { effectiveViewportRight } from '../../app/native-overlay-inset'
+import { autoUpdateFloating, ensureFloatingRoot, snapFloorToDevicePixel } from '../../app/floating-position'
 import { RawHtml } from '../../components/RawHtml'
 import { renderMarkdownHtml } from '../markdown'
 
@@ -106,18 +107,22 @@ export function QueueMessagePreview({ text, summary, sessionId, children, disabl
   useLayoutEffect(() => {
     if (!open || !content.current || !trigger.current) return
     const panel = content.current
-    const anchor = trigger.current.getBoundingClientRect()
-    const rightLimit = effectiveViewportRight(anchor.left)
-    const width = Math.min(520, Math.max(240, rightLimit - 32))
+    const anchor = trigger.current
+    const rightLimit = effectiveViewportRight(anchor.getBoundingClientRect().left)
+    const width = snapFloorToDevicePixel(Math.min(520, Math.max(240, rightLimit - 32)))
     panel.style.width = `${width}px`
-    const above = anchor.top - 24, below = window.innerHeight - anchor.bottom - 24
-    const placeAbove = above >= 180 || above >= below
-    const maxAvailableHeight = Math.max(40, placeAbove ? above : below)
-    panel.style.maxHeight = `${Math.min(440, maxAvailableHeight)}px`
-    const rect = panel.getBoundingClientRect()
-    panel.style.left = `${Math.max(16, Math.min(anchor.left, rightLimit - rect.width - 16))}px`
-    panel.style.top = `${Math.max(16, Math.min(window.innerHeight - rect.height - 16,
-      placeAbove ? anchor.top - rect.height - 14 : anchor.bottom + 14))}px`
+    const handle = autoUpdateFloating(anchor, panel, {
+      placement: 'top',
+      align: 'start',
+      offset: 14,
+      margin: 16,
+      maxHeightCap: 440,
+      minUsableHeight: 180,
+      scrollBehavior: 'close',
+      onAnchorScroll: () => close(),
+      onDisconnect: () => close(),
+    })
+    return () => handle.dispose()
   }, [open, fullText, previewHtml])
 
   useEffect(() => {
@@ -196,7 +201,7 @@ export function QueueMessagePreview({ text, summary, sessionId, children, disabl
       <div ref={content} id={id} role="dialog" aria-modal="false" aria-label={fullText}
         tabIndex={-1} className="follow-up-full-preview" onPointerEnter={cancel} onPointerLeave={event => { exitPoint.current = { x: event.clientX, y: event.clientY, from: 'content' }; scheduleClose() }}>
         <RawHtml tag="div" className="follow-up-full-preview-text follow-up-full-preview-md" html={previewHtml} />
-      </div>, document.body,
+      </div>, ensureFloatingRoot() ?? document.body,
     ) : null}
   </>
 }

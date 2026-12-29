@@ -364,6 +364,7 @@ export class PptService {
     return { x, y, width: Math.max(1, Math.min(width! - x, Math.round(Number(fields.width) * zoom))), height: Math.max(1, Math.min(height! - y, Math.round(Number(fields.height) * zoom))) };
   }
   private readonly resize = (): void => { for (const [id, editor] of this.active) { const bounds = this.bounds.get(id); if (bounds && !editor.window.isDestroyed()) editor.view.setBounds(this.rectangle(bounds, editor.window)); } };
+  syncDisplayMetrics(): void { this.resize(); }
   private key(owner: string, id: string): string { return `${owner}:${id}`; }
   private async editor(owner: string, id: string): Promise<Editor> {
     const key = this.key(owner, id), current = this.editors.get(key);

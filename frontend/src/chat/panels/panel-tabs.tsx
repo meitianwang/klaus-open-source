@@ -45,6 +45,7 @@ import styles from './panels.module.css'
 import type { SideTaskQuotePanel } from '../../../../contracts/side-task-quotes'
 import { attachSideTaskComposerDropZone, isMainComposerElement, isReferencableSideTask, isSideTaskOwnedBySession } from './side-task-cross-reference'
 import { browserTabAudioAriaLabel, browserTabAudioIcon, browserTabMuteMenuLabel, hasBrowserTabAudioControl } from './browser-tab-audio'
+import { autoUpdateFloating, ensureFloatingRoot, positionFloatingAtPoint } from '../../app/floating-position'
 
 const w = () => window as any
 const tt = (key: string): string => w().tt?.(key) || key
@@ -2203,30 +2204,6 @@ function buildContextItems(tab: Tab): CtxItem[] {
 }
 
 // ── Components ────────────────────────────────────────────────────────────
-// Both header dropdowns (`+` and `more`) hang from their own trigger, down and
-// to the left, instead of being pinned to the panel's right edge — a menu that
-// opens 600px away from the button it belongs to reads as a stray box.
-function anchorMenuToTrigger(menu: HTMLElement | null, trigger: HTMLElement | null) {
-  if (!menu || !trigger) return
-  const host = menu.offsetParent as HTMLElement | null
-  if (!host) return
-  const hostRect = host.getBoundingClientRect()
-  const btnRect = trigger.getBoundingClientRect()
-  const width = menu.offsetWidth
-  const margin = 8
-  const wanted = btnRect.right - hostRect.left - width
-  const maxLeft = Math.max(margin, hostRect.width - width - margin)
-  menu.style.right = 'auto'
-  menu.style.left = `${Math.max(margin, Math.min(wanted, maxLeft))}px`
-  menu.style.top = `${Math.round(btnRect.bottom - hostRect.top) + 4}px`
-}
-
-// The embedded browser is a NATIVE view: it paints above every HTML layer, so
-// no z-index can put a menu in front of it. While a header menu is open the
-// runtime steps aside, and it comes back when the menu closes.
-//
-// One implementation serves both dropdowns: same metrics, same icon column,
-// same dismissal.
 function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
   id: string
   labelledBy: string
@@ -2236,10 +2213,21 @@ function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
 }) {
   const open = !!items
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || !menuRef.current) return
     const trigger = document.getElementById(labelledBy)
-    anchorMenuToTrigger(menuRef.current, trigger)
-  }, [open, items])
+    if (!trigger) return
+    const handle = autoUpdateFloating(trigger, menuRef.current, {
+      placement: 'bottom',
+      align: 'end',
+      offset: 4,
+      margin: 8,
+      respectNativeOverlayInset: false,
+      scrollBehavior: 'close',
+      onAnchorScroll: onClose,
+      onDisconnect: onClose,
+    })
+    return () => handle.dispose()
+  }, [open, items, labelledBy, onClose])
   useEffect(() => {
     if (!open) return
     void w().klausSuspendBrowserForOverlay?.()
@@ -2265,7 +2253,7 @@ function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
       void w().klausResumeNovelStudioAfterOverlay?.()
     }
   }, [open])
-  return (
+  const node = (
     <div id={id} className={`${styles['artifacts-menu']}${open ? '' : ' hidden'}`} role="menu" aria-labelledby={labelledBy} ref={menuRef}>
       {(items || []).map((item, index) => (
         <button
@@ -2289,6 +2277,8 @@ function HeaderMenu({ id, labelledBy, items, menuRef, onClose }: {
       ))}
     </div>
   )
+  const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot(document) ?? document.body) : null
+  return portalTarget ? createPortal(node, portalTarget) : node
 }
 
 function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items: CtxItem[]; onClose: () => void }) {
@@ -2296,10 +2286,10 @@ function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items:
   useLayoutEffect(() => {
     const menu = ref.current
     if (!menu) return
-    const rect = menu.getBoundingClientRect()
-    const margin = 8
-    menu.style.left = `${Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin))}px`
-    menu.style.top = `${Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin))}px`
+    positionFloatingAtPoint({ x, y }, menu, {
+      margin: 8,
+      respectNativeOverlayInset: false,
+    })
   }, [x, y])
   useEffect(() => {
     void w().klausSuspendBrowserForOverlay?.()
@@ -2339,7 +2329,7 @@ function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items:
     }
   }, [])
   // Same class as the workspace tab menu so both strips share one visual.
-  return (
+  const menuNode = (
     <div className="workspace-context-menu workspace-tab-context-menu" role="menu" ref={ref}>
       {items.map((item, index) => (
         <Fragment key={index}>
@@ -2361,6 +2351,8 @@ function TabContextMenu({ x, y, items, onClose }: { x: number; y: number; items:
       ))}
     </div>
   )
+  const portalTarget = typeof document !== 'undefined' ? (ensureFloatingRoot(document) ?? document.body) : null
+  return portalTarget ? createPortal(menuNode, portalTarget) : menuNode
 }
 
 function clearDropMarkers(scroller: HTMLElement | null) {

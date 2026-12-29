@@ -813,7 +813,6 @@
 .tc-preview {
   position: fixed;
   z-index: 60;
-  transform: translateY(-100%);
   pointer-events: none;
 }
 

@@ -1,7 +1,7 @@
 {
   "summary": {
     "invokeDeclared": 923,
-    "pushDeclared": 106
+    "pushDeclared": 107
   },
   "rows": [
     {
@@ -3698,6 +3698,10 @@
     },
     {
       "channel": "agents:progress",
+      "kind": "push"
+    },
+    {
+      "channel": "app:display-metrics-changed",
       "kind": "push"
     },
     {

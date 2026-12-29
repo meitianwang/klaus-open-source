@@ -174,6 +174,14 @@ export class EquityResearchService {
     }
   }
 
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window) {
+      this.resizeWindow(window.webContents.id);
+      return;
+    }
+    for (const windowId of this.trackedWindows.keys()) this.resizeWindow(windowId);
+  }
+
   private writeRoots(owner: string): string[] {
     const roots = this.options.writeRoots ? this.options.writeRoots(owner) : this.options.readRoots(owner).slice(0, -1);
     const effective = roots.length ? roots : this.options.readRoots(owner).slice(0, 1);

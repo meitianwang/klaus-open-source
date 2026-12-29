@@ -181,6 +181,14 @@ export class PhotoEditingService {
     }
   }
 
+  syncDisplayMetrics(window?: BrowserWindow): void {
+    if (window) {
+      this.resizeWindow(window.webContents.id);
+      return;
+    }
+    for (const windowId of this.trackedWindows.keys()) this.resizeWindow(windowId);
+  }
+
   private readRoots(owner: string): string[] {
     return this.options.readRoots(owner).flatMap(candidate => {
       try {

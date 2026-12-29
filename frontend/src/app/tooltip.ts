@@ -4,7 +4,11 @@
 // because their icons have no visible labels; the observer keeps every other
 // dynamic and static sidebar control tooltip-free.
 //（迁自 js/tooltip.js，逻辑原样。）
-import { effectiveViewportRight } from './native-overlay-inset'
+import {
+  DISPLAY_METRICS_CHANGED_EVENT,
+  ensureFloatingRoot,
+  positionFloatingElement,
+} from './floating-position'
 
 const SHOW_DELAY = 120
 const HIDE_DELAY = 60
@@ -20,7 +24,7 @@ function ensureTip() {
   tipEl = document.createElement('div')
   tipEl.className = 'klaus-tip'
   tipEl.setAttribute('role', 'tooltip')
-  document.body.appendChild(tipEl)
+  ;(ensureFloatingRoot(document) ?? document.body).appendChild(tipEl)
   return tipEl
 }
 
@@ -78,46 +82,16 @@ function preferredPlacement(el: HTMLElement) {
 
 function position(el: HTMLElement) {
   const t = ensureTip()
-  const rect = el.getBoundingClientRect()
-  // Reset to measure natural size each time (text varies). The bubble wraps,
-  // so its shrink-to-fit width depends on the room to the right of `left`:
-  // measuring while the PREVIOUS hover's `left` is still applied squeezed a
-  // tip near the window edge into a tall narrow column. Park it at the origin
-  // first so the measurement sees the full viewport. Safe to do here because
-  // position() only runs from show() while the bubble is still transparent,
-  // and the layout read below happens before the frame paints.
-  t.style.maxWidth = '240px'
-  t.style.left = '0px'
-  t.style.top = '0px'
-  const tipRect = t.getBoundingClientRect()
-  const margin = 6
   const preferred = preferredPlacement(el)
-  const rightLimit = effectiveViewportRight(rect.left)
-  if (preferred === 'left' || preferred === 'right') {
-    const fitsLeft = rect.left - tipRect.width - margin >= 8
-    const fitsRight = rect.right + margin + tipRect.width <= rightLimit - 8
-    const placeLeft = preferred === 'left' ? fitsLeft || !fitsRight : !fitsRight && fitsLeft
-    let x = placeLeft ? rect.left - tipRect.width - margin : rect.right + margin
-    x = Math.max(8, Math.min(rightLimit - tipRect.width - 8, x))
-    let y = rect.top + rect.height / 2 - tipRect.height / 2
-    y = Math.max(8, Math.min(window.innerHeight - tipRect.height - 8, y))
-    t.style.left = x + 'px'
-    t.style.top = y + 'px'
-    t.dataset.placement = placeLeft ? 'left' : 'right'
-    return
-  }
-  const fitsAbove = rect.top - tipRect.height - margin >= 8
-  const fitsBelow = rect.bottom + margin + tipRect.height <= window.innerHeight - 8
-  let placeAbove = !fitsBelow
-  if (preferred === 'top') placeAbove = fitsAbove || !fitsBelow
-  if (preferred === 'bottom') placeAbove = !fitsBelow && fitsAbove
-  let y = placeAbove ? rect.top - tipRect.height - margin : rect.bottom + margin
-  y = Math.max(8, Math.min(window.innerHeight - tipRect.height - 8, y))
-  let x = rect.left + rect.width / 2 - tipRect.width / 2
-  x = Math.max(8, Math.min(rightLimit - tipRect.width - 8, x))
-  t.style.left = x + 'px'
-  t.style.top = y + 'px'
-  t.dataset.placement = placeAbove ? 'top' : 'bottom'
+  t.style.maxWidth = '240px'
+  const result = positionFloatingElement(el, t, {
+    placement: preferred || 'bottom',
+    align: 'center',
+    offset: 6,
+    margin: 8,
+    constrainHeight: false,
+  })
+  t.dataset.placement = result.placement
 }
 
 function renderTipContent(t: HTMLDivElement, text: string, detail: string) {
@@ -272,3 +246,4 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide() }, 
 window.addEventListener('blur', hide)
 window.addEventListener('scroll', hide, true)
 window.addEventListener('resize', hide)
+window.addEventListener(DISPLAY_METRICS_CHANGED_EVENT, hide)
