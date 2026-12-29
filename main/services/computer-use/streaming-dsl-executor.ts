@@ -56,31 +56,73 @@ export interface StreamingDslExecutorDeps {
 const MAX_LINE_BYTES = 4096;
 const MAX_RESPONSE_BUFFER_BYTES = 64 * 1024;
 
+function stripSingleSideSuffix(token: string): string {
+  if (token.endsWith('_l') || token.endsWith('_r')) {
+    return token.slice(0, -2);
+  }
+  return token;
+}
+
+function classifyCanonicalModifier(token: string): 'cmd' | 'ctrl' | 'alt' | 'shift' | null {
+  const stripped = stripSingleSideSuffix(token);
+  if (
+    stripped === 'cmd' || stripped === 'command' || stripped === 'meta'
+    || stripped === 'super' || stripped === 'win' || stripped === 'windows'
+    || stripped === 'controlormeta' || stripped === 'cmdorctrl' || stripped === 'commandorcontrol'
+  ) {
+    return 'cmd';
+  }
+  if (stripped === 'ctrl' || stripped === 'control') return 'ctrl';
+  if (stripped === 'alt' || stripped === 'option' || stripped === 'opt') return 'alt';
+  if (stripped === 'shift') return 'shift';
+  return null;
+}
+
+/**
+ * Detects malformed multi-part key chords whose non-final/extra tokens are not
+ * valid canonical modifiers after stripping at most ONE trailing `_l`/`_r`
+ * (e.g. `cmd_l_r+q`, `c_lmd+q`, `cmd+`). Such chords fail closed across every layer.
+ */
+export function hasMalformedKeyChord(rawCombo: string): boolean {
+  const cleaned = rawCombo.replace(/\s+/g, '').toLowerCase();
+  if (!cleaned) return false;
+  const rawParts = cleaned.split('+');
+  if (rawParts.length < 2) return false;
+  if (rawParts.some(part => !part)) return true;
+  let nonModifierCount = 0;
+  for (const part of rawParts) {
+    if (classifyCanonicalModifier(part) === null) {
+      nonModifierCount += 1;
+    }
+  }
+  return nonModifierCount !== 1;
+}
+
 /**
  * Canonicalizes modifier aliases and key names into an order-independent set so
  * permutations (`shift+cmd+delete`), platform aliases (`super+q`, `option+f4`,
- * `controlormeta+q`), and whitespace/tabs (`Cmd\t+\tQ`) cannot bypass confirmation.
+ * `controlormeta+q`), single side suffixes (`cmd_l+q`, `super_r+w`), malformed
+ * tokens (`cmd_l_r+q`, `c_lmd+q`), and whitespace/tabs (`Cmd\t+\tQ`) cannot bypass confirmation.
  */
 export function isHighRiskKeyCombo(rawCombo: string): boolean {
   const cleaned = rawCombo.replace(/\s+/g, '').toLowerCase();
   if (!cleaned) return false;
+  const rawParts = cleaned.split('+');
+  if (rawParts.length >= 2 && rawParts.some(part => !part)) {
+    return true;
+  }
   const mods = new Set<string>();
   let mainKey: string | null = null;
-  for (const part of cleaned.split('+').filter(Boolean)) {
-    const stripped = part.replace(/_l$|_r$/, '');
-    if (
-      stripped === 'cmd' || stripped === 'command' || stripped === 'meta'
-      || stripped === 'super' || stripped === 'win' || stripped === 'windows'
-      || stripped === 'controlormeta' || stripped === 'cmdorctrl' || stripped === 'commandorcontrol'
-    ) {
-      mods.add('cmd');
-    } else if (stripped === 'ctrl' || stripped === 'control') {
-      mods.add('ctrl');
-    } else if (stripped === 'alt' || stripped === 'option' || stripped === 'opt') {
-      mods.add('alt');
-    } else if (stripped === 'shift') {
-      mods.add('shift');
-    } else if (stripped === 'return' || stripped === 'enter' || stripped === 'kp_enter') {
+  let nonModifierCount = 0;
+  for (const part of rawParts.filter(Boolean)) {
+    const mod = classifyCanonicalModifier(part);
+    if (mod) {
+      mods.add(mod);
+      continue;
+    }
+    nonModifierCount += 1;
+    const stripped = stripSingleSideSuffix(part);
+    if (stripped === 'return' || stripped === 'enter' || stripped === 'kp_enter') {
       mainKey = 'return';
     } else if (
       stripped === 'backspace' || stripped === 'delete' || stripped === 'del'
@@ -91,6 +133,7 @@ export function isHighRiskKeyCombo(rawCombo: string): boolean {
       mainKey = stripped;
     }
   }
+  if (nonModifierCount > 1) return true;
   if (!mainKey) return false;
   if (mods.has('cmd') && (mainKey === 'q' || mainKey === 'w')) return true;
   if (mods.has('alt') && mainKey === 'f4') return true;
@@ -381,7 +424,50 @@ export class StreamingDslExecutor {
       const startedAtMs = Date.now();
       if (state.firstActionStartedAtMs === null) state.firstActionStartedAtMs = startedAtMs;
 
-      if (envelope.requiresConfirmation || envelope.action.requiresConfirmation) {
+      // Host-independent fail-closed checks on direct enqueueEnvelope calls:
+      // 1) Block non-http(s) URLs before execution regardless of upstream flags.
+      if (envelope.action.kind === 'open_url') {
+        const rawUrl = typeof envelope.action.payload.url === 'string' ? envelope.action.payload.url : '';
+        if (!isSafeHttpUrl(rawUrl)) {
+          state.records.push({
+            responseId: envelope.responseId,
+            actionId: envelope.actionId,
+            seq: envelope.seq,
+            kind: envelope.action.kind,
+            dispatchedAtMs: envelope.dispatchedAtMs,
+            startedAtMs,
+            finishedAtMs: Date.now(),
+            status: 'denied',
+            error: 'Unsafe URL protocol rejected',
+          });
+          this.deps.onStatusChange?.({ phase: 'denied', responseId: envelope.responseId, actionId: envelope.actionId, reason: 'unsafe_url' });
+          return;
+        }
+      }
+      // 2) Reject malformed modifier chords (e.g. cmd_l_r+q, c_lmd+q) outright.
+      if (envelope.action.kind === 'key') {
+        const combo = typeof envelope.action.payload.combo === 'string'
+          ? envelope.action.payload.combo
+          : (typeof envelope.action.payload.key === 'string' ? envelope.action.payload.key : '');
+        if (hasMalformedKeyChord(combo)) {
+          state.records.push({
+            responseId: envelope.responseId,
+            actionId: envelope.actionId,
+            seq: envelope.seq,
+            kind: envelope.action.kind,
+            dispatchedAtMs: envelope.dispatchedAtMs,
+            startedAtMs,
+            finishedAtMs: Date.now(),
+            status: 'denied',
+            error: 'Malformed keyboard modifier chord rejected',
+          });
+          this.deps.onStatusChange?.({ phase: 'denied', responseId: envelope.responseId, actionId: envelope.actionId, reason: 'malformed_key_chord' });
+          return;
+        }
+      }
+
+      const requiresConfirmation = envelope.requiresConfirmation || dslActionRequiresConfirmation(envelope.action);
+      if (requiresConfirmation) {
         if (!this.deps.confirmAction) {
           state.cancelled = true;
           state.controller.abort(new Error('Confirmation gate is required for this action'));

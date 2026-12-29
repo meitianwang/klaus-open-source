@@ -246,6 +246,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       const action = envelope.action;
       const p = action.payload;
       const sessionId = activeCompanionSessionId ?? 'companion-dsl';
+      const dslTurnId = deps.currentTurn(sessionId) ?? turns.get(sessionId) ?? envelope.responseId ?? 'companion-dsl';
+      if (action.kind !== 'guide') {
+        escapeWatcher.ensure(sessionId, dslTurnId);
+      }
       if (action.kind === 'guide') {
         if (p.clear === true) {
           screenGuide.clear(sessionId, {});
@@ -983,6 +987,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     aiCursorOverlay.returnToIsland(resolveIslandOrigin());
     setVirtualInputRoutingNative(false);
     void userYieldWatcher.stop();
+    if (deltaFrameStream.isActive()) {
+      void deltaFrameStream.pause().catch(() => {});
+    }
     overlay.hide();
     yieldBarOwner = { sessionId, turnId };
     syncControlBannerVisibility();
@@ -1101,6 +1108,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         userYieldWatcher.ensure(targetSessionId, overlayTurn);
       }
     }
+    if (deltaFrameStream.isActive()) {
+      void deltaFrameStream.resume(true).catch(() => {});
+    }
     deps.onControlStateChange?.();
     const feedback = resolvedLanguage() === 'zh' ? '已继续控制' : 'Control resumed';
     return { ok: true, resumed: true, sessionId: targetSessionId, feedback };
@@ -1120,11 +1130,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(targetSessionId, turnId);
     }
     const hadCompanionSession = Boolean(activeCompanionSessionId && (!targetSessionId || activeCompanionSessionId === targetSessionId));
+    const prevCompanionSessionId = activeCompanionSessionId;
     if (hadCompanionSession && activeCompanionSessionId) {
       const interruptId = activeCompanionSessionId;
       activeCompanionSessionId = undefined;
       try { void Promise.resolve(deps.interruptSession?.(interruptId)).catch(() => {}); } catch { /* ignore */ }
     }
+    const cancelledDsl = streamingDslExecutor.cancelAll('stop');
+    if (cancelledDsl > 0 || hadCompanionSession) {
+      void deps.onCancelStreamingDsl?.(targetSessionId ?? prevCompanionSessionId ?? 'companion-dsl', 'stop');
+    }
+    void stopCompanionDeltaStream();
     if (targetSessionId) softYield.clearSession(targetSessionId);
     else softYield.clearAll();
     confirmCoordinator.cancelSession(targetSessionId, 'cancel');
@@ -1142,7 +1158,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     native.invalidateCapture();
     restrictedNative.invalidateCapture();
     deps.onControlStateChange?.();
-    const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0 || hadCompanionSession);
+    const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0 || hadCompanionSession || cancelledDsl > 0);
     return {
       ok: stopped,
       stopped,
@@ -1701,10 +1717,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   registerRecordingHandlers(registry, panel);
 
   async function releaseSession(id: string): Promise<void> {
+    if (activeCompanionSessionId === id) {
+      activeCompanionSessionId = undefined;
+      void stopCompanionDeltaStream();
+      deps.onControlStateChange?.();
+    } else if (policy.isCompanionSession(id)) {
+      void stopCompanionDeltaStream();
+    }
     const owner = owners.get(id); if (!owner) return;
     if (owner.closing) return owner.closing;
     owner.retiring = true; turns.delete(id);
-    if (activeCompanionSessionId === id) { activeCompanionSessionId = undefined; deps.onControlStateChange?.(); }
     quotaGuard.stopSession(id);
     screenGuide.clearSession(id);
     escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
@@ -1830,7 +1852,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
       const cancelledDsl = streamingDslExecutor.cancelAll('preempt');
-      if (cancelledDsl > 0) {
+      if (cancelledDsl > 0 || (sessionId && activeCompanionSessionId === sessionId)) {
         void deps.onCancelStreamingDsl?.(sessionId, 'preempt');
       }
       return connector.preemptBatch(sessionId, turnId) || cancelledDsl > 0;
@@ -1854,6 +1876,21 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     streamingDslExecutor,
     handleRealtimeDslEvent(sessionId: string, event: Record<string, unknown>): boolean {
       if (sessionId) activeCompanionSessionId = sessionId;
+      const targetSession = sessionId || activeCompanionSessionId || 'companion-dsl';
+      const evType = typeof event.type === 'string' ? event.type : '';
+      if (
+        evType === 'companion.dsl.action'
+        || evType === 'response.output_text.delta'
+        || evType === 'response.text.delta'
+        || evType === 'response.companion_dsl.delta'
+        || evType === 'conversation.output_transcript.delta'
+      ) {
+        const responseId = typeof event.responseId === 'string'
+          ? event.responseId
+          : (typeof event.response_id === 'string' ? event.response_id : 'companion-dsl');
+        const turnId = deps.currentTurn(targetSession) ?? turns.get(targetSession) ?? responseId;
+        escapeWatcher.ensure(targetSession, turnId);
+      }
       return streamingDslExecutor.handleEngineRealtimeEvent(event);
     },
     async startHotkeyDaemon(options?: { stateDir?: string; hotkey?: string }): Promise<HotkeyDaemonStatus | null> {
@@ -1914,14 +1951,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     } | undefined> {
       const fresh = deltaFrameStream.getFreshFrame(1500);
       if (fresh && fresh.imageBase64) {
-        return Promise.resolve({
-          path: '',
-          mimeType: fresh.mimeType || 'image/jpeg',
-          base64: fresh.imageBase64,
-          width: fresh.width,
-          height: fresh.height,
-          summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
-        });
+        const mimeType = fresh.mimeType || 'image/jpeg';
+        try {
+          const savedPath = storeBytes(Buffer.from(fresh.imageBase64, 'base64'), mimeType, deps.configRoot);
+          if (savedPath) {
+            return Promise.resolve({
+              path: savedPath,
+              mimeType,
+              base64: fresh.imageBase64,
+              width: fresh.width,
+              height: fresh.height,
+              summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
+            });
+          }
+        } catch (err) {
+          deps.log('delta-frame-stream', `failed to persist cached first frame: ${String(err)}`);
+        }
       }
       return connector.captureFastCompanionFirstFrame(sessionId);
     },
@@ -2022,7 +2067,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         } else if (event.type === 'done' || event.type === 'interrupted' || (event.type === 'api_error' && event.terminal === true)) {
           if (turn) mcp.cancelTurn(id, turn); turns.delete(id);
           activeStepLabels.delete(id);
+          const wasCompanion = activeCompanionSessionId === id || policy.isCompanionSession(id);
           if (activeCompanionSessionId === id) activeCompanionSessionId = undefined;
+          if (wasCompanion) {
+            void stopCompanionDeltaStream();
+          }
           quotaGuard.stopSession(id);
           if (event.type === 'done') {
             if (policy.isCompanionSession(id) && deps.getSessionContextPercent) {

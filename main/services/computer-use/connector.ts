@@ -41,6 +41,11 @@ import {
   type InPlaceConfirmRequest,
   type InPlaceConfirmResult,
 } from './in-place-confirm';
+import {
+  hasMalformedKeyChord,
+  isHighRiskKeyCombo,
+  isSafeHttpUrl,
+} from './streaming-dsl-executor';
 import type { ComputerUseTaskNotes } from './task-notes';
 import type { ComputerUseSessionArchive } from './session-archive';
 import type { ComputerUseDiagnosticsCollector } from './diagnostics-trace';
@@ -3559,15 +3564,10 @@ export class ComputerUseConnector {
 
     if (action.kind === 'open_url') {
       const rawUrl = typeof p.url === 'string' ? p.url.trim() : '';
-      let parsed: URL;
-      try {
-        parsed = new URL(rawUrl);
-      } catch {
-        throw new Error(`Invalid URL: ${rawUrl}`);
+      if (!isSafeHttpUrl(rawUrl)) {
+        throw new Error(`Unsupported URL "${rawUrl}": only http and https URLs with a valid host are allowed`);
       }
-      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
-        throw new Error(`Unsupported URL protocol "${parsed.protocol}": only http and https URLs are allowed`);
-      }
+      const parsed = new URL(rawUrl);
       if (!this.deps.openUrl) {
         throw new Error('External URL opener is unavailable on this host');
       }
@@ -3612,6 +3612,9 @@ export class ComputerUseConnector {
       const keyStr = action.kind === 'key'
         ? (typeof p.combo === 'string' ? p.combo : (typeof p.key === 'string' ? p.key : undefined))
         : undefined;
+      if (keyStr && hasMalformedKeyChord(keyStr)) {
+        throw new Error(`Malformed keyboard modifier chord rejected: ${keyStr}`);
+      }
       const risk = classifyHighRiskAction({
         action: action.kind === 'key' ? 'desktop_press_key'
           : action.kind === 'click' ? 'desktop_click'
@@ -3619,13 +3622,17 @@ export class ComputerUseConnector {
               : action.kind,
         key: keyStr,
       });
-      if (risk.highRisk && !action.requiresConfirmation && this.deps.requestInPlaceConfirm) {
+      const highRiskKey = keyStr ? isHighRiskKeyCombo(keyStr) : false;
+      if ((risk.highRisk || highRiskKey) && !action.requiresConfirmation) {
+        if (!this.deps.requestInPlaceConfirm) {
+          throw new Error(`Streaming DSL high-risk action requires confirmation: ${keyStr ?? risk.reason}`);
+        }
         const decision = await this.deps.requestInPlaceConfirm({
           sessionId,
           turnId: owner.desktop?.turnId ?? 'companion-dsl',
-          actionLabel: risk.actionLabel,
-          reason: risk.reason,
-          riskCategory: risk.category,
+          actionLabel: risk.highRisk ? risk.actionLabel : `Press ${keyStr}`,
+          reason: risk.highRisk ? risk.reason : `High-risk shortcut (${keyStr}) requires confirmation`,
+          riskCategory: risk.highRisk ? risk.category : 'explicit',
           targetPoint: {
             x: typeof p.x === 'number' ? p.x : 480,
             y: typeof p.y === 'number' ? p.y : 320,
@@ -3635,7 +3642,7 @@ export class ComputerUseConnector {
           signal,
         });
         if (decision.decision !== 'allow') {
-          throw new Error(`Streaming DSL action denied (${decision.method}): ${risk.reason}`);
+          throw new Error(`Streaming DSL action denied (${decision.method}): ${risk.highRisk ? risk.reason : keyStr}`);
         }
       }
     }
@@ -3729,7 +3736,8 @@ export class ComputerUseConnector {
         windowTitle: result.windowTitle ?? result.app?.windowTitle,
       });
       if (privacy) return undefined;
-      const savedPath = this.persistScreenshotIfNeeded(sessionId, result.screenshot.data, result.screenshot.mimeType);
+      // Pre-frame media attachments submitted to sessions.send/followUp require a readable local file path.
+      const savedPath = this.deps.saveScreenshot(result.screenshot.data, result.screenshot.mimeType);
       const image = result.screenshot.bounds ?? result.virtualBounds;
       let owner = this.owners.get(sessionId);
       if (!owner) {

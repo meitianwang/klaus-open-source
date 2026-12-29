@@ -4153,7 +4153,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         : '';
       const payload = {
         text: `${contextPrefix}${preFramePrefix}${value.text}`,
-        ...(preFrame ? { media: [{ path: preFrame.path, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }] } : {}),
+        ...(preFrame?.path ? { media: [{ path: preFrame.path, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }] } : {}),
         displayMetadata: {
           clientMessageId: value.submissionId,
           displayText: value.text,

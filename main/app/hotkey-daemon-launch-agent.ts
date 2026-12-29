@@ -261,6 +261,7 @@ export class HotkeyDaemonSupervisor {
   private circuitBreakerTripped = false;
   private degradedReason = '';
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private recoveryResolve: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lastStatus: HotkeyDaemonStatus = {
     running: false,
@@ -436,8 +437,10 @@ export class HotkeyDaemonSupervisor {
 
       if (backoffMs > 0) {
         await new Promise<void>(resolve => {
+          this.recoveryResolve = resolve;
           this.recoveryTimer = setTimeout(() => {
             this.recoveryTimer = null;
+            this.recoveryResolve = null;
             resolve();
           }, backoffMs);
         });
@@ -682,6 +685,11 @@ export class HotkeyDaemonSupervisor {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
     }
+    if (this.recoveryResolve) {
+      const wake = this.recoveryResolve;
+      this.recoveryResolve = null;
+      wake();
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -706,7 +714,11 @@ export class HotkeyDaemonSupervisor {
       });
     }
     this.child = null;
-    try { if (existsSync(this.socketPath)) unlinkSync(this.socketPath); } catch { /* ignore */ }
+    try {
+      if (existsSync(this.socketPath) && lstatSync(this.socketPath).isSocket()) {
+        unlinkSync(this.socketPath);
+      }
+    } catch { /* ignore */ }
     try { if (existsSync(this.tokenFilePath)) rmSync(this.tokenFilePath, { force: true }); } catch { /* ignore */ }
     this.lastStatus.running = false;
     this.lastStatus.authenticated = false;

@@ -4606,11 +4606,16 @@ static NSDictionary *Keys(void) {
         @"kp_multiply": @67, @"kp_add": @69, @"kp_subtract": @78, @"kp_decimal": @65, @"kp_divide": @75, @"clear": @71, @"help": @114, @"caps_lock": @57};
 }
 static CGEventFlags Modifier(NSString *name) {
-    name = [name stringByReplacingOccurrencesOfString:@"_l" withString:@""]; name = [name stringByReplacingOccurrencesOfString:@"_r" withString:@""];
-    if ([@[@"super", @"meta", @"cmd", @"command", @"controlormeta"] containsObject:name]) return kCGEventFlagMaskCommand;
-    if ([@[@"ctrl", @"control"] containsObject:name]) return kCGEventFlagMaskControl;
-    if ([@[@"alt", @"option"] containsObject:name]) return kCGEventFlagMaskAlternate;
-    if ([name isEqualToString:@"shift"]) return kCGEventFlagMaskShift;
+    NSString *norm = [name.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Strip at most ONE trailing _l or _r suffix (never global replace) so malformed
+    // tokens such as cmd_l_r or c_lmd are rejected instead of coerced into Command.
+    if ([norm hasSuffix:@"_l"] || [norm hasSuffix:@"_r"]) {
+        norm = [norm substringToIndex:norm.length - 2];
+    }
+    if ([@[@"super", @"meta", @"cmd", @"command", @"win", @"windows", @"controlormeta", @"cmdorctrl", @"commandorcontrol"] containsObject:norm]) return kCGEventFlagMaskCommand;
+    if ([@[@"ctrl", @"control"] containsObject:norm]) return kCGEventFlagMaskControl;
+    if ([@[@"alt", @"option", @"opt"] containsObject:norm]) return kCGEventFlagMaskAlternate;
+    if ([norm isEqualToString:@"shift"]) return kCGEventFlagMaskShift;
     return 0;
 }
 static CGKeyCode ModifierCode(NSString *name) {
@@ -7636,7 +7641,17 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     }
     if (!stateDir.length) stateDir = socketDir;
     [[NSFileManager defaultManager] createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
-    chmod(stateDir.fileSystemRepresentation, 0700);
+    struct stat stateDirSt;
+    if (lstat(stateDir.fileSystemRepresentation, &stateDirSt) != 0 || !S_ISDIR(stateDirSt.st_mode) || stateDirSt.st_uid != geteuid()) {
+        fprintf(stderr, "hotkey-daemon: --state-dir must be a non-symlink directory owned by current UID\n");
+        return 2;
+    }
+    if ((stateDirSt.st_mode & 0777) != 0700) {
+        if (chmod(stateDir.fileSystemRepresentation, 0700) != 0) {
+            fprintf(stderr, "hotkey-daemon: failed to tighten --state-dir permissions to 0700\n");
+            return 2;
+        }
+    }
 
     struct stat existingSockSt;
     if (lstat(socketPath.fileSystemRepresentation, &existingSockSt) == 0) {

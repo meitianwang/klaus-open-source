@@ -7,10 +7,14 @@ import { NativeComputerUse, type DeltaFrameEvent } from '../main/native/computer
 import { DeltaFrameStreamController } from '../main/services/computer-use/delta-frame-stream';
 import {
   StreamingDslExecutor,
+  hasMalformedKeyChord,
   isHighRiskKeyCombo,
   isSafeHttpUrl,
   type CompactDslDispatchEnvelope,
 } from '../main/services/computer-use/streaming-dsl-executor';
+import { buildMessageInput } from '../main/services/attachments';
+import { ComputerUseConnector } from '../main/services/computer-use/connector';
+import { ComputerUsePolicyService } from '../main/services/computer-use/policy';
 import {
   HotkeyDaemonSupervisor,
   installHotkeyDaemonLaunchAgent,
@@ -29,7 +33,7 @@ const HELPER_PATH = join(
   `${process.platform}-${process.arch}`,
   process.platform === 'win32' ? 'klaus-computer-use-helper.exe' : 'klaus-computer-use-helper',
 );
-const LOG_DIR = resolve(__dirname, '../../dist/skydive-re-batch-cfix-logs');
+const LOG_DIR = resolve(__dirname, '../../dist/skydive-re-batch-cfix2-logs');
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
@@ -807,6 +811,9 @@ h.test('RC-NEW-01/03/04/05: computer-use-runtime wires real delta stream lifecyc
     const firstFrame = await runtime.captureFastCompanionFirstFrame('sess-live');
     assert(firstFrame !== undefined, 'captureFastCompanionFirstFrame must succeed from live delta stream');
     assertEqual(firstFrame!.base64, liveFrame!.imageBase64, 'captureFastCompanionFirstFrame must reuse live delta stream frame');
+    assert(typeof firstFrame!.path === 'string' && firstFrame!.path.length > 0 && existsSync(firstFrame!.path), 'RC2-NEW-01: cached firstFrame must persist to a readable local file path');
+    const builtMsg = await buildMessageInput('check screen', [{ path: firstFrame!.path, name: 'screen-frame.jpg', mimeType: firstFrame!.mimeType }]);
+    assert(builtMsg !== null && typeof builtMsg === 'object', 'RC2-NEW-01: persisted firstFrame path must pass real attachments.buildMessageInput without BAD_REQUEST');
 
     await runtime.pauseCompanionDeltaStream();
     assertEqual(runtime.deltaFrameStream.isPaused(), true, 'pauseCompanionDeltaStream must pause real stream');
@@ -1036,6 +1043,331 @@ h.test('RC-NEW-06/07: crash-loop triggers exponential backoff + circuit breaker 
       if (pid > 0 && isProcessAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
     }
     rmSync(isoRoot, { recursive: true, force: true });
+  }
+});
+
+h.test('RC2-NEW-01 & RC2-NEW-03: cached preframe passes attachments, all terminal/stop paths stop delta stream, and pure DSL arms Esc + Stop cancel', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
+    return;
+  }
+  const isoRoot = mkdtempSync(join(tmpdir(), 'klaus-rc2-life-'));
+  const registry = new ChannelRegistry();
+  const cancelSignals: Array<{ sessionId: string; reason: string }> = [];
+  const runtime = await createComputerUseRuntime(registry, {
+    configRoot: isoRoot,
+    command: { executable: HELPER_PATH, args: [] },
+    currentTurn: () => 'turn-rc2',
+    enabledChanged: async () => {},
+    onCancelStreamingDsl: (sessionId, reason) => {
+      cancelSignals.push({ sessionId, reason });
+    },
+    createRecorderWindow: () => { throw new Error('unused'); },
+    registerRecorderOwner: () => {},
+    unregisterRecorderOwner: () => {},
+    recordingEnded: async () => {},
+    pip: () => undefined,
+    log: () => {},
+  });
+
+  const waitForDeltaActive = async (wantActive: boolean, timeoutMs = 3000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (runtime.deltaFrameStream.isActive() !== wantActive && Date.now() < deadline) {
+      await sleep(25);
+    }
+    assertEqual(runtime.deltaFrameStream.isActive(), wantActive, `expected deltaFrameStream.isActive() === ${wantActive}`);
+  };
+
+  try {
+    await runtime.policy.setEnabled({ enabled: true });
+
+    // 1. stopTurn() (stopActiveControl) must cancel streaming DSL, notify engine, and stop deltaFrameStream
+    runtime.registerCompanionSession('sess-stop');
+    await waitForDeltaActive(true);
+    const frameDeadline = Date.now() + 3000;
+    while (runtime.deltaFrameStream.getFreshFrame(5000) === null && Date.now() < frameDeadline) {
+      await sleep(25);
+    }
+    const preFrame = await runtime.captureFastCompanionFirstFrame('sess-stop');
+    assert(preFrame && preFrame.path.length > 0 && existsSync(preFrame.path), 'cached preframe must write a real file');
+    const jpegHeader = readFileSync(preFrame!.path).subarray(0, 2);
+    assertEqual(jpegHeader[0], 0xff, 'persisted preframe must start with JPEG SOI 0xff');
+    assertEqual(jpegHeader[1], 0xd8, 'persisted preframe must start with JPEG SOI 0xd8');
+    const msgInput = await buildMessageInput('describe', [{ path: preFrame!.path, name: 'screen-frame.jpg', mimeType: preFrame!.mimeType }]);
+    assert(msgInput !== null && typeof msgInput === 'object', 'attachments.buildMessageInput must accept persisted preframe path');
+
+    // Pure streaming DSL (no prior tool call) must arm escapeWatcher and cancel cleanly on stopTurn()
+    runtime.handleRealtimeDslEvent('sess-stop', {
+      type: 'companion.dsl.action',
+      responseId: 'resp-rc2-stop',
+      actionId: 'resp-rc2-stop:1',
+      seq: 1,
+      requiresConfirmation: false,
+      action: { kind: 'wait', payload: { durationMs: 400 }, requiresConfirmation: false, rawLine: 'wait 400' },
+    });
+    const stopResult = runtime.stopTurn('sess-stop');
+    assertEqual(stopResult.stopped, true, 'stopTurn must report stopped=true');
+    await waitForDeltaActive(false);
+    assert(
+      cancelSignals.some(s => s.reason === 'stop'),
+      'RC2-NEW-03: stopActiveControl must invoke onCancelStreamingDsl with reason=stop',
+    );
+
+    // 2. observe() terminal event (`done`) must stop deltaFrameStream
+    runtime.registerCompanionSession('sess-done');
+    await waitForDeltaActive(true);
+    runtime.observe([{ sessionId: 'sess-done', turnId: 'turn-rc2', type: 'done' }]);
+    await waitForDeltaActive(false);
+
+    // 3. releaseSession() must stop deltaFrameStream
+    runtime.registerCompanionSession('sess-rel');
+    await waitForDeltaActive(true);
+    await runtime.releaseSession('sess-rel');
+    await waitForDeltaActive(false);
+
+    // 4. preemptPendingActions on active companion session with empty DSL queue must still notify engine (cancels half-line buffer)
+    cancelSignals.length = 0;
+    runtime.registerCompanionSession('sess-preempt');
+    await waitForDeltaActive(true);
+    runtime.preemptPendingActions('sess-preempt');
+    assert(
+      cancelSignals.some(s => s.sessionId === 'sess-preempt' && s.reason === 'preempt'),
+      'RC2-NEW-03: preemptPendingActions must notify onCancelStreamingDsl even with empty local DSL queue',
+    );
+    runtime.clearCompanionSession('sess-preempt');
+    await waitForDeltaActive(false);
+  } finally {
+    await runtime.shutdown().catch(() => {});
+    rmSync(isoRoot, { recursive: true, force: true });
+  }
+
+  // 5. Prove pure handleRealtimeDslEvent (zero prior tool calls) arms escapeWatcher (watchEscape)
+  //    and physical double-Escape fires onEscape -> cancels streamingDslExecutor + onCancelStreamingDsl('escape_stop')
+  const escIso = mkdtempSync(join(tmpdir(), 'klaus-rc2-esc-'));
+  const escScript = join(escIso, 'mock-esc-helper.mjs');
+  writeFileSync(escScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const req = JSON.parse(trimmed);
+  if (req.stop) process.exit(0);
+  if (req.method === 'capabilities') {
+    process.stdout.write(JSON.stringify({ resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence, ok: true, result: { version: 1, supported: true, desktop: true, persistentSession: false } }) + '\\n');
+    process.exit(0);
+  }
+  if (req.method === 'watchEscape') {
+    process.stderr.write('watchEscape started\\n');
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ event: 'escape' }) + '\\n');
+      process.stdout.write(JSON.stringify({ event: 'escape' }) + '\\n');
+    }, 60);
+    return;
+  }
+  process.stdout.write(JSON.stringify({ resourceId: req.resourceId, operationId: req.operationId, generation: req.generation, sequence: req.sequence, ok: true, result: {} }) + '\\n');
+});
+`);
+  const escCancels: Array<{ sessionId: string; reason: string }> = [];
+  const escRuntime = await createComputerUseRuntime(new ChannelRegistry(), {
+    configRoot: escIso,
+    command: { executable: process.execPath, args: [escScript] },
+    currentTurn: () => 'turn-esc-dsl',
+    enabledChanged: async () => {},
+    onCancelStreamingDsl: (sessionId, reason) => {
+      escCancels.push({ sessionId, reason });
+    },
+    createRecorderWindow: () => { throw new Error('unused'); },
+    registerRecorderOwner: () => {},
+    unregisterRecorderOwner: () => {},
+    recordingEnded: async () => {},
+    pip: () => undefined,
+    log: () => {},
+  });
+  try {
+    await escRuntime.policy.setEnabled({ enabled: true });
+    escRuntime.handleRealtimeDslEvent('sess-pure-dsl', {
+      type: 'companion.dsl.action',
+      responseId: 'resp-pure-esc',
+      actionId: 'resp-pure-esc:1',
+      seq: 1,
+      requiresConfirmation: false,
+      action: { kind: 'wait', payload: { durationMs: 400 }, requiresConfirmation: false, rawLine: 'wait 400' },
+    });
+    const escDeadline = Date.now() + 2500;
+    while (!escCancels.some(c => c.reason === 'escape_stop') && Date.now() < escDeadline) {
+      await sleep(25);
+    }
+    assert(
+      escCancels.some(c => c.sessionId === 'sess-pure-dsl' && c.reason === 'escape_stop'),
+      'RC2-NEW-03: pure streaming DSL must arm escapeWatcher so physical Esc triggers onCancelStreamingDsl(escape_stop)',
+    );
+    const escMetrics = await escRuntime.streamingDslExecutor.waitForResponse('resp-pure-esc');
+    assertEqual(escMetrics.cancelled, true, 'RC2-NEW-03: physical Esc must cancel streamingDslExecutor response');
+  } finally {
+    await escRuntime.shutdown().catch(() => {});
+    rmSync(escIso, { recursive: true, force: true });
+  }
+});
+
+h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix high-risk combos blocked at TS, connector, and real compiled Helper', async () => {
+  const malformedCombos = [
+    'cmd_l_r+q',
+    'super_l_r+w',
+    'option_l_r+f4',
+    'shift_l_r+delete',
+    'ctrl_l_r+return',
+    'c_lmd+q',
+  ];
+  const validHighRiskSingleSuffix = [
+    'cmd_l+q',
+    'cmd_r+q',
+    'super_l+q',
+    'super_r+w',
+    'option_l+f4',
+    'shift_l+delete',
+    'ctrl_r+return',
+  ];
+  const allBlockedCombos = [...malformedCombos, ...validHighRiskSingleSuffix];
+
+  // Layer 1a: TS canonicalizers
+  for (const combo of malformedCombos) {
+    assertEqual(hasMalformedKeyChord(combo), true, `hasMalformedKeyChord must flag ${combo}`);
+    assertEqual(isHighRiskKeyCombo(combo), true, `isHighRiskKeyCombo must fail-closed on ${combo}`);
+  }
+  for (const combo of validHighRiskSingleSuffix) {
+    assertEqual(hasMalformedKeyChord(combo), false, `valid single-suffix ${combo} is not malformed`);
+    assertEqual(isHighRiskKeyCombo(combo), true, `isHighRiskKeyCombo must catch ${combo}`);
+  }
+  for (const safe of ['cmd+c', 'cmd_l+v', 'alt_r+left', 'shift_l+tab']) {
+    assertEqual(hasMalformedKeyChord(safe), false, `safe combo ${safe} must not be malformed`);
+    assertEqual(isHighRiskKeyCombo(safe), false, `safe combo ${safe} must not be flagged high-risk`);
+  }
+
+  // Layer 1b: Direct StreamingDslExecutor.enqueueEnvelope with forged requiresConfirmation=false & no confirmAction
+  const executedEnvelopes: string[] = [];
+  const dslExec = new StreamingDslExecutor({
+    executeAction: async env => {
+      executedEnvelopes.push(String(env.action.payload.combo ?? env.action.payload.url ?? env.actionId));
+    },
+  });
+  let seq = 1;
+  for (const combo of allBlockedCombos) {
+    const respId = `resp-forged-${seq}`;
+    dslExec.enqueueEnvelope({
+      responseId: respId,
+      actionId: `${respId}:1`,
+      seq: 1,
+      dispatchedAtMs: Date.now(),
+      requiresConfirmation: false,
+      action: { kind: 'key', payload: { combo }, requiresConfirmation: false, rawLine: `key ${combo}` },
+    });
+    const m = await dslExec.waitForResponse(respId);
+    assertEqual(m.executedCount, 0, `enqueueEnvelope must not execute ${combo} without confirmation`);
+    assertEqual(m.records[0]?.status, 'denied', `enqueueEnvelope must deny ${combo}`);
+    seq += 1;
+  }
+  // Direct enqueueEnvelope with unsafe URLs must also deny
+  for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'https://']) {
+    const respId = `resp-url-${seq}`;
+    dslExec.enqueueEnvelope({
+      responseId: respId,
+      actionId: `${respId}:1`,
+      seq: 1,
+      dispatchedAtMs: Date.now(),
+      requiresConfirmation: false,
+      action: { kind: 'open_url', payload: { url: badUrl }, requiresConfirmation: false, rawLine: `open ${badUrl}` },
+    });
+    const m = await dslExec.waitForResponse(respId);
+    assertEqual(m.executedCount, 0, `enqueueEnvelope must not execute unsafe URL ${badUrl}`);
+    assertEqual(m.records[0]?.status, 'denied', `enqueueEnvelope must deny unsafe URL ${badUrl}`);
+    seq += 1;
+  }
+  assertEqual(executedEnvelopes.length, 0, 'zero blocked combos or unsafe URLs may reach executeAction');
+
+  // Layer 2: Direct ComputerUseConnector.executeCompanionDslAction (no requestInPlaceConfirm -> fail-closed!)
+  const isoRoot = mkdtempSync(join(tmpdir(), 'klaus-rc2-conn-'));
+  const avail = { available: true, platform: 'darwin' as const, desktop: true };
+  const policy = new ComputerUsePolicyService({ configRoot: isoRoot, availability: () => avail, enabledChanged: async () => {} });
+  await policy.setEnabled({ enabled: true });
+  const backendCalls: string[] = [];
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: {
+      availability: () => avail,
+      request: async req => {
+        backendCalls.push(req.method);
+        return {};
+      },
+      close: async () => ({ complete: true }),
+    },
+    saveScreenshot: () => '',
+    desktopAvailable: true,
+  });
+  try {
+    for (const combo of allBlockedCombos) {
+      let threw = false;
+      try {
+        await connector.executeCompanionDslAction(
+          'sess-rc2-conn',
+          { kind: 'key', payload: { combo }, requiresConfirmation: false, rawLine: `key ${combo}` },
+          AbortSignal.timeout(2000),
+        );
+      } catch {
+        threw = true;
+      }
+      assertEqual(threw, true, `connector.executeCompanionDslAction must reject ${combo} without confirmation`);
+    }
+    // Even if requiresConfirmation=true is forged on malformed tokens, connector still rejects them!
+    for (const combo of malformedCombos) {
+      let threw = false;
+      try {
+        await connector.executeCompanionDslAction(
+          'sess-rc2-conn',
+          { kind: 'key', payload: { combo }, requiresConfirmation: true, rawLine: `key ${combo}` },
+          AbortSignal.timeout(2000),
+        );
+      } catch {
+        threw = true;
+      }
+      assertEqual(threw, true, `connector.executeCompanionDslAction must reject malformed ${combo} even when confirmed`);
+    }
+    assertEqual(backendCalls.filter(m => m === 'batchExecute').length, 0, 'connector must never dispatch blocked combos to backend');
+  } finally {
+    await connector.close();
+    rmSync(isoRoot, { recursive: true, force: true });
+  }
+
+  // Layer 3: Real compiled macOS Helper must reject all 6 malformed tokens with Unsupported keyboard modifier
+  if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+    const native = new NativeComputerUse({
+      command: { executable: HELPER_PATH, args: [] },
+      platform: 'darwin',
+    });
+    await native.initialize();
+    try {
+      let hSeq = 1;
+      for (const combo of malformedCombos) {
+        let errorMessage = '';
+        try {
+          await native.request({
+            resourceId: 'rc2-helper-adv',
+            operationId: `adv-${hSeq}`,
+            generation: 1,
+            sequence: hSeq++,
+            method: 'batchExecute',
+            args: { steps: [{ kind: 'key', key: combo }], captureTailFrame: false },
+          }, AbortSignal.timeout(3000));
+        } catch (err) {
+          errorMessage = err instanceof Error ? err.message : String(err);
+        }
+        assert(
+          errorMessage.includes('Unsupported keyboard modifier'),
+          `Real Helper must reject malformed combo ${combo} with "Unsupported keyboard modifier", got: ${errorMessage || 'NO ERROR'}`,
+        );
+      }
+    } finally {
+      await native.close();
+    }
   }
 });
 
