@@ -137,9 +137,12 @@ export interface SessionStreamState {
   liveUnits: LiveUnit[]
   liveRevision: number
   tools: Record<string, ToolCardState>
-  // thinking live 盒（未收口的思考流）。
+  // Live thinking stream state. `thinkingTitle` is populated only from
+  // explicit `display: "titles"` deltas so raw reasoning text never leaks
+  // into the waiting indicator.
   thinkingActive: boolean
   thinkingText: string
+  thinkingTitle: string
   thinkingStartTime: number
   thinkingRequestStart: number
   // turn-activity 三点脉冲（显式状态，转移点对齐旧 show/hide 调用位）。
@@ -257,6 +260,7 @@ const EMPTY_SESSION: SessionStreamState = {
   tools: {},
   thinkingActive: false,
   thinkingText: '',
+  thinkingTitle: '',
   thinkingStartTime: 0,
   thinkingRequestStart: 0,
   activityVisible: false,
@@ -837,11 +841,22 @@ function lastConversationUnitIndex(units: LiveUnit[]): number {
 
 // thinking 收口（对齐 thinkingUI.finalize）：有内容折叠成 thinking-done 单元，
 // 空内容直接丢；返回新 units 与清空后的思考态。
+export function extractLatestThinkingTitle(text: string): string {
+  if (!text) return ''
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim()
+    if (trimmed) return trimmed
+  }
+  return ''
+}
+
 function finalizeThinking(prev: SessionStreamState, turnId?: string): Partial<SessionStreamState> {
   if (!prev.thinkingActive) return {}
   const patch: Partial<SessionStreamState> = {
     thinkingActive: false,
     thinkingText: '',
+    thinkingTitle: '',
     thinkingStartTime: 0,
   }
   if (prev.thinkingText.trim()) {
@@ -1672,18 +1687,24 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
       scheduleMidTurnPrefixHydration(sessionId)
       break
     case 'thinking_delta':
-      patchSession(sessionId, prev => ({
-        goalContinuationId: null,
-        thinkingActive: true,
-        thinkingText: prev.thinkingText + (event.thinking || ''),
-        // 首条 delta 才起表；起点取 requesting 时刻（OpenAI 摘要成串到达时长恒 0 的修正）。
-        thinkingStartTime: prev.thinkingActive ? prev.thinkingStartTime : (prev.thinkingRequestStart || Date.now()),
-        thinkingRequestStart: prev.thinkingActive ? prev.thinkingRequestStart : 0,
-        // thinking 盒出现 → activity 隐（对齐 thinkingUI.show 里的 hide）。
-        activityVisible: false,
-        // thinking 前收口上一段 text（对齐 thinkingUI.show 里的 finalizeStream）。
-        liveUnits: prev.thinkingActive ? prev.liveUnits : sealTail(prev.liveUnits),
-      }))
+      patchSession(sessionId, prev => {
+        const latestTitle = event.display === 'titles'
+          ? extractLatestThinkingTitle(event.thinking || '')
+          : ''
+        return {
+          goalContinuationId: null,
+          thinkingActive: true,
+          thinkingText: prev.thinkingText + (event.thinking || ''),
+          thinkingTitle: event.display === 'titles'
+            ? (latestTitle || prev.thinkingTitle)
+            : prev.thinkingTitle,
+          // Start the timer on the first delta, anchored at the requesting timestamp.
+          thinkingStartTime: prev.thinkingActive ? prev.thinkingStartTime : (prev.thinkingRequestStart || Date.now()),
+          thinkingRequestStart: prev.thinkingActive ? prev.thinkingRequestStart : 0,
+          activityVisible: false,
+          liveUnits: prev.thinkingActive ? prev.liveUnits : sealTail(prev.liveUnits),
+        }
+      })
       scheduleMidTurnPrefixHydration(sessionId)
       break
     case 'stream_mode': {

@@ -471,7 +471,11 @@ function projectChildEngineEvent(sessionId: string, event: Json, splitToolMedia?
     case 'plan.updated':
       return [{ type: 'progress_plan', sessionId, progress: field(event, 'progress') ?? NULL }];
     case 'thinking.delta':
-      return product('item/reasoning/delta', { delta: field(event, 'text') ?? NULL, messageId: field(event, 'messageId') ?? NULL });
+      return product('item/reasoning/delta', {
+        delta: field(event, 'text') ?? NULL,
+        messageId: field(event, 'messageId') ?? NULL,
+        ...(field(event, 'display') != null ? { display: field(event, 'display') } : {}),
+      });
     case 'item.started':
       return product('item/started', { item: field(event, 'item') ?? NULL });
     case 'item.updated':
@@ -1139,11 +1143,17 @@ function mapProductEvent(method: string, params: Json, splitToolMedia?: ToolMedi
       return [{ type: 'stream_mode', sessionId: sid, mode: 'responding' }, out];
     }
 
-    case 'item/reasoning/delta':
+    case 'item/reasoning/delta': {
+      const out: JsonRecord = { type: 'thinking_delta', sessionId: sid, thinking: delta() };
+      const messageId = strOpt(params, 'messageId');
+      if (messageId) out.messageId = messageId;
+      const display = strOpt(params, 'display');
+      if (display) out.display = display;
       return [
         { type: 'stream_mode', sessionId: sid, mode: 'thinking' },
-        { type: 'thinking_delta', sessionId: sid, thinking: delta(), ...(strOpt(params, 'messageId') ? { messageId: strOpt(params, 'messageId')! } : {}) },
+        out,
       ];
+    }
 
     case 'item/started': {
       const item = field(params, 'item') ?? {};

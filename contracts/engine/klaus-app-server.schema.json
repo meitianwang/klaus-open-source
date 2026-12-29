@@ -27133,6 +27133,12 @@
           "delta": {
             "type": "string"
           },
+          "display": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "inference": {
             "anyOf": [
               {
@@ -27243,6 +27249,12 @@
         "properties": {
           "delta": {
             "type": "string"
+          },
+          "display": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "inference": {
             "anyOf": [

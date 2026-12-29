@@ -77,7 +77,7 @@ const deltaDescriptor = (event: JsonObject): (Omit<BufferedDelta, 'event'> & { k
   const field = type === 'text_delta' ? 'text' : type === 'thinking_delta' ? 'thinking' : type === 'progress' ? 'content' : '';
   const delta = row[field];
   if (!field || typeof delta !== 'string') return;
-  const key = [type, row.turnId, row.messageId, row.phase, row.toolCallId, row.id]
+  const key = [type, row.turnId, row.messageId, row.phase, row.display, row.toolCallId, row.id]
     .map(value => typeof value === 'string' ? value : '')
     .join(':');
   return { kind: type === 'progress' ? 'output' : 'text', key, location, field, delta };

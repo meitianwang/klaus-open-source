@@ -852,6 +852,15 @@ h.test('tool lifecycle frames arrive in the order the renderer expects', () => {
   );
   assertEqual(thinking[0]?.mode, 'thinking', 'the thinking mode');
   assertEqual(thinking[1]?.thinking, 'Hmm', 'carried as `thinking`, not `text`');
+  assertEqual('display' in (thinking[1] ?? {}), false, 'display is omitted when absent');
+
+  const titledThinking = mapChatEvents({
+    type: 'productEvent',
+    method: 'item/reasoning/delta',
+    params: { sessionId: 's', delta: 'Inspecting auth routes.\n', messageId: 'r1', display: 'titles' },
+  });
+  assertEqual(titledThinking[1]?.thinking, 'Inspecting auth routes.\n', 'title text preserved');
+  assertEqual(titledThinking[1]?.display, 'titles', 'optional display mode forwarded');
 
   const tool = mapChatEvents({
     type: 'productEvent',

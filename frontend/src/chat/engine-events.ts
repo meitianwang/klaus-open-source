@@ -36,7 +36,7 @@ export interface ProposedPlanDeltaEvent extends SessionScoped { type: 'proposed_
 export interface ProgressPlanEvent extends SessionScoped { type: 'progress_plan'; progress: ProgressPlan }
 export interface GoalCompletionEvent extends SessionScoped { type: 'goal_completion'; goal: ThreadGoal }
 export interface TextDeltaEvent extends SessionScoped { type: 'text_delta'; text: string; messageId?: string; phase?: 'commentary' | 'partial_answer' | 'final_answer' }
-export interface ThinkingDeltaEvent extends SessionScoped { type: 'thinking_delta'; thinking: string }
+export interface ThinkingDeltaEvent extends SessionScoped { type: 'thinking_delta'; thinking: string; display?: string }
 export interface StreamModeEvent extends SessionScoped, GoalTurnMetadata { type: 'stream_mode'; mode: 'requesting' | 'responding' | 'thinking' | 'tool-use' | 'idle' | string; turnId?: string }
 // The engine turn lifecycle's own word for whether the
 // session is running. `active` opens a turn under the id the engine named; `idle` settles it.

@@ -6326,6 +6326,7 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
   const activeTurnId = useChatStream(state => state.sessions[sessionId]?.activeTurnId ?? null)
   const collapseOverrides = useChatStream(state => selectSessionStream(state, sessionId).turnCollapseOverrides)
   const thinkingActive = useChatStream(state => state.sessions[sessionId]?.thinkingActive ?? false)
+  const thinkingTitle = useChatStream(state => state.sessions[sessionId]?.thinkingTitle ?? '')
   const activityVisible = useChatStream(state => state.sessions[sessionId]?.activityVisible ?? false)
   const goalContinuationLoading = useChatStream(state => state.sessions[sessionId]?.goalContinuationId != null)
   const compacting = useChatStream(state => !!state.sessions[sessionId]?.compactionPendingTrigger)
@@ -6517,7 +6518,11 @@ export function LiveTail({ sessionId, unitProps, scroll = 'none', container, tim
     {visualArtifacts.length ? <VisualArtifactsBlock sessionId={unitProps.sessionId || sessionId} artifacts={visualArtifacts} /> : null}
     {waiting ? <ActivityWaitingIndicator label={waitingAgents.length
       ? t('activity_waiting_for_agents').replace('{agents}', new Intl.ListFormat(intlLocale()).format(waitingAgents))
-      : goalContinuationLoading ? t('goal_continuation_loading') : undefined} /> : null}
+      : goalContinuationLoading
+        ? t('goal_continuation_loading')
+        : thinkingActive && thinkingTitle
+          ? thinkingTitle
+          : undefined} /> : null}
   </>
   let timelineContent: ReactNode = null
   if (timeline) {
