@@ -68,6 +68,9 @@ import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services
 import { ComputerUseSessionArchive } from '../services/computer-use/session-archive';
 import { ComputerUseTaskLedger } from '../services/computer-use/task-ledger';
 import { ComputerUseDiagnosticsCollector } from '../services/computer-use/diagnostics-trace';
+import { DeltaFrameStreamController } from '../services/computer-use/delta-frame-stream';
+import { StreamingDslExecutor, type CompactDslDispatchEnvelope } from '../services/computer-use/streaming-dsl-executor';
+import { HotkeyDaemonSupervisor, type HotkeyDaemonStatus } from './hotkey-daemon-launch-agent';
 import type { ShortcutState } from './shortcuts';
 import type { QuickInputTurnReceipt } from './quick-input';
 
@@ -164,12 +167,14 @@ export function shouldShowComputerUseBanner(options: {
 /** Computer tools, approval transport and recording share one authenticated task owner. */
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
   let nativeOverlayRef: NativeOverlayBridge | undefined;
+  let deltaFrameStreamRef: DeltaFrameStreamController | undefined;
   const native: NativeComputerUse = new NativeComputerUse({
     command: deps.command,
     autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
     onVirtualKey: event => { deps.onVirtualKey?.(event); },
     onCompanionGesture: event => { deps.onCompanionGesture?.(event); },
     onOverlayAction: event => { nativeOverlayRef?.dispatchAction(event); },
+    onDeltaFrame: frame => { deltaFrameStreamRef?.handleIncomingFrame(frame); },
   });
   // The native queue applies auto-unlock when an input job actually enters. A
   // separate task backend keeps that decision permanently false for friend work.
@@ -193,6 +198,100 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     message => deps.log('native-overlay', message),
   );
   nativeOverlayRef = nativeOverlay;
+  const deltaFrameStream = new DeltaFrameStreamController(backend);
+  deltaFrameStreamRef = deltaFrameStream;
+  let dslSequence = 0;
+  const streamingDslExecutor = new StreamingDslExecutor({
+    executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
+      const action = envelope.action;
+      const p = action.payload;
+      const sessionId = activeCompanionSessionId ?? 'companion-dsl';
+      if (action.kind === 'guide') {
+        if (p.clear === true) {
+          screenGuide.clear(sessionId, {});
+          return;
+        }
+        if (p.shape === 'ring' || p.shape === 'box') {
+          await nativeOverlay.guide({
+            visible: true,
+            items: [
+              p.shape === 'ring'
+                ? { kind: 'ring', x: Number(p.x ?? 0), y: Number(p.y ?? 0), radius: Number(p.radius ?? 36), label: typeof p.label === 'string' ? p.label : '' }
+                : { kind: 'box', x: Number(p.x ?? 0), y: Number(p.y ?? 0), width: Number(p.width ?? 120), height: Number(p.height ?? 48), label: typeof p.label === 'string' ? p.label : '' },
+            ],
+          }).catch(() => {});
+        }
+        return;
+      }
+      if (action.kind === 'open_url' && typeof p.url === 'string') {
+        await shell.openExternal(p.url);
+        return;
+      }
+      if (action.kind === 'open_app' && typeof p.app === 'string') {
+        await backend.request({
+          resourceId: `dsl:${sessionId}`,
+          operationId: randomUUID(),
+          generation: 1,
+          sequence: ++dslSequence,
+          method: 'activate',
+          args: { input: p.app },
+        }, signal);
+        return;
+      }
+      if (action.kind === 'confirm') {
+        // Explicit confirmation step already gated by confirmAction before executeAction.
+        return;
+      }
+      const step: Record<string, unknown> = (() => {
+        switch (action.kind) {
+          case 'move': return { kind: 'move', x: p.x, y: p.y };
+          case 'click': return { kind: 'click', ...(typeof p.x === 'number' ? { x: p.x, y: p.y } : {}), button: p.button ?? 'left', clickCount: p.clickCount ?? 1 };
+          case 'drag': return { kind: 'drag', x: p.fromX, y: p.fromY, toX: p.toX, toY: p.toY };
+          case 'scroll': return { kind: 'scroll', x: p.x, y: p.y, deltaX: p.deltaX ?? 0, deltaY: p.deltaY ?? 0 };
+          case 'type': return { kind: 'type', text: p.text ?? '' };
+          case 'key': return { kind: 'key', key: p.combo ?? '' };
+          case 'wait': return { kind: 'wait', durationMs: p.durationMs ?? 50 };
+          default: return { kind: 'wait', durationMs: 10 };
+        }
+      })();
+      if (action.kind === 'move' && typeof p.x === 'number' && typeof p.y === 'number') {
+        aiCursorOverlay.showAt({ x: p.x, y: p.y });
+      }
+      await backend.request({
+        resourceId: `dsl:${sessionId}`,
+        operationId: randomUUID(),
+        generation: 1,
+        sequence: ++dslSequence,
+        method: 'batchExecute',
+        args: {
+          steps: [step],
+          pointerBackend: 'auto',
+          captureTailFrame: false,
+        },
+      }, signal);
+    },
+    confirmAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
+      const p = envelope.action.payload;
+      const sessionId = activeCompanionSessionId ?? 'companion-dsl';
+      const result = await confirmCoordinator.request({
+        sessionId,
+        turnId: deps.currentTurn(sessionId) ?? envelope.responseId,
+        actionLabel: typeof p.label === 'string' ? p.label : envelope.action.rawLine,
+        reason: `Compact DSL confirmation (${envelope.action.kind})`,
+        riskCategory: 'explicit',
+        targetPoint: { x: typeof p.x === 'number' ? p.x : 480, y: typeof p.y === 'number' ? p.y : 320 },
+        timeoutMs: typeof p.timeoutMs === 'number' ? p.timeoutMs : 5000,
+        mode: envelope.action.kind === 'confirm' ? 'pacing' : 'confirm',
+        autoApproveOnTimeout: false,
+        signal,
+      });
+      return result.decision === 'allow';
+    },
+    onStatusChange: status => {
+      deps.log('companion-dsl', `${status.phase} response=${status.responseId}${status.actionId ? ` action=${status.actionId}` : ''}${status.reason ? ` reason=${status.reason}` : ''}`);
+    },
+  });
+  let hotkeyDaemonSupervisor: HotkeyDaemonSupervisor | undefined;
   const owners = new Map<string, Owner>(), turns = new Map<string, string>(), background = new Set<Promise<unknown>>();
   const lastCompanionSteerAt = new Map<string, number>();
   const lastReceiptsBySession = new Map<string, QuickInputTurnReceipt>();
@@ -1290,6 +1389,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => backend.availability().available,
     log: message => deps.log('computer-use-escape', message),
     onEscape: (sessionId, turnId) => {
+      streamingDslExecutor.cancelAll('escape_stop');
       screenGuide.clearAll();
       softYield.clearAll();
       confirmCoordinator.cancelSession(undefined, 'escape');
@@ -1310,6 +1410,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => process.platform === 'darwin' && backend.availability().available,
     log: message => deps.log('computer-use-locked', message),
     onPhysicalInput: (sessionId, turnId, relocked) => {
+      streamingDslExecutor.cancelAll('physical_input');
       screenGuide.clearAll();
       softYield.clearAll();
       confirmCoordinator.cancelSession(undefined, 'cancel');
@@ -1718,7 +1819,41 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       setVirtualInputRoutingNative(enabled);
     },
     preemptPendingActions(sessionId: string, turnId?: string): boolean {
-      return connector.preemptBatch(sessionId, turnId);
+      const cancelledDsl = streamingDslExecutor.cancelAll('preempt');
+      return connector.preemptBatch(sessionId, turnId) || cancelledDsl > 0;
+    },
+    deltaFrameStream,
+    streamingDslExecutor,
+    handleRealtimeDslEvent(sessionId: string, event: Record<string, unknown>): boolean {
+      if (sessionId) activeCompanionSessionId = sessionId;
+      return streamingDslExecutor.handleEngineRealtimeEvent(event);
+    },
+    async startHotkeyDaemon(options?: { stateDir?: string; hotkey?: string }): Promise<HotkeyDaemonStatus | null> {
+      if (process.platform !== 'darwin' || !deps.command?.executable) return null;
+      if (!hotkeyDaemonSupervisor) {
+        hotkeyDaemonSupervisor = new HotkeyDaemonSupervisor({
+          helperExecutable: deps.command.executable,
+          stateDir: options?.stateDir ?? join(deps.configRoot, 'hotkey-daemon'),
+          hotkey: options?.hotkey ?? 'Alt+Space',
+          onHotkeyTriggered: event => {
+            deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart}`);
+          },
+          onBorrowedRecoveryNeeded: async () => {
+            await recoverStaleBorrowedShortcuts().catch(() => {});
+          },
+          log: deps.log,
+        });
+      }
+      await hotkeyDaemonSupervisor.start();
+      return hotkeyDaemonSupervisor.status();
+    },
+    async stopHotkeyDaemon(): Promise<void> {
+      if (!hotkeyDaemonSupervisor) return;
+      await hotkeyDaemonSupervisor.stop();
+      hotkeyDaemonSupervisor = undefined;
+    },
+    hotkeyDaemonStatus(): HotkeyDaemonStatus | null {
+      return hotkeyDaemonSupervisor?.status() ?? null;
     },
     recordVoiceSoftYield(sessionId: string, turnId?: string, quietMs = 1800): boolean {
       const target = resolveActiveControlSession(sessionId);
@@ -1744,6 +1879,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       bundleId?: string;
       windowTitle?: string;
     } | undefined> {
+      const fresh = deltaFrameStream.getFreshFrame(1500);
+      if (fresh && fresh.imageBase64) {
+        return Promise.resolve({
+          path: '',
+          mimeType: fresh.mimeType || 'image/jpeg',
+          base64: fresh.imageBase64,
+          width: fresh.width,
+          height: fresh.height,
+          summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
+        });
+      }
       return connector.captureFastCompanionFirstFrame(sessionId);
     },
     isControlling(sessionId?: string): boolean {
@@ -1912,6 +2058,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
         if (idleOverlayDisposeTimer) { clearTimeout(idleOverlayDisposeTimer); idleOverlayDisposeTimer = undefined; }
+        await deltaFrameStream.stop().catch(() => {});
+        streamingDslExecutor.cancelAll('shutdown');
+        await hotkeyDaemonSupervisor?.stop().catch(() => {});
+        hotkeyDaemonSupervisor = undefined;
         await sessionArchive.stopVideoSegment().catch(() => {});
         taskLedger.close();
         quotaGuard.close();

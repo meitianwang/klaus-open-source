@@ -5048,6 +5048,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             primeRealtimePreFrame(event.sessionId);
           }
         }
+      } else if (event.kind === 'companion.dsl.action' || event.kind === 'companion.dsl.completed' || event.kind === 'companion.dsl.cancelled') {
+        if (event.payload) {
+          computerUse?.handleRealtimeDslEvent(event.sessionId, event.payload);
+        }
       } else if (event.kind === 'task.queued' || event.kind === 'task.started') {
         lastCompanionSessionId = event.sessionId;
         computerUse?.registerCompanionSession(event.sessionId);

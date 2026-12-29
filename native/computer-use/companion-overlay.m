@@ -1250,7 +1250,7 @@ static CATextLayer *KlausMakeStatusTextLayer(CGRect frame) {
     [super setFrame:frame];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    self.titleLayer.frame = CGRectMake(4.0, floor((frame.size.height - 16.0) * 0.5), MAX(8.0, frame.size.width - 8.0), 16.0);
+    self.titleLayer.frame = CGRectMake(4.0, floor((frame.size.height - 18.0) * 0.5), MAX(8.0, frame.size.width - 8.0), 18.0);
     [CATransaction commit];
 }
 
@@ -2201,7 +2201,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             badge = [[KlausSymbolBadgeView alloc] initWithFrame:NSMakeRect(shadowPad + 10, shadowPad + 7, 18, 18)];
             [platterWrap addSubview:badge];
 
-            tf = KlausMakeStatusTextLayer(CGRectMake(32, 7, pw - 40.0, 18));
+            tf = KlausMakeStatusTextLayer(CGRectMake(32, 6, pw - 40.0, 20));
             tf.font = (__bridge CFTypeRef)KlausTitleFont();
             tf.fontSize = 13.0;
             [cardLayer addSublayer:tf];
@@ -2237,7 +2237,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         CGPathRelease(sp);
         tf.string = label;
         tf.foregroundColor = (dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0]).CGColor;
-        tf.frame = CGRectMake(32, 7, pw - 40.0, 18);
+        tf.frame = CGRectMake(32, 6, pw - 40.0, 20);
         [CATransaction commit];
 
         badge.symbolName = symName;
@@ -2437,13 +2437,13 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         ringLayer.contentsScale = 2.0;
         [box.layer addSublayer:ringLayer];
 
-        CATextLayer *t = KlausMakeStatusTextLayer(CGRectMake(44, 14, 174, 18));
+        CATextLayer *t = KlausMakeStatusTextLayer(CGRectMake(44, 13, 174, 20));
         t.font = (__bridge CFTypeRef)KlausTitleFont();
         t.fontSize = 13.0;
         t.string = @"Click";
         [box.layer addSublayer:t];
 
-        CATextLayer *tm = KlausMakeStatusTextLayer(CGRectMake(224, 14, 76, 18));
+        CATextLayer *tm = KlausMakeStatusTextLayer(CGRectMake(224, 13, 76, 20));
         tm.string = @"3.0s · Tab";
         [box.layer addSublayer:tm];
 
@@ -2633,7 +2633,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         iconView.symbolName = @"app.badge.checkmark";
         iconView.tintColor = [NSColor colorWithRed:0.12 green:0.50 blue:0.96 alpha:1.0];
         [drag addSubview:iconView];
-        CATextLayer *dragLbl = KlausMakeStatusTextLayer(CGRectMake(54, 16, 280, 18));
+        CATextLayer *dragLbl = KlausMakeStatusTextLayer(CGRectMake(54, 15, 280, 20));
         dragLbl.font = (__bridge CFTypeRef)KlausTitleFont();
         dragLbl.fontSize = 13.0;
         dragLbl.string = @"Drag Klaus.app into System Settings";
@@ -2641,12 +2641,12 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         [box addSubview:drag];
 
         // Lightweight pure CATextLayer status indicators (zero extra NSView wrappers).
-        CATextLayer *axTitle = KlausMakeStatusTextLayer(CGRectMake(18, 86, 86, 18));
-        CATextLayer *axVal = KlausMakeStatusTextLayer(CGRectMake(104, 86, 62, 18));
-        CATextLayer *srTitle = KlausMakeStatusTextLayer(CGRectMake(174, 86, 114, 18));
-        CATextLayer *srVal = KlausMakeStatusTextLayer(CGRectMake(290, 86, 74, 18));
-        CATextLayer *micTitle = KlausMakeStatusTextLayer(CGRectMake(18, 64, 86, 18));
-        CATextLayer *micVal = KlausMakeStatusTextLayer(CGRectMake(104, 64, 74, 18));
+        CATextLayer *axTitle = KlausMakeStatusTextLayer(CGRectMake(18, 85, 86, 20));
+        CATextLayer *axVal = KlausMakeStatusTextLayer(CGRectMake(104, 85, 62, 20));
+        CATextLayer *srTitle = KlausMakeStatusTextLayer(CGRectMake(174, 85, 114, 20));
+        CATextLayer *srVal = KlausMakeStatusTextLayer(CGRectMake(290, 85, 74, 20));
+        CATextLayer *micTitle = KlausMakeStatusTextLayer(CGRectMake(18, 63, 86, 20));
+        CATextLayer *micVal = KlausMakeStatusTextLayer(CGRectMake(104, 63, 74, 20));
         [box.layer addSublayer:axTitle];
         [box.layer addSublayer:axVal];
         [box.layer addSublayer:srTitle];
@@ -2734,19 +2734,19 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         vLbl.foregroundColor = vc.CGColor;
     };
     if (zh) {
-        self.permAxTitleLayer.frame = CGRectMake(18, 86, 62, 18);
-        self.permAxValueLayer.frame = CGRectMake(80, 86, 64, 18);
-        self.permSrTitleLayer.frame = CGRectMake(160, 86, 62, 18);
-        self.permSrValueLayer.frame = CGRectMake(222, 86, 64, 18);
-        self.permMicTitleLayer.frame = CGRectMake(18, 64, 62, 18);
-        self.permMicValueLayer.frame = CGRectMake(80, 64, 64, 18);
+        self.permAxTitleLayer.frame = CGRectMake(18, 85, 62, 20);
+        self.permAxValueLayer.frame = CGRectMake(80, 85, 64, 20);
+        self.permSrTitleLayer.frame = CGRectMake(160, 85, 62, 20);
+        self.permSrValueLayer.frame = CGRectMake(222, 85, 64, 20);
+        self.permMicTitleLayer.frame = CGRectMake(18, 63, 62, 20);
+        self.permMicValueLayer.frame = CGRectMake(80, 63, 64, 20);
     } else {
-        self.permAxTitleLayer.frame = CGRectMake(18, 86, 86, 18);
-        self.permAxValueLayer.frame = CGRectMake(104, 86, 62, 18);
-        self.permSrTitleLayer.frame = CGRectMake(174, 86, 114, 18);
-        self.permSrValueLayer.frame = CGRectMake(290, 86, 74, 18);
-        self.permMicTitleLayer.frame = CGRectMake(18, 64, 86, 18);
-        self.permMicValueLayer.frame = CGRectMake(104, 64, 74, 18);
+        self.permAxTitleLayer.frame = CGRectMake(18, 85, 86, 20);
+        self.permAxValueLayer.frame = CGRectMake(104, 85, 62, 20);
+        self.permSrTitleLayer.frame = CGRectMake(174, 85, 114, 20);
+        self.permSrValueLayer.frame = CGRectMake(290, 85, 74, 20);
+        self.permMicTitleLayer.frame = CGRectMake(18, 63, 86, 20);
+        self.permMicValueLayer.frame = CGRectMake(104, 63, 74, 20);
     }
     applyStatusLayer(self.permAxTitleLayer, self.permAxValueLayer, zh ? @"辅助功能:" : @"Accessibility:", axOk, axStatus);
     applyStatusLayer(self.permSrTitleLayer, self.permSrValueLayer, zh ? @"屏幕录制:" : @"Screen Recording:", srOk, srStatus);

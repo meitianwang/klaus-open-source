@@ -17,6 +17,9 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <errno.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -6581,6 +6584,894 @@ static NSDictionary *ListApps(void) {
     }
     return @{@"apps": [apps.allValues sortedArrayUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"name" ascending:YES selector:@selector(localizedCaseInsensitiveCompare:)]]]};
 }
+// --- Same-session resident SCStream delta-frame stream (dirty-rect + luma change gated) ---
+@interface KlausDeltaFrameStream : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, copy) NSString *streamId;
+@property(nonatomic) uint32_t displayId;
+@property(nonatomic) uint32_t windowId;
+@property(nonatomic) NSUInteger maxWidth;
+@property(nonatomic) NSUInteger maxHeight;
+@property(nonatomic) NSInteger activeFps;
+@property(nonatomic) double changeThreshold;
+@property(nonatomic) double jpegQuality;
+@property(nonatomic) BOOL includeImage;
+@property(nonatomic) BOOL paused;
+@property(nonatomic) BOOL forceNextKeyframe;
+@property(nonatomic) BOOL active;
+@property(nonatomic) uint64_t seq;
+@property(nonatomic) uint64_t dropped;
+@property(nonatomic) uint64_t suppressedStatic;
+@property(nonatomic) double lastFrameAtMs;
+@property(nonatomic) double startedAtMs;
+@property(nonatomic) NSData *lastLumaGrid;
+@property(nonatomic) SCStream *stream;
+@property(nonatomic) dispatch_queue_t sampleQueue;
+@property(nonatomic) dispatch_queue_t encodeQueue;
+@property(nonatomic) NSError *streamError;
+@end
+
+@implementation KlausDeltaFrameStream {
+    CVPixelBufferRef _pendingPixels;
+    NSArray<NSDictionary *> *_pendingDirtyRects;
+    double _pendingAtMs;
+    double _pendingLumaDelta;
+    BOOL _pendingIsKeyframe;
+    BOOL _encodingInFlight;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sampleQueue = dispatch_queue_create("com.klaus.computer-use.delta-stream.sample", DISPATCH_QUEUE_SERIAL);
+        _encodeQueue = dispatch_queue_create("com.klaus.computer-use.delta-stream.encode", DISPATCH_QUEUE_SERIAL);
+        _maxWidth = 1280;
+        _maxHeight = 800;
+        _activeFps = 30;
+        _changeThreshold = 0.008;
+        _jpegQuality = 0.62;
+        _includeImage = YES;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    @synchronized(self) {
+        if (_pendingPixels) { CVPixelBufferRelease(_pendingPixels); _pendingPixels = NULL; }
+    }
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    @synchronized(self) {
+        self.streamError = error;
+        self.active = NO;
+    }
+}
+
+- (void)drainPendingOnEncodeQueue {
+    while (YES) {
+        CVPixelBufferRef pixels = NULL;
+        NSArray<NSDictionary *> *dirtyRects = nil;
+        double capturedAtMs = 0;
+        double lumaDelta = 0;
+        BOOL isKeyframe = NO;
+        NSString *sid = nil;
+        uint32_t dispId = 0;
+        uint32_t winId = 0;
+        double quality = 0.62;
+        BOOL includeImg = YES;
+        uint64_t nextSeq = 0;
+        uint64_t droppedSnap = 0;
+        uint64_t suppressedSnap = 0;
+        @synchronized(self) {
+            if (!self.active || !_pendingPixels) {
+                if (_pendingPixels) { CVPixelBufferRelease(_pendingPixels); _pendingPixels = NULL; }
+                _pendingDirtyRects = nil;
+                _encodingInFlight = NO;
+                return;
+            }
+            pixels = _pendingPixels;
+            _pendingPixels = NULL;
+            dirtyRects = _pendingDirtyRects ?: @[];
+            _pendingDirtyRects = nil;
+            capturedAtMs = _pendingAtMs;
+            lumaDelta = _pendingLumaDelta;
+            isKeyframe = _pendingIsKeyframe;
+            sid = self.streamId ?: @"delta";
+            dispId = self.displayId;
+            winId = self.windowId;
+            quality = self.jpegQuality;
+            includeImg = self.includeImage;
+            self.seq += 1;
+            nextSeq = self.seq;
+            self.lastFrameAtMs = capturedAtMs;
+            droppedSnap = self.dropped;
+            suppressedSnap = self.suppressedStatic;
+        }
+
+        @autoreleasepool {
+            size_t pw = CVPixelBufferGetWidth(pixels);
+            size_t ph = CVPixelBufferGetHeight(pixels);
+            NSData *jpeg = nil;
+            if (includeImg) {
+                CGImageRef cgImg = NULL;
+                if (VTCreateCGImageFromCVPixelBuffer(pixels, NULL, &cgImg) == noErr && cgImg) {
+                    jpeg = EncodeJpegFastImageIO(cgImg, quality);
+                    CGImageRelease(cgImg);
+                }
+            }
+            CVPixelBufferRelease(pixels);
+
+            double emitMs = NowMs();
+            double latencyMs = fmax(0.0, emitMs - capturedAtMs);
+            NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"event": @"deltaFrame",
+                @"streamId": sid,
+                @"seq": @(nextSeq),
+                @"isKeyframe": isKeyframe ? @YES : @NO,
+                @"atMs": @(emitMs),
+                @"capturedAtMs": @(capturedAtMs),
+                @"captureLatencyMs": @(round(latencyMs * 100.0) / 100.0),
+                @"width": @((NSInteger)pw),
+                @"height": @((NSInteger)ph),
+                @"displayId": @(dispId),
+                @"windowId": @(winId),
+                @"dropped": @(droppedSnap),
+                @"suppressedStatic": @(suppressedSnap),
+                @"lumaDelta": @(round(lumaDelta * 10000.0) / 10000.0),
+                @"dirtyRects": dirtyRects,
+                @"mimeType": @"image/jpeg",
+                @"imageBytes": @(jpeg ? (NSInteger)jpeg.length : 0),
+            }];
+            if (includeImg && jpeg.length > 0) {
+                payload[@"imageBase64"] = [jpeg base64EncodedStringWithOptions:0];
+            }
+            WriteFramedJson(payload);
+        }
+    }
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(buffer)) return;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer);
+    if (!pixels) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
+    NSDictionary *att = attachments.count ? attachments[0] : nil;
+    if (att && [att[SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
+
+    double capturedAtMs = NowMs();
+    BOOL activeSnap = NO;
+    BOOL pausedSnap = NO;
+    double thresholdSnap = 0.008;
+    BOOL forceKey = NO;
+    NSData *prevLuma = nil;
+    @synchronized(self) {
+        activeSnap = self.active;
+        pausedSnap = self.paused;
+        thresholdSnap = self.changeThreshold;
+        forceKey = (self.seq == 0 && !_encodingInFlight && !_pendingPixels) || self.forceNextKeyframe;
+        prevLuma = self.lastLumaGrid;
+    }
+    if (!activeSnap || pausedSnap) return;
+
+    // Extract ScreenCaptureKit dirty rects when provided by WindowServer.
+    NSMutableArray<NSDictionary *> *dirtyList = [NSMutableArray array];
+    double dirtyArea = 0.0;
+    NSArray *rawDirty = att ? att[SCStreamFrameInfoDirtyRects] : nil;
+    if ([rawDirty isKindOfClass:NSArray.class]) {
+        for (id entry in rawDirty) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            CGRect r = CGRectZero;
+            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)entry, &r) && !CGRectIsEmpty(r)) {
+                dirtyArea += r.size.width * r.size.height;
+                if (dirtyList.count < 16) {
+                    [dirtyList addObject:@{
+                        @"x": @(round(r.origin.x)),
+                        @"y": @(round(r.origin.y)),
+                        @"width": @(round(r.size.width)),
+                        @"height": @(round(r.size.height)),
+                    }];
+                }
+            }
+        }
+    }
+
+    NSData *luma = ComputeLumaGridBGRA(pixels);
+    double lumaDelta = prevLuma ? LumaGridDiffRatio(prevLuma, luma) : 1.0;
+    BOOL hasDirtyRect = dirtyList.count > 0 && dirtyArea >= 16.0;
+    BOOL changed = forceKey || (lumaDelta >= thresholdSnap) || (hasDirtyRect && lumaDelta >= (thresholdSnap * 0.25));
+    if (!changed) {
+        @synchronized(self) {
+            self.suppressedStatic += 1;
+        }
+        return;
+    }
+
+    BOOL needDispatch = NO;
+    @synchronized(self) {
+        if (!self.active || self.paused) return;
+        self.lastLumaGrid = luma;
+        self.forceNextKeyframe = NO;
+        CVPixelBufferRetain(pixels);
+        if (_pendingPixels) {
+            CVPixelBufferRelease(_pendingPixels);
+            self.dropped += 1;
+        }
+        _pendingPixels = pixels;
+        _pendingDirtyRects = [dirtyList copy];
+        _pendingAtMs = capturedAtMs;
+        _pendingLumaDelta = lumaDelta;
+        _pendingIsKeyframe = forceKey;
+        if (!_encodingInFlight) {
+            _encodingInFlight = YES;
+            needDispatch = YES;
+        }
+    }
+    if (needDispatch) {
+        __weak KlausDeltaFrameStream *weakSelf = self;
+        dispatch_async(self.encodeQueue, ^{
+            [weakSelf drainPendingOnEncodeQueue];
+        });
+    }
+}
+
+- (SCShareableContent *)fetchShareableContent {
+    __block SCShareableContent *content = nil;
+    __block BOOL done = NO;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *error) {
+        (void)error;
+        content = value;
+        done = YES;
+    }];
+    double limit = CFAbsoluteTimeGetCurrent() + 2.5;
+    while (!done && CFAbsoluteTimeGetCurrent() < limit) {
+        struct timespec ts = {0, 2000000};
+        nanosleep(&ts, NULL);
+    }
+    return content;
+}
+
+- (SCContentFilter *)buildFilterFromContent:(SCShareableContent *)content
+                                  displayId:(uint32_t)requestedDisplayId
+                                   windowId:(uint32_t)requestedWindowId
+                                outDisplayId:(uint32_t *)outDisplayId
+                                 outWindowId:(uint32_t *)outWindowId
+                                   outWidth:(NSUInteger *)outW
+                                  outHeight:(NSUInteger *)outH {
+    if (!content) return nil;
+    if (requestedWindowId > 0) {
+        for (SCWindow *w in content.windows) {
+            if (w.windowID == requestedWindowId && !CGRectIsEmpty(w.frame)) {
+                if (outDisplayId) *outDisplayId = 0;
+                if (outWindowId) *outWindowId = w.windowID;
+                NSUInteger srcW = (NSUInteger)fmax(64.0, llround(w.frame.size.width));
+                NSUInteger srcH = (NSUInteger)fmax(64.0, llround(w.frame.size.height));
+                double scale = fmin(1.0, fmin((double)self.maxWidth / (double)srcW, (double)self.maxHeight / (double)srcH));
+                if (outW) *outW = MAX((NSUInteger)64, ((NSUInteger)llround(srcW * scale)) & ~(NSUInteger)1);
+                if (outH) *outH = MAX((NSUInteger)64, ((NSUInteger)llround(srcH * scale)) & ~(NSUInteger)1);
+                return [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
+            }
+        }
+        return nil;
+    }
+    SCDisplay *target = nil;
+    CGDirectDisplayID mainId = CGMainDisplayID();
+    for (SCDisplay *d in content.displays) {
+        if (requestedDisplayId > 0 && d.displayID == requestedDisplayId) { target = d; break; }
+        if (requestedDisplayId == 0 && d.displayID == mainId) { target = d; }
+    }
+    if (!target) target = content.displays.firstObject;
+    if (!target) return nil;
+    pid_t selfPid = getpid();
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    for (SCWindow *w in content.windows) {
+        pid_t owner = w.owningApplication ? w.owningApplication.processID : 0;
+        if ((owner == selfPid || owner == Parent) && IsHostOverlayTitle(w.title ?: @"")) {
+            [excluded addObject:w];
+        }
+    }
+    if (outDisplayId) *outDisplayId = target.displayID;
+    if (outWindowId) *outWindowId = 0;
+    NSUInteger srcW = (NSUInteger)fmax(64.0, llround(target.frame.size.width));
+    NSUInteger srcH = (NSUInteger)fmax(64.0, llround(target.frame.size.height));
+    double scale = fmin(1.0, fmin((double)self.maxWidth / (double)srcW, (double)self.maxHeight / (double)srcH));
+    if (outW) *outW = MAX((NSUInteger)64, ((NSUInteger)llround(srcW * scale)) & ~(NSUInteger)1);
+    if (outH) *outH = MAX((NSUInteger)64, ((NSUInteger)llround(srcH * scale)) & ~(NSUInteger)1);
+    return [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+}
+
+- (NSDictionary *)stopSynchronously {
+    SCStream *toStop = nil;
+    uint64_t finalSeq = 0;
+    uint64_t finalDropped = 0;
+    uint64_t finalSuppressed = 0;
+    NSString *sid = nil;
+    @synchronized(self) {
+        self.active = NO;
+        self.paused = NO;
+        toStop = self.stream;
+        self.stream = nil;
+        if (_pendingPixels) { CVPixelBufferRelease(_pendingPixels); _pendingPixels = NULL; }
+        _pendingDirtyRects = nil;
+        self.lastLumaGrid = nil;
+        self.streamError = nil;
+        finalSeq = self.seq;
+        finalDropped = self.dropped;
+        finalSuppressed = self.suppressedStatic;
+        sid = self.streamId ?: @"";
+    }
+    if (toStop) {
+        __block BOOL stopped = NO;
+        [toStop stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; stopped = YES; }];
+        double limit = CFAbsoluteTimeGetCurrent() + 0.5;
+        while (!stopped && CFAbsoluteTimeGetCurrent() < limit) {
+            struct timespec ts = {0, 3000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    // Wait briefly for any in-flight encode block to finish before returning.
+    dispatch_sync(self.encodeQueue, ^{});
+    return @{
+        @"stopped": @YES,
+        @"streamId": sid,
+        @"seq": @(finalSeq),
+        @"dropped": @(finalDropped),
+        @"suppressedStatic": @(finalSuppressed),
+    };
+}
+
+- (NSDictionary *)statusSnapshot {
+    @synchronized(self) {
+        return @{
+            @"active": self.active ? @YES : @NO,
+            @"paused": self.paused ? @YES : @NO,
+            @"streamId": self.streamId ?: @"",
+            @"displayId": @(self.displayId),
+            @"windowId": @(self.windowId),
+            @"seq": @(self.seq),
+            @"dropped": @(self.dropped),
+            @"suppressedStatic": @(self.suppressedStatic),
+            @"activeFps": @(self.activeFps),
+            @"changeThreshold": @(self.changeThreshold),
+            @"lastFrameAtMs": @(self.lastFrameAtMs),
+            @"startedAtMs": @(self.startedAtMs),
+        };
+    }
+}
+
+- (NSDictionary *)startWithArgs:(NSDictionary *)args {
+    [self stopSynchronously];
+    if (!CGPreflightScreenCaptureAccess()) Fail(@"Screen Recording permission is required for delta frame streaming");
+    NSString *sid = Text(args[@"streamId"]);
+    if (!sid.length) sid = [[NSUUID UUID] UUIDString];
+    uint32_t reqDisp = [args[@"displayId"] isKindOfClass:NSNumber.class] ? [args[@"displayId"] unsignedIntValue] : 0;
+    uint32_t reqWin = [args[@"windowId"] isKindOfClass:NSNumber.class] ? [args[@"windowId"] unsignedIntValue] : 0;
+    NSUInteger maxW = [args[@"maxWidth"] isKindOfClass:NSNumber.class] ? (NSUInteger)Numeric(args[@"maxWidth"], 160, 3840) : 1280;
+    NSUInteger maxH = [args[@"maxHeight"] isKindOfClass:NSNumber.class] ? (NSUInteger)Numeric(args[@"maxHeight"], 120, 2160) : 800;
+    NSInteger fps = [args[@"activeFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"activeFps"], 1, 60) : 30;
+    double threshold = [args[@"changeThreshold"] isKindOfClass:NSNumber.class] ? Numeric(args[@"changeThreshold"], 0.0, 1.0) : 0.008;
+    double quality = [args[@"jpegQuality"] isKindOfClass:NSNumber.class] ? Numeric(args[@"jpegQuality"], 0.2, 0.95) : 0.62;
+    BOOL includeImg = !([args[@"includeImage"] isKindOfClass:NSNumber.class] && ![args[@"includeImage"] boolValue]);
+
+    @synchronized(self) {
+        self.maxWidth = maxW;
+        self.maxHeight = maxH;
+    }
+    SCShareableContent *content = [self fetchShareableContent];
+    uint32_t resolvedDisp = 0, resolvedWin = 0;
+    NSUInteger capW = 640, capH = 400;
+    SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH];
+    if (!filter) Fail(reqWin > 0 ? @"Target window is not available for delta frame stream" : @"No active display is available for delta frame stream");
+
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.width = capW;
+    cfg.height = capH;
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    cfg.showsCursor = NO;
+    cfg.queueDepth = 3;
+    cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+    cfg.capturesAudio = NO;
+
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
+    NSError *outputError = nil;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.sampleQueue error:&outputError]) {
+        Fail(outputError.localizedDescription ?: @"Failed to attach delta frame stream output");
+    }
+
+    @synchronized(self) {
+        self.streamId = sid;
+        self.displayId = resolvedDisp;
+        self.windowId = resolvedWin;
+        self.activeFps = fps;
+        self.changeThreshold = threshold;
+        self.jpegQuality = quality;
+        self.includeImage = includeImg;
+        self.paused = NO;
+        self.forceNextKeyframe = YES;
+        self.seq = 0;
+        self.dropped = 0;
+        self.suppressedStatic = 0;
+        self.lastFrameAtMs = 0;
+        self.startedAtMs = NowMs();
+        self.lastLumaGrid = nil;
+        self.streamError = nil;
+        self.stream = stream;
+        self.active = YES;
+    }
+
+    __block BOOL started = NO;
+    __block NSError *startError = nil;
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        startError = error;
+        started = YES;
+    }];
+    double limit = CFAbsoluteTimeGetCurrent() + 2.5;
+    while (!started && CFAbsoluteTimeGetCurrent() < limit) {
+        struct timespec ts = {0, 2000000};
+        nanosleep(&ts, NULL);
+    }
+    if (!started || startError) {
+        [self stopSynchronously];
+        Fail(startError.localizedDescription ?: @"Failed to start delta frame SCStream");
+    }
+    return [self statusSnapshot];
+}
+
+- (NSDictionary *)updateWithArgs:(NSDictionary *)args {
+    SCStream *liveStream = nil;
+    BOOL retarget = ([args[@"displayId"] isKindOfClass:NSNumber.class] || [args[@"windowId"] isKindOfClass:NSNumber.class]);
+    BOOL updateFps = [args[@"activeFps"] isKindOfClass:NSNumber.class];
+    @synchronized(self) {
+        if (!self.active || !self.stream) Fail(@"Delta frame stream is not active");
+        liveStream = self.stream;
+        if ([args[@"paused"] isKindOfClass:NSNumber.class]) {
+            self.paused = [args[@"paused"] boolValue];
+        }
+        if ([args[@"forceKeyframe"] isKindOfClass:NSNumber.class] && [args[@"forceKeyframe"] boolValue]) {
+            self.forceNextKeyframe = YES;
+        }
+        if ([args[@"changeThreshold"] isKindOfClass:NSNumber.class]) {
+            self.changeThreshold = Numeric(args[@"changeThreshold"], 0.0, 1.0);
+        }
+        if (updateFps) {
+            self.activeFps = (NSInteger)Numeric(args[@"activeFps"], 1, 60);
+        }
+    }
+    if (retarget || updateFps) {
+        uint32_t reqDisp = [args[@"displayId"] isKindOfClass:NSNumber.class] ? [args[@"displayId"] unsignedIntValue] : self.displayId;
+        uint32_t reqWin = [args[@"windowId"] isKindOfClass:NSNumber.class] ? [args[@"windowId"] unsignedIntValue] : 0;
+        if (retarget) {
+            SCShareableContent *content = [self fetchShareableContent];
+            uint32_t resolvedDisp = 0, resolvedWin = 0;
+            NSUInteger capW = 640, capH = 400;
+            SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH];
+            if (!filter) Fail(@"Retarget destination is unavailable for delta frame stream");
+            __block BOOL filterDone = NO;
+            __block NSError *filterErr = nil;
+            [liveStream updateContentFilter:filter completionHandler:^(NSError *error) { filterErr = error; filterDone = YES; }];
+            double limit = CFAbsoluteTimeGetCurrent() + 1.5;
+            while (!filterDone && CFAbsoluteTimeGetCurrent() < limit) {
+                struct timespec ts = {0, 2000000};
+                nanosleep(&ts, NULL);
+            }
+            if (filterErr) Fail(filterErr.localizedDescription ?: @"Failed to update delta stream filter");
+            @synchronized(self) {
+                self.displayId = resolvedDisp;
+                self.windowId = resolvedWin;
+                self.lastLumaGrid = nil;
+                self.forceNextKeyframe = YES;
+            }
+            SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+            cfg.width = capW;
+            cfg.height = capH;
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = NO;
+            cfg.queueDepth = 3;
+            cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)self.activeFps);
+            cfg.capturesAudio = NO;
+            __block BOOL cfgDone = NO;
+            [liveStream updateConfiguration:cfg completionHandler:^(NSError *error) { (void)error; cfgDone = YES; }];
+            double cfgLimit = CFAbsoluteTimeGetCurrent() + 1.0;
+            while (!cfgDone && CFAbsoluteTimeGetCurrent() < cfgLimit) {
+                struct timespec ts = {0, 2000000};
+                nanosleep(&ts, NULL);
+            }
+        } else if (updateFps) {
+            SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+            cfg.width = self.maxWidth;
+            cfg.height = self.maxHeight;
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = NO;
+            cfg.queueDepth = 3;
+            cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)self.activeFps);
+            cfg.capturesAudio = NO;
+            __block BOOL cfgDone = NO;
+            [liveStream updateConfiguration:cfg completionHandler:^(NSError *error) { (void)error; cfgDone = YES; }];
+            double cfgLimit = CFAbsoluteTimeGetCurrent() + 1.0;
+            while (!cfgDone && CFAbsoluteTimeGetCurrent() < cfgLimit) {
+                struct timespec ts = {0, 2000000};
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+    return [self statusSnapshot];
+}
+@end
+
+static KlausDeltaFrameStream *ActiveDeltaFrameStream = nil;
+
+static NSDictionary *StartDeltaFrameStreamRpc(NSDictionary *args) {
+    if (!ActiveDeltaFrameStream) ActiveDeltaFrameStream = [KlausDeltaFrameStream new];
+    return [ActiveDeltaFrameStream startWithArgs:args];
+}
+static NSDictionary *UpdateDeltaFrameStreamRpc(NSDictionary *args) {
+    if (!ActiveDeltaFrameStream) Fail(@"Delta frame stream is not active");
+    return [ActiveDeltaFrameStream updateWithArgs:args];
+}
+static NSDictionary *StopDeltaFrameStreamRpc(void) {
+    if (!ActiveDeltaFrameStream) return @{@"stopped": @YES, @"seq": @0, @"dropped": @0, @"suppressedStatic": @0};
+    NSDictionary *res = [ActiveDeltaFrameStream stopSynchronously];
+    ActiveDeltaFrameStream = nil;
+    return res;
+}
+static NSDictionary *DeltaFrameStreamStatusRpc(void) {
+    if (!ActiveDeltaFrameStream) {
+        return @{@"active": @NO, @"paused": @NO, @"streamId": @"", @"displayId": @0, @"windowId": @0, @"seq": @0, @"dropped": @0, @"suppressedStatic": @0, @"activeFps": @0, @"changeThreshold": @0.0, @"lastFrameAtMs": @0};
+    }
+    return [ActiveDeltaFrameStream statusSnapshot];
+}
+
+// --- Standalone lightweight hotkey daemon over authenticated private Unix domain socket ---
+static BOOL ConstantTimeStringEquals(NSString *a, NSString *b) {
+    if (!a || !b) return NO;
+    NSData *da = [a dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *db = [b dataUsingEncoding:NSUTF8StringEncoding];
+    if (!da || !db || da.length == 0 || da.length != db.length) return NO;
+    const uint8_t *pa = da.bytes;
+    const uint8_t *pb = db.bytes;
+    uint8_t diff = 0;
+    for (NSUInteger i = 0; i < da.length; i++) diff |= (pa[i] ^ pb[i]);
+    return diff == 0;
+}
+
+static BOOL WriteFdJsonLine(int fd, NSDictionary *payload) {
+    if (fd < 0 || !payload) return NO;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!json) return NO;
+    NSMutableData *buf = [NSMutableData dataWithCapacity:json.length + 1];
+    [buf appendData:json];
+    const unsigned char nl = '\n';
+    [buf appendBytes:&nl length:1];
+    const unsigned char *p = buf.bytes;
+    NSUInteger offset = 0;
+    while (offset < buf.length) {
+        ssize_t n = write(fd, p + offset, buf.length - offset);
+        if (n <= 0) return NO;
+        offset += (NSUInteger)n;
+    }
+    return YES;
+}
+
+static void WriteAtomicJsonFile(NSString *path, NSDictionary *payload) {
+    if (!path.length || !payload) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
+    if (!data) return;
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    [data writeToFile:tmp atomically:NO];
+    chmod(tmp.fileSystemRepresentation, 0600);
+    rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+}
+
+static int RunHotkeyDaemon(int argc, const char *argv[]) {
+    NSString *socketPath = nil;
+    NSString *tokenFile = nil;
+    NSString *stateDir = nil;
+    NSString *hotkeyLabel = @"Alt+Space";
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) socketPath = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) tokenFile = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) stateDir = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--hotkey") == 0 && i + 1 < argc) hotkeyLabel = [NSString stringWithUTF8String:argv[++i]];
+    }
+    if (!socketPath.length || socketPath.length >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        fprintf(stderr, "hotkey-daemon: invalid or missing --socket path\n");
+        return 2;
+    }
+    NSString *expectedToken = nil;
+    if (tokenFile.length) {
+        NSString *raw = [NSString stringWithContentsOfFile:tokenFile encoding:NSUTF8StringEncoding error:nil];
+        expectedToken = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    } else {
+        const char *envTok = getenv("KLAUS_HOTKEY_DAEMON_TOKEN");
+        if (envTok && envTok[0]) expectedToken = [NSString stringWithUTF8String:envTok];
+    }
+    if (expectedToken.length < 16) {
+        fprintf(stderr, "hotkey-daemon: auth token must be >= 16 characters\n");
+        return 2;
+    }
+    if (!stateDir.length) stateDir = [socketPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
+    chmod(stateDir.fileSystemRepresentation, 0700);
+
+    unlink(socketPath.fileSystemRepresentation);
+    int listenFd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listenFd < 0) {
+        fprintf(stderr, "hotkey-daemon: socket() failed: %d\n", errno);
+        return 3;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, socketPath.fileSystemRepresentation, sizeof(addr.sun_path) - 1);
+    mode_t prevMask = umask(0077);
+    int bindRes = bind(listenFd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(prevMask);
+    if (bindRes != 0) {
+        fprintf(stderr, "hotkey-daemon: bind() failed: %d\n", errno);
+        close(listenFd);
+        return 3;
+    }
+    chmod(socketPath.fileSystemRepresentation, 0600);
+    if (listen(listenFd, 8) != 0) {
+        fprintf(stderr, "hotkey-daemon: listen() failed: %d\n", errno);
+        close(listenFd);
+        unlink(socketPath.fileSystemRepresentation);
+        return 3;
+    }
+
+    double startedAtMs = NowMs();
+    NSString *stateFile = [stateDir stringByAppendingPathComponent:@"daemon-state.json"];
+    NSString *wakeupFile = [stateDir stringByAppendingPathComponent:@"wakeup-intent.json"];
+    NSMutableArray<NSDictionary *> *pendingWakeups = [NSMutableArray array];
+    int hostFd = -1;
+    NSMutableData *hostBuf = [NSMutableData data];
+    BOOL hostAttached = NO;
+    BOOL hostAuthenticated = NO;
+    uint64_t rejectedAuthCount = 0;
+    uint64_t hostCrashRecoveries = 0;
+    double lastStateWriteMs = 0;
+
+    void (^persistState)(void) = ^{
+        BOOL secActive = IsSecureEventInputEnabled() ? YES : NO;
+        WriteAtomicJsonFile(stateFile, @{
+            @"pid": @(getpid()),
+            @"uid": @((NSUInteger)geteuid()),
+            @"socketPath": socketPath,
+            @"hotkey": hotkeyLabel,
+            @"startedAtMs": @(startedAtMs),
+            @"lastHeartbeatAtMs": @(NowMs()),
+            @"hostAttached": hostAttached ? @YES : @NO,
+            @"secureInputActive": secActive ? @YES : @NO,
+            @"pendingWakeups": @(pendingWakeups.count),
+            @"rejectedAuthCount": @(rejectedAuthCount),
+            @"hostCrashRecoveries": @(hostCrashRecoveries),
+        });
+    };
+    persistState();
+    lastStateWriteMs = NowMs();
+
+    const unsigned char nlByte = '\n';
+    NSData *nlData = [NSData dataWithBytes:&nlByte length:1];
+    BOOL shouldExit = NO;
+
+    while (!Cancelled && !shouldExit) {
+        @autoreleasepool {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listenFd, &rfds);
+            int maxFd = listenFd;
+            if (hostFd >= 0) {
+                FD_SET(hostFd, &rfds);
+                if (hostFd > maxFd) maxFd = hostFd;
+            }
+            struct timeval tv;
+            tv.tv_sec = 0;
+            tv.tv_usec = 200000;
+            int ready = select(maxFd + 1, &rfds, NULL, NULL, &tv);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            double nowMs = NowMs();
+            if (nowMs - lastStateWriteMs >= 1000.0) {
+                persistState();
+                lastStateWriteMs = nowMs;
+            }
+            if (ready == 0) continue;
+
+            if (FD_ISSET(listenFd, &rfds)) {
+                int clientFd = accept(listenFd, NULL, NULL);
+                if (clientFd >= 0) {
+                    uid_t peerUid = (uid_t)-1;
+                    gid_t peerGid = (gid_t)-1;
+                    if (getpeereid(clientFd, &peerUid, &peerGid) != 0 || peerUid != geteuid()) {
+                        rejectedAuthCount += 1;
+                        WriteFdJsonLine(clientFd, @{@"ok": @NO, @"error": @"Peer UID mismatch"});
+                        close(clientFd);
+                    } else {
+                        // Read initial auth frame (up to 1s timeout) on newly accepted connection.
+                        struct timeval rtv = {1, 0};
+                        setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+                        NSMutableData *authBuf = [NSMutableData data];
+                        unsigned char b[2048];
+                        BOOL gotLine = NO;
+                        while (authBuf.length < 16384) {
+                            ssize_t n = read(clientFd, b, sizeof(b));
+                            if (n <= 0) break;
+                            [authBuf appendBytes:b length:(NSUInteger)n];
+                            NSRange r = [authBuf rangeOfData:nlData options:0 range:NSMakeRange(0, authBuf.length)];
+                            if (r.location != NSNotFound) {
+                                NSData *firstLine = [authBuf subdataWithRange:NSMakeRange(0, r.location)];
+                                [authBuf replaceBytesInRange:NSMakeRange(0, r.location + 1) withBytes:NULL length:0];
+                                NSDictionary *req = Dict([NSJSONSerialization JSONObjectWithData:firstLine options:0 error:nil]);
+                                NSString *method = Text(req[@"method"]);
+                                NSString *tok = Text(req[@"token"]);
+                                if ([method isEqualToString:@"auth"] && ConstantTimeStringEquals(tok, expectedToken)) {
+                                    if (hostFd >= 0) { close(hostFd); hostFd = -1; }
+                                    hostFd = clientFd;
+                                    hostAuthenticated = YES;
+                                    hostAttached = [req[@"attachHost"] isKindOfClass:NSNumber.class] ? [req[@"attachHost"] boolValue] : YES;
+                                    hostBuf = authBuf;
+                                    struct timeval zeroTv = {0, 0};
+                                    setsockopt(hostFd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, sizeof(zeroTv));
+                                    NSArray *queued = [pendingWakeups copy];
+                                    if (hostAttached) {
+                                        [pendingWakeups removeAllObjects];
+                                        unlink(wakeupFile.fileSystemRepresentation);
+                                    }
+                                    BOOL secActive = IsSecureEventInputEnabled() ? YES : NO;
+                                    WriteFdJsonLine(hostFd, @{
+                                        @"ok": @YES,
+                                        @"authenticated": @YES,
+                                        @"pid": @(getpid()),
+                                        @"uid": @((NSUInteger)peerUid),
+                                        @"hostAttached": hostAttached ? @YES : @NO,
+                                        @"secureInputActive": secActive ? @YES : @NO,
+                                        @"pendingWakeups": queued,
+                                    });
+                                    persistState();
+                                } else {
+                                    rejectedAuthCount += 1;
+                                    WriteFdJsonLine(clientFd, @{@"ok": @NO, @"error": @"Unauthorized hotkey daemon token"});
+                                    close(clientFd);
+                                    persistState();
+                                }
+                                gotLine = YES;
+                                break;
+                            }
+                        }
+                        if (!gotLine) {
+                            rejectedAuthCount += 1;
+                            close(clientFd);
+                            persistState();
+                        }
+                    }
+                }
+            }
+
+            if (hostFd >= 0 && (FD_ISSET(hostFd, &rfds) || hostBuf.length > 0)) {
+                if (FD_ISSET(hostFd, &rfds)) {
+                    unsigned char tmp[4096];
+                    ssize_t n = read(hostFd, tmp, sizeof(tmp));
+                    if (n <= 0) {
+                        // Abrupt host disconnect: recover borrowed hotkeys and stay ready for cold-start wakeup.
+                        close(hostFd);
+                        hostFd = -1;
+                        if (hostAttached) {
+                            hostCrashRecoveries += 1;
+                            RestoreAllBorrowedSymbolicHotKeys();
+                        }
+                        hostAttached = NO;
+                        hostAuthenticated = NO;
+                        [hostBuf setLength:0];
+                        persistState();
+                        continue;
+                    }
+                    [hostBuf appendBytes:tmp length:(NSUInteger)n];
+                }
+                while (hostFd >= 0 && hostAuthenticated) {
+                    NSRange r = [hostBuf rangeOfData:nlData options:0 range:NSMakeRange(0, hostBuf.length)];
+                    if (r.location == NSNotFound) break;
+                    NSData *line = [hostBuf subdataWithRange:NSMakeRange(0, r.location)];
+                    [hostBuf replaceBytesInRange:NSMakeRange(0, r.location + 1) withBytes:NULL length:0];
+                    if (!line.length) continue;
+                    NSDictionary *req = Dict([NSJSONSerialization JSONObjectWithData:line options:0 error:nil]);
+                    NSString *reqId = Text(req[@"id"]);
+                    NSString *method = Text(req[@"method"]);
+                    NSMutableDictionary *resp = [NSMutableDictionary dictionaryWithObject:@YES forKey:@"ok"];
+                    if (reqId.length) resp[@"id"] = reqId;
+
+                    if ([method isEqualToString:@"ping"] || [method isEqualToString:@"heartbeat"]) {
+                        BOOL secActive = IsSecureEventInputEnabled() ? YES : NO;
+                        resp[@"pid"] = @(getpid());
+                        resp[@"uid"] = @((NSUInteger)geteuid());
+                        resp[@"hostAttached"] = hostAttached ? @YES : @NO;
+                        resp[@"secureInputActive"] = secActive ? @YES : @NO;
+                        resp[@"secureInputDegraded"] = secActive ? @YES : @NO;
+                        resp[@"uptimeMs"] = @(round(NowMs() - startedAtMs));
+                        resp[@"pendingWakeups"] = @(pendingWakeups.count);
+                        resp[@"rejectedAuthCount"] = @(rejectedAuthCount);
+                        resp[@"hostCrashRecoveries"] = @(hostCrashRecoveries);
+                        persistState();
+                        WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"detachHost"]) {
+                        hostAttached = NO;
+                        resp[@"hostAttached"] = @NO;
+                        persistState();
+                        WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"attachHost"]) {
+                        hostAttached = YES;
+                        NSArray *queued = [pendingWakeups copy];
+                        [pendingWakeups removeAllObjects];
+                        unlink(wakeupFile.fileSystemRepresentation);
+                        resp[@"hostAttached"] = @YES;
+                        resp[@"pendingWakeups"] = queued;
+                        persistState();
+                        WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"simulateHotkey"]) {
+                        NSString *hk = Text(req[@"hotkey"]).length ? Text(req[@"hotkey"]) : hotkeyLabel;
+                        BOOL forceSec = [req[@"simulateSecureInput"] isKindOfClass:NSNumber.class] && [req[@"simulateSecureInput"] boolValue];
+                        BOOL secActive = forceSec || (IsSecureEventInputEnabled() ? YES : NO);
+                        if (secActive) {
+                            resp[@"delivered"] = @NO;
+                            resp[@"degraded"] = @YES;
+                            resp[@"reason"] = @"secure_input_active";
+                            WriteFdJsonLine(hostFd, resp);
+                        } else if (hostAttached) {
+                            NSDictionary *evt = @{
+                                @"event": @"hotkeyTriggered",
+                                @"hotkey": hk,
+                                @"atMs": @(NowMs()),
+                                @"coldStart": @NO,
+                            };
+                            resp[@"delivered"] = @YES;
+                            resp[@"degraded"] = @NO;
+                            WriteFdJsonLine(hostFd, resp);
+                            WriteFdJsonLine(hostFd, evt);
+                        } else {
+                            NSDictionary *intent = @{
+                                @"hotkey": hk,
+                                @"atMs": @(NowMs()),
+                                @"coldStart": @YES,
+                                @"daemonPid": @(getpid()),
+                            };
+                            if (pendingWakeups.count < 16) [pendingWakeups addObject:intent];
+                            WriteAtomicJsonFile(wakeupFile, intent);
+                            persistState();
+                            resp[@"delivered"] = @NO;
+                            resp[@"degraded"] = @NO;
+                            resp[@"queuedForColdStart"] = @YES;
+                            resp[@"wakeupIntentPath"] = wakeupFile;
+                            WriteFdJsonLine(hostFd, resp);
+                        }
+                    } else if ([method isEqualToString:@"restoreBorrowed"]) {
+                        RestoreAllBorrowedSymbolicHotKeys();
+                        resp[@"restored"] = @YES;
+                        WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"shutdown"]) {
+                        resp[@"stopped"] = @YES;
+                        WriteFdJsonLine(hostFd, resp);
+                        shouldExit = YES;
+                        break;
+                    } else {
+                        resp[@"ok"] = @NO;
+                        resp[@"error"] = @"Unknown hotkey daemon method";
+                        WriteFdJsonLine(hostFd, resp);
+                    }
+                }
+            }
+        }
+    }
+
+    if (hostFd >= 0) close(hostFd);
+    close(listenFd);
+    unlink(socketPath.fileSystemRepresentation);
+    unlink(stateFile.fileSystemRepresentation);
+    RestoreAllBorrowedSymbolicHotKeys();
+    return 0;
+}
+
 static BOOL WriteFramedJson(NSDictionary *payload) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ StdoutWriteLock = [NSObject new]; });
@@ -6664,6 +7555,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                     NSDictionary *args = request[@"args"] ? Dict(request[@"args"]) : @{};
                     if ([method isEqualToString:@"shutdown"]) {
                         KlausOverlayShutdown();
+                        StopDeltaFrameStreamRpc();
                         [ResidentPool stopSynchronously];
                         [DisplayPool stopAll];
                         [ActiveReviewRecorder stop];
@@ -6711,6 +7603,10 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"appendReviewFrame"]) result = AppendReviewFrameRpc(args);
                         else if ([method isEqualToString:@"appendReviewAudio"]) result = AppendReviewAudioRpc(args);
                         else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
+                        else if ([method isEqualToString:@"startDeltaFrameStream"]) result = StartDeltaFrameStreamRpc(args);
+                        else if ([method isEqualToString:@"updateDeltaFrameStream"]) result = UpdateDeltaFrameStreamRpc(args);
+                        else if ([method isEqualToString:@"stopDeltaFrameStream"]) result = StopDeltaFrameStreamRpc();
+                        else if ([method isEqualToString:@"deltaFrameStreamStatus"]) result = DeltaFrameStreamStatusRpc();
                         else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
                         else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
                         else Fail(@"Unknown Computer Use native method");
@@ -6734,6 +7630,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
     } @finally {
         KlausOverlayShutdown();
         KlausOverlaySetEventEmitter(nil);
+        StopDeltaFrameStreamRpc();
         [ResidentPool stopSynchronously];
         ResidentPool = nil;
         [DisplayPool stopAll];
@@ -6783,9 +7680,12 @@ static void RunSessionLoop(NSData *leftover) {
     }
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         Parent = getppid(); StartedAt = CFAbsoluteTimeGetCurrent(); signal(SIGTERM, Stop); signal(SIGINT, Stop); signal(SIGPIPE, SIG_IGN);
+        if (argc > 1 && strcmp(argv[1], "--hotkey-daemon") == 0) {
+            return RunHotkeyDaemon(argc, argv);
+        }
         NSMutableData *input = [NSMutableData data]; NSMutableData *leftover = [NSMutableData data]; unsigned char chunk[8192]; ssize_t count;
         const unsigned char newlineByte = '\n'; NSData *newline = [NSData dataWithBytes:&newlineByte length:1];
         while ((count = read(STDIN_FILENO, chunk, sizeof(chunk))) > 0) {
@@ -6809,7 +7709,7 @@ int main(void) {
             Check();
             if ([method isEqualToString:@"capabilities"]) {
                 NSDictionary *secure = SecureInputStatus();
-                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
+                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"deltaFrameStream": @YES, @"hotkeyDaemon": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
             }
             else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
             else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": [KlausSystemLockScreenPlatform() hasPassword] ? @YES : @NO};

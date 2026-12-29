@@ -24,6 +24,71 @@ export interface NativeOverlayActionEvent {
   permission?: string;
   path?: string;
 }
+export interface DeltaFrameDirtyRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface DeltaFrameEvent {
+  streamId: string;
+  seq: number;
+  isKeyframe: boolean;
+  atMs: number;
+  capturedAtMs: number;
+  captureLatencyMs: number;
+  width: number;
+  height: number;
+  displayId: number;
+  windowId: number;
+  dropped: number;
+  suppressedStatic: number;
+  lumaDelta: number;
+  dirtyRects: DeltaFrameDirtyRect[];
+  mimeType: string;
+  imageBytes: number;
+  imageBase64?: string;
+}
+
+export function parseDeltaFrameLine(line: string): DeltaFrameEvent | null {
+  if (!line.includes('"event":"deltaFrame"') && !line.includes('"event": "deltaFrame"')) {
+    return null;
+  }
+  try {
+    const parsed = object(JSON.parse(line), 'deltaFrame event');
+    if (parsed.event !== 'deltaFrame' || typeof parsed.seq !== 'number') return null;
+    const rawRects = Array.isArray(parsed.dirtyRects) ? parsed.dirtyRects : [];
+    const dirtyRects: DeltaFrameDirtyRect[] = [];
+    for (const item of rawRects) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const r = item as Record<string, unknown>;
+        if (typeof r.x === 'number' && typeof r.y === 'number' && typeof r.width === 'number' && typeof r.height === 'number') {
+          dirtyRects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+        }
+      }
+    }
+    return {
+      streamId: typeof parsed.streamId === 'string' ? parsed.streamId : '',
+      seq: parsed.seq,
+      isKeyframe: parsed.isKeyframe === true,
+      atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
+      capturedAtMs: typeof parsed.capturedAtMs === 'number' ? parsed.capturedAtMs : Date.now(),
+      captureLatencyMs: typeof parsed.captureLatencyMs === 'number' ? parsed.captureLatencyMs : 0,
+      width: typeof parsed.width === 'number' ? parsed.width : 0,
+      height: typeof parsed.height === 'number' ? parsed.height : 0,
+      displayId: typeof parsed.displayId === 'number' ? parsed.displayId : 0,
+      windowId: typeof parsed.windowId === 'number' ? parsed.windowId : 0,
+      dropped: typeof parsed.dropped === 'number' ? parsed.dropped : 0,
+      suppressedStatic: typeof parsed.suppressedStatic === 'number' ? parsed.suppressedStatic : 0,
+      lumaDelta: typeof parsed.lumaDelta === 'number' ? parsed.lumaDelta : 0,
+      dirtyRects,
+      mimeType: typeof parsed.mimeType === 'string' ? parsed.mimeType : 'image/jpeg',
+      imageBytes: typeof parsed.imageBytes === 'number' ? parsed.imageBytes : 0,
+      ...(typeof parsed.imageBase64 === 'string' ? { imageBase64: parsed.imageBase64 } : {}),
+    };
+  } catch { /* fall through */ }
+  return null;
+}
 
 export function parseOverlayActionLine(line: string): NativeOverlayActionEvent | null {
   if (!line.includes('"event":"overlayAction"') && !line.includes('"event": "overlayAction"')) {
@@ -91,6 +156,10 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'appendReviewFrame',
   'appendReviewAudio',
   'stopReviewRecording',
+  'startDeltaFrameStream',
+  'updateDeltaFrameStream',
+  'stopDeltaFrameStream',
+  'deltaFrameStreamStatus',
   'systemSettingsWindowBounds',
   'foregroundWindow',
   'overlayStatus',
@@ -144,6 +213,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     onVirtualKey?(event: VirtualInputKeyEvent): void;
     onCompanionGesture?(event: CompanionGestureEvent): void;
     onOverlayAction?(event: NativeOverlayActionEvent): void;
+    onDeltaFrame?(event: DeltaFrameEvent): void;
   }) {}
   supportsNativeOverlay(): boolean {
     return this.nativeOverlaySupported && this.persistentSessionSupported && !this.closing;
@@ -376,6 +446,11 @@ export class NativeComputerUse implements ComputerUseBackend {
         const overlayAction = parseOverlayActionLine(line);
         if (overlayAction) {
           this.options.onOverlayAction?.(overlayAction);
+          continue;
+        }
+        const deltaFrame = parseDeltaFrameLine(line);
+        if (deltaFrame) {
+          this.options.onDeltaFrame?.(deltaFrame);
           continue;
         }
         const cb = session.onLine;

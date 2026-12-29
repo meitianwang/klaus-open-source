@@ -18,7 +18,7 @@ export interface PetRealtimeDependencies {
   prepare(ownerId: number, targetSessionId: string | undefined, signal: AbortSignal, availability: PetRealtimeAvailability): Promise<PreparedPetRealtime>;
   request(method: string, params: Record<string, Json>, signal?: AbortSignal): Promise<Json>;
   emit(ownerId: number, event: PetVoiceEvent): void;
-  onEngineEvent?(event: { kind: string; sessionId?: string; turnId?: string; handoffId?: string; text?: string }): void;
+  onEngineEvent?(event: { kind: string; sessionId?: string; turnId?: string; handoffId?: string; text?: string; payload?: Record<string, unknown> }): void;
   onInterrupt?(sessionId?: string): void;
   onPhaseChange?(phase: PetLiveVoiceState['phase']): void;
   onAfterStopPrewarm?(info: { authMode?: string; modelProviderId?: string }): void;
@@ -301,6 +301,7 @@ export class DesktopPetRealtime {
           turnId: text(data.turnId) || undefined,
           handoffId: text(data.handoffId) || undefined,
           ...(eventText ? { text: eventText } : {}),
+          payload: data,
         });
       } catch { /* ignore observer failures */ }
     }
