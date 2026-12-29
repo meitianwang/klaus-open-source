@@ -5,10 +5,13 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
 #import <mach/mach.h>
 #import <malloc/malloc.h>
 #import <mach-o/getsect.h>
 #import <mach-o/ldsyms.h>
+#import <dlfcn.h>
 #import <simd/simd.h>
 #import <math.h>
 #import <stdatomic.h>
@@ -168,6 +171,76 @@ static NSScreen * _Nullable PrimaryGlobalScreen(void) {
     return NSScreen.screens.firstObject ?: NSScreen.mainScreen;
 }
 
+static NSSize MaxGuideBoundsForTopLeftCenter(CGFloat cx, CGFloat cy) {
+    NSScreen *primary = PrimaryGlobalScreen();
+    CGFloat primaryMaxY = primary ? NSMaxY(primary.frame) : 900.0;
+    NSPoint cocoaCenter = NSMakePoint(cx, primaryMaxY - cy);
+    NSRect unionFrame = NSZeroRect;
+    for (NSScreen *scr in NSScreen.screens) {
+        NSRect f = scr.frame;
+        if (NSPointInRect(cocoaCenter, f)) {
+            return f.size;
+        }
+        unionFrame = NSIsEmptyRect(unionFrame) ? f : NSUnionRect(unionFrame, f);
+    }
+    if (!NSIsEmptyRect(unionFrame)) return unionFrame.size;
+    return primary ? primary.frame.size : NSMakeSize(1440.0, 900.0);
+}
+
+typedef uint32_t KlausCGSConnectionID;
+typedef KlausCGSConnectionID (*KlausCGSMainConnectionIDFn)(void);
+typedef int32_t (*KlausCGSSetWindowBackgroundBlurRadiusFn)(KlausCGSConnectionID cid, NSInteger wid, int radius);
+
+static BOOL KlausApplyWindowBackgroundBlur(NSWindow * _Nullable panel, int radius) {
+    if (!panel || radius < 0) return NO;
+    static KlausCGSMainConnectionIDFn mainCidFn = NULL;
+    static KlausCGSSetWindowBackgroundBlurRadiusFn setBlurFn = NULL;
+    static NSMutableDictionary<NSNumber *, NSNumber *> *appliedRadii = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mainCidFn = (KlausCGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+        setBlurFn = (KlausCGSSetWindowBackgroundBlurRadiusFn)dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius");
+        appliedRadii = [NSMutableDictionary dictionary];
+    });
+    if (!mainCidFn || !setBlurFn) return NO;
+    NSInteger wid = panel.windowNumber;
+    if (wid <= 0) return NO;
+    NSNumber *key = @(wid);
+    NSNumber *prev = appliedRadii[key];
+    if (prev && prev.intValue == radius) return YES;
+    BOOL ok = (setBlurFn(mainCidFn(), wid, radius) == 0);
+    if (ok) appliedRadii[key] = @(radius);
+    return ok;
+}
+
+static void KlausHideOverlayPanel(NSPanel * _Nullable panel) {
+    if (!panel) return;
+    panel.ignoresMouseEvents = YES;
+    if (panel.alphaValue != 0.0) {
+        panel.alphaValue = 0.0;
+    }
+    NSRect f = panel.frame;
+    if (f.size.width > 2.0 || f.size.height > 2.0) {
+        [panel setFrame:NSMakeRect(f.origin.x, f.origin.y, 1.0, 1.0) display:NO];
+    }
+}
+
+static BOOL KlausShowOverlayPanel(NSPanel * _Nullable panel, BOOL clickThrough, int blurRadius) {
+    if (!panel) return NO;
+    panel.ignoresMouseEvents = clickThrough;
+    BOOL firstOrder = !panel.isVisible;
+    if (panel.alphaValue != 1.0) {
+        panel.alphaValue = 1.0;
+    }
+    if (firstOrder) {
+        [panel orderFrontRegardless];
+    }
+    if (panel.hasShadow) {
+        [panel invalidateShadow];
+    }
+    return blurRadius > 0 ? KlausApplyWindowBackgroundBlur(panel, blurRadius) : NO;
+}
+
 static void ConfigureNonActivatingPanel(NSPanel *panel, BOOL clickThrough, BOOL captureVisible) {
     panel.opaque = NO;
     panel.backgroundColor = [NSColor clearColor];
@@ -307,10 +380,16 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 // Metal-backed NSView base with offscreen PNG readback support
 // ---------------------------------------------------------------------------
 
-@interface KlausMetalView : NSView
-@property(nonatomic, strong, readonly) CAMetalLayer *metalLayer;
+@interface KlausMetalView : NSView {
+    IOSurfaceRef _singleSurface;
+    NSUInteger _singleW;
+    NSUInteger _singleH;
+}
+@property(nonatomic, strong, readonly, nullable) CAMetalLayer *metalLayer;
 @property(nonatomic, assign) NSUInteger framesRendered;
 @property(nonatomic, assign) CGFloat maxRenderScale;
+@property(nonatomic, assign) BOOL singleSurfaceMode;
+- (instancetype)initWithFrame:(NSRect)frameRect singleSurface:(BOOL)singleSurface;
 - (void)encodeIntoCommandBuffer:(id<MTLCommandBuffer>)cmd texture:(id<MTLTexture>)texture width:(NSUInteger)w height:(NSUInteger)h;
 - (void)drawNow;
 - (void)releaseDrawableBacking;
@@ -319,32 +398,59 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 
 @implementation KlausMetalView
 - (instancetype)initWithFrame:(NSRect)frameRect {
+    return [self initWithFrame:frameRect singleSurface:NO];
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect singleSurface:(BOOL)singleSurface {
     self = [super initWithFrame:frameRect];
     if (!self) return nil;
-    self.maxRenderScale = 1.5;
+    self.maxRenderScale = 1.0;
+    self.singleSurfaceMode = singleSurface;
     self.wantsLayer = YES;
-    CAMetalLayer *ml = [CAMetalLayer layer];
-    ml.device = [KlausMetalRegistry shared].device;
-    ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    ml.opaque = NO;
-    ml.framebufferOnly = YES;
-    ml.maximumDrawableCount = 2;
-    CGFloat s = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
-    ml.contentsScale = MIN(s, self.maxRenderScale);
-    self.layer = ml;
+    if (singleSurface) {
+        CALayer *l = [CALayer layer];
+        l.opaque = NO;
+        l.contentsGravity = kCAGravityResize;
+        self.layer = l;
+    } else {
+        CAMetalLayer *ml = [CAMetalLayer layer];
+        ml.device = [KlausMetalRegistry shared].device;
+        ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        ml.opaque = NO;
+        ml.framebufferOnly = YES;
+        ml.maximumDrawableCount = 2;
+        CGFloat s = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
+        ml.contentsScale = MIN(s, self.maxRenderScale);
+        self.layer = ml;
+    }
     return self;
 }
 
-- (CAMetalLayer *)metalLayer {
-    return (CAMetalLayer *)self.layer;
+- (void)dealloc {
+    if (_singleSurface) {
+        CFRelease(_singleSurface);
+        _singleSurface = NULL;
+    }
+}
+
+- (nullable CAMetalLayer *)metalLayer {
+    return [self.layer isKindOfClass:CAMetalLayer.class] ? (CAMetalLayer *)self.layer : nil;
 }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
+    if (self.singleSurfaceMode) return;
+    CAMetalLayer *ml = self.metalLayer;
+    if (!ml) return;
     CGFloat rawScale = self.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 2.0;
     CGFloat scale = MIN(rawScale, self.maxRenderScale > 0.0 ? self.maxRenderScale : 2.0);
-    self.metalLayer.contentsScale = scale;
-    self.metalLayer.drawableSize = CGSizeMake(MAX(1.0, floor(newSize.width * scale)), MAX(1.0, floor(newSize.height * scale)));
+    CGSize target = CGSizeMake(MAX(1.0, floor(newSize.width * scale)), MAX(1.0, floor(newSize.height * scale)));
+    if (fabs(ml.contentsScale - scale) > 0.01) {
+        ml.contentsScale = scale;
+    }
+    if (!CGSizeEqualToSize(ml.drawableSize, target)) {
+        ml.drawableSize = target;
+    }
 }
 
 - (void)encodeIntoCommandBuffer:(id<MTLCommandBuffer>)cmd texture:(id<MTLTexture>)texture width:(NSUInteger)w height:(NSUInteger)h {
@@ -352,25 +458,82 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 }
 
 - (void)releaseDrawableBacking {
-    self.metalLayer.drawableSize = CGSizeMake(1.0, 1.0);
-    self.metalLayer.contents = nil;
-    self.metalLayer.device = nil;
+    if (self.singleSurfaceMode) {
+        self.layer.contents = nil;
+        if (_singleSurface) {
+            CFRelease(_singleSurface);
+            _singleSurface = NULL;
+            _singleW = 0;
+            _singleH = 0;
+        }
+        return;
+    }
 }
 
 - (void)drawNow {
     @autoreleasepool {
         KlausMetalRegistry *reg = [KlausMetalRegistry shared];
         if (!reg.ready || !reg.device) return;
-        if (!self.metalLayer.device) {
-            self.metalLayer.device = reg.device;
-        }
         CGFloat rawScale = self.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor ?: 2.0;
         CGFloat scale = MIN(rawScale, self.maxRenderScale > 0.0 ? self.maxRenderScale : 2.0);
         CGSize sz = self.bounds.size;
         if (sz.width < 1.0 || sz.height < 1.0) return;
-        self.metalLayer.contentsScale = scale;
-        self.metalLayer.drawableSize = CGSizeMake(floor(sz.width * scale), floor(sz.height * scale));
-        id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+
+        if (self.singleSurfaceMode) {
+            NSUInteger w = (NSUInteger)MAX(1.0, floor(sz.width * scale));
+            NSUInteger h = (NSUInteger)MAX(1.0, floor(sz.height * scale));
+            if (!_singleSurface || _singleW != w || _singleH != h) {
+                if (_singleSurface) {
+                    CFRelease(_singleSurface);
+                    _singleSurface = NULL;
+                }
+                NSUInteger bpr = ((w * 4 + 63) & ~(NSUInteger)63);
+                NSDictionary *props = @{
+                    (__bridge NSString *)kIOSurfaceWidth: @(w),
+                    (__bridge NSString *)kIOSurfaceHeight: @(h),
+                    (__bridge NSString *)kIOSurfaceBytesPerElement: @4,
+                    (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+                    (__bridge NSString *)kIOSurfaceAllocSize: @(bpr * h),
+                    (__bridge NSString *)kIOSurfacePixelFormat: @(kCVPixelFormatType_32BGRA),
+                };
+                _singleSurface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                _singleW = w;
+                _singleH = h;
+            }
+            if (!_singleSurface) return;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+            td.usage = MTLTextureUsageRenderTarget;
+            td.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex = [reg.device newTextureWithDescriptor:td iosurface:_singleSurface plane:0];
+            if (!tex) return;
+            id<MTLCommandBuffer> cmd = [reg.queue commandBuffer];
+            if (!cmd) return;
+            [self encodeIntoCommandBuffer:cmd texture:tex width:w height:h];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            self.layer.contentsScale = scale;
+            self.layer.contents = nil;
+            self.layer.contents = (__bridge id)_singleSurface;
+            [CATransaction commit];
+            self.framesRendered += 1;
+            return;
+        }
+
+        CAMetalLayer *ml = self.metalLayer;
+        if (!ml) return;
+        if (!ml.device) {
+            ml.device = reg.device;
+        }
+        CGSize target = CGSizeMake(floor(sz.width * scale), floor(sz.height * scale));
+        if (fabs(ml.contentsScale - scale) > 0.01) {
+            ml.contentsScale = scale;
+        }
+        if (!CGSizeEqualToSize(ml.drawableSize, target)) {
+            ml.drawableSize = target;
+        }
+        id<CAMetalDrawable> drawable = [ml nextDrawable];
         if (!drawable) return;
         id<MTLCommandBuffer> cmd = [reg.queue commandBuffer];
         if (!cmd) return;
@@ -386,7 +549,7 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
     KlausMetalRegistry *reg = [KlausMetalRegistry shared];
     if (!reg.ready || !reg.device) return nil;
     CGFloat rawScale = self.window.backingScaleFactor ?: 2.0;
-    CGFloat scale = MIN(rawScale, self.maxRenderScale > 0.0 ? self.maxRenderScale : 2.0);
+    CGFloat scale = MIN(rawScale, 2.0);
     NSUInteger w = (NSUInteger)MAX(1.0, floor(self.bounds.size.width * scale));
     NSUInteger h = (NSUInteger)MAX(1.0, floor(self.bounds.size.height * scale));
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
@@ -424,20 +587,64 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 // ---------------------------------------------------------------------------
 
 @interface KlausHaloView : KlausMetalView
+@property(nonatomic, assign) BOOL receiptMode;
 @property(nonatomic, assign) float timeSec;
 @property(nonatomic, assign) float audioLevel;
 @property(nonatomic, assign) float cornerRadius;
+@property(nonatomic, assign) float foldProgress;
+@property(nonatomic, assign) float targetFoldProgress;
 @property(nonatomic, assign) BOOL darkTheme;
 @property(nonatomic, assign) BOOL reducedMotion;
 @property(nonatomic, assign) int phaseCode;
 @property(nonatomic, assign) simd_float4 primaryColor;
 @property(nonatomic, assign) simd_float4 accentColor;
 @property(nonatomic, strong) NSArray<NSNumber *> *bars;
+@property(nonatomic, weak, nullable) id clickTarget;
+@property(nonatomic, assign, nullable) SEL clickAction;
 @end
 
 @implementation KlausHaloView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    return [super initWithFrame:frameRect singleSurface:YES];
+}
+- (void)mouseUp:(NSEvent *)event {
+    if (self.receiptMode && self.clickTarget && self.clickAction) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        if (NSPointInRect(p, self.bounds)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [self.clickTarget performSelector:self.clickAction withObject:self];
+#pragma clang diagnostic pop
+        }
+    }
+}
 - (void)encodeIntoCommandBuffer:(id<MTLCommandBuffer>)cmd texture:(id<MTLTexture>)texture width:(NSUInteger)w height:(NSUInteger)h {
     KlausMetalRegistry *reg = [KlausMetalRegistry shared];
+    if (self.receiptMode) {
+        if (!reg.receiptCardPipeline) return;
+        KlausReceiptUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.resolution = simd_make_float2((float)self.bounds.size.width, (float)self.bounds.size.height);
+        u.foldProgress = self.foldProgress;
+        u.time = self.timeSec;
+        u.darkTheme = self.darkTheme ? 1.0f : 0.0f;
+        u.reducedMotion = self.reducedMotion ? 1.0f : 0.0f;
+        u.accentColor = simd_make_float4(0.14f, 0.56f, 0.96f, 1.0f);
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = texture;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+        [enc setRenderPipelineState:reg.receiptCardPipeline];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+        [enc endEncoding];
+        (void)w; (void)h;
+        return;
+    }
     if (!reg.haloPipeline) return;
     KlausHaloUniforms u;
     memset(&u, 0, sizeof(u));
@@ -490,6 +697,9 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 @end
 
 @implementation KlausPointerView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    return [super initWithFrame:frameRect singleSurface:YES];
+}
 - (BOOL)stepSimulationWithDt:(float)dt {
     self.timeSec += dt;
     BOOL stillMoving = NO;
@@ -558,11 +768,12 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 @property(nonatomic, assign) BOOL reducedMotion;
 @property(nonatomic, strong) NSMutableData *segmentsBuffer;
 @property(nonatomic, assign) NSUInteger segmentCount;
+@property(nonatomic, strong, nullable) id<MTLBuffer> gpuSegmentBuffer;
 @end
 
 @implementation KlausInkView
 - (instancetype)initWithFrame:(NSRect)frameRect {
-    self = [super initWithFrame:frameRect];
+    self = [super initWithFrame:frameRect singleSurface:YES];
     if (self) {
         self.segmentsBuffer = [NSMutableData data];
     }
@@ -576,14 +787,21 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
     memset(&u, 0, sizeof(u));
     u.resolution = simd_make_float2((float)self.bounds.size.width, (float)self.bounds.size.height);
     u.time = self.timeSec;
-    u.segmentCount = (float)MIN(self.segmentCount, (NSUInteger)256);
+    NSUInteger count = MIN(self.segmentCount, (NSUInteger)256);
+    u.segmentCount = (float)count;
     u.reducedMotion = self.reducedMotion ? 1.0f : 0.0f;
     u.darkTheme = self.darkTheme ? 1.0f : 0.0f;
 
-    KlausInkSegmentGPU dummy;
-    memset(&dummy, 0, sizeof(dummy));
-    const void *segPtr = self.segmentCount > 0 ? self.segmentsBuffer.bytes : &dummy;
-    NSUInteger segLen = self.segmentCount > 0 ? self.segmentsBuffer.length : sizeof(dummy);
+    NSUInteger maxBytes = 256 * sizeof(KlausInkSegmentGPU);
+    if (!self.gpuSegmentBuffer) {
+        self.gpuSegmentBuffer = [reg.device newBufferWithLength:maxBytes options:MTLResourceStorageModeShared];
+    }
+    if (!self.gpuSegmentBuffer) return;
+    if (count > 0 && self.segmentsBuffer.length >= count * sizeof(KlausInkSegmentGPU)) {
+        memcpy(self.gpuSegmentBuffer.contents, self.segmentsBuffer.bytes, count * sizeof(KlausInkSegmentGPU));
+    } else {
+        memset(self.gpuSegmentBuffer.contents, 0, sizeof(KlausInkSegmentGPU));
+    }
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = texture;
@@ -593,64 +811,14 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
     [enc setRenderPipelineState:reg.inkTrailPipeline];
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-    id<MTLBuffer> buf = [reg.device newBufferWithBytes:segPtr length:segLen options:MTLResourceStorageModeShared];
-    [enc setFragmentBuffer:buf offset:0 atIndex:1];
+    [enc setFragmentBuffer:self.gpuSegmentBuffer offset:0 atIndex:1];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [enc endEncoding];
     (void)w; (void)h;
 }
 @end
 
-// ---------------------------------------------------------------------------
-// 4. Receipt Card View (3D perspective fold/unfold ReceiptCard Metal shader)
-// ---------------------------------------------------------------------------
-
-@interface KlausReceiptView : KlausMetalView
-@property(nonatomic, assign) float foldProgress;
-@property(nonatomic, assign) float targetFoldProgress;
-@property(nonatomic, assign) float timeSec;
-@property(nonatomic, assign) BOOL darkTheme;
-@property(nonatomic, assign) BOOL reducedMotion;
-@property(nonatomic, weak, nullable) id clickTarget;
-@property(nonatomic, assign, nullable) SEL clickAction;
-@end
-
-@implementation KlausReceiptView
-- (void)mouseUp:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (NSPointInRect(p, self.bounds) && self.clickTarget && self.clickAction) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        [self.clickTarget performSelector:self.clickAction withObject:self];
-#pragma clang diagnostic pop
-    }
-}
-- (void)encodeIntoCommandBuffer:(id<MTLCommandBuffer>)cmd texture:(id<MTLTexture>)texture width:(NSUInteger)w height:(NSUInteger)h {
-    KlausMetalRegistry *reg = [KlausMetalRegistry shared];
-    if (!reg.receiptCardPipeline) return;
-    KlausReceiptUniforms u;
-    memset(&u, 0, sizeof(u));
-    u.resolution = simd_make_float2((float)self.bounds.size.width, (float)self.bounds.size.height);
-    u.foldProgress = self.foldProgress;
-    u.time = self.timeSec;
-    u.darkTheme = self.darkTheme ? 1.0f : 0.0f;
-    u.reducedMotion = self.reducedMotion ? 1.0f : 0.0f;
-    u.accentColor = simd_make_float4(0.14f, 0.56f, 0.96f, 1.0f);
-
-    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-    rpd.colorAttachments[0].texture = texture;
-    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    [enc setRenderPipelineState:reg.receiptCardPipeline];
-    [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
-    [enc endEncoding];
-    (void)w; (void)h;
-}
-@end
+// Receipt card rendering shares KlausHaloView's CAMetalLayer via receiptMode=YES.
 
 // ---------------------------------------------------------------------------
 // 5. Draggable Klaus.app View (real NSDraggingSource for Permission Guide)
@@ -680,12 +848,15 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
 }
 @end
 
-// Crisp vector icon view for standard companion symbols (avoids mapping Apple's ~5 MB
-// SFSymbols Assets.car archive for built-in glyphs while falling back to SF Symbols for
-// custom symbol names).
-@interface KlausSymbolBadgeView : NSView
+// Crisp CAShapeLayer vector icon view for standard companion symbols (zero AppKit drawRect
+// backing store and avoids mapping Apple's ~5 MB SFSymbols Assets.car archive).
+@interface KlausSymbolBadgeView : NSView {
+    CAShapeLayer *_primaryLayer;
+    CAShapeLayer *_secondaryLayer;
+}
 @property(nonatomic, copy) NSString *symbolName;
 @property(nonatomic, strong) NSColor *tintColor;
+- (void)rebuildPaths;
 @end
 
 @implementation KlausSymbolBadgeView
@@ -698,67 +869,140 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
         || [name isEqualToString:@"app.badge.checkmark"];
 }
 
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        _primaryLayer = [CAShapeLayer layer];
+        _primaryLayer.frame = self.bounds;
+        _primaryLayer.lineCap = kCALineCapRound;
+        _primaryLayer.lineJoin = kCALineJoinRound;
+        [self.layer addSublayer:_primaryLayer];
+
+        _secondaryLayer = [CAShapeLayer layer];
+        _secondaryLayer.frame = self.bounds;
+        _secondaryLayer.lineCap = kCALineCapRound;
+        _secondaryLayer.lineJoin = kCALineJoinRound;
+        [self.layer addSublayer:_secondaryLayer];
+    }
+    return self;
+}
+
+- (void)setSymbolName:(NSString *)symbolName {
+    _symbolName = [symbolName copy];
+    [self rebuildPaths];
+}
+
+- (void)setTintColor:(NSColor *)tintColor {
+    _tintColor = tintColor;
+    [self rebuildPaths];
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    _primaryLayer.frame = self.bounds;
+    _secondaryLayer.frame = self.bounds;
+    [self rebuildPaths];
+}
+
+- (void)rebuildPaths {
     NSRect b = self.bounds;
     CGFloat w = b.size.width, h = b.size.height;
+    if (w < 1.0 || h < 1.0) return;
     NSColor *col = self.tintColor ?: [NSColor colorWithRed:0.12 green:0.50 blue:0.96 alpha:1.0];
-    [col setStroke];
-    [col setFill];
-
     NSString *sym = self.symbolName ?: @"hand.tap.fill";
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _primaryLayer.frame = b;
+    _secondaryLayer.frame = b;
+    _primaryLayer.path = NULL;
+    _secondaryLayer.path = NULL;
+
     if ([sym isEqualToString:@"app.badge.checkmark"]) {
-        NSBezierPath *rounded = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 3, 3) xRadius:7 yRadius:7];
-        [[col colorWithAlphaComponent:0.16] setFill];
-        [rounded fill];
-        rounded.lineWidth = 1.8;
-        [rounded stroke];
-        NSBezierPath *chk = [NSBezierPath bezierPath];
-        chk.lineWidth = 2.2;
-        chk.lineCapStyle = NSLineCapStyleRound;
-        chk.lineJoinStyle = NSLineJoinStyleRound;
-        [chk moveToPoint:NSMakePoint(w * 0.28, h * 0.50)];
-        [chk lineToPoint:NSMakePoint(w * 0.44, h * 0.34)];
-        [chk lineToPoint:NSMakePoint(w * 0.72, h * 0.66)];
-        [chk stroke];
-        return;
+        CGPathRef rounded = CGPathCreateWithRoundedRect(NSInsetRect(b, 3, 3), 7, 7, NULL);
+        _primaryLayer.path = rounded;
+        _primaryLayer.fillColor = [col colorWithAlphaComponent:0.16].CGColor;
+        _primaryLayer.strokeColor = col.CGColor;
+        _primaryLayer.lineWidth = 1.8;
+        CGPathRelease(rounded);
+
+        CGMutablePathRef chk = CGPathCreateMutable();
+        CGPathMoveToPoint(chk, NULL, w * 0.28, h * 0.50);
+        CGPathAddLineToPoint(chk, NULL, w * 0.44, h * 0.34);
+        CGPathAddLineToPoint(chk, NULL, w * 0.72, h * 0.66);
+        _secondaryLayer.path = chk;
+        _secondaryLayer.fillColor = [NSColor clearColor].CGColor;
+        _secondaryLayer.strokeColor = col.CGColor;
+        _secondaryLayer.lineWidth = 2.2;
+        CGPathRelease(chk);
+    } else if ([sym isEqualToString:@"arrow.up.right"]) {
+        CGMutablePathRef p = CGPathCreateMutable();
+        CGPathMoveToPoint(p, NULL, w * 0.24, h * 0.24);
+        CGPathAddLineToPoint(p, NULL, w * 0.76, h * 0.76);
+        CGPathMoveToPoint(p, NULL, w * 0.38, h * 0.76);
+        CGPathAddLineToPoint(p, NULL, w * 0.76, h * 0.76);
+        CGPathAddLineToPoint(p, NULL, w * 0.76, h * 0.38);
+        _primaryLayer.path = p;
+        _primaryLayer.fillColor = [NSColor clearColor].CGColor;
+        _primaryLayer.strokeColor = col.CGColor;
+        _primaryLayer.lineWidth = 2.0;
+        CGPathRelease(p);
+    } else if ([sym isEqualToString:@"checkmark.circle.fill"]) {
+        CGPathRef circle = CGPathCreateWithEllipseInRect(NSInsetRect(b, 1.5, 1.5), NULL);
+        _primaryLayer.path = circle;
+        _primaryLayer.fillColor = col.CGColor;
+        _primaryLayer.strokeColor = NULL;
+        CGPathRelease(circle);
+
+        CGMutablePathRef chk = CGPathCreateMutable();
+        CGPathMoveToPoint(chk, NULL, w * 0.28, h * 0.50);
+        CGPathAddLineToPoint(chk, NULL, w * 0.44, h * 0.34);
+        CGPathAddLineToPoint(chk, NULL, w * 0.72, h * 0.66);
+        _secondaryLayer.path = chk;
+        _secondaryLayer.fillColor = [NSColor clearColor].CGColor;
+        _secondaryLayer.strokeColor = [NSColor whiteColor].CGColor;
+        _secondaryLayer.lineWidth = 1.8;
+        CGPathRelease(chk);
+    } else if ([sym isEqualToString:@"sparkles"]) {
+        // Primary 4-pointed sparkle star + secondary upper-right accent star
+        CGMutablePathRef stars = CGPathCreateMutable();
+        CGFloat cx = w * 0.42, cy = h * 0.46, r = w * 0.38, c = r * 0.16;
+        CGPathMoveToPoint(stars, NULL, cx, cy + r);
+        CGPathAddQuadCurveToPoint(stars, NULL, cx + c, cy + c, cx + r, cy);
+        CGPathAddQuadCurveToPoint(stars, NULL, cx + c, cy - c, cx, cy - r);
+        CGPathAddQuadCurveToPoint(stars, NULL, cx - c, cy - c, cx - r, cy);
+        CGPathAddQuadCurveToPoint(stars, NULL, cx - c, cy + c, cx, cy + r);
+        CGPathCloseSubpath(stars);
+
+        CGFloat sx = w * 0.79, sy = h * 0.79, sr = w * 0.20, sc = sr * 0.18;
+        CGPathMoveToPoint(stars, NULL, sx, sy + sr);
+        CGPathAddQuadCurveToPoint(stars, NULL, sx + sc, sy + sc, sx + sr, sy);
+        CGPathAddQuadCurveToPoint(stars, NULL, sx + sc, sy - sc, sx, sy - sr);
+        CGPathAddQuadCurveToPoint(stars, NULL, sx - sc, sy - sc, sx - sr, sy);
+        CGPathAddQuadCurveToPoint(stars, NULL, sx - sc, sy + sc, sx, sy + sr);
+        CGPathCloseSubpath(stars);
+
+        _primaryLayer.path = stars;
+        _primaryLayer.fillColor = col.CGColor;
+        _primaryLayer.strokeColor = NULL;
+        CGPathRelease(stars);
+    } else {
+        // Default tap / pointer target glyph (hand.tap.fill / cursorarrow.click)
+        CGPathRef outer = CGPathCreateWithEllipseInRect(NSInsetRect(b, 2.0, 2.0), NULL);
+        _primaryLayer.path = outer;
+        _primaryLayer.fillColor = [col colorWithAlphaComponent:0.18].CGColor;
+        _primaryLayer.strokeColor = col.CGColor;
+        _primaryLayer.lineWidth = 1.6;
+        CGPathRelease(outer);
+
+        CGPathRef inner = CGPathCreateWithEllipseInRect(NSInsetRect(b, w * 0.32, h * 0.32), NULL);
+        _secondaryLayer.path = inner;
+        _secondaryLayer.fillColor = col.CGColor;
+        _secondaryLayer.strokeColor = NULL;
+        CGPathRelease(inner);
     }
-    if ([sym isEqualToString:@"arrow.up.right"]) {
-        NSBezierPath *p = [NSBezierPath bezierPath];
-        p.lineWidth = 2.0;
-        p.lineCapStyle = NSLineCapStyleRound;
-        p.lineJoinStyle = NSLineJoinStyleRound;
-        [p moveToPoint:NSMakePoint(w * 0.24, h * 0.24)];
-        [p lineToPoint:NSMakePoint(w * 0.76, h * 0.76)];
-        [p moveToPoint:NSMakePoint(w * 0.38, h * 0.76)];
-        [p lineToPoint:NSMakePoint(w * 0.76, h * 0.76)];
-        [p lineToPoint:NSMakePoint(w * 0.76, h * 0.38)];
-        [p stroke];
-        return;
-    }
-    if ([sym isEqualToString:@"checkmark.circle.fill"]) {
-        NSBezierPath *c = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(b, 1.5, 1.5)];
-        [c fill];
-        [[NSColor whiteColor] setStroke];
-        NSBezierPath *chk = [NSBezierPath bezierPath];
-        chk.lineWidth = 1.8;
-        chk.lineCapStyle = NSLineCapStyleRound;
-        chk.lineJoinStyle = NSLineJoinStyleRound;
-        [chk moveToPoint:NSMakePoint(w * 0.28, h * 0.50)];
-        [chk lineToPoint:NSMakePoint(w * 0.44, h * 0.34)];
-        [chk lineToPoint:NSMakePoint(w * 0.72, h * 0.66)];
-        [chk stroke];
-        return;
-    }
-    // Default tap / pointer target glyph (hand.tap.fill / cursorarrow.click / sparkles)
-    NSBezierPath *outer = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(b, 2.0, 2.0)];
-    outer.lineWidth = 1.6;
-    [[col colorWithAlphaComponent:0.18] setFill];
-    [outer fill];
-    [outer stroke];
-    NSBezierPath *inner = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(b, w * 0.32, h * 0.32)];
-    [col setFill];
-    [inner fill];
+    [CATransaction commit];
 }
 @end
 
@@ -782,6 +1026,7 @@ static NSFont *KlausBodyFont(void) {
 @property(nonatomic, assign) NSInteger tag;
 @property(nonatomic, strong, readonly) CATextLayer *textLayer;
 @property(nonatomic, copy) NSString *stringValue;
+@property(nonatomic, copy, nullable) NSAttributedString *attributedStringValue;
 @property(nonatomic, strong) NSFont *font;
 @property(nonatomic, strong) NSColor *textColor;
 @property(nonatomic, assign) BOOL wrapped;
@@ -828,9 +1073,18 @@ static NSFont *KlausBodyFont(void) {
 }
 - (void)setStringValue:(NSString *)stringValue {
     _stringValue = [stringValue ?: @"" copy];
+    _attributedStringValue = nil;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _textLayer.string = _stringValue;
+    [CATransaction commit];
+}
+- (void)setAttributedStringValue:(NSAttributedString *)attributedStringValue {
+    _attributedStringValue = [attributedStringValue copy];
+    _stringValue = [attributedStringValue.string ?: @"" copy];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _textLayer.string = _attributedStringValue ?: @"";
     [CATransaction commit];
 }
 - (void)setFont:(NSFont *)font {
@@ -870,6 +1124,15 @@ static NSFont *KlausBodyFont(void) {
 
 // Lightweight pill button backed by CALayer + CATextLayer (avoids CoreUI/Assets.car
 // and NSTextFieldCell overhead while rendering crisp light/dark translucent pills).
+@interface KlausGuidePlatterView : NSView
+@property(nonatomic, strong) NSView *cardView;
+@property(nonatomic, strong) KlausSymbolBadgeView *badgeView;
+@property(nonatomic, strong) KlausTextView *titleView;
+@end
+
+@implementation KlausGuidePlatterView
+@end
+
 @interface KlausPillButton : NSView
 @property(nonatomic, assign) NSInteger tag;
 @property(nonatomic, strong) KlausTextView *labelField;
@@ -981,8 +1244,7 @@ static NSFont *KlausBodyFont(void) {
 @property(nonatomic, assign) BOOL islandAnimating;
 @property(nonatomic, copy) NSString *islandPhase;
 
-@property(nonatomic, strong, nullable) NSPanel *receiptPanel;
-@property(nonatomic, strong, nullable) KlausReceiptView *receiptView;
+@property(nonatomic, strong, nullable) NSView *receiptOverlayView;
 @property(nonatomic, strong, nullable) KlausTextView *receiptTitle;
 @property(nonatomic, strong, nullable) KlausTextView *receiptBody;
 @property(nonatomic, assign) BOOL receiptActive;
@@ -1029,37 +1291,45 @@ static NSFont *KlausBodyFont(void) {
 
 static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL dark) {
     if (!layer) return;
-    const size_t px = 48;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(NULL, px, px, 8, px * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return;
-    CGContextClearRect(ctx, CGRectMake(0, 0, px, px));
-    CGContextSetLineWidth(ctx, 4.8);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    if (dark) {
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.18);
+    CAShapeLayer *track = nil;
+    CAShapeLayer *arc = nil;
+    if (layer.sublayers.count >= 2
+        && [layer.sublayers[0] isKindOfClass:CAShapeLayer.class]
+        && [layer.sublayers[1] isKindOfClass:CAShapeLayer.class]) {
+        track = (CAShapeLayer *)layer.sublayers[0];
+        arc = (CAShapeLayer *)layer.sublayers[1];
     } else {
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.12);
-    }
-    CGContextAddArc(ctx, 24.0, 24.0, 19.0, 0.0, M_PI * 2.0, 0);
-    CGContextStrokePath(ctx);
+        CGMutablePathRef circle = CGPathCreateMutable();
+        CGPathAddArc(circle, NULL, 12.0, 12.0, 9.5, (CGFloat)M_PI_2, (CGFloat)(M_PI_2 - M_PI * 2.0), true);
+        track = [CAShapeLayer layer];
+        track.frame = layer.bounds;
+        track.path = circle;
+        track.fillColor = [NSColor clearColor].CGColor;
+        track.lineWidth = 2.4;
+        track.lineCap = kCALineCapRound;
+        [layer addSublayer:track];
 
+        arc = [CAShapeLayer layer];
+        arc.frame = layer.bounds;
+        arc.path = circle;
+        arc.fillColor = [NSColor clearColor].CGColor;
+        arc.lineWidth = 2.4;
+        arc.lineCap = kCALineCapRound;
+        [layer addSublayer:arc];
+        CGPathRelease(circle);
+    }
     CGFloat clamped = fmin(1.0, fmax(0.0, progress));
-    if (clamped > 0.005) {
-        if (dark) {
-            CGContextSetRGBStrokeColor(ctx, 0.32, 0.72, 1.0, 1.0);
-        } else {
-            CGContextSetRGBStrokeColor(ctx, 0.10, 0.48, 0.96, 1.0);
-        }
-        CGContextAddArc(ctx, 24.0, 24.0, 19.0, M_PI_2, M_PI_2 - M_PI * 2.0 * clamped, 1);
-        CGContextStrokePath(ctx);
-    }
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    if (img) {
-        layer.contents = (__bridge_transfer id)img;
-    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    track.strokeColor = (dark
+        ? [NSColor colorWithWhite:1.0 alpha:0.18]
+        : [NSColor colorWithWhite:0.0 alpha:0.12]).CGColor;
+    arc.strokeColor = (dark
+        ? [NSColor colorWithRed:0.32 green:0.72 blue:1.0 alpha:1.0]
+        : [NSColor colorWithRed:0.10 green:0.48 blue:0.96 alpha:1.0]).CGColor;
+    arc.strokeStart = 0.0;
+    arc.strokeEnd = clamped;
+    [CATransaction commit];
 }
 
 @implementation KlausOverlayManager
@@ -1085,7 +1355,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (BOOL)needsAnimationTick {
     if (self.pointerActive && self.pointerView.animating) return YES;
     if (self.islandActive && self.islandAnimating && !self.reducedMotion) return YES;
-    if (self.receiptActive && fabsf(self.receiptView.targetFoldProgress - self.receiptView.foldProgress) > 0.005f) return YES;
+    if (self.receiptActive && self.islandHaloView.receiptMode && fabsf(self.islandHaloView.targetFoldProgress - self.islandHaloView.foldProgress) > 0.005f) return YES;
     if (self.confirmActive && self.confirmDeadline > 0) return YES;
     return NO;
 }
@@ -1143,12 +1413,12 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         [self.islandHaloView drawNow];
         renderedAny = YES;
     }
-    if (self.receiptActive && self.receiptView) {
-        float diff = self.receiptView.targetFoldProgress - self.receiptView.foldProgress;
+    if (self.receiptActive && self.islandHaloView && self.islandHaloView.receiptMode) {
+        float diff = self.islandHaloView.targetFoldProgress - self.islandHaloView.foldProgress;
         if (fabsf(diff) > 0.005f) {
-            self.receiptView.foldProgress += diff * fminf(1.0f, dt * 11.0f);
-            self.receiptView.timeSec += dt;
-            [self.receiptView drawNow];
+            self.islandHaloView.foldProgress += diff * fminf(1.0f, dt * 11.0f);
+            self.islandHaloView.timeSec += dt;
+            [self.islandHaloView drawNow];
             renderedAny = YES;
         }
     }
@@ -1194,23 +1464,33 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
 - (void)ensureIslandPanelWithCaptureVisible:(BOOL)captureVisible {
     if (!self.islandPanel) {
-        NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 440, 56)
+        NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 488, 56)
             styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
             backing:NSBackingStoreBuffered defer:NO];
         ConfigureNonActivatingPanel(p, NO, captureVisible);
         p.hasShadow = NO;
-        NSView *box = [[NSView alloc] initWithFrame:p.contentView.bounds];
+        NSView *root = [[NSView alloc] initWithFrame:p.contentView.bounds];
+        root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        root.wantsLayer = YES;
+        root.layer.backgroundColor = [NSColor clearColor].CGColor;
+        root.layer.cornerRadius = 26.0;
+        root.layer.masksToBounds = YES;
+        p.contentView = root;
+
+        // Single shared CAMetalLayer for both the Companion Island (haloPipeline) and
+        // the mutually exclusive 3D Receipt Card (receiptCardPipeline).
+        KlausHaloView *halo = [[KlausHaloView alloc] initWithFrame:root.bounds];
+        halo.maxRenderScale = 1.0;
+        halo.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        halo.clickTarget = self;
+        halo.clickAction = @selector(onReceiptClicked:);
+        [root addSubview:halo];
+
+        NSView *box = [[NSView alloc] initWithFrame:root.bounds];
         box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         box.wantsLayer = YES;
         box.layer.backgroundColor = [NSColor clearColor].CGColor;
-        box.layer.cornerRadius = 26.0;
-        box.layer.masksToBounds = YES;
-        p.contentView = box;
-
-        KlausHaloView *halo = [[KlausHaloView alloc] initWithFrame:box.bounds];
-        halo.maxRenderScale = 1.0;
-        halo.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [box addSubview:halo];
+        [root addSubview:box];
 
         KlausTextView *lbl = [KlausTextView labelWithString:@"Screen Companion"];
         lbl.font = KlausTitleFont();
@@ -1240,8 +1520,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (NSDictionary *)handleCompanionIsland:(NSDictionary *)args {
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible) {
-        [self.islandPanel orderOut:nil];
-        [self.islandHaloView releaseDrawableBacking];
+        if (self.islandActive) {
+            KlausHideOverlayPanel(self.islandPanel);
+        }
+        self.islandContainer.hidden = YES;
         self.islandActive = NO;
         self.islandAnimating = NO;
         [self updateDisplayLinkState];
@@ -1254,14 +1536,14 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.reducedMotion = reduced;
     BOOL captureVisible = [args[@"captureVisible"] boolValue];
 
-    if (self.receiptPanel) {
-        [self.receiptView releaseDrawableBacking];
-        [self.receiptPanel close];
-        self.receiptPanel = nil;
-        self.receiptView = nil;
+    if (self.receiptActive || self.receiptOverlayView) {
+        self.receiptDismissGen += 1;
+        self.receiptOverlayView.hidden = YES;
         self.receiptActive = NO;
     }
     [self ensureIslandPanelWithCaptureVisible:captureVisible];
+    self.islandHaloView.receiptMode = NO;
+    self.islandContainer.hidden = NO;
 
     NSString *form = [args[@"form"] isKindOfClass:NSString.class] ? args[@"form"] : @"collapsed";
     CGFloat w = [form isEqualToString:@"orb"] ? 68.0 : ([form isEqualToString:@"expanded"] ? 540.0 : 488.0);
@@ -1277,7 +1559,8 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     }
 
     // Theme colors are applied explicitly via Metal uniforms and CALayer/textColor properties.
-    self.islandContainer.layer.cornerRadius = [form isEqualToString:@"orb"] ? 34.0 : 26.0;
+    self.islandPanel.contentView.layer.cornerRadius = [form isEqualToString:@"orb"] ? 34.0 : 26.0;
+    self.islandPanel.contentView.layer.masksToBounds = YES;
 
     if (!reduced && self.islandActive) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -1286,7 +1569,14 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             [[self.islandPanel animator] setFrame:NSMakeRect(x, y, w, h) display:YES];
         } completionHandler:nil];
     } else {
-        [self.islandPanel setFrame:NSMakeRect(x, y, w, h) display:YES];
+        NSRect targetRect = NSMakeRect(x, y, w, h);
+        if (!NSEqualRects(self.islandPanel.frame, targetRect)) {
+            [self.islandPanel setFrame:targetRect display:NO];
+        }
+    }
+    NSRect boxRect = NSMakeRect(0, 0, w, h);
+    if (!NSEqualRects(self.islandContainer.frame, boxRect)) {
+        self.islandContainer.frame = boxRect;
     }
 
     NSString *phase = [args[@"phase"] isKindOfClass:NSString.class] ? args[@"phase"] : @"controlling";
@@ -1299,7 +1589,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     else if ([phase isEqualToString:@"controlling"]) { phaseCode = 3; primary = simd_make_float4(0.12f, 0.56f, 0.98f, 1.0f); }
     else if ([phase isEqualToString:@"paused"]) { phaseCode = 4; primary = simd_make_float4(0.95f, 0.62f, 0.08f, 1.0f); accent = simd_make_float4(0.98f, 0.78f, 0.24f, 1.0f); }
 
-    self.islandHaloView.frame = self.islandContainer.bounds;
+    self.islandHaloView.frame = self.islandPanel.contentView.bounds;
     self.islandHaloView.cornerRadius = [form isEqualToString:@"orb"] ? 34.0f : 26.0f;
     self.islandHaloView.darkTheme = dark;
     self.islandHaloView.reducedMotion = reduced;
@@ -1334,7 +1624,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.islandPauseBtn.frame = NSMakeRect(w - 118.0, (h - 26.0) * 0.5, 56.0, 26.0);
     self.islandStopBtn.frame = NSMakeRect(w - 58.0, (h - 26.0) * 0.5, 48.0, 26.0);
 
-    [self.islandPanel orderFrontRegardless];
+    BOOL blurApplied = KlausShowOverlayPanel(self.islandPanel, NO, 20);
     self.islandActive = YES;
     self.islandAnimating = [args[@"animate"] isKindOfClass:NSNumber.class] ? [args[@"animate"] boolValue] : NO;
     [self.islandHaloView drawNow];
@@ -1345,6 +1635,8 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"visible": @YES,
         @"windowNumber": @(self.islandPanel.windowNumber),
         @"sharingNone": (self.islandPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        @"backgroundBlurApplied": blurApplied ? @YES : @NO,
+        @"backgroundBlurRadius": @(20),
         @"nonActivating": ((self.islandPanel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0) ? @YES : @NO,
         @"darkTheme": dark ? @YES : @NO,
         @"reducedMotion": reduced ? @YES : @NO,
@@ -1356,8 +1648,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (void)onReceiptClicked:(id)sender {
     (void)sender;
     self.receiptDismissGen += 1;
-    [self.receiptPanel orderOut:nil];
-    [self.receiptView releaseDrawableBacking];
+    self.receiptOverlayView.hidden = YES;
+    if (!self.islandActive) {
+        KlausHideOverlayPanel(self.islandPanel);
+    }
     self.receiptActive = NO;
     [self updateDisplayLinkState];
     EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"receiptCard", @"action": @"dismiss"});
@@ -1367,8 +1661,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible) {
         self.receiptDismissGen += 1;
-        [self.receiptPanel orderOut:nil];
-        [self.receiptView releaseDrawableBacking];
+        self.receiptOverlayView.hidden = YES;
+        if (!self.islandActive) {
+            KlausHideOverlayPanel(self.islandPanel);
+        }
         self.receiptActive = NO;
         [self updateDisplayLinkState];
         return @{@"ok": @YES, @"visible": @NO};
@@ -1378,67 +1674,65 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     BOOL reduced = EffectiveReducedMotion(args[@"reducedMotion"]);
     BOOL captureVisible = [args[@"captureVisible"] boolValue];
 
-    if (self.islandPanel) {
-        [self.islandHaloView releaseDrawableBacking];
-        [self.islandPanel orderOut:nil];
-        [self.islandPanel close];
-        self.islandPanel = nil;
-        self.islandHaloView = nil;
-        self.islandActive = NO;
-        self.islandAnimating = NO;
-    }
-    if (!self.receiptPanel) {
-        NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 124)
-            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-            backing:NSBackingStoreBuffered defer:NO];
-        ConfigureNonActivatingPanel(p, NO, captureVisible);
-        p.hasShadow = NO;
-        KlausReceiptView *rv = [[KlausReceiptView alloc] initWithFrame:p.contentView.bounds];
-        rv.maxRenderScale = 1.0;
-        rv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        rv.clickTarget = self;
-        rv.clickAction = @selector(onReceiptClicked:);
-        p.contentView = rv;
+    // Reuse the single top-bar NSPanel and its single CAMetalLayer between the mutually
+    // exclusive Companion Island and 3D Receipt Card.
+    [self ensureIslandPanelWithCaptureVisible:captureVisible];
+    self.islandContainer.hidden = YES;
+    self.islandActive = NO;
+    self.islandAnimating = NO;
+
+    if (!self.receiptOverlayView) {
+        NSView *ro = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 124)];
+        ro.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        ro.wantsLayer = YES;
+        ro.layer.backgroundColor = [NSColor clearColor].CGColor;
+        [self.islandPanel.contentView addSubview:ro];
 
         KlausTextView *t = [KlausTextView labelWithString:@"Task Completed"];
         t.font = KlausTitleFont();
         t.frame = NSMakeRect(22, 82, 336, 20);
-        [rv addSubview:t];
+        [ro addSubview:t];
 
         KlausTextView *b = [KlausTextView labelWithString:@""];
         b.wrapped = YES;
         b.font = KlausBodyFont();
         b.frame = NSMakeRect(22, 22, 336, 54);
-        [rv addSubview:b];
+        [ro addSubview:b];
 
-        self.receiptPanel = p;
-        self.receiptView = rv;
+        self.receiptOverlayView = ro;
         self.receiptTitle = t;
         self.receiptBody = b;
-    } else {
-        self.receiptPanel.sharingType = captureVisible ? NSWindowSharingReadOnly : NSWindowSharingNone;
     }
+    self.receiptOverlayView.hidden = NO;
+    self.islandPanel.contentView.layer.cornerRadius = 0.0;
+    self.islandPanel.contentView.layer.masksToBounds = NO;
 
     NSScreen *scr = PrimaryGlobalScreen();
     NSRect wa = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     CGFloat w = 380.0, h = 124.0;
     CGFloat x = NSMinX(wa) + (NSWidth(wa) - w) * 0.5;
     CGFloat y = NSMaxY(wa) - h - 78.0;
-    [self.receiptPanel setFrame:NSMakeRect(x, y, w, h) display:YES];
-    self.receiptView.frame = self.receiptPanel.contentView.bounds;
-    self.receiptView.darkTheme = dark;
-    self.receiptView.reducedMotion = reduced;
+    NSRect receiptTarget = NSMakeRect(x, y, w, h);
+    if (!NSEqualRects(self.islandPanel.frame, receiptTarget)) {
+        [self.islandPanel setFrame:receiptTarget display:NO];
+    }
+    NSRect rvBounds = NSMakeRect(0, 0, w, h);
+    self.islandHaloView.frame = rvBounds;
+    self.receiptOverlayView.frame = rvBounds;
+    self.islandHaloView.receiptMode = YES;
+    self.islandHaloView.darkTheme = dark;
+    self.islandHaloView.reducedMotion = reduced;
     float fold = [args[@"foldProgress"] isKindOfClass:NSNumber.class] ? [args[@"foldProgress"] floatValue] : 1.0f;
-    self.receiptView.targetFoldProgress = fold;
-    self.receiptView.foldProgress = reduced ? fold : ([args[@"animate"] boolValue] ? 0.12f : fold);
+    self.islandHaloView.targetFoldProgress = fold;
+    self.islandHaloView.foldProgress = reduced ? fold : ([args[@"animate"] boolValue] ? 0.12f : fold);
     self.receiptTitle.stringValue = [args[@"title"] isKindOfClass:NSString.class] ? args[@"title"] : @"Completed · 4 steps (1.2s)";
     self.receiptBody.stringValue = [args[@"summary"] isKindOfClass:NSString.class] ? args[@"summary"] : @"Native 3D receipt card rendered via Metal.";
     self.receiptTitle.textColor = dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0];
     self.receiptBody.textColor = dark ? [NSColor colorWithWhite:0.78 alpha:1.0] : [NSColor colorWithWhite:0.30 alpha:1.0];
 
-    [self.receiptPanel orderFrontRegardless];
+    BOOL blurApplied = KlausShowOverlayPanel(self.islandPanel, NO, 20);
     self.receiptActive = YES;
-    [self.receiptView drawNow];
+    [self.islandHaloView drawNow];
     [self updateDisplayLinkState];
 
     self.receiptDismissGen += 1;
@@ -1454,8 +1748,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(autoDismissMs * (double)NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             KlausOverlayManager *s = weakSelf;
             if (!s || !s.receiptActive || s.receiptDismissGen != dismissGen) return;
-            [s.receiptPanel orderOut:nil];
-            [s.receiptView releaseDrawableBacking];
+            s.receiptOverlayView.hidden = YES;
+            if (!s.islandActive) {
+                KlausHideOverlayPanel(s.islandPanel);
+            }
             s.receiptActive = NO;
             [s updateDisplayLinkState];
             EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"receiptCard", @"action": @"autoDismiss"});
@@ -1465,8 +1761,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     return @{
         @"ok": @YES,
         @"visible": @YES,
-        @"windowNumber": @(self.receiptPanel.windowNumber),
-        @"sharingNone": (self.receiptPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        @"windowNumber": @(self.islandPanel.windowNumber),
+        @"sharingNone": (self.islandPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        @"backgroundBlurApplied": blurApplied ? @YES : @NO,
+        @"backgroundBlurRadius": @(20),
         @"autoDismissMs": @(autoDismissMs),
     };
 }
@@ -1476,8 +1774,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (NSDictionary *)handlePointer:(NSDictionary *)args {
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible) {
-        [self.pointerPanel orderOut:nil];
-        [self.pointerView releaseDrawableBacking];
+        KlausHideOverlayPanel(self.pointerPanel);
         self.pointerActive = NO;
         self.pointerView.animating = NO;
         [self updateDisplayLinkState];
@@ -1539,6 +1836,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             backing:NSBackingStoreBuffered defer:NO];
         ConfigureNonActivatingPanel(p, YES, captureVisible);
         KlausPointerView *pv = [[KlausPointerView alloc] initWithFrame:p.contentView.bounds];
+        pv.maxRenderScale = 1.0;
         pv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         p.contentView = pv;
         self.pointerPanel = p;
@@ -1567,7 +1865,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.pointerView.rippleProgress = initialRipple;
     self.pointerView.animating = shouldAnimate;
 
-    [self.pointerPanel orderFrontRegardless];
+    KlausShowOverlayPanel(self.pointerPanel, YES, 0);
     self.pointerActive = YES;
     [self.pointerView drawNow];
     [self updateDisplayLinkState];
@@ -1591,18 +1889,12 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (NSDictionary *)handleGuide:(NSDictionary *)args {
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible || [args[@"clear"] boolValue]) {
-        for (NSView *v in self.guidePlatterViews) [v removeFromSuperview];
-        [self.guidePlatterViews removeAllObjects];
+        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
         [self.guideInkView.segmentsBuffer setLength:0];
         self.guideInkView.segmentCount = 0;
-        [self.guideInkView releaseDrawableBacking];
-        [self.guidePanel orderOut:nil];
-        [self.guidePanel close];
-        self.guidePanel = nil;
-        self.guideInkView = nil;
+        KlausHideOverlayPanel(self.guidePanel);
         self.guideActive = NO;
         [self updateDisplayLinkState];
-        malloc_zone_pressure_relief(NULL, 0);
         return @{@"ok": @YES, @"visible": @NO, @"segmentCount": @0, @"platterCount": @0};
     }
 
@@ -1726,9 +2018,8 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     }
 
     // Tight union bounding box around active annotations/platters (+56px glow margin)
-    // keeps Metal drawable memory low instead of allocating a full-display 4K surface.
-    NSScreen *primary = PrimaryGlobalScreen();
-    NSRect primaryFrame = primary ? primary.frame : NSMakeRect(0, 0, 1440, 900);
+    // clamped against the target display (or multi-display union) so secondary displays
+    // larger than the primary screen are never clipped.
     CGRect topLeftBounds;
     if (minX <= maxX && minY <= maxY) {
         double pad = 56.0;
@@ -1736,8 +2027,9 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         double by = floor(minY - pad);
         double bw = ceil((maxX - minX) + pad * 2.0);
         double bh = ceil((maxY - minY) + pad * 2.0);
-        bw = fmax(220.0, fmin(bw, primaryFrame.size.width));
-        bh = fmax(120.0, fmin(bh, primaryFrame.size.height));
+        NSSize maxDisplaySize = MaxGuideBoundsForTopLeftCenter((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+        bw = fmax(220.0, fmin(bw, maxDisplaySize.width));
+        bh = fmax(120.0, fmin(bh, maxDisplaySize.height));
         topLeftBounds = CGRectMake(bx, by, bw, bh);
     } else {
         topLeftBounds = CGRectMake(0, 0, 320, 180);
@@ -1778,54 +2070,87 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         }
     }
 
-    for (NSView *v in self.guidePlatterViews) [v removeFromSuperview];
-    [self.guidePlatterViews removeAllObjects];
-
-    for (NSDictionary *ps in platterSpecs) {
+    // Reuse pooled platter views across guide updates to eliminate per-cycle view/layer churn.
+    NSUInteger activePlatterCount = 0;
+    for (NSUInteger idx = 0; idx < platterSpecs.count; idx++) {
+        NSDictionary *ps = platterSpecs[idx];
         NSString *label = ps[@"label"];
         NSString *symName = ps[@"symbol"];
         CGFloat lx = [ps[@"x"] doubleValue] - topLeftBounds.origin.x;
         CGFloat ly = [ps[@"y"] doubleValue] - topLeftBounds.origin.y;
         CGFloat pw = [ps[@"w"] doubleValue];
         CGFloat ph = [ps[@"h"] doubleValue];
-        NSRect platterRect = NSMakeRect(lx, topLeftBounds.size.height - ly - ph, pw, ph);
-        NSView *platter = [[NSView alloc] initWithFrame:platterRect];
-        platter.wantsLayer = YES;
-        platter.layer.cornerRadius = 14.0;
-        platter.layer.masksToBounds = YES;
-        platter.layer.borderWidth = 1.0;
-        platter.layer.backgroundColor = (dark
-            ? [NSColor colorWithRed:0.10 green:0.12 blue:0.17 alpha:0.90]
-            : [NSColor colorWithRed:0.97 green:0.98 blue:1.0 alpha:0.94]).CGColor;
-        platter.layer.borderColor = (dark
-            ? [NSColor colorWithWhite:1.0 alpha:0.22]
-            : [NSColor colorWithRed:0.15 green:0.24 blue:0.38 alpha:0.18]).CGColor;
-
+        CGFloat shadowPad = 12.0;
+        NSRect wrapRect = NSMakeRect(lx - shadowPad, topLeftBounds.size.height - ly - ph - shadowPad, pw + shadowPad * 2.0, ph + shadowPad * 2.0);
         NSColor *iconTint = dark
             ? [NSColor colorWithRed:0.42 green:0.78 blue:1.0 alpha:1.0]
             : [NSColor colorWithRed:0.10 green:0.46 blue:0.92 alpha:1.0];
-        if ([KlausSymbolBadgeView isBuiltInSymbol:symName]) {
-            KlausSymbolBadgeView *badge = [[KlausSymbolBadgeView alloc] initWithFrame:NSMakeRect(10, 7, 18, 18)];
-            badge.symbolName = symName;
-            badge.tintColor = iconTint;
+
+        KlausGuidePlatterView *platterWrap = (idx < self.guidePlatterViews.count)
+            ? (KlausGuidePlatterView *)self.guidePlatterViews[idx]
+            : nil;
+        NSView *platter = nil;
+        KlausSymbolBadgeView *badge = nil;
+        KlausTextView *tf = nil;
+        if (!platterWrap) {
+            platterWrap = [[KlausGuidePlatterView alloc] initWithFrame:wrapRect];
+            platterWrap.wantsLayer = YES;
+            platterWrap.layer.masksToBounds = NO;
+
+            platter = [[NSView alloc] initWithFrame:NSMakeRect(shadowPad, shadowPad, pw, ph)];
+            platter.wantsLayer = YES;
+            platter.layer.cornerRadius = 14.0;
+            platter.layer.masksToBounds = NO;
+            platter.layer.borderWidth = 1.0;
+
+            badge = [[KlausSymbolBadgeView alloc] initWithFrame:NSMakeRect(10, 7, 18, 18)];
             [platter addSubview:badge];
+
+            tf = [KlausTextView labelWithString:label];
+            tf.font = KlausTitleFont();
+            [platter addSubview:tf];
+
+            [platterWrap addSubview:platter];
+            platterWrap.cardView = platter;
+            platterWrap.badgeView = badge;
+            platterWrap.titleView = tf;
+            [self.guideInkView addSubview:platterWrap];
+            [self.guidePlatterViews addObject:platterWrap];
         } else {
-            NSImage *symImg = [NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil];
-            if (symImg) {
-                NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 7, 18, 18)];
-                iv.image = symImg;
-                iv.contentTintColor = iconTint;
-                [platter addSubview:iv];
-            }
+            platterWrap.frame = wrapRect;
+            platterWrap.hidden = NO;
+            platter = platterWrap.cardView;
+            platter.frame = NSMakeRect(shadowPad, shadowPad, pw, ph);
+            badge = platterWrap.badgeView;
+            tf = platterWrap.titleView;
         }
-        KlausTextView *tf = [KlausTextView labelWithString:label];
-        tf.font = KlausTitleFont();
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        platter.layer.backgroundColor = (dark
+            ? [NSColor colorWithRed:0.10 green:0.12 blue:0.17 alpha:0.84]
+            : [NSColor colorWithRed:0.98 green:0.99 blue:1.0 alpha:0.88]).CGColor;
+        platter.layer.borderColor = (dark
+            ? [NSColor colorWithWhite:1.0 alpha:0.24]
+            : [NSColor colorWithRed:0.15 green:0.24 blue:0.38 alpha:0.20]).CGColor;
+        platter.layer.shadowColor = [NSColor blackColor].CGColor;
+        platter.layer.shadowOpacity = dark ? 0.45f : 0.18f;
+        platter.layer.shadowRadius = 7.0;
+        platter.layer.shadowOffset = CGSizeMake(0.0, -3.0);
+        CGPathRef sp = CGPathCreateWithRoundedRect(platter.bounds, 14.0, 14.0, NULL);
+        platter.layer.shadowPath = sp;
+        CGPathRelease(sp);
+        [CATransaction commit];
+
+        badge.symbolName = symName;
+        badge.tintColor = iconTint;
+        tf.stringValue = label;
         tf.textColor = dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0];
         tf.frame = NSMakeRect(32, 7, pw - 40.0, 18);
-        [platter addSubview:tf];
-
-        [self.guideInkView addSubview:platter];
-        [self.guidePlatterViews addObject:platter];
+        activePlatterCount++;
+    }
+    for (NSUInteger idx = activePlatterCount; idx < self.guidePlatterViews.count; idx++) {
+        self.guidePlatterViews[idx].hidden = YES;
     }
 
     self.guideInkView.segmentsBuffer = segData;
@@ -1833,7 +2158,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.guideInkView.darkTheme = dark;
     self.guideInkView.reducedMotion = reduced;
 
-    [self.guidePanel orderFrontRegardless];
+    KlausShowOverlayPanel(self.guidePanel, YES, 0);
     self.guideActive = YES;
     [self.guideInkView drawNow];
     [self updateDisplayLinkState];
@@ -1843,7 +2168,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"visible": @YES,
         @"windowNumber": @(self.guidePanel.windowNumber),
         @"segmentCount": @(segCount),
-        @"platterCount": @(self.guidePlatterViews.count),
+        @"platterCount": @(activePlatterCount),
         @"boundsWidth": @(topLeftBounds.size.width),
         @"boundsHeight": @(topLeftBounds.size.height),
         @"sharingNone": (self.guidePanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
@@ -1868,7 +2193,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 }
 
 - (void)hideConfirmPill {
-    [self.confirmPanel orderOut:nil];
+    KlausHideOverlayPanel(self.confirmPanel);
     self.confirmActive = NO;
     self.confirmDeadline = 0;
     self.confirmRequestId = nil;
@@ -1906,6 +2231,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
             backing:NSBackingStoreBuffered defer:NO];
         ConfigureNonActivatingPanel(p, NO, captureVisible);
+        p.hasShadow = YES;
         NSView *box = [[NSView alloc] initWithFrame:p.contentView.bounds];
         box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         box.wantsLayer = YES;
@@ -1950,14 +2276,17 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         self.confirmPanel.sharingType = captureVisible ? NSWindowSharingReadOnly : NSWindowSharingNone;
     }
 
-    // Theme colors are applied explicitly via CALayer/textColor properties.
+    // Translucent frosted surface paired with WindowServer CGS background blur + native shadow.
     self.confirmDarkTheme = dark;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.confirmContainer.layer.backgroundColor = (dark
-        ? [NSColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.92]
-        : [NSColor colorWithRed:0.97 green:0.98 blue:1.0 alpha:0.95]).CGColor;
+        ? [NSColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.80]
+        : [NSColor colorWithRed:0.97 green:0.98 blue:1.0 alpha:0.84]).CGColor;
     self.confirmContainer.layer.borderColor = (dark
-        ? [NSColor colorWithWhite:1.0 alpha:0.18]
-        : [NSColor colorWithRed:0.16 green:0.24 blue:0.36 alpha:0.16]).CGColor;
+        ? [NSColor colorWithWhite:1.0 alpha:0.22]
+        : [NSColor colorWithRed:0.16 green:0.24 blue:0.36 alpha:0.18]).CGColor;
+    [CATransaction commit];
     self.confirmTitle.textColor = dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0];
     self.confirmTimerLabel.textColor = dark ? [NSColor colorWithWhite:0.74 alpha:1.0] : [NSColor colorWithWhite:0.35 alpha:1.0];
     KlausPillButton *cAllow = [self.confirmContainer viewWithTag:601];
@@ -1980,8 +2309,8 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     CGFloat x = [args[@"x"] isKindOfClass:NSNumber.class] ? [args[@"x"] doubleValue] : 560.0;
     CGFloat y = [args[@"y"] isKindOfClass:NSNumber.class] ? [args[@"y"] doubleValue] : 380.0;
     NSRect frame = ScreenRectFromTopLeft(NSMakeRect(x, y, w, h), nil);
-    [self.confirmPanel setFrame:frame display:NO];
-    [self.confirmPanel orderFrontRegardless];
+    [self.confirmPanel setFrame:frame display:YES];
+    BOOL blurApplied = KlausShowOverlayPanel(self.confirmPanel, NO, 22);
     self.confirmActive = YES;
 
     if (!self.confirmKeyMonitor) {
@@ -2003,6 +2332,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"visible": @YES,
         @"windowNumber": @(self.confirmPanel.windowNumber),
         @"sharingNone": (self.confirmPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        @"hasShadow": self.confirmPanel.hasShadow ? @YES : @NO,
+        @"backgroundBlurApplied": blurApplied ? @YES : @NO,
+        @"backgroundBlurRadius": @(22),
+        @"bounds": @{@"x": @(x), @"y": @(y), @"width": @(w), @"height": @(h)},
         @"hoverPauseSupported": @NO,
         @"label": label,
         @"timeoutMs": @(timeoutMs),
@@ -2028,14 +2361,14 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
 - (void)onPermRestartClicked:(id)sender {
     (void)sender;
-    [self.permPanel orderOut:nil];
+    KlausHideOverlayPanel(self.permPanel);
     self.permActive = NO;
     EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"permissionGuide", @"action": @"restart"});
 }
 
 - (void)onPermDismissClicked:(id)sender {
     (void)sender;
-    [self.permPanel orderOut:nil];
+    KlausHideOverlayPanel(self.permPanel);
     self.permActive = NO;
     EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"permissionGuide", @"action": @"dismiss"});
 }
@@ -2043,7 +2376,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (NSDictionary *)handlePermissionGuide:(NSDictionary *)args {
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible) {
-        [self.permPanel orderOut:nil];
+        KlausHideOverlayPanel(self.permPanel);
         self.permActive = NO;
         return @{@"ok": @YES, @"visible": @NO};
     }
@@ -2056,27 +2389,26 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.permFocusedKind = kind;
 
     // Permission onboarding is mutually exclusive with active screen-control Metal surfaces;
-    // release unused Metal drawables before showing the permission guide.
-    if (self.receiptPanel) {
-        [self.receiptView releaseDrawableBacking];
-        [self.receiptPanel close];
-        self.receiptPanel = nil;
-        self.receiptView = nil;
+    // hide them and release unused Metal drawables while keeping persistent NSPanel instances.
+    if (self.receiptActive || self.receiptOverlayView) {
+        self.receiptDismissGen += 1;
+        self.receiptOverlayView.hidden = YES;
         self.receiptActive = NO;
     }
-    if (self.pointerPanel) {
-        [self.pointerView releaseDrawableBacking];
-        [self.pointerPanel close];
-        self.pointerPanel = nil;
-        self.pointerView = nil;
+    if (self.islandActive || self.islandPanel) {
+        self.islandContainer.hidden = YES;
+        KlausHideOverlayPanel(self.islandPanel);
+        self.islandActive = NO;
+        self.islandAnimating = NO;
+    }
+    if (self.pointerActive || self.pointerPanel) {
+        KlausHideOverlayPanel(self.pointerPanel);
         self.pointerActive = NO;
     }
-    if (self.guidePanel) {
+    if (self.guideActive || self.guidePanel) {
+        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
         [self.guideInkView releaseDrawableBacking];
-        [self.guidePanel orderOut:nil];
-        [self.guidePanel close];
-        self.guidePanel = nil;
-        self.guideInkView = nil;
+        KlausHideOverlayPanel(self.guidePanel);
         self.guideActive = NO;
     }
 
@@ -2085,10 +2417,12 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
             backing:NSBackingStoreBuffered defer:NO];
         ConfigureNonActivatingPanel(p, NO, captureVisible);
+        p.hasShadow = YES;
         NSView *box = [[NSView alloc] initWithFrame:p.contentView.bounds];
         box.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         box.wantsLayer = YES;
-        box.layer.cornerRadius = 18.0;
+        box.layer.cornerRadius = 12.0;
+        box.layer.cornerCurve = kCACornerCurveContinuous;
         box.layer.masksToBounds = YES;
         box.layer.borderWidth = 1.0;
         p.contentView = box;
@@ -2151,17 +2485,20 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         self.permPanel.sharingType = captureVisible ? NSWindowSharingReadOnly : NSWindowSharingNone;
     }
 
-    // Theme colors are applied explicitly via CALayer/textColor properties.
+    // Translucent frosted surface paired with WindowServer CGS background blur + native shadow.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.permContainer.layer.backgroundColor = (dark
-        ? [NSColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.94]
-        : [NSColor colorWithRed:0.97 green:0.98 blue:1.0 alpha:0.96]).CGColor;
+        ? [NSColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.82]
+        : [NSColor colorWithRed:0.97 green:0.98 blue:1.0 alpha:0.86]).CGColor;
     self.permContainer.layer.borderColor = (dark
-        ? [NSColor colorWithWhite:1.0 alpha:0.18]
-        : [NSColor colorWithRed:0.16 green:0.24 blue:0.36 alpha:0.16]).CGColor;
+        ? [NSColor colorWithWhite:1.0 alpha:0.22]
+        : [NSColor colorWithRed:0.16 green:0.24 blue:0.36 alpha:0.18]).CGColor;
     self.permDragView.darkTheme = dark;
     self.permDragView.appBundlePath = [args[@"appBundlePath"] isKindOfClass:NSString.class] ? args[@"appBundlePath"] : @"/Applications/Klaus.app";
     self.permDragView.layer.backgroundColor = (dark ? [NSColor colorWithWhite:1.0 alpha:0.08] : [NSColor colorWithWhite:0.0 alpha:0.05]).CGColor;
     self.permDragView.layer.borderColor = (dark ? [NSColor colorWithWhite:1.0 alpha:0.18] : [NSColor colorWithWhite:0.0 alpha:0.12]).CGColor;
+    [CATransaction commit];
 
     // Prefer host-reported main-app TCC status over helper process probes when provided.
     NSString *axStatus = [args[@"accessibility"] isKindOfClass:NSString.class]
@@ -2186,17 +2523,39 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         dragLbl.stringValue = zh ? @"按住拖拽 Klaus.app 到系统设置列表" : @"Drag Klaus.app into System Settings";
         dragLbl.textColor = dark ? [NSColor colorWithWhite:0.95 alpha:1.0] : [NSColor colorWithWhite:0.14 alpha:1.0];
     }
-    NSString *(^fmtState)(BOOL, NSString *) = ^NSString *(BOOL granted, NSString *raw) {
-        if (granted) return zh ? @"已开启" : @"Ready";
-        if ([raw isEqualToString:@"unknown"]) return zh ? @"待确认" : @"Unknown";
-        return zh ? @"待开启" : @"Pending";
+    NSColor *labelCol = dark ? [NSColor colorWithWhite:0.78 alpha:1.0] : [NSColor colorWithWhite:0.32 alpha:1.0];
+    NSColor *readyCol = dark ? [NSColor colorWithRed:0.24 green:0.84 blue:0.56 alpha:1.0] : [NSColor colorWithRed:0.07 green:0.52 blue:0.28 alpha:1.0];
+    NSColor *pendingCol = dark ? [NSColor colorWithRed:0.98 green:0.75 blue:0.24 alpha:1.0] : [NSColor colorWithRed:0.76 green:0.42 blue:0.04 alpha:1.0];
+    NSColor *unknownCol = dark ? [NSColor colorWithRed:0.45 green:0.76 blue:1.0 alpha:1.0] : [NSColor colorWithRed:0.12 green:0.42 blue:0.82 alpha:1.0];
+    NSFont *statusFont = KlausBodyFont();
+    NSFont *statusBoldFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+
+    NSMutableAttributedString *statusAttr = [[NSMutableAttributedString alloc] init];
+    void (^appendStatus)(NSString *, BOOL, NSString *, NSString *) = ^(NSString *prefix, BOOL granted, NSString *raw, NSString *suffix) {
+        [statusAttr appendAttributedString:[[NSAttributedString alloc] initWithString:prefix attributes:@{
+            NSFontAttributeName: statusFont,
+            NSForegroundColorAttributeName: labelCol,
+        }]];
+        NSString *word = granted ? (zh ? @"已开启" : @"Ready")
+            : ([raw isEqualToString:@"unknown"] ? (zh ? @"待确认" : @"Unknown") : (zh ? @"待开启" : @"Pending"));
+        NSColor *wordCol = granted ? readyCol : ([raw isEqualToString:@"unknown"] ? unknownCol : pendingCol);
+        [statusAttr appendAttributedString:[[NSAttributedString alloc] initWithString:word attributes:@{
+            NSFontAttributeName: statusBoldFont,
+            NSForegroundColorAttributeName: wordCol,
+        }]];
+        if (suffix.length) {
+            [statusAttr appendAttributedString:[[NSAttributedString alloc] initWithString:suffix attributes:@{
+                NSFontAttributeName: statusFont,
+                NSForegroundColorAttributeName: labelCol,
+            }]];
+        }
     };
-    self.permStatusLabel.stringValue = zh
-        ? [NSString stringWithFormat:@"辅助功能: %@   ·   屏幕录制: %@\n麦克风: %@", fmtState(axOk, axStatus), fmtState(srOk, srStatus), fmtState(micOk, micStatus)]
-        : [NSString stringWithFormat:@"Accessibility: %@  ·  Screen Recording: %@\nMicrophone: %@", fmtState(axOk, axStatus), fmtState(srOk, srStatus), fmtState(micOk, micStatus)];
+    appendStatus(zh ? @"辅助功能: " : @"Accessibility: ", axOk, axStatus, zh ? @"   ·   " : @"  ·  ");
+    appendStatus(zh ? @"屏幕录制: " : @"Screen Recording: ", srOk, srStatus, @"\n");
+    appendStatus(zh ? @"麦克风: " : @"Microphone: ", micOk, micStatus, @"");
+    self.permStatusLabel.attributedStringValue = statusAttr;
     self.permTitle.textColor = dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.10 alpha:1.0];
     self.permSubtitle.textColor = dark ? [NSColor colorWithWhite:0.78 alpha:1.0] : [NSColor colorWithWhite:0.28 alpha:1.0];
-    self.permStatusLabel.textColor = dark ? [NSColor colorWithRed:0.45 green:0.82 blue:1.0 alpha:1.0] : [NSColor colorWithRed:0.08 green:0.42 blue:0.86 alpha:1.0];
     KlausPillButton *openBtn = [self.permContainer viewWithTag:702];
     if ([openBtn isKindOfClass:KlausPillButton.class]) { [openBtn setTitle:zh ? @"打开系统设置" : @"Open Settings"]; [openBtn applyThemeDark:dark]; }
     KlausPillButton *restartBtn = [self.permContainer viewWithTag:704];
@@ -2230,7 +2589,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         [self.permPanel setFrame:NSMakeRect(x, y, w, h) display:YES];
     }
 
-    [self.permPanel orderFrontRegardless];
+    BOOL blurApplied = KlausShowOverlayPanel(self.permPanel, NO, 24);
     self.permActive = YES;
 
     return @{
@@ -2238,6 +2597,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"visible": @YES,
         @"windowNumber": @(self.permPanel.windowNumber),
         @"sharingNone": (self.permPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        @"hasShadow": self.permPanel.hasShadow ? @YES : @NO,
+        @"backgroundBlurApplied": blurApplied ? @YES : @NO,
+        @"backgroundBlurRadius": @(24),
+        @"bounds": @{@"x": @(x), @"y": @(PrimaryGlobalScreen() ? (NSMaxY(PrimaryGlobalScreen().frame) - y - h) : y), @"width": @(w), @"height": @(h)},
         @"accessibility": axOk ? @YES : @NO,
         @"screenRecording": srOk ? @YES : @NO,
         @"microphone": micOk ? @YES : @NO,
@@ -2258,12 +2621,12 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
     NSView *targetView = nil;
     KlausMetalView *metalSubView = nil;
-    if ([surface isEqualToString:@"companionIsland"]) { targetView = self.islandPanel.contentView; metalSubView = self.islandHaloView; }
-    else if ([surface isEqualToString:@"receiptCard"]) { targetView = self.receiptPanel.contentView; metalSubView = self.receiptView; }
-    else if ([surface isEqualToString:@"pointer"]) { targetView = self.pointerPanel.contentView; metalSubView = self.pointerView; }
-    else if ([surface isEqualToString:@"guide"]) { targetView = self.guidePanel.contentView; metalSubView = self.guideInkView; }
-    else if ([surface isEqualToString:@"confirmPill"]) { targetView = self.confirmPanel.contentView; }
-    else if ([surface isEqualToString:@"permissionGuide"]) { targetView = self.permPanel.contentView; }
+    if ([surface isEqualToString:@"companionIsland"] && self.islandActive) { targetView = self.islandContainer; metalSubView = self.islandHaloView; }
+    else if ([surface isEqualToString:@"receiptCard"] && self.receiptActive) { targetView = self.receiptOverlayView; metalSubView = self.islandHaloView; }
+    else if ([surface isEqualToString:@"pointer"] && self.pointerActive) { targetView = self.pointerPanel.contentView; metalSubView = self.pointerView; }
+    else if ([surface isEqualToString:@"guide"] && self.guideActive) { targetView = self.guidePanel.contentView; metalSubView = self.guideInkView; }
+    else if ([surface isEqualToString:@"confirmPill"] && self.confirmActive) { targetView = self.confirmPanel.contentView; }
+    else if ([surface isEqualToString:@"permissionGuide"] && self.permActive) { targetView = self.permPanel.contentView; }
 
     if (!targetView) return @{@"ok": @NO, @"error": @"Target overlay surface is not active"};
     [CATransaction flush];
@@ -2327,7 +2690,6 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 - (NSDictionary *)statusDictionary {
     BOOL sharingNoneEnforced =
         (!self.islandPanel || self.islandPanel.sharingType == NSWindowSharingNone)
-        && (!self.receiptPanel || self.receiptPanel.sharingType == NSWindowSharingNone)
         && (!self.pointerPanel || self.pointerPanel.sharingType == NSWindowSharingNone)
         && (!self.guidePanel || self.guidePanel.sharingType == NSWindowSharingNone)
         && (!self.confirmPanel || self.confirmPanel.sharingType == NSWindowSharingNone)
@@ -2357,45 +2719,27 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
 - (void)closeAll {
     @autoreleasepool {
+        // Keep persistent NSPanel and WindowServer surfaces alive across task cycles to prevent
+        // AppKit/WindowServer per-cycle RSS accumulation; hide via alpha=0 + ignoresMouseEvents.
         self.receiptDismissGen += 1;
+        self.islandContainer.hidden = YES;
+        self.receiptOverlayView.hidden = YES;
         [self.islandHaloView releaseDrawableBacking];
-        [self.islandPanel orderOut:nil];
-        [self.islandPanel close];
-        self.islandPanel = nil;
-        self.islandHaloView = nil;
+        KlausHideOverlayPanel(self.islandPanel);
         self.islandActive = NO;
         self.islandAnimating = NO;
-        [self.receiptView releaseDrawableBacking];
-        [self.receiptPanel orderOut:nil];
-        [self.receiptPanel close];
-        self.receiptPanel = nil;
-        self.receiptView = nil;
         self.receiptActive = NO;
         [self.pointerView releaseDrawableBacking];
-        [self.pointerPanel orderOut:nil];
-        [self.pointerPanel close];
-        self.pointerPanel = nil;
-        self.pointerView = nil;
+        KlausHideOverlayPanel(self.pointerPanel);
         self.pointerActive = NO;
+        [self.guideInkView.segmentsBuffer setLength:0];
+        self.guideInkView.segmentCount = 0;
+        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
         [self.guideInkView releaseDrawableBacking];
-        for (NSView *v in self.guidePlatterViews) [v removeFromSuperview];
-        [self.guidePlatterViews removeAllObjects];
-        [self.guidePanel orderOut:nil];
-        [self.guidePanel close];
-        self.guidePanel = nil;
-        self.guideInkView = nil;
+        KlausHideOverlayPanel(self.guidePanel);
         self.guideActive = NO;
         [self hideConfirmPill];
-        if (self.confirmKeyMonitor) {
-            [NSEvent removeMonitor:self.confirmKeyMonitor];
-            self.confirmKeyMonitor = nil;
-        }
-        [self.confirmPanel close];
-        self.confirmPanel = nil;
-        self.confirmRingLayer = nil;
-        [self.permPanel orderOut:nil];
-        [self.permPanel close];
-        self.permPanel = nil;
+        KlausHideOverlayPanel(self.permPanel);
         self.permActive = NO;
         [self updateDisplayLinkState];
         if (_frameTimer) {
@@ -2406,6 +2750,19 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         [CATransaction flush];
     }
     malloc_zone_pressure_relief(NULL, 0);
+}
+
+- (void)shutdownPanels {
+    [self closeAll];
+    if (self.confirmKeyMonitor) {
+        [NSEvent removeMonitor:self.confirmKeyMonitor];
+        self.confirmKeyMonitor = nil;
+    }
+    [self.islandPanel close]; self.islandPanel = nil; self.islandContainer = nil; self.islandHaloView = nil; self.receiptOverlayView = nil;
+    [self.pointerPanel close]; self.pointerPanel = nil; self.pointerView = nil;
+    [self.guidePanel close]; self.guidePanel = nil; self.guideInkView = nil;
+    [self.confirmPanel close]; self.confirmPanel = nil; self.confirmRingLayer = nil;
+    [self.permPanel close]; self.permPanel = nil;
 }
 @end
 
@@ -2475,10 +2832,10 @@ NSDictionary *KlausOverlayHandleRpc(NSString *method, NSDictionary *args) {
 
 void KlausOverlayShutdown(void) {
     if ([NSThread isMainThread]) {
-        [[KlausOverlayManager shared] closeAll];
+        [[KlausOverlayManager shared] shutdownPanels];
     } else {
         dispatch_sync(dispatch_get_main_queue(), ^{
-            [[KlausOverlayManager shared] closeAll];
+            [[KlausOverlayManager shared] shutdownPanels];
         });
     }
 }

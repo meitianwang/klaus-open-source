@@ -113,7 +113,7 @@ static NSDictionary *CaptureDiagnosticWindow(NSDictionary *window) {
     BOOL hasBounds = CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(__bridge NSString *)kCGWindowBounds], &bounds);
     return @{@"exists": @YES, @"pid": window[(__bridge NSString *)kCGWindowOwnerPID] ?: @0,
         @"windowId": window[(__bridge NSString *)kCGWindowNumber] ?: @0, @"layer": window[(__bridge NSString *)kCGWindowLayer] ?: @0,
-        @"onScreen": @([window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]), @"bounds": hasBounds ? Rectangle(bounds) : (id)NSNull.null};
+        @"onScreen": [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ? @YES : @NO, @"bounds": hasBounds ? Rectangle(bounds) : (id)NSNull.null};
 }
 static void AppshotWindowDiagnostic(NSString *phase, pid_t pid, CGWindowID identifier, CGRect expected, NSArray *onScreen) {
     if (![NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"]) return;
@@ -1343,7 +1343,7 @@ static NSMutableDictionary *Describe(AXUIElementRef element, NSString *path, NSU
     Boolean settable = false; AXUIElementIsAttributeSettable(element, kAXValueAttribute, &settable); node[@"settable"] = settable ? @YES : @NO;
     for (NSString *name in @[@"enabled", @"focused"]) {
         id value = CopyAttribute(element, [name isEqualToString:@"enabled"] ? kAXEnabledAttribute : kAXFocusedAttribute);
-        if ([value isKindOfClass:NSNumber.class]) node[name] = @([value boolValue]);
+        if ([value isKindOfClass:NSNumber.class]) node[name] = [value boolValue] ? @YES : @NO;
     }
     id busy = CopyAttribute(element, CFSTR("AXElementBusy"));
     if ([busy isKindOfClass:NSNumber.class]) node[@"busy"] = [busy boolValue] ? @YES : @NO;
@@ -6800,7 +6800,7 @@ int main(void) {
                 result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
             }
             else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
-            else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": @([KlausSystemLockScreenPlatform() hasPassword])};
+            else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": [KlausSystemLockScreenPlatform() hasPassword] ? @YES : @NO};
             else if ([method isEqualToString:@"promptLoginPassword"]) result = KlausPromptLoginPassword(KlausSystemLockScreenPlatform(), Text(request[@"operationId"]), ^{ Check(); });
             else if ([method isEqualToString:@"deleteLoginPassword"]) { Check(); [KlausSystemLockScreenPlatform() removePasswordOwnedBy:nil]; result = @{@"deleted": @YES}; }
             else if ([method isEqualToString:@"discardLoginPassword"]) {

@@ -209,6 +209,10 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(pillRes.autoCountdown, false, 'confirmPill echoes strict boolean autoCountdown');
     assertEqual(pillRes.progressRing, true, 'confirmPill renders progress ring');
     assertEqual(pillRes.hoverPauseSupported, false, 'confirmPill does not expose fake hover pause');
+    assertEqual(typeof pillRes.hasShadow, 'boolean', 'confirmPill.hasShadow is strict boolean');
+    assertEqual(pillRes.hasShadow, true, 'confirmPill enables native floating shadow');
+    assertEqual(typeof pillRes.backgroundBlurApplied, 'boolean', 'confirmPill.backgroundBlurApplied is strict boolean');
+    assertEqual(pillRes.backgroundBlurApplied, true, 'confirmPill applies native CGS background blur');
 
     for (const [desc, keyEv] of [
       ['Cmd+Tab', { keyCode: 48, modifiers: MOD_CMD, isRepeat: false }],
@@ -256,6 +260,12 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(permRes.accessibility, false, 'permissionGuide respects host accessibility=denied');
     assertEqual(permRes.microphone, true, 'permissionGuide respects host microphone=granted');
     assertEqual(permRes.restartButton, true, 'permissionGuide exposes restart button');
+    assertEqual(typeof permRes.hasShadow, 'boolean', 'permissionGuide.hasShadow is strict boolean');
+    assertEqual(permRes.hasShadow, true, 'permissionGuide enables native floating shadow');
+    assertEqual(typeof permRes.backgroundBlurApplied, 'boolean', 'permissionGuide.backgroundBlurApplied is strict boolean');
+    assertEqual(permRes.backgroundBlurApplied, true, 'permissionGuide applies native CGS background blur');
+    assertEqual(permRes.accessibilityStatus, 'denied', 'permissionGuide echoes raw accessibilityStatus');
+    assertEqual(permRes.screenRecordingStatus, 'granted', 'permissionGuide echoes raw screenRecordingStatus');
 
     const permOnlyHelper = new NativeComputerUse({ command: { executable: HELPER_PATH, args: [] }, platform: 'darwin' });
     try {
@@ -316,6 +326,93 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
   } finally {
     await native.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+h.test('native overlay 5-round panel reuse stress test stays <= 45 MB RSS without monotonic leak', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
+    return;
+  }
+  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const native = new NativeComputerUse({
+    command: { executable: HELPER_PATH, args: [] },
+    platform: 'darwin',
+  });
+  let seq = 1;
+  try {
+    await native.initialize();
+
+    const altRssBytes: number[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const theme = i % 2 === 1 ? 'dark' : 'light';
+      await native.request(req('overlayCompanionIsland', {
+        visible: true,
+        form: 'collapsed',
+        phase: 'controlling',
+        label: `Cycle ${i}`,
+        theme,
+        animate: false,
+      }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayReceiptCard', {
+        visible: true,
+        title: `Done ${i}`,
+        summary: `Completed batch ${i}`,
+        theme,
+        animate: false,
+      }, seq++), AbortSignal.timeout(5000));
+      const st = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      const rss = st.rssBytes as number;
+      altRssBytes.push(rss);
+      assert(rss <= RSS_LIMIT_BYTES, `island<->receipt cycle ${i} RSS <= 45 MB (got ${(rss / 1048576).toFixed(2)} MB)`);
+    }
+
+    const fullActiveRssBytes: number[] = [];
+    const fullAfterCloseRssBytes: number[] = [];
+    const stressGuideItems = [
+      { kind: 'ring', x: 340, y: 230, radius: 44, color: '#0ea5e9', label: 'Click Submit', symbol: 'hand.tap.fill' },
+      { kind: 'box', x: 210, y: 340, width: 190, height: 46, color: '#d97706', label: 'Review Field', symbol: 'sparkles' },
+    ];
+    for (let i = 1; i <= 5; i++) {
+      const theme = i % 2 === 1 ? 'dark' : 'light';
+      await native.request(req('overlayCompanionIsland', {
+        visible: true,
+        form: 'collapsed',
+        phase: 'controlling',
+        label: `Full ${i}`,
+        theme,
+        animate: false,
+      }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayGuide', { visible: true, theme, items: stressGuideItems }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayPointer', { visible: true, x: 380 + i * 12, y: 260, style: 'companion', theme, animate: false }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayConfirmPill', {
+        visible: true,
+        requestId: `stress-${i}`,
+        label: 'Send Message',
+        timeoutMs: 3000,
+        autoCountdown: false,
+        theme,
+      }, seq++), AbortSignal.timeout(5000));
+      const activeSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      const activeRss = activeSt.rssBytes as number;
+      fullActiveRssBytes.push(activeRss);
+      assert(activeRss <= RSS_LIMIT_BYTES, `full lifecycle cycle ${i} active RSS <= 45 MB (got ${(activeRss / 1048576).toFixed(2)} MB)`);
+
+      await native.request(req('overlayReceiptCard', { visible: true, title: '4 steps', summary: `Cycle ${i}`, theme, animate: false }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
+      const closeSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      const closeRss = closeSt.rssBytes as number;
+      fullAfterCloseRssBytes.push(closeRss);
+      assert(closeRss <= RSS_LIMIT_BYTES, `full lifecycle cycle ${i} afterClose RSS <= 45 MB (got ${(closeRss / 1048576).toFixed(2)} MB)`);
+    }
+
+    await sleep(1500);
+    const settledSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const settledRss = settledSt.rssBytes as number;
+    assert(settledRss <= RSS_LIMIT_BYTES, `post-1.5s settled RSS <= 45 MB (got ${(settledRss / 1048576).toFixed(2)} MB)`);
+    const tailDriftMb = (fullAfterCloseRssBytes[4]! - fullAfterCloseRssBytes[1]!) / 1048576;
+    assert(tailDriftMb <= 1.5, `no monotonic RSS leak across cycles 2..5 (delta ${tailDriftMb.toFixed(2)} MB <= 1.5 MB)`);
+  } finally {
+    await native.close();
   }
 });
 

@@ -33,7 +33,7 @@ try {
   // MetalToolchain is an optional Xcode component; fall back to embedded MSL source when unavailable.
 }
 execFileSync('xcrun', ['clang', '-arch', machine, '-O2', '-fobjc-arc', '-fblocks', '-Wall', '-Wextra', '-Werror', '-mmacosx-version-min=13.0',
-  '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'Carbon', '-framework', 'ScreenCaptureKit', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'VideoToolbox', '-framework', 'AVFoundation', '-framework', 'Security', '-framework', 'LocalAuthentication', '-framework', 'Metal', '-framework', 'QuartzCore',
+  '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'Carbon', '-framework', 'ScreenCaptureKit', '-framework', 'CoreImage', '-framework', 'CoreMedia', '-framework', 'CoreVideo', '-framework', 'CoreAudio', '-framework', 'IOKit', '-framework', 'VideoToolbox', '-framework', 'AVFoundation', '-framework', 'Security', '-framework', 'LocalAuthentication', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'IOSurface',
   '-Wl,-sectcreate,__TEXT,__info_plist,' + plist, ...shaderSectionArgs, source, overlay, lockscreen, '-o', temporary], { stdio: 'inherit' });
 try { if (existsSync(airPath)) unlinkSync(airPath); } catch {}
 try { if (existsSync(metallibPath)) unlinkSync(metallibPath); } catch {}
