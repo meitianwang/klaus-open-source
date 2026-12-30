@@ -125,8 +125,9 @@ function fakeBackend(calls: NativeRequest[], options: { elements?: unknown[]; ap
   };
 }
 
-h.test('resolveModelVisionCapability covers all 15 sources and honors explicit custom supportsVision', () => {
-  strict.equal(MODEL_SOURCES.length, 15);
+h.test('resolveModelVisionCapability covers all 16 sources and honors explicit custom supportsVision', () => {
+  strict.equal(MODEL_SOURCES.length, 16);
+  strict.equal(resolveModelVisionCapability('gemini', 'gemini-2.5-flash')?.supportsVision, true);
   for (const source of MODEL_SOURCES) {
     if (source === 'custom') continue;
     const vision = resolveModelVisionCapability(source, 'claude-sonnet-4-5');
@@ -755,12 +756,24 @@ h.test('A1: image_detail and crop_region preserve exact mapping and zero coordin
   await connector.close();
 });
 
-h.test('A2: resolveSameSourceVisionFastTier covers all 12 mapped sources, enforces vision capability, and never silently switches sources', () => {
+h.test('A2: resolveSameSourceVisionFastTier covers all 13 mapped sources, enforces vision capability, and never silently switches sources', () => {
   const expectedMappedSources = [
-    'codex', 'subscription', 'antigravity', 'cursor', 'qoder', 'qwenwork',
+    'codex', 'subscription', 'antigravity', 'gemini', 'cursor', 'qoder', 'qwenwork',
     'workbuddy', 'kimi', 'zhipu', 'minimax', 'ark', 'bailian',
   ];
   strict.deepEqual(Object.keys(SAME_SOURCE_VISION_FAST_CANDIDATES).sort(), [...expectedMappedSources].sort());
+
+  const geminiPick = resolveSameSourceVisionFastTier({
+    source: 'gemini',
+    currentModelId: 'gemini-2.5-pro',
+    availableModels: [
+      { source: 'antigravity', modelId: 'gemini-2.5-flash', capabilities: { vision: true } },
+      { source: 'gemini', modelId: 'gemini-2.5-flash', capabilities: { vision: true } },
+    ],
+  });
+  strict.equal(geminiPick.source, 'gemini');
+  strict.equal(geminiPick.modelId, 'gemini-2.5-flash');
+  strict.equal(geminiPick.reason, 'same_source_fast_tier');
 
   // Codex picks gpt-6.1-terra over gpt-6-luna when both support vision.
   const codexPick = resolveSameSourceVisionFastTier({
