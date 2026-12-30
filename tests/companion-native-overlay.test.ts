@@ -528,6 +528,142 @@ h.test('Batch B-Fix: TS overlay managers preserve semantic colors, timeout metho
   }
 });
 
+h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-state forms, virtual typing, drag snap, icon buttons, and <= 45 MB RSS', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
+    return;
+  }
+  const actions: Array<Record<string, unknown>> = [];
+  const native = new NativeComputerUse({
+    command: { executable: HELPER_PATH, args: [] },
+    platform: 'darwin',
+    onOverlayAction: ev => { actions.push(ev as unknown as Record<string, unknown>); },
+  });
+  let seq = 1;
+  try {
+    await native.initialize();
+
+    const beforeSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const initialFront = String(beforeSt.frontmostBundleId ?? '');
+
+    // 1. Collapsed form (456x48 capsule + shadow pad) with CABackdropLayer glass, non-activating.
+    const colRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      phase: 'controlling',
+      label: 'Working · System Settings',
+      language: 'en',
+      canPause: true,
+      canStop: true,
+      theme: 'light',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(colRes.ok, true, 'collapsed native companion island opens');
+    assertEqual(colRes.visible, true, 'collapsed island visible=true');
+    assertEqual(colRes.canBecomeKeyWindow, false, 'KlausCompanionPanel never becomes key window');
+    assertEqual(colRes.nonActivating, true, 'NSWindowStyleMaskNonactivatingPanel enforced on companion panel');
+    assertEqual(colRes.sharingNone, true, 'NSWindowSharingNone enforced on companion panel');
+    assertEqual(colRes.glassBackdropApplied, true, 'CABackdropLayer system glass blur enabled');
+    assertEqual(colRes.backgroundBlurEngine, 'CABackdropLayer', 'real WindowServer CABackdropLayer blur active');
+    const colBounds = colRes.bounds as { width: number; height: number };
+    assert(colBounds && colBounds.width >= 450 && colBounds.height <= 90, `collapsed panel uses compact capsule height (got ${colBounds?.width}x${colBounds?.height})`);
+
+    // 2. Expanded form with inline composer + reply card & undo button; verify zero focus switch.
+    const expRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'expanded',
+      phase: 'listening',
+      label: 'Listening',
+      language: 'zh',
+      voiceActive: true,
+      canPause: true,
+      canStop: true,
+      canUndo: true,
+      replyText: '已为您打开系统设置并高亮位置开关。',
+      theme: 'dark',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(expRes.ok, true, 'expanded native companion island opens');
+    assertEqual(expRes.canBecomeKeyWindow, false, 'expanded panel stays non-activating');
+    const expBounds = expRes.bounds as { width: number; height: number };
+    assert(expBounds && expBounds.height > colBounds.height + 50, `expanded panel grows cleanly for composer + reply (got ${expBounds?.width}x${expBounds?.height})`);
+    const afterExpFront = String(expRes.frontmostBundleId ?? '');
+    if (initialFront && afterExpFront) {
+      assertEqual(afterExpFront, initialFront, 'opening expanded native panel causes 0 foreground app switches');
+    }
+
+    // 3. Virtual keystroke typing + Backspace + Return submit (zero focus steal, zero NSTextField).
+    await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testVirtualKey: { keyCode: 0, text: 'open map' },
+    }, seq++), AbortSignal.timeout(5000));
+    await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testVirtualKey: { keyCode: 51, text: '' }, // Backspace -> 'open ma'
+    }, seq++), AbortSignal.timeout(5000));
+    const typedRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testVirtualKey: { keyCode: 0, text: 'ps' }, // -> 'open maps'
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(typedRes.draftText, 'open maps', 'virtual key router edits inline CATextLayer draft accurately');
+
+    const submitRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testVirtualKey: { keyCode: 36, text: '\r' }, // Return -> submit + pulse
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(submitRes.draftText, '', 'Return submit clears inline draft');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const submitAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'submit');
+    assert(submitAction && submitAction.text === 'open maps', `submit overlayAction delivers exact text (got ${JSON.stringify(submitAction)})`);
+
+    // 4. Native icon button action dispatch (pause / toggleMute / undo / toggleExpand -> setForm).
+    for (const btn of ['pause', 'toggleMute', 'undo', 'toggleExpand']) {
+      await native.request(req('overlayCompanionIsland', {
+        visible: true,
+        testButtonAction: btn,
+      }, seq++), AbortSignal.timeout(5000));
+    }
+    await new Promise(resolve => setTimeout(resolve, 120));
+    for (const expectedAction of ['pause', 'toggleMute', 'undo', 'setForm']) {
+      assert(actions.some(a => a.surface === 'companionIsland' && a.action === expectedAction), `native icon button emits action=${expectedAction}`);
+    }
+
+    // 5. Drag + top-edge 3-anchor magnetic snap emits persisted xRatio/yRatio/anchor.
+    const dragRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testDragTo: { x: 24, y: 40 },
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(dragRes.ok, true, 'testDragTo succeeds');
+    const dragBounds = dragRes.bounds as { x: number; y: number };
+    assert(dragBounds && dragBounds.x <= 32, `dragging near top-left snaps panel near left edge (got x=${dragBounds?.x})`);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const movedAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'moved');
+    assert(movedAction && movedAction.anchor === 'left' && typeof movedAction.xRatio === 'number', `drag emits moved action with anchor=left and xRatio (got ${JSON.stringify(movedAction)})`);
+
+    // 6. RSS stays strictly <= 45 MB even with glass backdrop + expanded composer + reply active.
+    const finalSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const rss = Number(finalSt.rssBytes ?? 0);
+    assert(rss > 0 && rss <= RSS_LIMIT_BYTES, `Batch D2 active native companion glass panel RSS <= 45 MB (got ${(rss / 1048576).toFixed(2)} MB)`);
+    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
+  } finally {
+    await native.close();
+  }
+});
+
+h.test('Batch D2 hardening memos: retarget filter signature rollback on failure and symmetric browser-window-created cleanup', () => {
+  const helperSrc = readFileSync(join(__dirname, '..', '..', 'native', 'computer-use', 'klaus-computer-use-helper.m'), 'utf8');
+  const buildSigIdx = helperSrc.indexOf('outExcludedSignature:(NSString * __autoreleasing *)outExcludedSig');
+  assert(buildSigIdx > 0, 'buildFilterFromContent returns candidate excluded signature via out-parameter');
+  const retargetBlock = helperSrc.slice(helperSrc.indexOf('if (retarget && !(reqDisp == self.displayId'), helperSrc.indexOf('if (retarget && !(reqDisp == self.displayId') + 2400);
+  const failIdx = retargetBlock.indexOf('if (filterTimedOut) Fail(');
+  const commitIdx = retargetBlock.indexOf('self.lastExcludedSignature = candidateSig;');
+  assert(failIdx > 0 && commitIdx > failIdx, 'updateWithArgs commits lastExcludedSignature only after updateContentFilter succeeds');
+
+  const runtimeSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'computer-use-runtime.ts'), 'utf8');
+  assert(runtimeSrc.includes("app.on('browser-window-created', onBrowserWindowCreated)"), 'computer-use-runtime registers browser-window-created listener');
+  assert(runtimeSrc.includes("app.off('browser-window-created', onBrowserWindowCreated)"), 'shutdown unregisters browser-window-created via app.off');
+  assert(runtimeSrc.includes("app.removeListener('browser-window-created', onBrowserWindowCreated)"), 'shutdown includes removeListener fallback for browser-window-created');
+});
+
 void h.finish(join(__dirname, 'companion-native-overlay-results.json'), 'companion-native-overlay').then(code => {
   process.exitCode = code;
 });

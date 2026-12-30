@@ -3647,6 +3647,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
     isCompanionIslandVisible: () => quickInputRef?.snapshot().visible === true,
+    isNativeCompanionPanelActive: () => quickInputRef?.isUsingNativePanel() === true,
+    isNativeCompanionComposerActive: () => quickInputRef?.isNativeComposerExpanded() === true,
     dodgeCompanionIsland: point => { quickInputRef?.dodgePoint(point); },
     activeModelCapabilities: sessionId => {
       try {
@@ -4060,6 +4062,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     });
     companionPrewarmFlight = flight;
   };
+  let nativeCompanionVoiceMuted = false;
   const quickInput = new QuickInputRuntime({
     createWindow: createQuickInputWindow, pageUrl: appUrl('quick-input.html'),
     workArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
@@ -4235,9 +4238,64 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       syncTrayStateRef?.();
     },
     isVoiceActive: () => companionRealtime?.reserved() === true,
+    isVoiceMuted: () => nativeCompanionVoiceMuted,
+    nativePanel: computerUse?.nativeOverlay
+      ? {
+          get available() { return Boolean(computerUse?.nativeOverlay.available); },
+          sync: args => computerUse!.nativeOverlay.companionIsland(args),
+        }
+      : undefined,
     log: message => log.write('quick-input', message),
   });
   quickInputRef = quickInput;
+  if (computerUse?.nativeOverlay) {
+    const offNativeIslandAction = computerUse.nativeOverlay.onAction(ev => {
+      if (ev.surface !== 'companionIsland') return;
+      if (ev.action === 'submit') {
+        const text = typeof ev.text === 'string' ? ev.text : '';
+        void quickInput.submitNativeText(text).catch(error => log.write('quick-input-native-submit', String(error)));
+      } else if (ev.action === 'setForm') {
+        const form = ev.form === 'collapsed' || ev.form === 'orb' || ev.form === 'expanded' ? ev.form : 'collapsed';
+        quickInput.setNativeForm(form);
+        computerUse?.syncBannerVisibility();
+      } else if (ev.action === 'moved') {
+        if (typeof ev.xRatio === 'number' && typeof ev.yRatio === 'number') {
+          const anchor = ev.anchor === 'left' || ev.anchor === 'center' || ev.anchor === 'right' ? ev.anchor : undefined;
+          quickInput.handleNativeMoved({ xRatio: ev.xRatio, yRatio: ev.yRatio, ...(anchor ? { anchor } : {}) });
+        }
+      } else if (ev.action === 'close') {
+        void quickInput.hide().catch(error => log.write('quick-input-native-close', String(error)));
+      } else if (ev.action === 'escape') {
+        if (computerUse?.controlState().mode === 'control-companion') {
+          computerUse.stopTurn();
+        } else {
+          quickInput.setNativeForm('collapsed');
+          computerUse?.syncBannerVisibility();
+        }
+      } else if (ev.action === 'doubleEscape') {
+        computerUse?.stopTurn();
+        void quickInput.hide().catch(() => {});
+      } else if (ev.action === 'hangup') {
+        computerUse?.stopTurn();
+        nativeCompanionVoiceMuted = false;
+        void companionRealtime?.close().catch(() => {});
+        quickInput.refreshCompanionState();
+      } else if (ev.action === 'toggleMute') {
+        nativeCompanionVoiceMuted = !nativeCompanionVoiceMuted;
+        quickInput.refreshCompanionState();
+      } else if (ev.action === 'undo') {
+        const sid = computerUse?.controlState().sessionId ?? lastCompanionSessionId;
+        if (sid) {
+          void computerUse?.fastCommand({ text: 'undo', sessionId: sid }).then(res => {
+            if (res?.feedback) quickInput.setNativeReplyText(res.feedback);
+          }).catch(() => {});
+        }
+      } else if (ev.action === 'dismissReply') {
+        quickInput.setNativeReplyText('');
+      }
+    });
+    early.add(offNativeIslandAction);
+  }
   early.add(async () => { if (!(await quickInput.shutdown()).complete) throw new Error('Quick input startup resources did not finish closing'); });
   const clipboardFiles = new ClipboardFiles({ read: options.readClipboardFiles ?? (() => clipboard.read()) });
   early.add(() => clipboardFiles.close());
@@ -6261,7 +6319,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   if (!startHidden) show();
   if (options.show !== false && process.env.KLAUS_TEST !== '1') {
     const prewarmQuickInputTimer = setTimeout(() => {
-      if (closing || computerUse?.policy.get().companionEnabled === false) return;
+      if (closing || computerUse?.policy.get().companionEnabled === false || quickInput.isUsingNativePanel()) return;
       void quickInput.prewarmWindow().catch(error => log.write('quick-input-prewarm', String(error)));
     }, 3_000);
     prewarmQuickInputTimer.unref?.();

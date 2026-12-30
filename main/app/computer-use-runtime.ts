@@ -100,6 +100,10 @@ export interface ComputerUseRuntimeDependencies {
   isSelfCompanionFocused?(): boolean;
   /** Returns true when the top-center Screen Companion island is visible and owns the single active-control status and stop affordance. */
   isCompanionIslandVisible?(): boolean;
+  /** Returns true when the macOS native glass companion panel is owning the Screen Companion UI (0 auxiliary Electron renderers). */
+  isNativeCompanionPanelActive?(): boolean;
+  /** Returns true when the native glass companion panel's inline composer is currently expanded for virtual typing. */
+  isNativeCompanionComposerActive?(): boolean;
   /** Temporarily move the floating companion island aside when a click/drag targets a point underneath it. */
   dodgeCompanionIsland?(point: { x: number; y: number }): void;
   /** Resolve the active session's model and vision capability for adaptive routing. */
@@ -638,11 +642,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     });
   };
   const syncVirtualInputRouting = (): void => {
-    const want = !closing
-      && Boolean(overlayOwner)
+    const controlFocusLock = Boolean(overlayOwner)
       && !yieldBarOwner
       && Boolean(overlayOwner && policy.isCompanionSession(overlayOwner))
       && policy.get().companionFocusLock === true;
+    const nativeComposer = deps.isNativeCompanionComposerActive?.() === true;
+    const want = !closing && (controlFocusLock || nativeComposer);
     setVirtualInputRoutingNative(want);
   };
   const syncWorkspaceSettings = (): void => {
@@ -970,13 +975,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (options && 'voicePhase' in options) lastVoicePhase = options.voicePhase;
     const voicePhase = options?.voicePhase ?? lastVoicePhase;
     const quickInputOpen = deps.isCompanionIslandVisible?.() === true;
+    const nativePanelActive = deps.isNativeCompanionPanelActive?.() === true;
     const state = currentControlState();
     const isControl = state.mode === 'control-companion';
     const active = isControl || voicePhase === 'listening' || voicePhase === 'speaking';
     if (quickInputOpen) {
-      // Suppress the native collapsed capsule whenever the expanded input popover is visible
-      // so two floating islands never overlap at the top-center anchor.
-      void nativeOverlay.companionIsland({ visible: false });
+      // When the native AppKit glass panel owns the companion island, QuickInputRuntime
+      // manages islandPanel directly (never hide it out from under itself). When the legacy
+      // Electron quick-input popover is open, hide the collapsed native island to avoid overlap.
+      if (!nativePanelActive) {
+        void nativeOverlay.companionIsland({ visible: false });
+      }
       return;
     }
     if (!active) {
@@ -2268,7 +2277,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     shutdown(): Promise<{ complete: boolean }> {
       if (shutdownFlight) return shutdownFlight;
       closing = true;
-      try { if (typeof app?.off === 'function') app.off('browser-window-created', onBrowserWindowCreated); } catch { /* ignore */ }
+      try {
+        if (typeof app?.off === 'function') {
+          app.off('browser-window-created', onBrowserWindowCreated);
+        } else if (typeof app?.removeListener === 'function') {
+          app.removeListener('browser-window-created', onBrowserWindowCreated);
+        }
+      } catch { /* ignore */ }
       setNativeSymbolicHotKeyHandler(null);
       setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }

@@ -3043,7 +3043,13 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
     BOOL hasAlt = (flags & kCGEventFlagMaskAlternate) != 0;
     BOOL hasCtrl = (flags & kCGEventFlagMaskControl) != 0;
     // Always pass Escape (53), emergency stop Cmd+Shift+. (47), and OS switcher chords.
-    if (keyCode == 53) return event;
+    if (keyCode == 53) {
+        if (type == kCGEventKeyDown) {
+            BOOL isRep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+            (void)KlausOverlayHandleVirtualKeyEvent(keyCode, @"", hasCmd, hasShift, hasAlt, hasCtrl, isRep);
+        }
+        return event;
+    }
     if (hasCmd && hasShift && keyCode == 47) return event;
     if (hasCmd && (keyCode == 48 || keyCode == 49 || keyCode == 12)) return event;
     if (type == kCGEventKeyUp) {
@@ -3055,6 +3061,7 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
     CGEventKeyboardGetUnicodeString(event, 8, &actualLen, chars);
     NSString *text = actualLen > 0 ? [NSString stringWithCharacters:chars length:actualLen] : @"";
     BOOL isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+    BOOL handledNatively = KlausOverlayHandleVirtualKeyEvent(keyCode, text ?: @"", hasCmd, hasShift, hasAlt, hasCtrl, isRepeat);
     NSMutableArray<NSString *> *mods = [NSMutableArray array];
     if (hasCmd) [mods addObject:@"cmd"];
     if (hasShift) [mods addObject:@"shift"];
@@ -3066,6 +3073,7 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
         @"text": text ?: @"",
         @"modifiers": mods,
         @"isRepeat": isRepeat ? @YES : @NO,
+        @"handledNatively": handledNatively ? @YES : @NO,
         @"atMs": @(NowMs()),
     });
     return NULL;
@@ -3272,52 +3280,67 @@ static BOOL TryPostIoHidPointerEvent(CGEventType type, CGPoint point) {
 }
 
 static BOOL TryPostIoHidClick(CGPoint point, NSString *button, NSInteger clickCount) {
-    CGEventType downType = [button isEqualToString:@"right"] ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
-    CGEventType upType = [button isEqualToString:@"right"] ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
-    if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) return NO;
-    for (NSInteger c = 0; c < MAX(1, clickCount); c++) {
-        if (!TryPostIoHidPointerEvent(downType, point)) return NO;
-        HighResSleepSeconds(0.001);
-        if (!TryPostIoHidPointerEvent(upType, point)) return NO;
-        if (c + 1 < clickCount) HighResSleepSeconds(0.008);
+    KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+    @try {
+        CGEventType downType = [button isEqualToString:@"right"] ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+        CGEventType upType = [button isEqualToString:@"right"] ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+        if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) return NO;
+        for (NSInteger c = 0; c < MAX(1, clickCount); c++) {
+            if (!TryPostIoHidPointerEvent(downType, point)) return NO;
+            HighResSleepSeconds(0.001);
+            if (!TryPostIoHidPointerEvent(upType, point)) return NO;
+            if (c + 1 < clickCount) HighResSleepSeconds(0.008);
+        }
+        return YES;
+    } @finally {
+        KlausOverlayEndPointerPassthrough(ptState);
     }
-    return YES;
 }
 
 static BOOL TryPostIoHidScroll(CGPoint point, int32_t deltaY, int32_t deltaX) {
     io_connect_t connect = AcquireSharedIoHidConnect();
     if (connect == IO_OBJECT_NULL) return NO;
-    IOGPoint loc;
-    loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
-    loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
-    NXEventData ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.scrollWheel.deltaAxis1 = deltaY;
-    ev.scrollWheel.deltaAxis2 = deltaX;
+    KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+    @try {
+        IOGPoint loc;
+        loc.x = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.x)));
+        loc.y = (SInt16)fmax(-32768.0, fmin(32767.0, round(point.y)));
+        NXEventData ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.scrollWheel.deltaAxis1 = deltaY;
+        ev.scrollWheel.deltaAxis2 = deltaX;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    kern_return_t postKr = IOHIDPostEvent(connect, NX_SCROLLWHEELMOVED, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
+        kern_return_t postKr = IOHIDPostEvent(connect, NX_SCROLLWHEELMOVED, loc, &ev, kNXEventDataVersion, 0, kIOHIDSetCursorPosition);
 #pragma clang diagnostic pop
-    if (postKr != KERN_SUCCESS) {
-        ResetSharedIoHidConnect();
+        if (postKr != KERN_SUCCESS) {
+            ResetSharedIoHidConnect();
+        }
+        return postKr == KERN_SUCCESS;
+    } @finally {
+        KlausOverlayEndPointerPassthrough(ptState);
     }
-    return postKr == KERN_SUCCESS;
 }
 
 static BOOL TryPostIoHidDrag(CGPoint from, CGPoint to) {
-    if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, from)) return NO;
-    if (!TryPostIoHidPointerEvent(kCGEventLeftMouseDown, from)) return NO;
-    const int steps = 4;
-    for (int i = 1; i <= steps; i++) {
-        double t = (double)i / (double)steps;
-        CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-        if (!TryPostIoHidPointerEvent(kCGEventLeftMouseDragged, p)) {
-            (void)TryPostIoHidPointerEvent(kCGEventLeftMouseUp, p);
-            return NO;
+    KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(from.x, from.y);
+    @try {
+        if (!TryPostIoHidPointerEvent(kCGEventMouseMoved, from)) return NO;
+        if (!TryPostIoHidPointerEvent(kCGEventLeftMouseDown, from)) return NO;
+        const int steps = 4;
+        for (int i = 1; i <= steps; i++) {
+            double t = (double)i / (double)steps;
+            CGPoint p = CGPointMake(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            if (!TryPostIoHidPointerEvent(kCGEventLeftMouseDragged, p)) {
+                (void)TryPostIoHidPointerEvent(kCGEventLeftMouseUp, p);
+                return NO;
+            }
+            HighResSleepSeconds(0.003);
         }
-        HighResSleepSeconds(0.003);
+        return TryPostIoHidPointerEvent(kCGEventLeftMouseUp, to);
+    } @finally {
+        KlausOverlayEndPointerPassthrough(ptState);
     }
-    return TryPostIoHidPointerEvent(kCGEventLeftMouseUp, to);
 }
 
 // --- VideoToolbox hardware capability (cached once) + persistent real-time encoder + AVAssetWriter MP4 review recorder ---
@@ -4929,15 +4952,20 @@ static void Mouse(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect
     CGMouseButton btn = [button isEqualToString:@"right"] ? kCGMouseButtonRight : [button isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
     CGEventType down = btn == kCGMouseButtonRight ? kCGEventRightMouseDown : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
     CGEventType up = btn == kCGMouseButtonRight ? kCGEventRightMouseUp : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
-    VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
-    MovePointerSmooth(app, point, pacing);
-    VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
-    Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, btn), app);
-    for (NSUInteger i = 0; i < count; i++) {
+    KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+    @try {
         VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
-        CGEventRef press = CGEventCreateMouseEvent(EventSource(), down, point, btn); CGEventSetFlags(press, flags); CGEventSetIntegerValueField(press, kCGMouseEventClickState, (int64_t)i + 1); Post(press, app);
-        @try { Pause(duration); }
-        @finally { CGEventRef release = CGEventCreateMouseEvent(EventSource(), up, point, btn); if (release) { CGEventSetFlags(release, flags); CGEventSetIntegerValueField(release, kCGMouseEventClickState, (int64_t)i + 1); CGEventSetIntegerValueField(release, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, release); CFRelease(release); PostedAt = NowMs(); } }
+        MovePointerSmooth(app, point, pacing);
+        VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
+        Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, btn), app);
+        for (NSUInteger i = 0; i < count; i++) {
+            VerifyPointerTarget(app, expectedWindowId, windowBounds, point);
+            CGEventRef press = CGEventCreateMouseEvent(EventSource(), down, point, btn); CGEventSetFlags(press, flags); CGEventSetIntegerValueField(press, kCGMouseEventClickState, (int64_t)i + 1); Post(press, app);
+            @try { Pause(duration); }
+            @finally { CGEventRef release = CGEventCreateMouseEvent(EventSource(), up, point, btn); if (release) { CGEventSetFlags(release, flags); CGEventSetIntegerValueField(release, kCGMouseEventClickState, (int64_t)i + 1); CGEventSetIntegerValueField(release, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, release); CFRelease(release); PostedAt = NowMs(); } }
+        }
+    } @finally {
+        KlausOverlayEndPointerPassthrough(ptState);
     }
 }
 static NSDictionary *Keys(void) {
@@ -5241,31 +5269,41 @@ static NSDictionary *Action(NSDictionary *args) {
             if (element) { CGRect frame = ElementBounds(element); point = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame)); }
             else point = InputPoint(Dict(args[@"point"]), rect);
             if (!CGRectContainsPoint(rect, point)) Fail(@"Scroll target is outside the approved window");
-            VerifyPointerTarget(running, expectedWindowId, rect, point);
-            double amount = Numeric(args[@"pages"], 0.1, 10) * 650; NSString *direction = Text(args[@"direction"]);
-            int32_t dy = [direction isEqualToString:@"up"] ? (int32_t)amount : [direction isEqualToString:@"down"] ? -(int32_t)amount : 0;
-            int32_t dx = [direction isEqualToString:@"left"] ? (int32_t)amount : [direction isEqualToString:@"right"] ? -(int32_t)amount : 0;
-            Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, kCGMouseButtonLeft), running); Pause(0.02);
-            CGEventRef event = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx); CGEventSetLocation(event, point);
-            CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1); Post(event, running);
+            KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+            @try {
+                VerifyPointerTarget(running, expectedWindowId, rect, point);
+                double amount = Numeric(args[@"pages"], 0.1, 10) * 650; NSString *direction = Text(args[@"direction"]);
+                int32_t dy = [direction isEqualToString:@"up"] ? (int32_t)amount : [direction isEqualToString:@"down"] ? -(int32_t)amount : 0;
+                int32_t dx = [direction isEqualToString:@"left"] ? (int32_t)amount : [direction isEqualToString:@"right"] ? -(int32_t)amount : 0;
+                Post(CGEventCreateMouseEvent(EventSource(), kCGEventMouseMoved, point, kCGMouseButtonLeft), running); Pause(0.02);
+                CGEventRef event = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx); CGEventSetLocation(event, point);
+                CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1); Post(event, running);
+            } @finally {
+                KlausOverlayEndPointerPassthrough(ptState);
+            }
         } else if ([name isEqualToString:@"drag"]) {
             CGPoint from = InputPoint(Dict(args[@"from"]), rect), to = InputPoint(Dict(args[@"to"]), rect);
-            VerifyPointerTarget(running, expectedWindowId, rect, from);
-            VerifyPointerTarget(running, expectedWindowId, rect, to);
-            MovePointerSmooth(running, from, pacing);
-            VerifyPointerTarget(running, expectedWindowId, rect, from);
-            CGPoint current = from;
-            Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDown, from, kCGMouseButtonLeft), running);
+            KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(from.x, from.y);
             @try {
-                for (NSUInteger i = 1; i <= pacing.dragSteps; i++) {
-                    Check();
-                    double fraction = (double)i / (double)pacing.dragSteps;
-                    current = CGPointMake(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction);
-                    Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDragged, current, kCGMouseButtonLeft), running);
-                    Pause(pacing.dragStepDelay);
+                VerifyPointerTarget(running, expectedWindowId, rect, from);
+                VerifyPointerTarget(running, expectedWindowId, rect, to);
+                MovePointerSmooth(running, from, pacing);
+                VerifyPointerTarget(running, expectedWindowId, rect, from);
+                CGPoint current = from;
+                Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDown, from, kCGMouseButtonLeft), running);
+                @try {
+                    for (NSUInteger i = 1; i <= pacing.dragSteps; i++) {
+                        Check();
+                        double fraction = (double)i / (double)pacing.dragSteps;
+                        current = CGPointMake(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction);
+                        Post(CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseDragged, current, kCGMouseButtonLeft), running);
+                        Pause(pacing.dragStepDelay);
+                    }
                 }
+                @finally { CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft); if (up) { CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, up); CFRelease(up); PostedAt = NowMs(); } }
+            } @finally {
+                KlausOverlayEndPointerPassthrough(ptState);
             }
-            @finally { CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft); if (up) { CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155); CGEventPost(kCGHIDEventTap, up); CFRelease(up); PostedAt = NowMs(); } }
         } else if ([name isEqualToString:@"press_key"]) {
             GuardSecureInputForKeyboard();
             NSString *spec = Text(args[@"key"]);
@@ -5376,113 +5414,144 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     if ([name isEqualToString:@"click"]) {
         GuardNoMouseHeld();
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        KlausOverlayDodgePoint(point.x, point.y);
-        NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
-        double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
-        NSString *buttonName = Text(args[@"mouse_button"]);
-        if (singleTryIoHid && duration == 0 && (!buttonName.length || [buttonName isEqualToString:@"left"] || [buttonName isEqualToString:@"right"])
-            && TryPostIoHidClick(point, buttonName.length ? buttonName : @"left", (NSInteger)count)) {
-            PostedAt = NowMs();
-            ActionStarted = YES;
-            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
-        }
-        CGMouseButton btn = [buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
-            : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
-        CGEventType downType = btn == kCGMouseButtonRight ? kCGEventRightMouseDown
-            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
-        CGEventType upType = btn == kCGMouseButtonRight ? kCGEventRightMouseUp
-            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
-        MoveGlobalPointerSmooth(point, pacing);
-        for (NSUInteger i = 1; i <= count; i++) {
-            PostGlobalMouseEvent(downType, point, btn, (int64_t)i);
-            @try {
-                if (duration > 0) Pause(duration);
-            } @finally {
-                CGEventRef up = CGEventCreateMouseEvent(EventSource(), upType, point, btn);
-                if (up) {
-                    CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)i);
-                    StampOwnEvent(up);
-                    CGEventPost(kCGHIDEventTap, up);
-                    CFRelease(up);
-                    PostedAt = NowMs();
-                }
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
+            double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
+            NSString *buttonName = Text(args[@"mouse_button"]);
+            if (singleTryIoHid && duration == 0 && (!buttonName.length || [buttonName isEqualToString:@"left"] || [buttonName isEqualToString:@"right"])
+                && TryPostIoHidClick(point, buttonName.length ? buttonName : @"left", (NSInteger)count)) {
+                PostedAt = NowMs();
+                ActionStarted = YES;
+                return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
             }
-            if (i < count) Pause(0.012);
+            CGMouseButton btn = [buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
+                : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
+            CGEventType downType = btn == kCGMouseButtonRight ? kCGEventRightMouseDown
+                : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
+            CGEventType upType = btn == kCGMouseButtonRight ? kCGEventRightMouseUp
+                : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+            MoveGlobalPointerSmooth(point, pacing);
+            for (NSUInteger i = 1; i <= count; i++) {
+                PostGlobalMouseEvent(downType, point, btn, (int64_t)i);
+                @try {
+                    if (duration > 0) Pause(duration);
+                } @finally {
+                    CGEventRef up = CGEventCreateMouseEvent(EventSource(), upType, point, btn);
+                    if (up) {
+                        CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)i);
+                        StampOwnEvent(up);
+                        CGEventPost(kCGHIDEventTap, up);
+                        CFRelease(up);
+                        PostedAt = NowMs();
+                    }
+                }
+                if (i < count) Pause(0.012);
+            }
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
         }
     } else if ([name isEqualToString:@"move"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        if (singleTryIoHid && TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) {
-            PostedAt = NowMs();
-            ActionStarted = YES;
-            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            if (singleTryIoHid && TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) {
+                PostedAt = NowMs();
+                ActionStarted = YES;
+                return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+            }
+            MoveGlobalPointerSmooth(point, pacing);
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
         }
-        MoveGlobalPointerSmooth(point, pacing);
     } else if ([name isEqualToString:@"scroll"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        KlausOverlayDodgePoint(point.x, point.y);
-        int32_t dx = args[@"delta_x"] ? -(int32_t)llround(Numeric(args[@"delta_x"], -12000, 12000)) : 0;
-        int32_t dy = args[@"delta_y"] ? -(int32_t)llround(Numeric(args[@"delta_y"], -12000, 12000)) : 0;
-        if (!dx && !dy) Fail(@"Desktop scroll requires a non-zero delta_x or delta_y");
-        if (singleTryIoHid && TryPostIoHidScroll(point, dy, dx)) {
-            PostedAt = NowMs();
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            int32_t dx = args[@"delta_x"] ? -(int32_t)llround(Numeric(args[@"delta_x"], -12000, 12000)) : 0;
+            int32_t dy = args[@"delta_y"] ? -(int32_t)llround(Numeric(args[@"delta_y"], -12000, 12000)) : 0;
+            if (!dx && !dy) Fail(@"Desktop scroll requires a non-zero delta_x or delta_y");
+            if (singleTryIoHid && TryPostIoHidScroll(point, dy, dx)) {
+                PostedAt = NowMs();
+                ActionStarted = YES;
+                return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+            }
+            PostGlobalMouseEvent(kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
+            Pause(0.002);
+            CGEventRef ev = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx);
+            if (!ev) Fail(@"Could not create desktop scroll event");
+            CGEventSetLocation(ev, point);
+            CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+            StampOwnEvent(ev);
             ActionStarted = YES;
-            return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+            PostedAt = NowMs();
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
         }
-        PostGlobalMouseEvent(kCGEventMouseMoved, point, kCGMouseButtonLeft, 0);
-        Pause(0.002);
-        CGEventRef ev = CGEventCreateScrollWheelEvent(EventSource(), kCGScrollEventUnitPixel, 2, dy, dx);
-        if (!ev) Fail(@"Could not create desktop scroll event");
-        CGEventSetLocation(ev, point);
-        CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
-        StampOwnEvent(ev);
-        ActionStarted = YES;
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
-        PostedAt = NowMs();
     } else if ([name isEqualToString:@"drag"]) {
         GuardNoMouseHeld();
         NSArray *path = [args[@"path"] isKindOfClass:NSArray.class] ? args[@"path"] : @[];
         if (path.count < 2 || path.count > 16) Fail(@"Desktop drag path requires between 2 and 16 points");
         NSDictionary *first = Dict(path[0]);
         CGPoint start = DesktopValidatedPoint(first, virtualBounds);
-        KlausOverlayDodgePoint(start.x, start.y);
-        MoveGlobalPointerSmooth(start, pacing);
-        CGPoint current = start;
-        PostGlobalMouseEvent(kCGEventLeftMouseDown, start, kCGMouseButtonLeft, 1);
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(start.x, start.y);
         @try {
-            for (NSUInteger seg = 1; seg < path.count; seg++) {
-                NSDictionary *nextDict = Dict(path[seg]);
-                CGPoint target = DesktopValidatedPoint(nextDict, virtualBounds);
-                NSUInteger steps = MAX((NSUInteger)2, pacing.dragSteps / MAX((NSUInteger)1, path.count - 1));
-                CGPoint segStart = current;
-                for (NSUInteger s = 1; s <= steps; s++) {
-                    double t = (double)s / (double)steps;
-                    current = CGPointMake(segStart.x + (target.x - segStart.x) * t, segStart.y + (target.y - segStart.y) * t);
-                    PostGlobalMouseEvent(kCGEventLeftMouseDragged, current, kCGMouseButtonLeft, 0);
-                    Pause(pacing.dragStepDelay);
+            MoveGlobalPointerSmooth(start, pacing);
+            CGPoint current = start;
+            PostGlobalMouseEvent(kCGEventLeftMouseDown, start, kCGMouseButtonLeft, 1);
+            @try {
+                for (NSUInteger seg = 1; seg < path.count; seg++) {
+                    NSDictionary *nextDict = Dict(path[seg]);
+                    CGPoint target = DesktopValidatedPoint(nextDict, virtualBounds);
+                    NSUInteger steps = MAX((NSUInteger)2, pacing.dragSteps / MAX((NSUInteger)1, path.count - 1));
+                    CGPoint segStart = current;
+                    for (NSUInteger s = 1; s <= steps; s++) {
+                        double t = (double)s / (double)steps;
+                        current = CGPointMake(segStart.x + (target.x - segStart.x) * t, segStart.y + (target.y - segStart.y) * t);
+                        PostGlobalMouseEvent(kCGEventLeftMouseDragged, current, kCGMouseButtonLeft, 0);
+                        Pause(pacing.dragStepDelay);
+                    }
+                }
+            } @finally {
+                CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft);
+                if (up) {
+                    StampOwnEvent(up);
+                    CGEventPost(kCGHIDEventTap, up);
+                    CFRelease(up);
+                    PostedAt = NowMs();
                 }
             }
         } @finally {
-            CGEventRef up = CGEventCreateMouseEvent(EventSource(), kCGEventLeftMouseUp, current, kCGMouseButtonLeft);
-            if (up) {
-                StampOwnEvent(up);
-                CGEventPost(kCGHIDEventTap, up);
-                CFRelease(up);
-                PostedAt = NowMs();
-            }
+            KlausOverlayEndPointerPassthrough(ptState);
         }
     } else if ([name isEqualToString:@"mouse_down"]) {
         GuardNoMouseHeld();
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        KlausOverlayDodgePoint(point.x, point.y);
-        MoveGlobalPointerSmooth(point, pacing);
-        PostGlobalMouseEvent(kCGEventLeftMouseDown, point, kCGMouseButtonLeft, 1);
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            MoveGlobalPointerSmooth(point, pacing);
+            PostGlobalMouseEvent(kCGEventLeftMouseDown, point, kCGMouseButtonLeft, 1);
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
+        }
     } else if ([name isEqualToString:@"mouse_move"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        PostGlobalMouseEvent(kCGEventLeftMouseDragged, point, kCGMouseButtonLeft, 0);
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            PostGlobalMouseEvent(kCGEventLeftMouseDragged, point, kCGMouseButtonLeft, 0);
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
+        }
     } else if ([name isEqualToString:@"mouse_up"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
-        PostGlobalMouseEvent(kCGEventLeftMouseUp, point, kCGMouseButtonLeft, 1);
+        KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
+        @try {
+            PostGlobalMouseEvent(kCGEventLeftMouseUp, point, kCGMouseButtonLeft, 1);
+        } @finally {
+            KlausOverlayEndPointerPassthrough(ptState);
+        }
     } else if ([name isEqualToString:@"press_key"]) {
         GuardSecureInputForKeyboard();
         NSString *spec = Text(args[@"key"]);
@@ -7424,8 +7493,12 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                                  outWindowId:(uint32_t *)outWindowId
                                    outWidth:(NSUInteger *)outW
                                   outHeight:(NSUInteger *)outH
-                                  outBounds:(CGRect *)outBounds {
+                                  outBounds:(CGRect *)outBounds
+                         outExcludedSignature:(NSString * __autoreleasing *)outExcludedSig
+                        outExcludedPrivacyIds:(NSSet<NSNumber *> * __autoreleasing *)outExcludedPrivIds {
     if (!content) return nil;
+    if (outExcludedSig) *outExcludedSig = nil;
+    if (outExcludedPrivIds) *outExcludedPrivIds = nil;
     if (requestedWindowId > 0) {
         for (SCWindow *w in content.windows) {
             if (w.windowID == requestedWindowId && !CGRectIsEmpty(w.frame)) {
@@ -7462,11 +7535,10 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             }
         }
     }
-    @synchronized(self) {
-        self.lastExcludedSignature = SortedWindowIdSignature(excluded);
-        self.scExcludedPrivacyIds = [privIds copy];
-        self.lastFilterCheckAtMs = NowMs();
-    }
+    // Return candidate exclusion metadata without mutating live stream state until
+    // startCaptureWithCompletionHandler: or updateContentFilter: succeeds.
+    if (outExcludedSig) *outExcludedSig = SortedWindowIdSignature(excluded);
+    if (outExcludedPrivIds) *outExcludedPrivIds = [privIds copy];
     if (outDisplayId) *outDisplayId = target.displayID;
     if (outWindowId) *outWindowId = 0;
     if (outBounds) *outBounds = target.frame;
@@ -7685,7 +7757,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     uint32_t resolvedDisp = 0, resolvedWin = 0;
     NSUInteger capW = 640, capH = 400;
     CGRect bounds = CGRectZero;
-    SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH outBounds:&bounds];
+    NSString *candidateSig = nil;
+    NSSet<NSNumber *> *candidatePrivIds = nil;
+    SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH outBounds:&bounds outExcludedSignature:&candidateSig outExcludedPrivacyIds:&candidatePrivIds];
     if (!filter) Fail(reqWin > 0 ? @"Target window is not available for delta frame stream" : @"No active display is available for delta frame stream");
 
     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
@@ -7725,6 +7799,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         self.startedAtMs = NowMs();
         self.lastLumaGrid = nil;
         self.streamError = nil;
+        self.lastExcludedSignature = candidateSig;
+        self.scExcludedPrivacyIds = candidatePrivIds;
+        self.lastFilterCheckAtMs = NowMs();
         self.stream = stream;
         self.active = YES;
     }
@@ -7783,7 +7860,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             uint32_t resolvedDisp = 0, resolvedWin = 0;
             NSUInteger capW = 640, capH = 400;
             CGRect bounds = CGRectZero;
-            SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH outBounds:&bounds];
+            NSString *candidateSig = nil;
+            NSSet<NSNumber *> *candidatePrivIds = nil;
+            SCContentFilter *filter = [self buildFilterFromContent:content displayId:reqDisp windowId:reqWin outDisplayId:&resolvedDisp outWindowId:&resolvedWin outWidth:&capW outHeight:&capH outBounds:&bounds outExcludedSignature:&candidateSig outExcludedPrivacyIds:&candidatePrivIds];
             if (!filter) Fail(@"Retarget destination is unavailable for delta frame stream");
             // Serialize retarget updateContentFilter on self.filterQueue so it never races with
             // background refreshContentFilterOnFilterQueue (D1-FIX-07).
@@ -7807,6 +7886,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                 self.targetBounds = bounds;
                 self.currentCapWidth = capW;
                 self.currentCapHeight = capH;
+                self.lastExcludedSignature = candidateSig;
+                self.scExcludedPrivacyIds = candidatePrivIds;
+                self.lastFilterCheckAtMs = NowMs();
                 self.lastLumaGrid = nil;
                 self.forceNextKeyframe = YES;
             }

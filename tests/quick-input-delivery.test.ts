@@ -508,4 +508,114 @@ h.test('A5-MVP: shouldStartHidden, LoginItem settings, --background filtering, a
   assertEqual(createdCount, 2, 'destroyed prewarmed window is cleanly recreated');
   await runtime.shutdown();
 });
+
+h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron BrowserWindow creations and preserves non-darwin fallback', async () => {
+  const area = { x: 0, y: 25, width: 1440, height: 875 };
+  let electronWindowsCreated = 0;
+  const nativeSyncCalls: Array<Record<string, unknown>> = [];
+  const savedOffsets: Array<{ mode: string; offset: { xRatio: number; yRatio: number; anchor?: string } }> = [];
+  const submittedBg: string[] = [];
+
+  const darwinRuntime = new QuickInputRuntime({
+    platform: 'darwin',
+    createWindow: () => {
+      electronWindowsCreated += 1;
+      throw new Error('Electron quick-input BrowserWindow must never be created when nativePanel is active');
+    },
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => area,
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    deliverState: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitCompanionBackground: async value => {
+      submittedBg.push(value.text);
+      return { sessionId: 'native-s1', feedback: '已在后台启动屏幕协作' };
+    },
+    submitToMain: async () => {},
+    savePositionOffset: (mode, offset) => { savedOffsets.push({ mode, offset }); },
+    nativePanel: {
+      available: true,
+      sync: async args => { nativeSyncCalls.push(args as Record<string, unknown>); },
+    },
+    log: () => {},
+  });
+
+  assertEqual(darwinRuntime.isUsingNativePanel(), true, 'darwin with available nativePanel activates native path');
+  assertEqual(await darwinRuntime.prewarmWindow(), true, 'prewarmWindow succeeds without spawning Electron renderer');
+  assertEqual(electronWindowsCreated, 0, 'prewarmWindow creates 0 Electron BrowserWindows');
+
+  const shown = await darwinRuntime.show();
+  assertEqual(shown.ok, true, 'show() opens native glass panel');
+  assertEqual(electronWindowsCreated, 0, 'show() creates 0 Electron BrowserWindows');
+  assertEqual(darwinRuntime.isVisible(), true, 'isVisible() reflects native panel visibility');
+  assertEqual(darwinRuntime.snapshot().focused, false, 'native panel never reports focused=true (non-activating)');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'show() expands inline composer for virtual typing');
+  assertEqual(nativeSyncCalls.some(c => c.visible === true && c.form === 'expanded'), true, 'nativePanel.sync received visible expanded payload');
+
+  const submitRes = await darwinRuntime.submitNativeText('帮我查看日历');
+  assertEqual(submitRes.ok, true, 'submitNativeText dispatches cleanly');
+  assertEqual(submittedBg[0], '帮我查看日历', 'submitNativeText forwards prompt to submitCompanionBackground');
+  assertEqual(nativeSyncCalls.some(c => c.submitPulse === true), true, 'submitNativeText triggers radial ink submitPulse');
+
+  darwinRuntime.handleNativeMoved({ xRatio: 0.5, yRatio: 0.0, anchor: 'center' });
+  assertEqual(savedOffsets.length, 1, 'handleNativeMoved persists dragged anchor offset');
+  assertEqual(savedOffsets[0]!.offset.anchor, 'center', 'persisted anchor matches top-center snap');
+
+  darwinRuntime.setNativeForm('collapsed');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), false, 'collapsing disarms virtual composer');
+
+  await darwinRuntime.hide();
+  assertEqual(darwinRuntime.isVisible(), false, 'hide() hides native panel');
+  assertEqual(electronWindowsCreated, 0, 'entire darwin native lifecycle creates 0 Electron BrowserWindows');
+  await darwinRuntime.shutdown();
+
+  // Verify non-darwin preserves Electron fallback cleanly.
+  let winCreated = 0;
+  class NonDarwinFakeWindow extends EventEmitter {
+    webContents = Object.assign(new EventEmitter(), { id: 901 });
+    destroyed = false;
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return false; }
+    isFocused() { return false; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds() {}
+    getBounds() { return { x: 0, y: 0, width: 452, height: 56 }; }
+    show() {}
+    showInactive() {}
+    hide() {}
+    focus() {}
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL() { queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
+  }
+  const winRuntime = new QuickInputRuntime({
+    platform: 'win32',
+    createWindow: () => { winCreated += 1; return new NonDarwinFakeWindow() as unknown as BrowserWindow; },
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => area,
+    language: () => 'en',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    deliverState: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitToMain: async () => {},
+    nativePanel: { available: true, sync: async () => {} },
+    log: () => {},
+  });
+  assertEqual(winRuntime.isUsingNativePanel(), false, 'non-darwin never routes to darwin nativePanel');
+  assertEqual(await winRuntime.prewarmWindow(), true, 'non-darwin prewarmWindow still creates Electron fallback');
+  assertEqual(winCreated, 1, 'non-darwin created fallback Electron BrowserWindow');
+  await winRuntime.shutdown();
+});
 void h.finish(join(__dirname,'quick-input-delivery-result.json'),'quick-input-delivery').then(code=>process.exitCode=code);

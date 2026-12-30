@@ -196,6 +196,35 @@ export type QuickInputSubmitResult = {
   feedback?: string;
 };
 
+export interface NativeCompanionPanelAdapter {
+  /** Whether the native non-activating AppKit glass panel is currently available. */
+  readonly available: boolean;
+  /** Sync or hide the native glass companion panel without spawning an Electron BrowserWindow. */
+  sync(args: {
+    visible: boolean;
+    form?: QuickInputGlassForm;
+    phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
+    label?: string;
+    language?: 'zh' | 'en';
+    audioLevel?: number;
+    animate?: boolean;
+    voiceActive?: boolean;
+    muted?: boolean;
+    canPause?: boolean;
+    canStop?: boolean;
+    canUndo?: boolean;
+    placeholder?: string;
+    draftText?: string;
+    replyText?: string;
+    submitPulse?: boolean;
+    xRatio?: number;
+    yRatio?: number;
+    anchor?: QuickInputHorizontalAnchor;
+  }): Promise<unknown>;
+  /** Optional native dodge helper when a non-passthrough caller explicitly requests moving aside. */
+  dodgePoint?(point: { x: number; y: number }): void;
+}
+
 export interface QuickInputDependencies {
   createWindow(): BrowserWindow;
   pageUrl: string;
@@ -255,6 +284,10 @@ export interface QuickInputDependencies {
   onExcludedWindowIdsChange?(windowIds: number[]): void;
   /** Returns true while a continuous voice session is active so blur collapses instead of hiding. */
   isVoiceActive?(): boolean;
+  /** Returns true when microphone input is currently muted for the companion voice session. */
+  isVoiceMuted?(): boolean;
+  /** Optional native non-activating glass panel adapter (used on macOS to eliminate the auxiliary Electron renderer). */
+  nativePanel?: NativeCompanionPanelAdapter;
   log(message: string): void;
   platform?: NodeJS.Platform;
   deadlineMs?: number;
@@ -415,10 +448,106 @@ export class QuickInputRuntime {
   private currentForm: QuickInputGlassForm = 'expanded';
   private hasNotice = false;
   private hasReceipt = false;
+  private nativeVisible = false;
+  private nativeDraftText = '';
+  private nativeReplyText = '';
+  private nativeSubmitting = false;
+  private nativeSubmitAbort: AbortController | undefined;
+  private nativeRetry: { text: string; id: string } | undefined;
   private readonly timeout: number;
 
   constructor(private readonly deps: QuickInputDependencies) { this.timeout = Math.max(1, Math.min(60_000, deps.deadlineMs ?? 10_000)); }
+  /**
+   * True when the macOS native non-activating AppKit glass panel owns Screen Companion
+   * so no auxiliary Electron `quick-input` BrowserWindow/renderer process is spawned.
+   */
+  isUsingNativePanel(): boolean {
+    if ((this.deps.platform ?? process.platform) !== 'darwin') return false;
+    if (!this.deps.nativePanel?.available) return false;
+    const companion = this.deps.companionState?.();
+    return companion?.companionEnabled !== false;
+  }
+  isNativeComposerExpanded(): boolean {
+    return this.isUsingNativePanel() && this.nativeVisible && this.currentForm === 'expanded';
+  }
+  private buildNativeSyncArgs(options?: {
+    visible?: boolean;
+    submitPulse?: boolean;
+    clearDraft?: boolean;
+  }): Parameters<NativeCompanionPanelAdapter['sync']>[0] {
+    const visible = options?.visible ?? this.nativeVisible;
+    if (!visible) {
+      return { visible: false };
+    }
+    const lang = this.language();
+    const companion = this.deps.companionState?.();
+    const isControl = companion?.mode === 'control-companion';
+    const voiceActive = this.deps.isVoiceActive?.() === true;
+    const muted = this.deps.isVoiceMuted?.() === true;
+    const phase: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused' = companion?.status === 'paused'
+      ? 'paused'
+      : this.nativeSubmitting
+        ? 'thinking'
+        : isControl
+          ? 'controlling'
+          : voiceActive
+            ? 'listening'
+            : 'idle';
+    const label = companion?.activeStepLabel
+      || (phase === 'paused'
+        ? (lang === 'zh' ? '已暂停' : 'Paused')
+        : phase === 'thinking'
+          ? (lang === 'zh' ? '处理中…' : 'Working…')
+          : phase === 'controlling'
+            ? (companion?.appName ? (lang === 'zh' ? `执行中 · ${companion.appName}` : `Working · ${companion.appName}`) : (lang === 'zh' ? '执行中' : 'Working'))
+            : phase === 'listening'
+              ? (lang === 'zh' ? '聆听中' : 'Listening')
+              : (lang === 'zh' ? '屏幕协作' : 'Screen Companion'));
+    const receiptSummary = companion?.lastReceipt?.summaryText?.trim() || '';
+    const replyText = this.nativeReplyText || receiptSummary;
+    const mode: 'new-conversation' | 'control-companion' = isControl ? 'control-companion' : 'new-conversation';
+    const savedOffset = this.deps.readPositionOffset?.(mode);
+    return {
+      visible: true,
+      form: this.currentForm,
+      phase,
+      label,
+      language: lang,
+      audioLevel: phase === 'listening' ? 0.58 : phase === 'controlling' || phase === 'thinking' ? 0.34 : 0.0,
+      animate: phase === 'listening' || phase === 'thinking' || phase === 'controlling',
+      voiceActive,
+      muted,
+      canPause: isControl,
+      canStop: isControl || voiceActive || this.nativeSubmitting,
+      canUndo: Boolean(companion?.lastReceipt?.canUndo),
+      placeholder: lang === 'zh' ? '输入指令并回车发送…' : 'Type a command and press Enter…',
+      ...(options?.clearDraft ? { draftText: '' } : (this.nativeDraftText ? { draftText: this.nativeDraftText } : {})),
+      replyText,
+      submitPulse: options?.submitPulse === true,
+      ...(savedOffset ? {
+        xRatio: savedOffset.xRatio,
+        yRatio: savedOffset.yRatio,
+        ...(savedOffset.anchor ? { anchor: savedOffset.anchor } : {}),
+      } : {}),
+    };
+  }
+  private pushNativeSync(options?: { visible?: boolean; submitPulse?: boolean; clearDraft?: boolean }): Promise<unknown> {
+    if (!this.deps.nativePanel?.available) return Promise.resolve(null);
+    return this.track(Promise.resolve(this.deps.nativePanel.sync(this.buildNativeSyncArgs(options))).catch(error => {
+      this.deps.log(errorText(error));
+      return null;
+    }));
+  }
   snapshot(): { visible: boolean; focused: boolean; preparing: boolean; submitting: boolean; closing: boolean } {
+    if (this.isUsingNativePanel()) {
+      return {
+        visible: this.nativeVisible,
+        focused: false,
+        preparing: Boolean(this.showing),
+        submitting: this.nativeSubmitting || Boolean(this.submission),
+        closing: this.closing,
+      };
+    }
     const window = this.current && !this.current.destroyed ? this.current.window : undefined;
     return { visible: Boolean(window?.isVisible()), focused: Boolean(window?.isFocused()), preparing: Boolean(this.showing), submitting: Boolean(this.submission), closing: this.closing };
   }
@@ -592,16 +721,19 @@ export class QuickInputRuntime {
     } catch { /* ignore unsupported mocks or closing webContents */ }
   }
   isVisible(): boolean {
+    if (this.isUsingNativePanel()) return this.nativeVisible;
     const owner = this.current;
     return Boolean(owner && !owner.destroyed && !owner.window.isDestroyed() && owner.window.isVisible());
   }
   /**
    * Idempotently pre-load the hidden Quick Input renderer in the background
    * without showing, focusing, or opening any microphone/voice session.
-   * Recreates the window cleanly if a previously prewarmed instance was destroyed.
+   * When the macOS native glass panel is active, skips creating any Electron
+   * BrowserWindow/renderer process (0 auxiliary renderer processes).
    */
   async prewarmWindow(): Promise<boolean> {
     if (this.closing) return false;
+    if (this.isUsingNativePanel()) return true;
     const existing = this.current;
     if (existing && !existing.destroyed && !existing.window.isDestroyed()) {
       if (!existing.loaded) {
@@ -619,6 +751,16 @@ export class QuickInputRuntime {
   }
   show(options?: { inactive?: boolean }): Promise<{ ok: boolean; error?: string }> {
     if (this.closing) return Promise.resolve({ ok: false, error: 'quick-input-closed' });
+    if (this.isUsingNativePanel()) {
+      const companion = this.deps.companionState?.();
+      const isCompanion = companion?.mode === 'control-companion';
+      this.lastMode = isCompanion ? 'control-companion' : 'new-conversation';
+      this.currentForm = options?.inactive === true && isCompanion ? 'collapsed' : 'expanded';
+      this.nativeVisible = true;
+      try { this.deps.onShow?.(); } catch { /* ignore best-effort prewarm */ }
+      try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
+      return this.pushNativeSync({ visible: true }).then(() => ({ ok: true }));
+    }
     if (this.showing) return this.showing.done;
     try { this.deps.onShow?.(); } catch { /* ignore best-effort prewarm */ }
     const abort = new AbortController();
@@ -662,6 +804,10 @@ export class QuickInputRuntime {
    * the island always reach the underlying app.
    */
   dodgePoint(point: { x: number; y: number }): boolean {
+    if (this.isUsingNativePanel()) {
+      this.deps.nativePanel?.dodgePoint?.(point);
+      return true;
+    }
     const owner = this.current;
     if (this.closing || !owner || owner.destroyed || !owner.window.isVisible()) return false;
     try {
@@ -682,6 +828,16 @@ export class QuickInputRuntime {
   }
   /** Push refreshed companion status to an already-visible Quick Input window without clearing the draft. */
   refreshCompanionState(): void {
+    if (this.isUsingNativePanel()) {
+      if (this.closing || !this.nativeVisible) return;
+      const companion = this.deps.companionState?.();
+      if (companion) {
+        this.lastMode = companion.mode === 'control-companion' ? 'control-companion' : 'new-conversation';
+        this.hasReceipt = Boolean(companion.lastReceipt && (companion.lastReceipt.stepCount > 0 || Boolean(companion.lastReceipt.summaryText)));
+      }
+      void this.pushNativeSync({ visible: true });
+      return;
+    }
     const owner = this.current;
     if (this.closing || !owner || owner.destroyed || !owner.attached || !owner.activationId || !owner.window.isVisible()) return;
     const companion = this.deps.companionState?.();
@@ -765,10 +921,26 @@ export class QuickInputRuntime {
     }
   }
   toggle(): Promise<{ ok: boolean; error?: string }> {
+    if (this.isUsingNativePanel()) {
+      return this.nativeVisible ? this.hide().then(() => ({ ok: true })) : this.show();
+    }
     const owner = this.current;
     return owner && !owner.destroyed && owner.window.isVisible() && owner.window.isFocused() ? this.hide().then(() => ({ ok: true })) : this.show();
   }
   async hide(ownerId?: number, activationId?: unknown): Promise<{ ok: true; complete: boolean }> {
+    if (this.isUsingNativePanel() && ownerId === undefined) {
+      this.showing?.abort.abort();
+      if (!this.nativeVisible) return { ok: true, complete: true };
+      const companion = this.deps.companionState?.();
+      if (companion?.mode === 'control-companion' && companion.keepActiveOnHide === false && companion.sessionId && companion.status === 'controlling') {
+        try { this.deps.onHidePauseRequested?.(companion.sessionId); } catch { /* ignore */ }
+      }
+      this.nativeVisible = false;
+      this.nativeDraftText = '';
+      await this.pushNativeSync({ visible: false });
+      try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
+      return { ok: true, complete: true };
+    }
     const owner = ownerId === undefined ? this.current : this.requireOwner(ownerId, false);
     // Renderer blur/visibility messages can arrive after a subsequent summon.
     if (ownerId !== undefined && (!owner?.activationId || activationId !== owner.activationId)) return { ok: true, complete: true };
@@ -851,8 +1023,107 @@ export class QuickInputRuntime {
     }));
     submission.done = done; return done;
   }
+  setNativeForm(form: QuickInputGlassForm): void {
+    if (!this.isUsingNativePanel() || this.closing) return;
+    this.currentForm = form;
+    if (this.nativeVisible) {
+      try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
+      void this.pushNativeSync({ visible: true });
+    }
+  }
+  handleNativeMoved(offset: QuickInputPositionOffset): void {
+    if (!Number.isFinite(offset.xRatio) || !Number.isFinite(offset.yRatio)) return;
+    this.deps.savePositionOffset?.(this.lastMode, {
+      xRatio: Math.max(0, Math.min(1, offset.xRatio)),
+      yRatio: Math.max(0, Math.min(1, offset.yRatio)),
+      ...(offset.anchor === 'left' || offset.anchor === 'center' || offset.anchor === 'right' ? { anchor: offset.anchor } : {}),
+    });
+  }
+  setNativeReplyText(text: string): void {
+    this.nativeReplyText = text.trim().slice(0, 260);
+    if (this.isUsingNativePanel() && this.nativeVisible && !this.closing) {
+      void this.pushNativeSync({ visible: true });
+    }
+  }
+  submitNativeText(value: unknown): Promise<QuickInputSubmitResult> {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!text) return Promise.resolve({ ok: false, error: 'empty' });
+    if (text.length > 8000) return Promise.resolve({ ok: false, error: 'too-long' });
+    if (this.nativeSubmitting) return Promise.resolve({ ok: false, error: 'quick-input-submit-busy' });
+    const id = this.nativeRetry?.text === text ? this.nativeRetry.id : randomUUID();
+    const abort = new AbortController();
+    this.nativeRetry = { text, id };
+    this.nativeSubmitting = true;
+    this.nativeSubmitAbort = abort;
+    this.nativeDraftText = '';
+    this.nativeReplyText = '';
+    void this.pushNativeSync({ visible: true, submitPulse: true, clearDraft: true });
+    return this.track(Promise.resolve().then(async (): Promise<QuickInputSubmitResult> => {
+      if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+      const companion = this.deps.companionState?.();
+      if (companion?.mode === 'control-companion') {
+        if (this.deps.fastCommand) {
+          const fast = await this.deps.fastCommand({ text, ...(companion.sessionId ? { sessionId: companion.sessionId } : {}) });
+          if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+          if (fast.handled) {
+            this.nativeRetry = undefined;
+            if (fast.feedback) this.nativeReplyText = fast.feedback;
+            if (fast.action === 'stop') await this.hide();
+            return { ok: true, handledFastCommand: true, ...(fast.action ? { action: fast.action } : {}), ...(fast.feedback ? { feedback: fast.feedback } : {}) };
+          }
+        }
+        if (companion.sessionId && this.deps.steerActiveSession) {
+          const steered = await this.deps.steerActiveSession({ sessionId: companion.sessionId, text, submissionId: id }, abort.signal);
+          if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+          if (steered.steered) {
+            this.nativeRetry = undefined;
+            if (steered.feedback) this.nativeReplyText = steered.feedback;
+            this.deps.onSteerDelivered?.(companion.sessionId);
+            return { ok: true, steered: true, ...(steered.feedback ? { feedback: steered.feedback } : {}) };
+          }
+        }
+      }
+      if (companion?.companionEnabled !== false && this.deps.submitCompanionBackground) {
+        const launched = await this.deps.submitCompanionBackground({ text, submissionId: id }, abort.signal);
+        if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+        this.nativeRetry = undefined;
+        if (launched.feedback) this.nativeReplyText = launched.feedback;
+        return {
+          ok: true,
+          backgroundLaunched: true,
+          sessionId: launched.sessionId,
+          ...(launched.feedback ? { feedback: launched.feedback } : {}),
+        };
+      }
+      await this.deps.submitToMain({ text, submissionId: id }, abort.signal);
+      if (abort.signal.aborted) throw new Error('quick-input-cancelled');
+      this.nativeRetry = undefined;
+      await this.hide();
+      return { ok: true };
+    }).catch(error => {
+      const message = extractQuickInputErrorText(error, this.language());
+      this.deps.log?.(`quick-input-native-submit-failed: ${JSON.stringify({ submissionId: id, message })}`);
+      if (message !== 'quick-input-submission-unconfirmed' && this.nativeRetry?.id === id) {
+        this.nativeRetry = undefined;
+      }
+      this.nativeReplyText = message;
+      return { ok: false, error: message };
+    }).finally(() => {
+      if (this.nativeSubmitAbort === abort) {
+        this.nativeSubmitting = false;
+        this.nativeSubmitAbort = undefined;
+      }
+      if (this.nativeVisible && !this.closing) {
+        void this.pushNativeSync({ visible: true });
+      }
+    }));
+  }
   async shutdown(milliseconds = this.timeout): Promise<{ complete: boolean }> {
-    this.closing = true; this.showing?.abort.abort(); this.submission?.abort.abort();
+    this.closing = true; this.showing?.abort.abort(); this.submission?.abort.abort(); this.nativeSubmitAbort?.abort();
+    if (this.nativeVisible) {
+      this.nativeVisible = false;
+      await this.pushNativeSync({ visible: false }).catch(() => {});
+    }
     const resources = [...this.owners];
     for (const owner of resources) if (!owner.window.isDestroyed()) owner.window.destroy();
     const detached = resources.map(owner => this.detach(owner, milliseconds));

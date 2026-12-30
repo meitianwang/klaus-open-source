@@ -23,6 +23,11 @@ export interface NativeOverlayActionEvent {
   method?: string;
   permission?: string;
   path?: string;
+  text?: string;
+  form?: 'orb' | 'collapsed' | 'expanded';
+  xRatio?: number;
+  yRatio?: number;
+  anchor?: 'left' | 'center' | 'right';
 }
 export interface DeltaFrameDirtyRect {
   x: number;
@@ -112,6 +117,11 @@ export function parseOverlayActionLine(line: string): NativeOverlayActionEvent |
         ...(typeof parsed.method === 'string' ? { method: parsed.method } : {}),
         ...(typeof parsed.permission === 'string' ? { permission: parsed.permission } : {}),
         ...(typeof parsed.path === 'string' ? { path: parsed.path } : {}),
+        ...(typeof parsed.text === 'string' ? { text: parsed.text } : {}),
+        ...(parsed.form === 'orb' || parsed.form === 'collapsed' || parsed.form === 'expanded' ? { form: parsed.form } : {}),
+        ...(typeof parsed.xRatio === 'number' && Number.isFinite(parsed.xRatio) ? { xRatio: parsed.xRatio } : {}),
+        ...(typeof parsed.yRatio === 'number' && Number.isFinite(parsed.yRatio) ? { yRatio: parsed.yRatio } : {}),
+        ...(parsed.anchor === 'left' || parsed.anchor === 'center' || parsed.anchor === 'right' ? { anchor: parsed.anchor } : {}),
       };
     }
   } catch { /* fall through */ }

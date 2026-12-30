@@ -17,6 +17,10 @@ struct HaloUniforms {
     float reducedMotion;
     float phaseCode; // 0=idle, 1=listening, 2=thinking, 3=controlling, 4=paused
     float bars[12];
+    float glassBackdrop; // 1.0 = CABackdropLayer glass underneath, 0.0 = opaque fallback
+    float submitPulse;   // 0..1 radial ink pulse on command submit
+    float headerHeight;  // top header row height in points for orb/waveform alignment
+    float _pad0;
 };
 
 vertex QuadOut haloVertex(uint vid [[vertex_id]]) {
@@ -55,59 +59,84 @@ fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [
     float shimmer = mix(0.65, 1.0, sweep);
 
     // Subtle luminous edge halo along the glass pill perimeter.
-    float rim = exp(-rimDist * 0.65) * (0.42 + 0.45 * u.audioLevel) * shimmer;
+    float rimIntensity = u.phaseCode > 0.5 ? (0.34 + 0.42 * u.audioLevel) : 0.14;
+    float rim = exp(-rimDist * 0.72) * rimIntensity * shimmer;
     float3 rimColor = mix(u.primaryColor.rgb, u.accentColor.rgb, sweep);
 
-    // Pure Metal translucent frosted-glass capsule surface (no NSVisualEffectView backdrop overhead).
+    // Translucent frosted-glass surface sheen (minimal alpha when real CABackdropLayer sits underneath).
     float verticalSheen = smoothstep(0.0, 1.0, 1.0 - in.uv.y);
     float3 baseTint = u.darkTheme > 0.5
-        ? mix(float3(0.08, 0.10, 0.14), float3(0.14, 0.17, 0.23), verticalSheen * 0.65)
-        : mix(float3(0.93, 0.95, 0.98), float3(0.99, 0.995, 1.0), verticalSheen * 0.75);
-    float baseAlpha = u.darkTheme > 0.5 ? 0.88 : 0.92;
-    float innerBorder = smoothstep(1.8, 0.3, abs(d + 0.8)) * (u.darkTheme > 0.5 ? 0.28 : 0.22);
-    float3 borderCol = u.darkTheme > 0.5 ? float3(1.0, 1.0, 1.0) : float3(0.15, 0.22, 0.34);
+        ? mix(float3(0.08, 0.10, 0.14), float3(0.16, 0.20, 0.28), verticalSheen * 0.70)
+        : mix(float3(0.95, 0.97, 1.0), float3(1.0, 1.0, 1.0), verticalSheen * 0.85);
+    float baseAlpha = u.glassBackdrop > 0.5
+        ? (u.darkTheme > 0.5 ? mix(0.04, 0.14, verticalSheen) : mix(0.06, 0.20, verticalSheen))
+        : (u.darkTheme > 0.5 ? 0.88 : 0.92);
+    float innerBorder = smoothstep(1.6, 0.25, abs(d + 0.8)) * (u.darkTheme > 0.5 ? 0.26 : 0.42);
+    float3 borderCol = u.darkTheme > 0.5 ? float3(1.0, 1.0, 1.0) : float3(1.0, 1.0, 1.0);
+
+    // When rendering a compact header orb+waveform strip over CABackdropLayer glass,
+    // let the native backdrop/tint layer own the capsule fill and border so there is
+    // zero seam and a 4x smaller Metal swapchain.
+    bool stripMode = (u.glassBackdrop > 0.5 && u.resolution.x <= 140.0);
+
+    // Anchor orb and 12-band waveform to the top header row so expanded composer stays balanced.
+    float headerH = (u.headerHeight > 20.0) ? min(u.headerHeight, u.resolution.y) : u.resolution.y;
+    float headerMidY = headerH * 0.5;
 
     // Left status orb + audio-reactive glow.
-    float2 orbCenter = float2(26.0, center.y);
+    float2 orbCenter = float2(24.0, headerMidY);
     float orbDist = length(px - orbCenter);
     float pulse = u.reducedMotion > 0.5 ? 1.0 : (1.0 + 0.14 * sin(u.time * 4.5) * (0.35 + u.audioLevel));
-    float orbRadius = 9.0 * pulse;
+    float orbRadius = 8.0 * pulse;
     float orbCore = smoothstep(orbRadius + 1.0, orbRadius - 1.5, orbDist);
-    float orbHalo = exp(-max(0.0, orbDist - orbRadius) * 0.22) * (0.45 + 0.35 * u.audioLevel);
+    float orbHalo = exp(-max(0.0, orbDist - orbRadius) * 0.24) * (0.42 + 0.34 * u.audioLevel);
 
-    // Audio waveform bars rendered directly in Metal on the right-center band.
+    // Optional submit-ink radial ripple propagating smoothly across the capsule.
+    float inkWave = 0.0;
+    if (u.submitPulse > 0.005 && u.submitPulse < 0.995) {
+        float waveR = u.submitPulse * max(u.resolution.x, 120.0);
+        float ring = exp(-abs(orbDist - waveR) * 0.045);
+        inkWave = ring * (1.0 - u.submitPulse) * 0.48 * edgeMask;
+    }
+
+    // Audio waveform bars rendered directly in Metal on the header band.
     float waveAlpha = 0.0;
-    float waveLeft = 48.0;
-    float waveRight = min(u.resolution.x - 128.0, 140.0);
-    if (waveRight > waveLeft + 24.0) {
+    float waveLeft = 42.0;
+    float waveRight = stripMode ? (u.resolution.x - 8.0) : min(u.resolution.x - 156.0, 106.0);
+    if (waveRight > waveLeft + 20.0 && px.y <= headerH + 2.0) {
         float t = (px.x - waveLeft) / (waveRight - waveLeft);
         if (t >= 0.0 && t <= 1.0) {
             float slot = t * 12.0;
             int idx = clamp(int(floor(slot)), 0, 11);
             float localX = fract(slot) - 0.5;
-            float barHalfW = 0.24;
-            float amp = clamp(u.bars[idx], 0.12, 1.0);
-            float barHalfH = mix(3.5, center.y * 0.56, amp);
+            float barHalfW = 0.22;
+            float amp = clamp(u.bars[idx], 0.14, 1.0);
+            float barHalfH = mix(2.5, headerMidY * 0.50, amp);
             float dx = abs(localX) - barHalfW;
-            float dy = abs(rel.y) - barHalfH;
-            if (dx <= 0.06 && dy <= 1.2) {
-                float aa = smoothstep(0.06, -0.04, dx) * smoothstep(1.2, -0.6, dy);
-                waveAlpha = aa * 0.92;
+            float dy = abs(px.y - headerMidY) - barHalfH;
+            if (dx <= 0.06 && dy <= 1.0) {
+                float aa = smoothstep(0.06, -0.04, dx) * smoothstep(1.0, -0.5, dy);
+                waveAlpha = aa * 0.90;
             }
         }
     }
 
-    float3 col = mix(baseTint, borderCol, innerBorder);
-    float alpha = clamp((baseAlpha + innerBorder * 0.1) * edgeMask, 0.0, 0.96);
+    float3 col = stripMode ? float3(0.0) : mix(baseTint, borderCol, innerBorder);
+    float alpha = stripMode ? 0.0 : clamp((baseAlpha + innerBorder * 0.18) * edgeMask, 0.0, 0.96);
 
-    col = mix(col, rimColor, clamp(rim * 0.78, 0.0, 0.85));
-    alpha = clamp(alpha + rim * 0.12 * edgeMask, 0.0, 0.97);
+    if (!stripMode) {
+        col = mix(col, rimColor, clamp(rim * 0.72, 0.0, 0.82));
+        alpha = clamp(alpha + rim * 0.26 * edgeMask, 0.0, 0.97);
+    }
+
+    col = mix(col, mix(u.primaryColor.rgb, u.accentColor.rgb, 0.4), inkWave);
+    alpha = clamp(alpha + inkWave * 0.55, 0.0, 0.97);
 
     col = mix(col, mix(u.primaryColor.rgb, u.accentColor.rgb, 0.35), clamp(orbHalo, 0.0, 0.8));
     alpha = clamp(alpha + orbHalo * 0.55 * edgeMask, 0.0, 0.96);
 
     col = mix(col, u.primaryColor.rgb, orbCore);
-    alpha = clamp(alpha + orbCore * 0.95, 0.0, 0.98);
+    alpha = clamp(alpha + orbCore * 0.96, 0.0, 0.98);
 
     float3 waveColor = mix(u.primaryColor.rgb, u.accentColor.rgb, 0.45);
     col = mix(col, waveColor, waveAlpha);

@@ -23,6 +23,11 @@ export interface NativeOverlayStatus {
   reducedMotion: boolean;
   theme: string;
   sharingNoneEnforced: boolean;
+  pointerPassthroughCount?: number;
+  pointerPassthroughActive?: boolean;
+  frontmostBundleId?: string;
+  islandBounds?: { x: number; y: number; width: number; height: number } | null;
+  draftText?: string;
   surfaces: {
     companionIsland: boolean;
     receiptCard: boolean;
@@ -92,14 +97,38 @@ export class NativeOverlayBridge {
     form?: 'orb' | 'collapsed' | 'expanded';
     phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
     label?: string;
+    language?: 'zh' | 'en';
     audioLevel?: number;
     bars?: number[];
     theme?: 'light' | 'dark' | 'system';
     reducedMotion?: boolean;
     animate?: boolean;
+    voiceActive?: boolean;
+    muted?: boolean;
+    canPause?: boolean;
+    canStop?: boolean;
+    canUndo?: boolean;
+    placeholder?: string;
+    draftText?: string;
+    replyText?: string;
+    submitPulse?: boolean;
     x?: number;
     y?: number;
+    xRatio?: number;
+    yRatio?: number;
+    anchor?: 'left' | 'center' | 'right';
     captureVisible?: boolean;
+    testButtonAction?: string;
+    testDragTo?: { x: number; y: number };
+    testVirtualKey?: {
+      keyCode: number;
+      text?: string;
+      cmd?: boolean;
+      shift?: boolean;
+      alt?: boolean;
+      ctrl?: boolean;
+      isRepeat?: boolean;
+    };
   }): Promise<Row | null> {
     return this.call('overlayCompanionIsland', args as unknown as Row);
   }
