@@ -48,6 +48,7 @@ export interface DeltaFrameEvent {
   windowId: number;
   dropped: number;
   suppressedStatic: number;
+  foregroundPid?: number;
   lumaDelta: number;
   dirtyRects: DeltaFrameDirtyRect[];
   secureInputProtected: boolean;
@@ -118,6 +119,7 @@ export function parseDeltaFrameLine(line: string): DeltaFrameEvent | null {
       displayId: typeof parsed.displayId === 'number' ? parsed.displayId : 0,
       windowId: typeof parsed.windowId === 'number' ? parsed.windowId : 0,
       dropped: typeof parsed.dropped === 'number' ? parsed.dropped : 0,
+      foregroundPid: typeof parsed.foregroundPid === 'number' && parsed.foregroundPid > 0 ? parsed.foregroundPid : undefined,
       suppressedStatic: typeof parsed.suppressedStatic === 'number' ? parsed.suppressedStatic : 0,
       lumaDelta: typeof parsed.lumaDelta === 'number' ? parsed.lumaDelta : 0,
       dirtyRects,

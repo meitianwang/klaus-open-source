@@ -4037,8 +4037,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const cuSettings = computerUse?.policy.get();
       if (!cuSettings) return;
       const instructions = buildCompanionRealtimeInstructions({
-        appName: cachedCompanionForeground?.value?.appName,
-        windowTitle: cachedCompanionForeground?.value?.windowTitle,
         language: menuChinese() ? 'zh' : 'en',
         voiceSpeed: cuSettings.companionVoiceSpeed,
       });
@@ -4122,7 +4120,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const activeDelegatedBidiTurnBySession = new Map<string, ActiveDelegatedVoiceTurn>();
   let lastCompanionSessionId: string | undefined;
   let companionPrewarmFlight: Promise<string | undefined> | undefined;
-  let cachedCompanionForeground: { capturedAtMs: number; value: { appName: string; bundleId?: string; windowTitle?: string } | undefined } | undefined;
   let prewarmedCompanionSpeed: 'fast' | 'balanced' | 'deliberate' | undefined;
   let fireRealtimePrewarmRef: ((override?: { authMode?: string; modelProviderId?: string }) => void) | undefined;
   const ensureCompanionSession = async (): Promise<{ sessionId: string; created: boolean }> => {
@@ -4173,9 +4170,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const prewarmCompanionSession = (): void => {
     if (closing || computerUse?.policy.get().companionEnabled === false) return;
-    void computerUse?.captureForegroundContext()
-      .then(value => { cachedCompanionForeground = { capturedAtMs: Date.now(), value }; })
-      .catch(() => {});
     const currentSpeed = computerUse?.policy.get().companionModelSpeed ?? 'fast';
     if (lastCompanionSessionId && prewarmedCompanionSpeed === currentSpeed) return;
     if (companionPrewarmFlight && prewarmedCompanionSpeed === currentSpeed) return;
@@ -4341,15 +4335,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       signal.throwIfAborted();
       companionLatencyTracker.beginTurn({ sessionId, turnId: value.submissionId, source: 'typed', speechEndAtMs: submittedAtMs });
       const wantPreFrame = shouldCaptureCompanionFirstFrame(value.text);
-      const freshFg = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 5000
-        ? Promise.resolve(cachedCompanionForeground.value)
-        : computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined);
-      const [fgContext, preFrame] = await Promise.all([
-        freshFg,
-        wantPreFrame
-          ? (computerUse?.captureFastCompanionFirstFrame(sessionId).catch(() => undefined) ?? Promise.resolve(undefined))
-          : Promise.resolve(undefined),
-      ]);
+      // Use one authorized snapshot. A rejected frame must not inherit
+      // foreground metadata cached before an application or policy change.
+      const preFrame = wantPreFrame
+        ? await computerUse?.captureFastCompanionFirstFrame(sessionId).catch(() => undefined)
+        : undefined;
+      const fgContext = wantPreFrame ? preFrame : await computerUse?.captureForegroundContext().catch(() => undefined);
       if (signal.aborted) {
         companionLatencyTracker.finishTurn(sessionId, 'cancelled');
         signal.throwIfAborted();
@@ -4360,9 +4351,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           zeroSyncDiskWrite: preFrame.zeroSyncDiskWrite === true,
         });
       }
-      const fgApp = preFrame?.appName ?? fgContext?.appName;
-      const fgBundle = preFrame?.bundleId ?? fgContext?.bundleId;
-      const fgTitle = preFrame?.windowTitle ?? fgContext?.windowTitle;
+      const fgApp = fgContext?.appName;
+      const fgBundle = fgContext?.bundleId;
+      const fgTitle = fgContext?.windowTitle;
       const localClock = formatLocalClockMinute(new Date()).replace(/"/g, "'");
       const contextPrefix = `<screen_context local_time="${localClock}"${fgApp ? ` foreground_app="${fgApp.replace(/"/g, "'")}"` : ''}${fgBundle ? ` bundle_id="${fgBundle.replace(/"/g, "'")}"` : ''}${fgTitle ? ` window_title="${fgTitle.replace(/"/g, "'").slice(0, 120)}"` : ''} />\n`;
       const preFramePrefix = preFrame
@@ -4496,7 +4487,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else if (ev.action === 'close') {
         sendCompanionVoiceCommand({ action: 'stop' });
-        void quickInput.hide().catch(error => log.write('quick-input-native-close', String(error)));
+        void quickInput.hide(undefined, undefined, 'companion').catch(error => log.write('quick-input-native-close', String(error)));
       } else if (ev.action === 'escape') {
         if (computerUse?.controlState().mode === 'control-companion') {
           computerUse.stopTurn();
@@ -4507,7 +4498,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'doubleEscape') {
         computerUse?.stopTurn();
         sendCompanionVoiceCommand({ action: 'stop' });
-        void quickInput.hide().catch(() => {});
+        void quickInput.hide(undefined, undefined, 'companion').catch(() => {});
       } else if (ev.action === 'hangup') {
         computerUse?.stopTurn();
         sendCompanionVoiceCommand({ action: 'stop' });
@@ -5357,12 +5348,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       signal.throwIfAborted();
       // Parallelize foreground sampling with session bootstrap so prepare never
       // adds a serial 350 ms wait before session/realtimeStart.
-      const fgContextPromise = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
-        ? Promise.resolve(cachedCompanionForeground.value)
-        : Promise.race([
-            computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined),
-            new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 180)),
-          ]);
+      const fgContextPromise = Promise.race([
+        computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined),
+        new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 180)),
+      ]);
       const { sessionId } = await ensureCompanionSession();
       signal.throwIfAborted();
       const [, fgContext] = await Promise.all([
@@ -5562,7 +5551,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
       if (!live) {
         companionVoicePhase = 'idle';
-        cachedCompanionForeground = undefined;
         lastSyncedRealtimeContextDigest = '';
         lastSyncedRealtimeClockMinute = '';
         lastPreFramePrimedAtMs = 0;
@@ -5591,7 +5579,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (phase === 'active') {
           if (!foregroundWatchUnsub && computerUse) {
             foregroundWatchUnsub = computerUse.onForegroundChanged(fg => {
-              cachedCompanionForeground = { value: fg, capturedAtMs: Date.now() };
               if (!fg) {
                 pendingContextSync = undefined;
                 lastSyncedRealtimeContextDigest = '';

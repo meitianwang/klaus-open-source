@@ -2166,7 +2166,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         return { enabled: false, watching: false };
       }
     },
-    captureFastCompanionFirstFrame(sessionId: string): Promise<{
+    async captureFastCompanionFirstFrame(sessionId: string): Promise<{
       path: string;
       mimeType: string;
       base64: string;
@@ -2181,12 +2181,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     } | undefined> {
       const fresh = deltaFrameStream.getFreshFrame(1500);
       if (fresh && fresh.imageBase64) {
+        // Re-read policy and full foreground identity at use time, even when
+        // the stream has not produced another frame since a policy change.
+        const foreground = await connector.captureForegroundContext(fresh);
+        const latest = deltaFrameStream.getFreshFrame(1500);
+        if (!foreground || closing || !latest || latest.streamId !== fresh.streamId ||
+            latest.foregroundPid !== fresh.foregroundPid || latest.windowId !== fresh.windowId ||
+            latest.displayId !== fresh.displayId || Date.now() - fresh.capturedAtMs > 1500) return undefined;
         const mimeType = fresh.mimeType || 'image/jpeg';
-        if (!fresh.windowId && !fresh.secureInputProtected) {
+        if (!fresh.windowId) {
           const display = screen?.getAllDisplays?.().find(item => item.id === fresh.displayId);
           if (display) connector.primeCompanionFrame(sessionId, fresh, display.bounds);
         }
-        return Promise.resolve({
+        return {
+          appName: foreground.appName,
+          bundleId: foreground.bundleId,
+          windowTitle: foreground.windowTitle,
           path: '',
           mimeType,
           base64: fresh.imageBase64,
@@ -2195,7 +2205,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
           usedDeltaStream: true,
           zeroSyncDiskWrite: true,
-        });
+        };
       }
       return connector.captureFastCompanionFirstFrame(sessionId);
     },

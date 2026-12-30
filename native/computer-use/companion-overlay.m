@@ -1853,7 +1853,7 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     BOOL hasContent = (self.storage.length > 0 || self.markedText.length > 0);
     NSFont *font = [NSFont fontWithName:KlausBodyFont().fontName size:13.5] ?: KlausBodyFont();
     NSColor *textColor = dark ? [NSColor colorWithWhite:0.97 alpha:1.0] : [NSColor colorWithWhite:0.08 alpha:1.0];
-    NSColor *phColor = dark ? [NSColor colorWithWhite:0.74 alpha:0.86] : [NSColor colorWithWhite:0.34 alpha:0.88];
+    NSColor *phColor = dark ? [NSColor colorWithWhite:0.74 alpha:0.86] : [NSColor colorWithWhite:0.27 alpha:0.94];
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];

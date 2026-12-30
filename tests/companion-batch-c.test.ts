@@ -831,6 +831,11 @@ h.test('RC-NEW-01/03/04/05: computer-use-runtime wires real delta stream lifecyc
     }]);
     assert(builtMsg !== null && typeof builtMsg === 'object', 'RC2-NEW-01 / PF-06: in-memory firstFrame inlineBase64 must pass real attachments.buildMessageInput without BAD_REQUEST');
 
+    assert(firstFrame!.appName, 'cached pixels require an authorized foreground identity');
+    await runtime.policy.setAppPolicy({ blocked_apps: ['Calculator', 'name:' + firstFrame!.appName] });
+    assertEqual(await runtime.captureFastCompanionFirstFrame('sess-live'), undefined,
+      'a newly denied application must lose access to the cached stream and its metadata');
+    await runtime.policy.setAppPolicy({ blocked_apps: ['Calculator'] });
     await runtime.pauseCompanionDeltaStream();
     assertEqual(runtime.deltaFrameStream.isPaused(), true, 'pauseCompanionDeltaStream must pause real stream');
     await runtime.resumeCompanionDeltaStream();

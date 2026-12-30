@@ -652,6 +652,11 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   assertEqual(darwinRuntime.isUsingNativePanel('companion'), true, 'toggling ordinary Quick Input preserves companion native panel routing');
   await darwinRuntime.hide(undefined, undefined, 'companion');
   assertEqual(darwinRuntime.isVisible(), false, 'explicit companion hide closes native capsule');
+  await darwinRuntime.show({ surface: 'quick-input' });
+  const syncCount = nativeSyncCalls.length;
+  await darwinRuntime.hide(undefined, undefined, 'companion');
+  assertEqual(nativeSyncCalls.length, syncCount, 'a delayed native close is idempotent');
+  assertEqual(darwinRuntime.isVisible(), true, 'late native close preserves a reopened Quick Input');
   await darwinRuntime.shutdown();
 
   // D2-FIX-01: Hangup must call releaseActive() (NEVER close()) so subsequent realtime calls can re-negotiate,

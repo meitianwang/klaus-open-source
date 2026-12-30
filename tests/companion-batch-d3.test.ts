@@ -110,6 +110,7 @@ function makeFakeDesktopState() {
 }
 
 async function makeFakeConnector(opts?: {
+  managedPolicy?: ConstructorParameters<typeof ComputerUsePolicyService>[0]['managedPolicy'];
   onActionStarted?: (sessionId: string, dsl: boolean) => (() => void) | undefined;
   onRequest?: (req: NativeRequest) => unknown;
   onSaveScreenshot?: () => void;
@@ -208,6 +209,7 @@ async function makeFakeConnector(opts?: {
   const policy = new ComputerUsePolicyService({
     configRoot: dir,
     availability: backend.availability,
+    managedPolicy: opts?.managedPolicy,
     enabledChanged: async () => {},
   });
   await policy.setEnabled({ enabled: true });
@@ -663,6 +665,13 @@ if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
       await request('setForegroundWatch', { enabled: true });
       const identity = await request('resolve', { input: app }) as { path: string; bundleId: string; pid?: number };
       assert(identity.path === app && identity.bundleId === bundleId && !identity.pid, 'only launch the fresh test app');
+      let rejected = false;
+      try {
+        await request('activate', { app: { ...identity, bundleId: bundleId + '.other' }, inputAction: false });
+      } catch (error) {
+        rejected = String(error).includes('Application changed after approval');
+      }
+      assert(rejected, 'a resolved path cannot be activated under a different bundle identity');
       const opened = await request('activate', { app: identity, inputAction: false }) as { pid: number };
       assert(opened.pid > 0, 'fixture launched');
       const deadline = Date.now() + 4000;
@@ -685,6 +694,29 @@ if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
     }
   });
 }
+
+h.test('First frame and delta authorization reject user and managed blocks after a safe observation', async () => {
+  let blockedApps: string[] = [];
+  const { connector, policy, getSaveCount } = await makeFakeConnector({
+    managedPolicy: () => ({ status: 'active', policy: { computerUseEnabled: true, computerHistoryEnabled: true, blockedApps } }),
+  });
+  const id = 'preframe-policy';
+  const frame = { foregroundPid: 4242, windowId: 901 };
+  connector.attachSession(id);
+  try {
+    assert((await connector.captureForegroundContext(frame))?.windowTitle === 'Notes.txt', 'safe delta frame');
+    assertEqual(await connector.captureForegroundContext({ ...frame, foregroundPid: 4243 }), undefined, 'stale application');
+    assertEqual(await connector.captureForegroundContext({ ...frame, windowId: 902 }), undefined, 'different target');
+    for (const source of ['user', 'managed']) {
+      if (source === 'user') await policy.setAppPolicy({ blocked_apps: ['bundle:com.apple.TextEdit'] });
+      else blockedApps = ['name:TextEdit'];
+      assertEqual(await connector.captureFastCompanionFirstFrame(id), undefined, source + ' must suppress both metadata and pixels');
+      assertEqual(await connector.captureForegroundContext(frame), undefined, source + ' must invalidate cached delta authorization');
+      await policy.setAppPolicy({ blocked_apps: [] });
+    }
+    assertEqual(getSaveCount(), 0, 'no rejected frame saved');
+  } finally { await connector.close(); }
+});
 
 h.test('PF-06: zero-sync-disk-write inlineBase64 preframe passes buildMessageInput while preserving BAD_REQUEST guards', async () => {
   const { connector, getSaveCount } = await makeFakeConnector();
@@ -860,6 +892,7 @@ h.test('Round-3 tail note: quick-input hide calls pass explicit quick-input targ
     !quickInputSource.includes('await this.hide();'),
     'quick-input submit paths must not invoke bare no-arg hide()',
   );
+  assert(!runtimeSource.includes('quickInput.hide()'), 'native close and double Escape must name their surface');
   assert(
     runtimeSource.includes("quickInput.hide(undefined, undefined, 'quick-input')"),
     'klaus-control hide must target quick-input surface explicitly',

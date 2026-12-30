@@ -1009,9 +1009,10 @@ export class QuickInputRuntime {
   }
   async hide(ownerId?: number, activationId?: unknown, surface?: QuickInputSurface): Promise<{ ok: true; complete: boolean }> {
     const hideNative = surface === 'companion'
-      || (surface === undefined && ownerId === undefined && this.nativeVisible && this.isNativePanelAvailable());
-    if (hideNative && this.isNativePanelAvailable()) {
-      this.showing?.abort.abort();
+      || (surface === undefined && ownerId === undefined && this.activeSurface === 'companion');
+    if (hideNative) {
+      // A delayed native close must never cancel a separate Electron summon.
+      if (!this.nativeVisible) return { ok: true, complete: true };
       const companion = this.deps.companionState?.();
       if (companion?.mode === 'control-companion' && companion.keepActiveOnHide === false && companion.sessionId && companion.status === 'controlling') {
         try { this.deps.onHidePauseRequested?.(companion.sessionId); } catch { /* ignore */ }

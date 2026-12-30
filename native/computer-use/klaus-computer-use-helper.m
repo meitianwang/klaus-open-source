@@ -959,14 +959,43 @@ static NSDictionary *WindowInfoById(NSArray<NSDictionary *> *infos, CGWindowID w
     return nil;
 }
 
+static NSDictionary *BundleIdentity(NSString *input, NSURL *url) {
+    NSBundle *bundle = url ? [NSBundle bundleWithURL:url] : nil;
+    if (!bundle || ![bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"] || !bundle.executableURL) Fail(@"Application was not found");
+    NSMutableDictionary *result = [@{@"input": input, @"name": Clean(bundle.infoDictionary[@"CFBundleDisplayName"] ?: bundle.infoDictionary[@"CFBundleName"] ?: url.lastPathComponent),
+        @"path": CanonicalPath(url.path)} mutableCopy];
+    if (bundle.bundleIdentifier.length) result[@"bundleId"] = bundle.bundleIdentifier; return result;
+}
+
 static NSDictionary *Resolve(NSString *input) {
     if (!input.length || input.length > 4096) Fail(@"An application name or path is required");
+    NSString *path = input.isAbsolutePath ? CanonicalPath(input) : nil;
+    NSString *token = input.lowercaseString;
+    NSArray<NSRunningApplication *> *running = NSWorkspace.sharedWorkspace.runningApplications;
+    if (path && [path.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        NSDictionary *bundle = BundleIdentity(input, [NSURL fileURLWithPath:path]);
+        NSString *identifier = Text(bundle[@"bundleId"]);
+        if (identifier.length) {
+            running = [NSRunningApplication runningApplicationsWithBundleIdentifier:identifier];
+            if (!running.count) return bundle;
+        }
+    }
+    // Window visibility only breaks ties between matching running instances.
+    NSMutableArray<NSRunningApplication *> *matches = [NSMutableArray array];
+    for (NSRunningApplication *app in running) {
+        if (path ? [CanonicalPath(app.bundleURL.path ?: app.executableURL.path) isEqualToString:path]
+                 : ([app.bundleIdentifier.lowercaseString isEqualToString:token] ||
+                    [(app.localizedName ?: @"Application").lowercaseString isEqualToString:token])) {
+            [matches addObject:app];
+        }
+    }
+    if (matches.count == 1) return Identity(matches.firstObject, input);
     NSMutableArray *candidates = [NSMutableArray array];
-    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSArray *windows = matches.count ? CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID)) : nil;
     const KlausSkyLightSymbols *sl = ActiveSkyLight();
-    NSSet<NSNumber *> *activeSpaces = ActiveSpaceIds(sl);
+    NSSet<NSNumber *> *activeSpaces = matches.count ? ActiveSpaceIds(sl) : nil;
     NSArray *allWindows = activeSpaces ? CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID)) : nil;
-    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+    for (NSRunningApplication *app in matches) {
         NSMutableDictionary *candidate = [Identity(app, input) mutableCopy]; NSUInteger count = 0;
         for (NSDictionary *window in windows) if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == app.processIdentifier) count++;
         if (!count && allWindows) {
@@ -992,11 +1021,7 @@ static NSDictionary *Resolve(NSString *input) {
             if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) { if (url) Fail(@"Application name is ambiguous; use its full path"); url = [NSURL fileURLWithPath:candidate]; }
         }
     }
-    NSBundle *bundle = url ? [NSBundle bundleWithURL:url] : nil;
-    if (!bundle || ![bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"] || !bundle.executableURL) Fail(@"Application was not found");
-    NSMutableDictionary *result = [@{@"input": input, @"name": Clean(bundle.infoDictionary[@"CFBundleDisplayName"] ?: bundle.infoDictionary[@"CFBundleName"] ?: url.lastPathComponent),
-        @"path": CanonicalPath(url.path)} mutableCopy];
-    if (bundle.bundleIdentifier.length) result[@"bundleId"] = bundle.bundleIdentifier; return result;
+    return BundleIdentity(input, url);
 }
 static NSRunningApplication *VerifiedApplication(NSDictionary *identity) {
     pid_t pid = (pid_t)Numeric(identity[@"pid"], 1, INT32_MAX); NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
@@ -1502,11 +1527,17 @@ static NSDictionary *Activate(NSDictionary *args) {
     NSDictionary *identity = Dict(args[@"app"]); NSRunningApplication *app = nil;
     if (identity[@"pid"]) app = VerifiedApplication(identity);
     else {
-        NSDictionary *fresh = Resolve(Text(identity[@"path"]));
-        if (![Text(fresh[@"path"]) isEqualToString:Text(identity[@"path"])] || ![Text(fresh[@"bundleId"]) isEqualToString:Text(identity[@"bundleId"])]) Fail(@"Application changed after approval");
+        NSString *path = Text(identity[@"path"]);
+        if (!path.isAbsolutePath || ![CanonicalPath(path) isEqualToString:path]) Fail(@"Application changed after approval");
+        NSURL *url = [NSURL fileURLWithPath:path];
+        // Recheck the approved bundle on disk without repeating global resolution.
+        NSDictionary *info = CFBridgingRelease(CFBundleCopyInfoDictionaryForURL((__bridge CFURLRef)url));
+        if (!info || ![path.pathExtension.lowercaseString isEqualToString:@"app"] ||
+            ![Text(info[@"CFBundleIdentifier"]) isEqualToString:Text(identity[@"bundleId"])] ||
+            ![NSBundle bundleWithURL:url].executableURL) Fail(@"Application changed after approval");
         __block BOOL finished = NO; __block NSError *failure = nil; __block NSRunningApplication *opened = nil;
         NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration; configuration.activates = YES;
-        [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:identity[@"path"]] configuration:configuration completionHandler:^(NSRunningApplication *value, NSError *error) {
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:configuration completionHandler:^(NSRunningApplication *value, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{ opened = value; failure = error; finished = YES; });
         }];
         WaitUntil(^BOOL { return finished; }, 5); if (failure || !opened) Fail(@"Approved application could not be opened"); app = opened;
@@ -7677,6 +7708,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             size_t pw = CVPixelBufferGetWidth(pixels);
             size_t ph = CVPixelBufferGetHeight(pixels);
             NSDictionary *sec = SecureInputStatusEx(NO);
+            pid_t foregroundPid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             BOOL secProtected = simSecSnap || [sec[@"active"] boolValue];
             NSUInteger redactedCount = 0;
             NSData *jpeg = nil;
@@ -7779,6 +7811,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                 @"height": @((NSInteger)ph),
                 @"displayId": @(dispId),
                 @"windowId": @(winId),
+                @"foregroundPid": @(foregroundPid),
                 @"dropped": @(droppedSnap),
                 @"suppressedStatic": @(suppressedSnap),
                 @"lumaDelta": @(round(lumaDelta * 10000.0) / 10000.0),

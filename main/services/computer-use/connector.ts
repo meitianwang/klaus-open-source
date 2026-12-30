@@ -4032,7 +4032,8 @@ export class ComputerUseConnector {
     const settings = this.deps.policy.sessionSettings(sessionId);
     if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) return undefined;
     try {
-      const result = desktopSnapshot(await this.deps.backend.request({
+      const revision = this.foregroundRevision;
+      const raw = object(await this.deps.backend.request({
         resourceId: `cu-pre-${randomUUID()}`,
         operationId: randomUUID(),
         generation: 1,
@@ -4040,12 +4041,15 @@ export class ComputerUseConnector {
         method: 'desktopState',
         args: { imageDetail: 'fast', maxDimension: 1024, jpegQuality: 0.65, viewMode: 'active_display' },
       }, AbortSignal.timeout(1200)));
-      if (result.secureDesktopActive) return undefined;
-      const privacy = evaluatePrivacyProtection({
-        ...(result.app ?? {}),
-        windowTitle: result.windowTitle ?? result.app?.windowTitle,
-      });
-      if (privacy) return undefined;
+      if (this.closing || revision !== this.foregroundRevision) return undefined;
+      const result = desktopSnapshot(raw);
+      if (!result.app || result.secureDesktopActive || result.secureInputActive) return undefined;
+      const title = object(raw.app).windowTitle;
+      if (!this.deps.policy.canShareForeground({
+        ...result.app,
+        windowTitle: typeof raw.windowTitle === 'string' && raw.windowTitle.trim() ? raw.windowTitle
+          : typeof title === 'string' ? title : result.windowTitle,
+      })) return undefined;
       const image = result.screenshot.bounds ?? result.virtualBounds;
       let owner = this.owners.get(sessionId);
       if (!owner) {
@@ -4094,7 +4098,7 @@ export class ComputerUseConnector {
    * summon context. Strictly returns undefined for privacy-protected apps,
    * private browsing windows, or active Secure Input.
    */
-  async captureForegroundContext(): Promise<CompanionForeground | undefined> {
+  async captureForegroundContext(frame?: { foregroundPid?: number; windowId: number }): Promise<CompanionForeground | undefined> {
     if (this.closing) return undefined;
     const revision = this.foregroundRevision;
     try {
@@ -4107,6 +4111,9 @@ export class ComputerUseConnector {
         args: { contextOnly: true },
       }, AbortSignal.timeout(800)));
       if (this.closing || revision !== this.foregroundRevision) return undefined;
+      // A cached frame must still belong to the foreground being authorized.
+      if (frame && (!frame.foregroundPid || frame.foregroundPid !== result.pid ||
+          (frame.windowId && frame.windowId !== result.windowId))) return undefined;
       return this.acceptForegroundContext({
         appName: typeof result.appName === 'string' ? result.appName : '',
         bundleId: typeof result.bundleId === 'string' ? result.bundleId : undefined,
