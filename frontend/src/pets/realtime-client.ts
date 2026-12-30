@@ -798,13 +798,24 @@ export class PetRealtimeClient {
     call.playbackAnalyser?.disconnect(); call.playbackAnalyser = undefined;
     void call.playback?.close(); call.playback = undefined;
     if (call.channel) { call.channel.onopen = null; call.channel.onclose = null; call.channel.onerror = null; call.channel.onmessage = null; call.channel.close(); }
-    if (call.peer) { call.peer.ontrack = null; call.peer.onconnectionstatechange = null; call.peer.close(); }
-    if (call.output) { call.output.pause(); call.output.srcObject = null; call.output.removeAttribute('src'); }
+    if (call.peer) {
+      try { call.peer.getReceivers?.().forEach(receiver => { if (receiver?.track) { receiver.track.onended = null; receiver.track.stop(); } }); } catch { /* ignore */ }
+      try { call.peer.getSenders?.().forEach(sender => { if (sender?.track) { sender.track.onended = null; sender.track.stop(); } }); } catch { /* ignore */ }
+      call.peer.ontrack = null; call.peer.onconnectionstatechange = null; call.peer.close();
+    }
+    if (call.output) {
+      const remoteSrc = call.output.srcObject as MediaStream | null;
+      if (remoteSrc && typeof remoteSrc.getTracks === 'function') {
+        try { remoteSrc.getTracks().forEach(track => { track.onended = null; track.stop(); }); } catch { /* ignore */ }
+      }
+      call.output.pause(); call.output.srcObject = null; call.output.removeAttribute('src');
+    }
     call.stream?.getTracks().forEach(track => { track.onended = null; track.stop(); }); void call.context?.close(); this.options.level?.(0);
   }
   private fail(call: Call, failure: Error): void { if (!this.current(call)) return; void this.stop(true).catch(() => {}).then(() => { this.value.error = failure.message; this.publish(); this.options.error(failure); }); }
   stop(terminate = false): Promise<PetLiveVoiceState> {
     if (this.stopping) { if (terminate && this.draining) this.release(this.draining); return this.stopping; }
+    if (terminate) this.clearReservedPeer();
     this.starting = undefined;
     const call = this.call;
     const request = call ? { requestId: call.requestId, ...(call.generation !== undefined ? { generation: call.generation } : {}) } : this.pendingEnd;

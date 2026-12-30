@@ -13,7 +13,10 @@ import {
   type CompactDslDispatchEnvelope,
 } from '../main/services/computer-use/streaming-dsl-executor';
 import { buildMessageInput } from '../main/services/attachments';
-import { ComputerUseConnector, BATCH_WAIT_MAX_MS } from '../main/services/computer-use/connector';
+import { ComputerUseConnector, BATCH_WAIT_MAX_MS, validateDesktopAction } from '../main/services/computer-use/connector';
+import { normalizeKeyChord } from '../main/services/computer-use/keys';
+import { COMPANION_CORE_TOOLS } from '../main/services/computer-use/tools';
+import { buildCompanionRealtimeInstructions } from '../main/services/session-init';
 import { computeQuickInputDodgeBounds } from '../main/app/quick-input';
 import { ComputerUsePolicyService } from '../main/services/computer-use/policy';
 import {
@@ -23,7 +26,7 @@ import {
 } from '../main/app/hotkey-daemon-launch-agent';
 import { createComputerUseRuntime } from '../main/app/computer-use-runtime';
 import { ChannelRegistry } from '../main/ipc/registry';
-import { DesktopPetRealtime } from '../main/pets/realtime';
+import { DesktopPetRealtime, shouldPreemptDelegatedVoiceTurn } from '../main/pets/realtime';
 import { Harness, assert, assertEqual } from './harness';
 
 const h = new Harness();
@@ -1629,6 +1632,121 @@ h.test('Z-order privacy redaction, quick-input auto-dodge, active_window view_mo
       }, AbortSignal.timeout(3000)) as RedactResult;
       assertEqual(secRes.protectedWindowCount, 1, 'floating SecurityAgent must remain protected');
       assertEqual(secRes.rects.length, 1, 'floating SecurityAgent must keep its full redaction rect');
+    } finally {
+      await native.close();
+    }
+  }
+});
+
+h.test('Batch D1: COMPANION_CORE_TOOLS schema-to-connector contract, fn/globe chords, setExcludedWindowIds, companion instructions, and notification suppression', async () => {
+  // CP-01: Every enum and property declared in COMPANION_CORE_TOOLS must validate cleanly in connector.ts
+  const screenshotTool = COMPANION_CORE_TOOLS.find(t => t.name === 'get_desktop_screenshot');
+  assert(Boolean(screenshotTool), 'get_desktop_screenshot must exist in COMPANION_CORE_TOOLS');
+  const viewModeEnum = screenshotTool!.inputSchema.properties.view_mode.enum;
+  assertEqual([...viewModeEnum].join(','), 'active_display,all_displays', 'view_mode enum must align with connector');
+  assertEqual(screenshotTool!.inputSchema.properties.include_ax_tree.type, 'boolean', 'include_ax_tree must be declared on get_desktop_screenshot');
+
+  const batchTool = COMPANION_CORE_TOOLS.find(t => t.name === 'batch_actions');
+  assert(Boolean(batchTool), 'batch_actions must exist in COMPANION_CORE_TOOLS');
+  const stepProps = batchTool!.inputSchema.properties.steps.items.properties;
+  for (const prop of ['duration_ms', 'ms', 'button', 'click_count', 'from_x', 'from_y', 'to_x', 'to_y', 'delta_x', 'delta_y', 'confirm_reason', 'auto_approve', 'element_index']) {
+    assert(prop in stepProps, `batch_actions.steps must declare ${prop}`);
+  }
+  // Validate click button/click_count and drag from_x/from_y/to_x/to_y directly through validateDesktopAction
+  const clickRight = validateDesktopAction('desktop_click', { x: 120, y: 80, button: 'right', click_count: 2 });
+  assertEqual(clickRight.mouse_button, 'right', 'button alias must normalize to mouse_button');
+  assertEqual(clickRight.click_count, 2, 'click_count must be preserved');
+  const dragStep = validateDesktopAction('desktop_drag', { from_x: 10, from_y: 20, to_x: 300, to_y: 240 });
+  assert(Array.isArray(dragStep.path) && dragStep.path.length === 2, 'from_x/y -> to_x/y drag must normalize to 2-point path');
+
+  // CP-02: fn / globe modifier normalization across keys.ts & streaming-dsl-executor.ts
+  assertEqual(normalizeKeyChord('ctrl+fn+Right'), 'ctrl+fn+right', 'ctrl+fn+Right must normalize cleanly');
+  assertEqual(normalizeKeyChord('fn+f'), 'fn+f', 'fn+f must normalize cleanly');
+  assertEqual(normalizeKeyChord('globe+c'), 'fn+c', 'globe+c must normalize to fn+c');
+  assertEqual(hasMalformedKeyChord('ctrl+fn+Right'), false, 'ctrl+fn+Right must not be flagged malformed');
+  assertEqual(isHighRiskKeyCombo('ctrl+fn+Right'), false, 'ctrl+fn+Right tiling chord must not be flagged high-risk');
+  assertEqual(isHighRiskKeyCombo('fn+f'), false, 'fn+f must not be flagged high-risk');
+
+  // PR-02 & PR-03: Companion realtime instructions carry identity lock and current local date
+  const instructions = buildCompanionRealtimeInstructions({ language: 'zh', appName: 'Finder' });
+  assert(instructions.includes('IDENTITY LOCK: You are Klaus Screen Companion'), 'instructions must include top-level identity lock');
+  assert(instructions.includes('Current local date and time:'), 'instructions must inject local date/time');
+  assert(instructions.includes(String(new Date().getFullYear())), 'instructions must contain current local year');
+
+  // MC-06: Late same-turn transcription.completed must NOT preempt active batch_actions,
+  // while a genuinely new bidi turn or new utterance DOES preempt.
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ bidiTurnId: 'bt-101', utterance: '打开系统设置' }, 'bt-101', '打开系统设置'),
+    false,
+    'same user_bidi_turn_id must not self-preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ bidiTurnId: 'bt-101', utterance: '开' }, 'bt-101', '你帮我开'),
+    false,
+    'same bidi turn with fuller final transcript must not self-preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '所在地区啊' }, undefined, '那你根据定位获取我所在地区啊'),
+    false,
+    'suffix-matching late transcript without bidi id must not self-preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ bidiTurnId: 'bt-101', utterance: '打开系统设置' }, 'bt-102', '算了别点了'),
+    true,
+    'different user_bidi_turn_id must preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '打开系统设置' }, undefined, '停一下换个窗口'),
+    true,
+    'unrelated new utterance must preempt',
+  );
+
+  // IX-08: Companion session registration persists in isCompanionSession across clearCompanionSession
+  const tmpDir = mkdtempSync(join(tmpdir(), 'klaus-d1-ix08-'));
+  try {
+    const registry = new ChannelRegistry();
+    const runtime = await createComputerUseRuntime(registry, {
+      configRoot: tmpDir,
+      currentTurn: () => undefined,
+      pip: () => undefined,
+      enabledChanged: async () => {},
+      createRecorderWindow: () => { throw new Error('unused'); },
+      registerRecorderOwner: () => {},
+      unregisterRecorderOwner: () => {},
+      recordingEnded: async () => {},
+      log: () => {},
+    });
+    try {
+      assertEqual(runtime.isCompanionSession('sess-d1-comp'), false, 'unregistered session is not companion');
+      runtime.registerCompanionSession('sess-d1-comp');
+      assertEqual(runtime.isCompanionSession('sess-d1-comp'), true, 'registered companion session must be detected');
+      runtime.clearCompanionSession('sess-d1-comp', { keepDeltaStream: false });
+      assertEqual(runtime.isCompanionSession('sess-d1-comp'), true, 'isCompanionSession must stay true after clearCompanionSession to suppress notifications');
+    } finally {
+      await runtime.shutdown();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // MC-02: Compiled Helper accepts KLAUS_HOST_PID + setExcludedWindowIds RPC cleanly
+  if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+    const native = new NativeComputerUse({
+      command: { executable: HELPER_PATH, args: [] },
+      platform: 'darwin',
+    });
+    await native.initialize();
+    try {
+      const res = await native.request({
+        resourceId: 'd1-exclude-test',
+        operationId: 'd1-set-excluded',
+        generation: 1,
+        sequence: 1,
+        method: 'setExcludedWindowIds',
+        args: { windowIds: [12345, 67890] },
+      }, AbortSignal.timeout(3000)) as { count?: number; hostPid?: number };
+      assertEqual(res.count, 2, 'setExcludedWindowIds must store 2 explicit window IDs');
+      assertEqual(res.hostPid, process.pid, 'helper must receive KLAUS_HOST_PID matching parent process.pid');
     } finally {
       await native.close();
     }

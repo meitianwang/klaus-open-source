@@ -200,7 +200,7 @@ import {
   type ReopenClosedActionResult,
 } from '../../contracts/window-restore';
 import { DesktopPetRuntime } from './desktop-pet';
-import { DesktopPetRealtime, registerCompanionRealtimeHandlers, registerPetRealtimeHandlers } from '../pets/realtime';
+import { DesktopPetRealtime, registerCompanionRealtimeHandlers, registerPetRealtimeHandlers, shouldPreemptDelegatedVoiceTurn, type ActiveDelegatedVoiceTurn } from '../pets/realtime';
 import { registerVoiceChatHandlers } from '../ipc/handlers/voice-chat';
 import { type PetRealtimeOptions } from '../../contracts/desktop-pet-voice';
 import { petVoiceTarget, petRealtimeSourceOptions, resolveSameSourceRealtimeProvider } from '../pets/realtime-source';
@@ -3590,10 +3590,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   notifications = new DesktopNotifications({
     focused: options.notificationFixture?.focused ?? (() => [...mainWindows.values()].some(owner => !owner.isDestroyed() && owner.isFocused())), setting,
     rendererId: id => state.bindings().find(row => row.engineId === id)?.rendererId,
-    isBackground: id => (cronRuntime?.isRunSession(id) ?? false) || (bots?.isCatalogHiddenSession(id) ?? false),
+    isBackground: id => (cronRuntime?.isRunSession(id) ?? false) || (bots?.isCatalogHiddenSession(id) ?? false) || (computerUse?.isCompanionSession(id) ?? false),
     isPrivate: id => retiredPrivateSessions.isPrivateThread(id),
     pendingPresentation: (id, terminalId) => sessions.hasPendingNotificationWork(id, terminalId, events.agentTasks.activeConversations()),
-    suppressOutcome: (id, turnId, failed) => shouldSuppressBotRoutedCompletion(id, turnId, Boolean(failed)),
+    suppressOutcome: (id, turnId, failed) => shouldSuppressBotRoutedCompletion(id, turnId, Boolean(failed)) || (computerUse?.isCompanionSession(id) ?? false),
     show: options.notificationFixture?.show ?? (notice => nativeNotifications.show(notice)),
     sound: kind => emit('notify:sound', kind), log: message => log.write('notification', message),
     broadcast: (channel, payload) => emit(channel, payload),
@@ -3971,6 +3971,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     if (!quickDeliveryTargets.has(value.submissionId)) quickDeliveryTargets.set(value.submissionId, focusedMainWindow().webContents.id);
     return quickDelivery.submit(value, signal).finally(() => quickDeliveryTargets.delete(value.submissionId));
   };
+  const activeDelegatedBidiTurnBySession = new Map<string, ActiveDelegatedVoiceTurn>();
   let lastCompanionSessionId: string | undefined;
   let companionPrewarmFlight: Promise<string | undefined> | undefined;
   let cachedCompanionForeground: { capturedAtMs: number; value: { appName: string; bundleId?: string; windowTitle?: string } | undefined } | undefined;
@@ -4063,6 +4064,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     createWindow: createQuickInputWindow, pageUrl: appUrl('quick-input.html'),
     workArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     language: () => setting('language') || edition.defaultLanguage || app.getLocale().split('-')[0],
+    onExcludedWindowIdsChange: ids => computerUse?.setExcludedWindowIds(ids),
     registerOwner: owner => {
       const id = owner.webContents.id; windows.register(id, 'quick-input'); broadcaster.addTarget({ id, role: 'quick-input' });
     },
@@ -5092,9 +5094,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
-          // Only drop stale local queued desktop actions; never send session/realtimeInterrupt
-          // here because frameless protocols deliver transcription.completed AFTER delegation.created.
-          if (computerUse?.isControlling(event.sessionId)) {
+          const completedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
+            ? event.payload.user_bidi_turn_id.trim() || undefined
+            : undefined;
+          // Only preempt pending local desktop actions when the completed transcription
+          // belongs to a genuinely NEW voice turn — never interrupt the currently active
+          // delegated turn when its own late turn.done transcription arrives (MC-06).
+          if (
+            computerUse?.isControlling(event.sessionId)
+            && shouldPreemptDelegatedVoiceTurn(activeDelegatedBidiTurnBySession.get(event.sessionId), completedBidiTurnId, transcript)
+          ) {
             computerUse.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
           }
           if (shouldCaptureCompanionFirstFrame(transcript) || transcript.length >= 2) {
@@ -5107,12 +5116,25 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else if (event.kind === 'task.queued' || event.kind === 'task.started') {
         lastCompanionSessionId = event.sessionId;
+        const queuedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
+          ? event.payload.user_bidi_turn_id.trim() || undefined
+          : undefined;
+        const queuedUtterance = typeof event.payload?.utterance === 'string'
+          ? event.payload.utterance.trim() || undefined
+          : undefined;
+        const prev = activeDelegatedBidiTurnBySession.get(event.sessionId);
+        activeDelegatedBidiTurnBySession.set(event.sessionId, {
+          bidiTurnId: queuedBidiTurnId ?? prev?.bidiTurnId,
+          utterance: queuedUtterance ?? prev?.utterance,
+        });
         computerUse?.registerCompanionSession(event.sessionId);
       } else if (event.kind === 'task.superseded') {
+        activeDelegatedBidiTurnBySession.delete(event.sessionId);
         computerUse?.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
       } else if (event.kind === 'task.event') {
         const nested = object(event.payload?.event);
         if (nested && (nested.result !== undefined || nested.error !== undefined)) {
+          activeDelegatedBidiTurnBySession.delete(event.sessionId);
           computerUse?.clearCompanionSession(event.sessionId, { keepDeltaStream: true });
         }
       }
@@ -5123,6 +5145,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!live) {
         companionVoicePhase = 'idle';
         lastSyncedRealtimeContextDigest = '';
+        activeDelegatedBidiTurnBySession.clear();
         computerUse?.clearCompanionSession(lastCompanionSessionId);
         void computerUse?.stopCompanionDeltaStream().catch(() => {});
         if (realtimeContextSyncTimer) {

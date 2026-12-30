@@ -251,6 +251,8 @@ export interface QuickInputDependencies {
   onHide?(ownerId: number): void;
   /** Invoked whenever the island window transitions between visible and hidden so secondary banners stay suppressed or re-arm safely. */
   onVisibilityChange?(visible: boolean): void;
+  /** Invoked whenever the set of visible macOS host overlay CGWindowIDs changes for SCContentFilter exclusion. */
+  onExcludedWindowIdsChange?(windowIds: number[]): void;
   /** Returns true while a continuous voice session is active so blur collapses instead of hiding. */
   isVoiceActive?(): boolean;
   log(message: string): void;
@@ -457,9 +459,26 @@ export class QuickInputRuntime {
     if (!owner.window.isDestroyed()) owner.window.hide();
     try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
     try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
+    this.notifyExcludedWindowIds();
     void this.detach(owner).then(result => {
       if (!result.complete) this.deps.log('Quick input voice owner has not drained');
     }).catch(error => this.deps.log(errorText(error)));
+  }
+  private notifyExcludedWindowIds(): void {
+    if (!this.deps.onExcludedWindowIdsChange) return;
+    const ids: number[] = [];
+    for (const owner of this.owners) {
+      if (owner.destroyed || owner.window.isDestroyed()) continue;
+      try {
+        const mediaId = typeof owner.window.getMediaSourceId === 'function' ? owner.window.getMediaSourceId() : '';
+        const match = /^window:(\d+):/.exec(mediaId);
+        if (match) {
+          const wid = Number(match[1]);
+          if (Number.isInteger(wid) && wid > 0) ids.push(wid);
+        }
+      } catch { /* ignore */ }
+    }
+    try { this.deps.onExcludedWindowIdsChange(ids); } catch { /* ignore */ }
   }
   private create(): Owner {
     const window = this.deps.createWindow();
@@ -472,6 +491,9 @@ export class QuickInputRuntime {
       window.setAlwaysOnTop(true, 'floating');
       window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
     }
+    this.notifyExcludedWindowIds();
+    window.on('show', () => this.notifyExcludedWindowIds());
+    window.on('closed', () => this.notifyExcludedWindowIds());
     window.on('blur', () => {
       this.deps.onFocusChange?.(false);
       // AppKit may deliver the previous hide's blur after show/focus has completed.
@@ -502,6 +524,7 @@ export class QuickInputRuntime {
       this.showing?.abort.abort();
       try { this.deps.onHide?.(owner.id); } catch { /* ignore */ }
       try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
+      this.notifyExcludedWindowIds();
       if (owner.attached) void this.detach(owner).catch(error => this.deps.log(errorText(error)));
     });
     window.on('moved', () => {

@@ -97,6 +97,7 @@ export interface NativeRequest {
     | 'systemSettingsWindowBounds'
     | 'foregroundWindow'
     | 'evaluatePrivacyRedaction'
+    | 'setExcludedWindowIds'
     | 'overlayStatus'
     | 'overlayCompanionIsland'
     | 'overlayReceiptCard'

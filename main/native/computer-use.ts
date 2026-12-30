@@ -167,6 +167,7 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'systemSettingsWindowBounds',
   'foregroundWindow',
   'evaluatePrivacyRedaction',
+  'setExcludedWindowIds',
   'overlayStatus',
   'overlayCompanionIsland',
   'overlayReceiptCard',
@@ -198,6 +199,7 @@ export class NativeComputerUse implements ComputerUseBackend {
   private audioSupported = false;
   private persistentSessionSupported = false;
   private nativeOverlaySupported = false;
+  private excludedWindowIds: number[] = [];
   private persistent?: {
     child: ChildProcessWithoutNullStreams;
     ready: Promise<void>;
@@ -316,6 +318,30 @@ export class NativeComputerUse implements ComputerUseBackend {
     this.pending.add(task); void task.finally(() => this.pending.delete(task)).catch(() => {});
     this.pump(); return task;
   }
+  /** Update the set of host overlay CGWindowIDs excluded from macOS SCContentFilter captures. */
+  setExcludedWindowIds(windowIds: readonly number[]): void {
+    const normalized = [...new Set(windowIds.filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+    if (
+      normalized.length === this.excludedWindowIds.length
+      && normalized.every((id, idx) => id === this.excludedWindowIds[idx])
+    ) {
+      return;
+    }
+    this.excludedWindowIds = normalized;
+    this.pushExcludedWindowIdsToPersistent();
+  }
+  private pushExcludedWindowIdsToPersistent(): void {
+    if (!this.supported || !this.persistentSessionSupported || this.closing) return;
+    if (!this.persistent || this.persistent.closed) return;
+    void this.request({
+      resourceId: this.passwordResource,
+      operationId: randomUUID(),
+      generation: 1,
+      sequence: ++this.passwordSequence,
+      method: 'setExcludedWindowIds',
+      args: { windowIds: this.excludedWindowIds },
+    }, AbortSignal.timeout(2000)).catch(() => {});
+  }
   /** Stop any resident capture stream inside the persistent macOS helper (best-effort). */
   invalidateCapture(): void {
     const session = this.persistent;
@@ -357,7 +383,8 @@ export class NativeComputerUse implements ComputerUseBackend {
   }
   private ensurePersistentSession(command: ComputerUseHelperCommand): NonNullable<NativeComputerUse['persistent']> {
     if (this.persistent && !this.persistent.closed) return this.persistent;
-    const child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: command.env ?? process.env });
+    const spawnEnv = { ...(command.env ?? process.env), KLAUS_HOST_PID: String(process.pid) };
+    const child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv });
     let resolveReady!: () => void;
     let rejectReady!: (err: Error) => void;
     const ready = new Promise<void>((res, rej) => { resolveReady = res; rejectReady = rej; });
@@ -419,6 +446,9 @@ export class NativeComputerUse implements ComputerUseBackend {
               isReady = true;
               clearTimeout(readyTimer);
               resolveReady();
+              if (this.excludedWindowIds.length > 0) {
+                this.pushExcludedWindowIdsToPersistent();
+              }
               continue;
             }
           } catch { /* fall through */ }

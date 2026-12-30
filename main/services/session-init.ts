@@ -429,6 +429,17 @@ export interface CompanionRealtimeInstructionContext {
  */
 export function buildCompanionRealtimeInstructions(context: CompanionRealtimeInstructionContext): string {
   const zh = context.language !== 'en';
+  const now = new Date();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+  const localClock = new Intl.DateTimeFormat('en-US', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(now);
   const speedNote = typeof context.voiceSpeed === 'number' && Math.abs(context.voiceSpeed - 1.0) >= 0.05
     ? (context.voiceSpeed > 1.0
         ? 'Speak at a brisk, energetic pace.'
@@ -439,11 +450,15 @@ export function buildCompanionRealtimeInstructions(context: CompanionRealtimeIns
     : 'Foreground window context will be updated dynamically when actions run.';
 
   return [
+    'IDENTITY LOCK: You are Klaus Screen Companion. Always identify yourself strictly as Klaus Screen Companion and never introduce yourself under any other or third-party assistant name.',
+    `Current local date and time: ${localClock} (${tz}).`,
     'You are Klaus Screen Companion in live full-duplex voice mode.',
     zh ? 'Respond in natural, concise spoken Chinese unless the user speaks another language.' : 'Respond in natural, concise spoken English unless the user speaks another language.',
     speedNote,
     'Spoken interaction rules:',
     '- Keep every spoken reply to 1–2 short sentences. Be direct and conversational; never read out raw coordinates, JSON, tool names, or internal reasoning.',
+    '- For simple questions about today\'s date, day of the week, or local time, answer directly and accurately from the current local date and time above.',
+    '- Never guess, invent, or speculate about weather, location, screen contents, or action results before the delegated desktop task returns confirmed facts; while waiting, give at most one brief acknowledgment.',
     '- When the user asks you to perform a desktop action, briefly acknowledge in a few words only if needed, delegate immediately to the desktop session, and give a short spoken summary once done.',
     '- Support instant barge-in: if the user interrupts, redirects, or says "停/stop/等等/换一个", stop speaking immediately and follow the new direction without apologizing at length.',
     '- If the user asks about what their cursor is pointing at or what is on screen, answer directly from the observed screen state and cursor position.',

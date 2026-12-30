@@ -304,6 +304,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const activeStepLabels = new Map<string, string>();
   let latestReceipt: QuickInputTurnReceipt | undefined;
   let activeCompanionSessionId: string | undefined;
+  const knownCompanionSessions = new Set<string>();
 
   const formatActiveStepLabel = (toolName: string, args: Record<string, unknown>, lang: 'zh' | 'en'): string => {
     const appName = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
@@ -1804,9 +1805,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     markCompanionSession(sessionId: string): void {
       if (!sessionId) return;
       policy.markCompanionSession(sessionId);
+      knownCompanionSessions.add(sessionId);
     },
     isCompanionSession(sessionId: string): boolean {
-      return policy.isCompanionSession(sessionId);
+      if (!sessionId) return false;
+      return knownCompanionSessions.has(sessionId) || policy.isCompanionSession(sessionId) || activeCompanionSessionId === sessionId;
     },
     syncBannerVisibility(): void {
       syncControlBannerVisibility();
@@ -1999,6 +2002,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     registerCompanionSession(sessionId: string): void {
       if (!sessionId) return;
       policy.markCompanionSession(sessionId);
+      knownCompanionSessions.add(sessionId);
       lastReceiptsBySession.delete(sessionId);
       latestReceipt = undefined;
       activeCompanionSessionId = sessionId;
@@ -2007,6 +2011,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       }
       void startCompanionDeltaStream(sessionId);
       deps.onControlStateChange?.();
+    },
+    setExcludedWindowIds(windowIds: readonly number[]): void {
+      native.setExcludedWindowIds(windowIds);
     },
     clearCompanionSession(sessionId?: string, options?: { keepDeltaStream?: boolean }): void {
       if (!activeCompanionSessionId) return;

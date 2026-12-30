@@ -1,6 +1,7 @@
 const modifiers: Record<string, string> = {
   super: 'super', meta: 'meta', cmd: 'cmd', command: 'command', controlormeta: 'controlormeta',
   ctrl: 'ctrl', control: 'control', alt: 'alt', option: 'option', shift: 'shift',
+  fn: 'fn', globe: 'fn',
   super_l: 'super_l', super_r: 'super_r', meta_l: 'meta_l', meta_r: 'meta_r',
   control_l: 'control_l', control_r: 'control_r', alt_l: 'alt_l', alt_r: 'alt_r', shift_l: 'shift_l', shift_r: 'shift_r',
 };

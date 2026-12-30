@@ -784,7 +784,8 @@ export function validateDesktopAction(name: string, args: Row): Row {
     case 'desktop_click': {
       const result: Row = point(args);
       result.click_count = args.click_count === undefined ? 1 : number(args.click_count, 'click_count', 1, 3, true);
-      const button = typeof args.mouse_button === 'string' ? args.mouse_button.trim().toLowerCase() : args.mouse_button;
+      const rawButton = args.mouse_button !== undefined ? args.mouse_button : args.button;
+      const button = typeof rawButton === 'string' ? rawButton.trim().toLowerCase() : rawButton;
       result.mouse_button = enumValue(typeof button === 'string' ? ({ l: 'left', r: 'right', m: 'middle' } as Record<string, string>)[button] ?? button : button, 'mouse_button', ['left', 'right', 'middle'], 'left');
       if (args.duration !== undefined) result.duration = number(args.duration, 'duration', 0, 30);
       const confirmReason = optionalConfirmReason(args);
@@ -813,8 +814,13 @@ export function validateDesktopAction(name: string, args: Row): Row {
     }
     case 'desktop_paste': return { text: string(args.text, 'text', 50_000, true), format: enumValue(args.format, 'format', ['text', 'md', 'html'], 'text') };
     case 'desktop_drag': {
-      if (!Array.isArray(args.path) || args.path.length < 2 || args.path.length > 16) throw new Error('The desktop drag path needs between 2 and 16 points');
-      return { path: args.path.map(item => point(object(item, 'drag path point'), 'path x', 'path y')) };
+      const rawPath = Array.isArray(args.path)
+        ? args.path
+        : (args.from_x !== undefined && args.from_y !== undefined && args.to_x !== undefined && args.to_y !== undefined)
+          ? [{ x: args.from_x, y: args.from_y }, { x: args.to_x, y: args.to_y }]
+          : undefined;
+      if (!Array.isArray(rawPath) || rawPath.length < 2 || rawPath.length > 16) throw new Error('The desktop drag path needs between 2 and 16 points');
+      return { path: rawPath.map(item => point(object(item, 'drag path point'), 'path x', 'path y')) };
     }
     case 'desktop_drag_handle': {
       const op = enumValue(args.op, 'drag handle op', ['start', 'move_to', 'end'], '');
@@ -1190,14 +1196,21 @@ export class ComputerUseConnector {
           if (args.include_cursor !== undefined && typeof args.include_cursor !== 'boolean') {
             throw new Error('Invalid Computer Use include_cursor');
           }
+          if (args.include_ax_tree !== undefined && typeof args.include_ax_tree !== 'boolean') {
+            throw new Error('Invalid Computer Use include_ax_tree');
+          }
           const includeCursor = args.include_cursor !== false;
           const imageDetail = parseImageDetail(args.image_detail);
           const cropRegion = parseCropRegion(args.crop_region);
           const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0x7fffffff, true);
           const rawViewMode = args.view_mode === undefined
             ? undefined
-            : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays', 'active_window'], 'all_displays');
-          const viewMode = rawViewMode === 'active_window' ? 'active_display' : rawViewMode;
+            : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays', 'active_window', 'full'], 'all_displays');
+          const viewMode = rawViewMode === 'active_window'
+            ? 'active_display'
+            : rawViewMode === 'full'
+              ? 'all_displays'
+              : rawViewMode;
           let cropFraction: { x: number; y: number; width: number; height: number } | undefined;
           if (cropRegion) {
             if (!owner.desktop) throw new Error('crop_region requires a previous desktop screenshot in this session');
@@ -1734,6 +1747,9 @@ export class ComputerUseConnector {
         }
         if (args.include_cursor !== undefined && typeof args.include_cursor !== 'boolean') {
           throw new Error('Invalid batch_actions include_cursor');
+        }
+        if (args.include_ax_tree !== undefined && typeof args.include_ax_tree !== 'boolean') {
+          throw new Error('Invalid batch_actions include_ax_tree');
         }
         const stopOnFocusChange = args.stop_on_focus_change !== false;
         const observeAfter = args.observe_after !== false;

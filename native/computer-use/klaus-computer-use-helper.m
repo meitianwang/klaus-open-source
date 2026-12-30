@@ -497,6 +497,69 @@ static BOOL IsHostOverlayTitle(NSString *title) {
         || [title isEqualToString:@"Klaus Companion Notes"];
 }
 
+static pid_t HostPid(void) {
+    static pid_t CachedHostPid = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *raw = NSProcessInfo.processInfo.environment[@"KLAUS_HOST_PID"];
+        long parsed = raw.length ? strtol(raw.UTF8String, NULL, 10) : 0;
+        CachedHostPid = (parsed > 0 && parsed <= INT_MAX) ? (pid_t)parsed : 0;
+    });
+    return CachedHostPid > 0 ? CachedHostPid : Parent;
+}
+
+static NSObject *ExcludedWindowIdsLock(void) {
+    static NSObject *Lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ Lock = [NSObject new]; });
+    return Lock;
+}
+
+static NSMutableSet<NSNumber *> *ExcludedWindowIdsStore(void) {
+    static NSMutableSet<NSNumber *> *Store = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ Store = [NSMutableSet set]; });
+    return Store;
+}
+
+static NSSet<NSNumber *> *CopyExcludedWindowIds(void) {
+    @synchronized(ExcludedWindowIdsLock()) {
+        return [ExcludedWindowIdsStore() copy];
+    }
+}
+
+static NSString *SortedWindowIdSignature(NSArray<SCWindow *> *windows) {
+    if (!windows.count) return @"";
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray arrayWithCapacity:windows.count];
+    for (SCWindow *win in windows) {
+        [ids addObject:@(win.windowID)];
+    }
+    [ids sortUsingSelector:@selector(compare:)];
+    return [ids componentsJoinedByString:@","];
+}
+
+static BOOL ShouldExcludeSCWindow(SCWindow *win, BOOL excludeHostUi, NSSet<NSNumber *> *explicitIds, BOOL *outIsPrivacy) {
+    if (outIsPrivacy) *outIsPrivacy = NO;
+    pid_t selfPid = getpid();
+    pid_t hostPid = HostPid();
+    pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
+    NSString *title = win.title ?: @"";
+    if (excludeHostUi) {
+        if (ownerPid == selfPid) return YES;
+        if (win.windowID != kCGNullWindowID && [explicitIds containsObject:@(win.windowID)]) return YES;
+        if ((ownerPid == Parent || ownerPid == hostPid) && IsHostOverlayTitle(title)) return YES;
+    }
+    NSString *bundleId = win.owningApplication.bundleIdentifier ?: @"";
+    NSString *appName = win.owningApplication.applicationName ?: @"";
+    if (IsPrivacyProtectedBundleId(bundleId)
+        || IsPrivacyProtectedBundleId(appName)
+        || IsPrivateBrowsingTitleForBundle(title, bundleId)) {
+        if (outIsPrivacy) *outIsPrivacy = YES;
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL IsSystemChromeBundleId(NSString *bundleId, NSString *ownerName) {
     NSString *b = bundleId.lowercaseString ?: @"";
     NSString *o = ownerName.lowercaseString ?: @"";
@@ -4260,40 +4323,63 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     }
     // Use live CGWindowListCopyWindowInfo (~1 ms) in authoritative front-to-back z-order for
     // both live host-overlay cache invalidation and z-order-aware privacy redaction.
+    pid_t hostPid = HostPid();
+    NSSet<NSNumber *> *explicitExcludedIds = CopyExcludedWindowIds();
     NSArray *liveWindowInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    if (excludeHostUi) {
+    {
         NSMutableSet<NSNumber *> *cachedWinIds = [NSMutableSet setWithCapacity:content.windows.count];
         for (SCWindow *win in content.windows) [cachedWinIds addObject:@(win.windowID)];
-        BOOL missingLiveHostOverlay = NO;
+        BOOL missingLiveExcluded = NO;
         for (NSDictionary *info in liveWindowInfos) {
-            pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-            if (ownerPid != selfPid && ownerPid != Parent) continue;
-            NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
-            if (!IsHostOverlayTitle(title)) continue;
             CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-            if (wid != kCGNullWindowID && ![cachedWinIds containsObject:@(wid)]) {
-                missingLiveHostOverlay = YES;
+            if (wid == kCGNullWindowID || [cachedWinIds containsObject:@(wid)]) continue;
+            pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
+            NSString *bundleId = CachedBundleByPid[@(ownerPid)] ?: @"";
+            NSString *ownerName = Text(info[(__bridge NSString *)kCGWindowOwnerName]);
+            BOOL isHost = excludeHostUi && (
+                ownerPid == selfPid
+                || [explicitExcludedIds containsObject:@(wid)]
+                || ((ownerPid == Parent || ownerPid == hostPid) && IsHostOverlayTitle(title))
+            );
+            BOOL isPriv = IsPrivacyProtectedBundleId(bundleId)
+                || IsPrivacyProtectedBundleId(ownerName)
+                || IsPrivateBrowsingTitleForBundle(title, bundleId);
+            if (isHost || isPriv) {
+                missingLiveExcluded = YES;
                 break;
             }
         }
-        if (missingLiveHostOverlay && DisplayPool) {
+        if (missingLiveExcluded && DisplayPool) {
             content = [DisplayPool shareableContentAllowingCache:NO];
         }
     }
     NSMutableArray<SCWindow *> *excludedOverlays = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *scExcludedPrivacyIds = [NSMutableSet set];
     for (SCWindow *win in content.windows) {
-        pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
-        NSString *title = win.title ?: @"";
-        if (excludeHostUi && (ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
+        BOOL isPriv = NO;
+        if (ShouldExcludeSCWindow(win, excludeHostUi, explicitExcludedIds, &isPriv)) {
             [excludedOverlays addObject:win];
+            if (isPriv && win.windowID != kCGNullWindowID) {
+                [scExcludedPrivacyIds addObject:@(win.windowID)];
+            }
         }
     }
     NSUInteger visibleProtectedWindowCount = 0;
+    // Filter out privacy windows already excluded cleanly by SCContentFilter so we never paint
+    // black rectangles over foreground windows, while preserving z-order redaction for any
+    // residual protected window that ScreenCaptureKit did not enumerate.
+    NSMutableArray *residualPrivacyInfos = [NSMutableArray arrayWithCapacity:liveWindowInfos.count];
+    for (NSDictionary *info in liveWindowInfos) {
+        CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        if (wid != kCGNullWindowID && [scExcludedPrivacyIds containsObject:@(wid)]) continue;
+        [residualPrivacyInfos addObject:info];
+    }
     NSMutableArray<NSValue *> *redactionRects = CollectVisiblePrivacyRedactionRectsFromInfos(
-        liveWindowInfos,
+        residualPrivacyInfos,
         CachedBundleByPid,
         selfPid,
-        Parent,
+        hostPid,
         &visibleProtectedWindowCount
     );
 
@@ -4407,8 +4493,9 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             CGContextFillRect(ctx, CGRectMake(rx, ry, rw, rh));
             paintedAnyRedaction = YES;
         }
-        if (paintedAnyRedaction) {
-            redactedCount = visibleProtectedWindowCount > 0 ? visibleProtectedWindowCount : 1;
+        if (paintedAnyRedaction || scExcludedPrivacyIds.count > 0) {
+            NSUInteger totalProtected = scExcludedPrivacyIds.count + visibleProtectedWindowCount;
+            redactedCount = totalProtected > 0 ? totalProtected : 1;
         }
         BOOL includeCursor = [args[@"includeCursor"] isKindOfClass:NSNumber.class]
             ? [args[@"includeCursor"] boolValue]
@@ -4839,7 +4926,7 @@ static NSDictionary *Keys(void) {
         @"f8": @100, @"f9": @101, @"f10": @109, @"f11": @103, @"f12": @111, @"f13": @105, @"f14": @107, @"f15": @113, @"f16": @106,
         @"f17": @64, @"f18": @79, @"f19": @80, @"f20": @90, @"kp_0": @82, @"kp_1": @83, @"kp_2": @84, @"kp_3": @85, @"kp_4": @86,
         @"kp_5": @87, @"kp_6": @88, @"kp_7": @89, @"kp_8": @91, @"kp_9": @92, @"kp_enter": @76, @"kp_equal": @81,
-        @"kp_multiply": @67, @"kp_add": @69, @"kp_subtract": @78, @"kp_decimal": @65, @"kp_divide": @75, @"clear": @71, @"help": @114, @"caps_lock": @57};
+        @"kp_multiply": @67, @"kp_add": @69, @"kp_subtract": @78, @"kp_decimal": @65, @"kp_divide": @75, @"clear": @71, @"help": @114, @"caps_lock": @57, @"fn": @63, @"globe": @63};
 }
 static CGEventFlags Modifier(NSString *name) {
     NSString *norm = [name.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -4852,12 +4939,16 @@ static CGEventFlags Modifier(NSString *name) {
     if ([@[@"ctrl", @"control"] containsObject:norm]) return kCGEventFlagMaskControl;
     if ([@[@"alt", @"option", @"opt"] containsObject:norm]) return kCGEventFlagMaskAlternate;
     if ([norm isEqualToString:@"shift"]) return kCGEventFlagMaskShift;
+    if ([@[@"fn", @"globe"] containsObject:norm]) return kCGEventFlagMaskSecondaryFn;
     return 0;
 }
 static CGKeyCode ModifierCode(NSString *name) {
     CGEventFlags modifier = Modifier(name); BOOL right = [name hasSuffix:@"_r"];
-    return modifier == kCGEventFlagMaskCommand ? (right ? 54 : 55) : modifier == kCGEventFlagMaskControl ? (right ? 62 : 59)
-        : modifier == kCGEventFlagMaskAlternate ? (right ? 61 : 58) : (right ? 60 : 56);
+    return modifier == kCGEventFlagMaskCommand ? (right ? 54 : 55)
+        : modifier == kCGEventFlagMaskControl ? (right ? 62 : 59)
+        : modifier == kCGEventFlagMaskAlternate ? (right ? 61 : 58)
+        : modifier == kCGEventFlagMaskSecondaryFn ? 63
+        : (right ? 60 : 56);
 }
 static CGKeyCode CharacterKey(NSString *character, CGEventFlags *flags) {
     TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
@@ -4891,6 +4982,7 @@ static CGEventFlags HeldFlags(NSArray<NSNumber *> *held) {
         case 62: flags |= kCGEventFlagMaskControl | NX_DEVICERCTLKEYMASK; break;
         case 58: flags |= kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK; break;
         case 61: flags |= kCGEventFlagMaskAlternate | NX_DEVICERALTKEYMASK; break;
+        case 63: flags |= kCGEventFlagMaskSecondaryFn; break;
     }
     return flags;
 }
@@ -6951,6 +7043,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
 @property(nonatomic) double startedAtMs;
 @property(nonatomic) NSData *lastLumaGrid;
 @property(nonatomic) SCStream *stream;
+@property(nonatomic, copy) NSString *lastExcludedSignature;
+@property(nonatomic) double lastFilterCheckAtMs;
+@property(nonatomic) BOOL filterRefreshInFlight;
 @property(nonatomic) dispatch_queue_t sampleQueue;
 @property(nonatomic) dispatch_queue_t encodeQueue;
 @property(nonatomic) NSError *streamError;
@@ -7190,6 +7285,23 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     }
     if (!activeSnap || pausedSnap) return;
 
+    // Periodically refresh SCContentFilter on live display streams when excluded host
+    // overlays or privacy-protected windows appear/disappear (MC-03).
+    BOOL shouldCheckFilter = NO;
+    @synchronized(self) {
+        if (self.windowId == 0 && !self.filterRefreshInFlight && (capturedAtMs - self.lastFilterCheckAtMs) >= 500.0) {
+            self.filterRefreshInFlight = YES;
+            self.lastFilterCheckAtMs = capturedAtMs;
+            shouldCheckFilter = YES;
+        }
+    }
+    if (shouldCheckFilter) {
+        __weak KlausDeltaFrameStream *weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [weakSelf refreshContentFilterAsync];
+        });
+    }
+
     NSDictionary *secPre = SecureInputStatusEx(NO);
     BOOL secProtected = simSecSnap || [secPre[@"active"] boolValue];
 
@@ -7305,13 +7417,16 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     }
     if (!target) target = content.displays.firstObject;
     if (!target) return nil;
-    pid_t selfPid = getpid();
     NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    NSSet<NSNumber *> *explicitExcludedIds = CopyExcludedWindowIds();
     for (SCWindow *w in content.windows) {
-        pid_t owner = w.owningApplication ? w.owningApplication.processID : 0;
-        if ((owner == selfPid || owner == Parent) && IsHostOverlayTitle(w.title ?: @"")) {
+        if (ShouldExcludeSCWindow(w, YES, explicitExcludedIds, NULL)) {
             [excluded addObject:w];
         }
+    }
+    @synchronized(self) {
+        self.lastExcludedSignature = SortedWindowIdSignature(excluded);
+        self.lastFilterCheckAtMs = NowMs();
     }
     if (outDisplayId) *outDisplayId = target.displayID;
     if (outWindowId) *outWindowId = 0;
@@ -7322,6 +7437,62 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     if (outW) *outW = MAX((NSUInteger)64, ((NSUInteger)llround(srcW * scale)) & ~(NSUInteger)1);
     if (outH) *outH = MAX((NSUInteger)64, ((NSUInteger)llround(srcH * scale)) & ~(NSUInteger)1);
     return [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+}
+
+- (void)refreshContentFilterAsync {
+    SCStream *liveStream = nil;
+    uint32_t dispId = 0;
+    uint32_t winId = 0;
+    NSString *prevSig = @"";
+    @synchronized(self) {
+        if (!self.active || !self.stream || self.windowId != 0) {
+            self.filterRefreshInFlight = NO;
+            return;
+        }
+        liveStream = self.stream;
+        dispId = self.displayId;
+        winId = self.windowId;
+        prevSig = self.lastExcludedSignature ?: @"";
+    }
+    @try {
+        SCShareableContent *content = [self fetchShareableContent];
+        if (!content) return;
+        SCDisplay *target = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == dispId) { target = d; break; }
+        }
+        if (!target) target = content.displays.firstObject;
+        if (!target) return;
+        NSSet<NSNumber *> *explicitIds = CopyExcludedWindowIds();
+        NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+        for (SCWindow *w in content.windows) {
+            if (ShouldExcludeSCWindow(w, YES, explicitIds, NULL)) {
+                [excluded addObject:w];
+            }
+        }
+        NSString *nextSig = SortedWindowIdSignature(excluded);
+        if ([nextSig isEqualToString:prevSig]) return;
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        __block BOOL updated = NO;
+        [liveStream updateContentFilter:filter completionHandler:^(NSError *error) {
+            (void)error;
+            updated = YES;
+        }];
+        double limit = CFAbsoluteTimeGetCurrent() + 0.8;
+        while (!updated && CFAbsoluteTimeGetCurrent() < limit) {
+            struct timespec ts = {0, 2000000};
+            nanosleep(&ts, NULL);
+        }
+        @synchronized(self) {
+            if (self.stream == liveStream && self.windowId == winId) {
+                self.lastExcludedSignature = nextSig;
+            }
+        }
+    } @finally {
+        @synchronized(self) {
+            self.filterRefreshInFlight = NO;
+        }
+    }
 }
 
 - (NSDictionary *)stopSynchronously {
@@ -7587,6 +7758,38 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
 @end
 
 static KlausDeltaFrameStream *ActiveDeltaFrameStream = nil;
+
+static NSDictionary *SetExcludedWindowIdsRpc(NSDictionary *args) {
+    id rawIds = args[@"windowIds"];
+    NSMutableSet<NSNumber *> *next = [NSMutableSet set];
+    if ([rawIds isKindOfClass:NSArray.class]) {
+        for (id entry in (NSArray *)rawIds) {
+            if ([entry isKindOfClass:NSNumber.class]) {
+                uint32_t wid = [entry unsignedIntValue];
+                if (wid > 0) [next addObject:@(wid)];
+            }
+        }
+    }
+    @synchronized(ExcludedWindowIdsLock()) {
+        [ExcludedWindowIdsStore() setSet:next];
+    }
+    if (ActiveDeltaFrameStream) {
+        BOOL canRefresh = NO;
+        @synchronized(ActiveDeltaFrameStream) {
+            if (ActiveDeltaFrameStream.active && ActiveDeltaFrameStream.windowId == 0 && !ActiveDeltaFrameStream.filterRefreshInFlight) {
+                ActiveDeltaFrameStream.filterRefreshInFlight = YES;
+                canRefresh = YES;
+            }
+        }
+        if (canRefresh) {
+            KlausDeltaFrameStream *streamRef = ActiveDeltaFrameStream;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                [streamRef refreshContentFilterAsync];
+            });
+        }
+    }
+    return @{@"count": @(next.count), @"hostPid": @(HostPid())};
+}
 
 static NSDictionary *StartDeltaFrameStreamRpc(NSDictionary *args) {
     if (!ActiveDeltaFrameStream) ActiveDeltaFrameStream = [KlausDeltaFrameStream new];
@@ -8458,6 +8661,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
                         else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
                         else if ([method isEqualToString:@"evaluatePrivacyRedaction"]) result = EvaluatePrivacyRedactionRpc(args);
+                        else if ([method isEqualToString:@"setExcludedWindowIds"]) result = SetExcludedWindowIdsRpc(args);
                         else Fail(@"Unknown Computer Use native method");
                         Check();
                         response[@"ok"] = @YES;

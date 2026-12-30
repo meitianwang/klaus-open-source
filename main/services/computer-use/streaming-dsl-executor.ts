@@ -63,7 +63,7 @@ function stripSingleSideSuffix(token: string): string {
   return token;
 }
 
-function classifyCanonicalModifier(token: string): 'cmd' | 'ctrl' | 'alt' | 'shift' | null {
+function classifyCanonicalModifier(token: string): 'cmd' | 'ctrl' | 'alt' | 'shift' | 'fn' | null {
   const stripped = stripSingleSideSuffix(token);
   if (
     stripped === 'cmd' || stripped === 'command' || stripped === 'meta'
@@ -75,6 +75,7 @@ function classifyCanonicalModifier(token: string): 'cmd' | 'ctrl' | 'alt' | 'shi
   if (stripped === 'ctrl' || stripped === 'control') return 'ctrl';
   if (stripped === 'alt' || stripped === 'option' || stripped === 'opt') return 'alt';
   if (stripped === 'shift') return 'shift';
+  if (stripped === 'fn' || stripped === 'globe') return 'fn';
   return null;
 }
 

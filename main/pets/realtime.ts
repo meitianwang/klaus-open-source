@@ -9,6 +9,38 @@ export interface PreparedPetRealtime {
   protocol?: PetRealtimeProtocol; transcriptSource?: PetTranscriptSource; voice?: string;
   instructions?: string;
 }
+export interface ActiveDelegatedVoiceTurn {
+  bidiTurnId?: string;
+  utterance?: string;
+}
+
+/**
+ * Decide whether an incoming `conversation.item.input_audio_transcription.completed`
+ * event belongs to a NEW user voice turn (and should preempt stale queued desktop
+ * actions) or is the late final transcription of the CURRENTLY executing delegated
+ * turn (which must NOT interrupt its own `batch_actions`).
+ */
+export function shouldPreemptDelegatedVoiceTurn(
+  active: ActiveDelegatedVoiceTurn | undefined,
+  completedBidiTurnId: string | undefined,
+  completedTranscript: string,
+): boolean {
+  if (!active) return true;
+  if (completedBidiTurnId && active.bidiTurnId) {
+    return completedBidiTurnId !== active.bidiTurnId;
+  }
+  const compactNew = completedTranscript.replace(/\s+/g, '');
+  const compactActive = (active.utterance ?? '').replace(/\s+/g, '');
+  if (
+    compactNew
+    && compactActive
+    && (compactNew === compactActive || compactNew.endsWith(compactActive) || compactActive.endsWith(compactNew))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export interface PetRealtimeDependencies {
   owns(ownerId: number): boolean;
   visible(ownerId: number): boolean;

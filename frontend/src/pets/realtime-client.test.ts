@@ -406,4 +406,60 @@ describe('engine-mediated websocket voice', () => {
     await row.client.dispose();
     expect(row.client.hasReservedPeer()).toBe(false);
   });
+
+  test('hangup release stops remote output stream and peer receiver tracks, and stop(true) clears reserved peer', async () => {
+    let remoteTrackStopped = 0;
+    let receiverTrackStopped = 0;
+    let createdPeers = 0;
+    let currentChannel: { onopen?: () => void; close(): void } | undefined;
+    let currentPeer: {
+      onconnectionstatechange?: () => void;
+      ontrack?: (event: { streams: MediaStream[] }) => void;
+      connectionState: string;
+      getReceivers(): Array<{ track: { onended: unknown; stop(): void } }>;
+      getSenders(): Array<{ track: null }>;
+      close(): void;
+    } | undefined;
+    const row = fixture();
+    row.options.enablePeerReservation = true;
+    row.options.peer = () => {
+      createdPeers += 1;
+      const channel = { readyState: 'connecting', onopen: undefined as (() => void) | undefined, close() { this.readyState = 'closed'; } };
+      currentChannel = channel;
+      const peer = {
+        connectionState: 'new',
+        onconnectionstatechange: undefined as (() => void) | undefined,
+        ontrack: undefined as ((event: { streams: MediaStream[] }) => void) | undefined,
+        addTrack: () => ({}),
+        createDataChannel: () => channel,
+        createOffer: async () => ({ sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' }),
+        setLocalDescription: async () => {},
+        setRemoteDescription: async () => {},
+        getReceivers: () => [{ track: { onended: null, stop() { receiverTrackStopped += 1; } } }],
+        getSenders: () => [{ track: null }],
+        close() { this.connectionState = 'closed'; },
+      };
+      currentPeer = peer;
+      return peer as unknown as RTCPeerConnection;
+    };
+
+    await row.client.start();
+    const remoteStream = {
+      getTracks: () => [{ onended: null, stop() { remoteTrackStopped += 1; } }],
+      getAudioTracks: () => [],
+    } as unknown as MediaStream;
+    currentPeer!.ontrack?.({ streams: [remoteStream] });
+    currentPeer!.connectionState = 'connected';
+    currentPeer!.onconnectionstatechange?.();
+    currentChannel!.onopen?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Terminate stop must release remote output stream tracks, peer receiver tracks, and clear reserved peer.
+    await row.client.stop(true);
+    expect(remoteTrackStopped).toBeGreaterThanOrEqual(1);
+    expect(receiverTrackStopped).toBeGreaterThanOrEqual(1);
+    expect(row.client.hasReservedPeer()).toBe(false);
+    expect(createdPeers).toBe(1);
+  });
 });
