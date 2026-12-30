@@ -271,7 +271,7 @@ h.test('screen-collaboration exclusive channels are isolated from main', async (
     for (const role of roles.roles()) {
       const result = await router.route(caller(role), channel, []);
       assertEqual(result.ok, role === 'main' || role === 'quick-input', role + ' access to ' + channel);
-      if (!result.ok) assertEqual(result.error.code, FORBIDDEN_CHANNEL_CODE, 'unrelated role is refused');
+      if (!result.ok) assertEqual(result.error.error.code, FORBIDDEN_CHANNEL_CODE, 'unrelated role is refused');
     }
   }
   for (const role of roles.roles()) {
