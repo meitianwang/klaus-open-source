@@ -1,6 +1,8 @@
 /* Keep window resets local without outranking component styles. */
 :root[data-klaus-window="pet"] {
   color-scheme: light dark;
+  --pet-blur: 28px;
+  --pet-bar-blur: 30px;
   --pet-bg: rgba(250, 250, 250, 0.91);
   --pet-fg: #1c1c1e;
   --pet-muted: #777980;
@@ -9,6 +11,10 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 13px;
   color: var(--pet-fg);
+}
+:root[data-klaus-window="pet"][data-pet-windows] {
+  --pet-blur: 6px;
+  --pet-bar-blur: 6px;
 }
 @media (prefers-color-scheme: dark) {
   :root[data-klaus-window="pet"] {
@@ -117,8 +123,8 @@
   border-radius: 25px;
   background: var(--pet-bg);
   box-shadow: var(--pet-shadow);
-  backdrop-filter: blur(30px) saturate(1.5);
-  -webkit-backdrop-filter: blur(30px) saturate(1.5);
+  backdrop-filter: blur(var(--pet-bar-blur)) saturate(1.5);
+  -webkit-backdrop-filter: blur(var(--pet-bar-blur)) saturate(1.5);
   touch-action: none;
   order: -1;
 }
@@ -242,8 +248,8 @@
   border: 1px solid var(--pet-border);
   border-radius: 23px;
   box-shadow: 0 4px 14px #0000000a;
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(var(--pet-blur));
+  -webkit-backdrop-filter: blur(var(--pet-blur));
   flex: none;
   min-height: 50px;
   touch-action: pan-y;
@@ -608,8 +614,8 @@
   max-width: 100%;
   border: 1px solid var(--pet-border);
   background: var(--pet-bg);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
+  backdrop-filter: blur(var(--pet-blur));
+  -webkit-backdrop-filter: blur(var(--pet-blur));
   border-radius: 21px;
   padding: 12px 13px;
   box-shadow: var(--pet-shadow);
@@ -690,7 +696,7 @@
   border: 1px solid var(--pet-border);
   border-radius: 10px;
   background: var(--pet-bg);
-  backdrop-filter: blur(28px);
+  backdrop-filter: blur(var(--pet-blur));
 }
 .pet-attachment-chip img {
   width: 36px;
@@ -724,7 +730,7 @@
   flex-direction: column;
   gap: 3px;
   background: var(--pet-bg);
-  backdrop-filter: blur(28px);
+  backdrop-filter: blur(var(--pet-blur));
   border: 1px solid var(--pet-border);
   border-radius: 14px;
   padding: 5px;
@@ -744,7 +750,7 @@
 }
 .pet-screenshot-picker {
   background: var(--pet-bg);
-  backdrop-filter: blur(28px);
+  backdrop-filter: blur(var(--pet-blur));
   border: 1px solid var(--pet-border);
   border-radius: 15px;
   padding: 10px;

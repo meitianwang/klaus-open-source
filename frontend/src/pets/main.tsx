@@ -40,6 +40,7 @@ import type { PetLiveVoiceState } from "../../../contracts/desktop-pet-voice";
 import "./pet.css";
 
 installTabFocusPolicy();
+if (navigator.userAgent.includes("Windows")) document.documentElement.dataset.petWindows = "";
 
 export const INITIAL_PET_STATE: PetState = {
   settings: { ...DEFAULT_PET_SETTINGS },

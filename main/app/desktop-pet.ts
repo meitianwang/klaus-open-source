@@ -111,6 +111,7 @@ export class DesktopPetRuntime {
   private layoutRevision = 0;
   private inputShapeApplied = false;
   private lastPointer: PetPoint | undefined;
+  private lastMotion = 0;
   private activeDisplayBounds: PetRect | undefined;
   private detachedTimer: NodeJS.Timeout | undefined;
   private previousWindow: BrowserWindow | null = null;
@@ -366,8 +367,15 @@ export class DesktopPetRuntime {
   }
   private updatePointerTracking(): void {
     const win = this.window;
-    if (!win || win.isDestroyed() || !win.isVisible() || !this.ready) { if (this.proximity) clearInterval(this.proximity); this.proximity = undefined; this.lastPointer = undefined; return; }
-    if (!this.proximity) { this.proximity = setInterval(() => this.updatePointer(), 32); this.proximity.unref(); }
+    if (!win || win.isDestroyed() || !win.isVisible() || !this.ready) { if (this.proximity) clearTimeout(this.proximity); this.proximity = undefined; this.lastPointer = undefined; return; }
+    if (this.proximity) return;
+    const delay = this.drag || this.menuOpen || Date.now() - this.lastMotion < 500 ? 32 : 160;
+    this.proximity = setTimeout(() => {
+      this.proximity = undefined;
+      this.updatePointer();
+      this.updatePointerTracking();
+    }, delay);
+    this.proximity.unref();
   }
   private updatePointer(): void {
     const win = this.window; if (!win || win.isDestroyed()) return;
@@ -377,7 +385,7 @@ export class DesktopPetRuntime {
     const interactive = Boolean(this.drag || this.menuOpen || this.regions.some(rect => containsPoint(rect, local)));
     const ignore = this.inputShapeApplied ? false : !interactive;
     if (ignore !== this.passThrough || this.forwarding !== ignore) { win.setIgnoreMouseEvents(ignore, { forward: ignore }); this.passThrough = ignore; this.forwarding = ignore; }
-    if (this.ready && (this.lastPointer?.x !== local.x || this.lastPointer?.y !== local.y)) { this.lastPointer = local; this.deps.emit?.('desktop-pet:pointer', local); }
+    if (this.ready && (this.lastPointer?.x !== local.x || this.lastPointer?.y !== local.y)) { this.lastMotion = Date.now(); this.lastPointer = local; this.deps.emit?.('desktop-pet:pointer', local); }
   }
   private positionWindow(): void {
     const win = this.window; if (!win || win.isDestroyed() || this.nativeDragStop) return;
@@ -668,7 +676,7 @@ export class DesktopPetRuntime {
       }; tick();
     });
   }
-  private stopPointer(): void { if (this.proximity) clearInterval(this.proximity); this.proximity = undefined; this.stopOutside?.(); this.stopOutside = undefined; }
+  private stopPointer(): void { if (this.proximity) clearTimeout(this.proximity); this.proximity = undefined; this.stopOutside?.(); this.stopOutside = undefined; }
   async shutdown(): Promise<void> {
     if (this.quitting) return; this.cancelFocus(); this.cancelNativeDrag(); this.setKeyboard(undefined, false); this.clearDetachedPosition(); this.cancelFade(); this.clearHiddenCleanup(); this.quitting = true; this.cancelMomentum(); this.stopPointer(); this.stopShortcut?.(); this.stopShortcut = undefined;
     if (this.persistTimer) clearTimeout(this.persistTimer);
