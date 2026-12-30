@@ -5114,7 +5114,23 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (event.payload) {
           computerUse?.handleRealtimeDslEvent(event.sessionId, event.payload);
         }
-      } else if (event.kind === 'task.queued' || event.kind === 'task.started') {
+      } else if (event.kind === 'task.queued') {
+        lastCompanionSessionId = event.sessionId;
+        const queuedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
+          ? event.payload.user_bidi_turn_id.trim() || undefined
+          : undefined;
+        const queuedUtterance = typeof event.payload?.utterance === 'string'
+          ? event.payload.utterance.trim() || undefined
+          : undefined;
+        // Never inherit a previous delegated turn's bidiTurnId/utterance on a fresh task.queued (D1-FIX-09).
+        activeDelegatedBidiTurnBySession.set(event.sessionId, {
+          turnId: event.turnId,
+          bidiTurnId: queuedBidiTurnId,
+          utterance: queuedUtterance,
+          queuedAtMs: Date.now(),
+        });
+        computerUse?.registerCompanionSession(event.sessionId);
+      } else if (event.kind === 'task.started') {
         lastCompanionSessionId = event.sessionId;
         const queuedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
           ? event.payload.user_bidi_turn_id.trim() || undefined
@@ -5123,9 +5139,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           ? event.payload.utterance.trim() || undefined
           : undefined;
         const prev = activeDelegatedBidiTurnBySession.get(event.sessionId);
+        const sameTurn = Boolean(prev?.turnId && event.turnId && prev.turnId === event.turnId);
         activeDelegatedBidiTurnBySession.set(event.sessionId, {
-          bidiTurnId: queuedBidiTurnId ?? prev?.bidiTurnId,
-          utterance: queuedUtterance ?? prev?.utterance,
+          turnId: event.turnId ?? (sameTurn ? prev?.turnId : undefined),
+          bidiTurnId: queuedBidiTurnId ?? (sameTurn ? prev?.bidiTurnId : undefined),
+          utterance: queuedUtterance ?? (sameTurn ? prev?.utterance : undefined),
+          queuedAtMs: sameTurn ? (prev?.queuedAtMs ?? Date.now()) : Date.now(),
         });
         computerUse?.registerCompanionSession(event.sessionId);
       } else if (event.kind === 'task.superseded') {
@@ -5194,6 +5213,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
     }).catch(() => {});
   };
+  let lastSyncedRealtimeClockMinute = '';
+  const formatLocalClockMinute = (now: Date): string => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const offsetMin = -now.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const absOff = Math.abs(offsetMin);
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || `UTC${sign}${pad(Math.floor(absOff / 60))}:${pad(absOff % 60)}`;
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} (${weekdays[now.getDay()]}) ${pad(now.getHours())}:${pad(now.getMinutes())} (${tz})`;
+  };
   syncCompanionRealtimeContext = (): void => {
     if (!companionRealtime?.reserved() || realtimeContextSyncInFlight || !computerUse) return;
     realtimeContextSyncInFlight = true;
@@ -5204,14 +5233,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const notes = computerUse!.taskNotes.list().slice(0, 4);
         const fgPart = fg ? `${fg.appName}|${fg.windowTitle ?? ''}` : '';
         const notesPart = notes.map(n => `${n.id}:${n.updatedAt}`).join(',');
+        const clockMinute = formatLocalClockMinute(new Date());
+        const clockChanged = clockMinute !== lastSyncedRealtimeClockMinute;
         const digest = `${fgPart}##${notesPart}`;
-        if (!digest || digest === '##' || digest === lastSyncedRealtimeContextDigest) return;
-        lastSyncedRealtimeContextDigest = digest;
+        const contextChanged = Boolean(digest && digest !== '##' && digest !== lastSyncedRealtimeContextDigest);
+        if (!contextChanged && !clockChanged) return;
+        if (contextChanged) lastSyncedRealtimeContextDigest = digest;
+        if (clockChanged) lastSyncedRealtimeClockMinute = clockMinute;
         const lines: string[] = [];
-        if (fg) {
+        if (clockChanged) {
+          lines.push(`Updated local date and time: ${clockMinute}.`);
+        }
+        if (contextChanged && fg) {
           lines.push(`Updated foreground window: ${fg.appName}${fg.windowTitle ? ` — ${fg.windowTitle.slice(0, 120)}` : ''}.`);
         }
-        if (notes.length > 0) {
+        if (contextChanged && notes.length > 0) {
           lines.push(`Shared task notes: ${notes.map(n => `${n.title}: ${n.content.slice(0, 120)}`).join(' | ')}`);
         }
         if (lines.length > 0) {
@@ -5222,6 +5258,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     })();
   };
+  // Hydrate persisted engine `role='companion'` sessions into computerUse on startup so
+  // DesktopNotifications stays silent across restarts (D1-FIX-17).
+  void sessions.hydrateCompanionSessions().then(ids => {
+    for (const id of ids) computerUse?.markCompanionSession(id);
+  }).catch(() => {});
   early.add(() => {
     if (realtimeContextSyncTimer) {
       clearInterval(realtimeContextSyncTimer);

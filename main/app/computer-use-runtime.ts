@@ -1,4 +1,5 @@
-import { app, nativeImage, screen, shell, type BrowserWindow } from 'electron';
+import { app, BrowserWindow, nativeImage, screen, shell } from 'electron';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -304,7 +305,107 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const activeStepLabels = new Map<string, string>();
   let latestReceipt: QuickInputTurnReceipt | undefined;
   let activeCompanionSessionId: string | undefined;
+  const companionSessionsFile = join(deps.configRoot, 'companion-sessions.json');
   const knownCompanionSessions = new Set<string>();
+  const persistKnownCompanionSessions = (): void => {
+    try {
+      mkdirSync(deps.configRoot, { recursive: true });
+      const items = [...knownCompanionSessions].slice(-500);
+      const tmp = `${companionSessionsFile}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ sessions: items }), { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, companionSessionsFile);
+    } catch {
+      /* best-effort persistence */
+    }
+  };
+  try {
+    if (existsSync(companionSessionsFile)) {
+      const parsed = JSON.parse(readFileSync(companionSessionsFile, 'utf8')) as { sessions?: unknown };
+      if (Array.isArray(parsed?.sessions)) {
+        for (const entry of parsed.sessions) {
+          if (typeof entry === 'string' && entry.trim()) {
+            knownCompanionSessions.add(entry.trim());
+          }
+        }
+      }
+    }
+  } catch {
+    /* ignore corrupt cache */
+  }
+  const hostOverlayTitles = new Set<string>([
+    'Klaus Computer Use',
+    'Klaus Computer Use Cursor',
+    'Klaus Computer Use Confirm',
+    'Klaus Computer Use Diagnostics',
+    'Klaus Computer Use Yield',
+    'Klaus Permission Guide',
+    'Klaus Permission Veil',
+    'Klaus Permission Arrow',
+    'Klaus Screen Guide',
+    'Klaus Screen Companion',
+    'Klaus Quick Input',
+    'Klaus Desktop Canvas',
+    'Klaus Companion Notes',
+    'Klaus Pet',
+    'Klaus Voice Chat',
+    'Klaus Skill Recording',
+  ]);
+  let explicitOverlayWindowIds: number[] = [];
+  let lastMergedOverlaySignature = '';
+  const extractWindowCgId = (win: BrowserWindow): number | undefined => {
+    if (process.platform !== 'darwin' || win.isDestroyed()) return undefined;
+    try {
+      const mediaId = win.getMediaSourceId();
+      const match = /^window:(\d+):/.exec(mediaId);
+      if (!match) return undefined;
+      const wid = Number(match[1]);
+      return Number.isInteger(wid) && wid > 0 ? wid : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const syncMergedExcludedWindowIds = (): void => {
+    const merged = new Set<number>(explicitOverlayWindowIds);
+    try {
+      if (typeof BrowserWindow?.getAllWindows === 'function') {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win || win.isDestroyed()) continue;
+          const title = typeof win.getTitle === 'function' ? win.getTitle() : '';
+          if (!hostOverlayTitles.has(title)) continue;
+          const wid = extractWindowCgId(win);
+          if (wid !== undefined) merged.add(wid);
+        }
+      }
+    } catch {
+      /* BrowserWindow may be unavailable in non-Electron Node unit tests */
+    }
+    const sorted = [...merged].sort((a, b) => a - b);
+    const sig = sorted.join(',');
+    if (sig === lastMergedOverlaySignature) return;
+    lastMergedOverlaySignature = sig;
+    native.setExcludedWindowIds(sorted);
+  };
+  const attachOverlayWindowListeners = (win: BrowserWindow): void => {
+    try {
+      const refresh = () => syncMergedExcludedWindowIds();
+      win.on('show', refresh);
+      win.on('hide', refresh);
+      win.on('closed', refresh);
+      win.on('page-title-updated', refresh);
+      syncMergedExcludedWindowIds();
+    } catch { /* ignore */ }
+  };
+  const onBrowserWindowCreated = (_event: unknown, win: BrowserWindow): void => {
+    attachOverlayWindowListeners(win);
+  };
+  try {
+    if (typeof app?.on === 'function') {
+      app.on('browser-window-created', onBrowserWindowCreated);
+    }
+    if (typeof BrowserWindow?.getAllWindows === 'function') {
+      for (const win of BrowserWindow.getAllWindows()) attachOverlayWindowListeners(win);
+    }
+  } catch { /* non-Electron test harness */ }
 
   const formatActiveStepLabel = (toolName: string, args: Record<string, unknown>, lang: 'zh' | 'en'): string => {
     const appName = typeof args.app === 'string' && args.app.trim() ? args.app.trim() : undefined;
@@ -434,6 +535,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       signal.throwIfAborted(); await deps.enabledChanged(signal);
     },
   });
+  for (const id of knownCompanionSessions) {
+    policy.markCompanionSession(id);
+  }
   const desktopCanvases = new DesktopCanvasWindowManager({
     log: message => deps.log('desktop-canvas-windows', message),
     allowCapture: () => policy.get().companionAllowModelSeeUi,
@@ -1805,7 +1909,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     markCompanionSession(sessionId: string): void {
       if (!sessionId) return;
       policy.markCompanionSession(sessionId);
-      knownCompanionSessions.add(sessionId);
+      if (!knownCompanionSessions.has(sessionId)) {
+        knownCompanionSessions.add(sessionId);
+        persistKnownCompanionSessions();
+      }
     },
     isCompanionSession(sessionId: string): boolean {
       if (!sessionId) return false;
@@ -2002,7 +2109,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     registerCompanionSession(sessionId: string): void {
       if (!sessionId) return;
       policy.markCompanionSession(sessionId);
-      knownCompanionSessions.add(sessionId);
+      if (!knownCompanionSessions.has(sessionId)) {
+        knownCompanionSessions.add(sessionId);
+        persistKnownCompanionSessions();
+      }
       lastReceiptsBySession.delete(sessionId);
       latestReceipt = undefined;
       activeCompanionSessionId = sessionId;
@@ -2013,7 +2123,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       deps.onControlStateChange?.();
     },
     setExcludedWindowIds(windowIds: readonly number[]): void {
-      native.setExcludedWindowIds(windowIds);
+      explicitOverlayWindowIds = [...new Set(windowIds.filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+      lastMergedOverlaySignature = '';
+      syncMergedExcludedWindowIds();
     },
     clearCompanionSession(sessionId?: string, options?: { keepDeltaStream?: boolean }): void {
       if (!activeCompanionSessionId) return;
@@ -2156,6 +2268,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     shutdown(): Promise<{ complete: boolean }> {
       if (shutdownFlight) return shutdownFlight;
       closing = true;
+      try { if (typeof app?.off === 'function') app.off('browser-window-created', onBrowserWindowCreated); } catch { /* ignore */ }
       setNativeSymbolicHotKeyHandler(null);
       setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }

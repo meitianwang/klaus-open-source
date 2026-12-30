@@ -1391,6 +1391,7 @@ export const COMPANION_CORE_TOOLS = [
       required: ['steps'],
       properties: {
         mode: { type: 'string', enum: ['desktop', 'ax'] },
+        app: { type: 'string' },
         observe_after: { type: 'boolean' },
         include_ax_tree: { type: 'boolean' },
         steps: {

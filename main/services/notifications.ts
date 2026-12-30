@@ -190,7 +190,10 @@ export class DesktopNotifications {
   private suppressOutcome(id: string, turnId?: string, failed?: boolean): boolean {
     try {
       const suppressed = this.deps.suppressOutcome?.(id, turnId, failed) ?? false;
-      if (suppressed) this.deps.log(`Notification delivery ${JSON.stringify({ sessionId: id, turnId, reason: 'bot-routed-task' })}`);
+      if (suppressed) {
+        const reason = this.deps.isBackground(id) ? 'background-session' : 'bot-routed-task';
+        this.deps.log(`Notification delivery ${JSON.stringify({ sessionId: id, turnId, reason })}`);
+      }
       return suppressed;
     } catch {
       return false;
@@ -216,6 +219,10 @@ export class DesktopNotifications {
     if (channel !== 'permission:request' && channel !== 'elicit:request' && channel !== 'planning-input:requested') return;
     const value = object(raw), id = string(value.sessionId), requestId = string(value.requestId);
     if (!id || !requestId || !this.first(`${channel}:${requestId}`)) return;
+    if (this.deps.isBackground(id)) {
+      this.deps.log(`Notification input suppressed ${JSON.stringify({ sessionId: id, channel, reason: 'background-session' })}`);
+      return;
+    }
     const detail = channel === 'permission:request' ? string(value.message) : channel === 'planning-input:requested'
       ? (Array.isArray(value.questions) ? value.questions.map(question => string(object(question).question)).filter(Boolean).join('\n') : '')
       : string(value.prompt) || string(value.message);

@@ -10,9 +10,13 @@ export interface PreparedPetRealtime {
   instructions?: string;
 }
 export interface ActiveDelegatedVoiceTurn {
+  turnId?: string;
   bidiTurnId?: string;
   utterance?: string;
+  queuedAtMs?: number;
 }
+
+const DELEGATED_TURN_FALLBACK_WINDOW_MS = 2500;
 
 /**
  * Decide whether an incoming `conversation.item.input_audio_transcription.completed`
@@ -24,17 +28,24 @@ export function shouldPreemptDelegatedVoiceTurn(
   active: ActiveDelegatedVoiceTurn | undefined,
   completedBidiTurnId: string | undefined,
   completedTranscript: string,
+  nowMs = Date.now(),
 ): boolean {
   if (!active) return true;
   if (completedBidiTurnId && active.bidiTurnId) {
     return completedBidiTurnId !== active.bidiTurnId;
   }
+  if (active.queuedAtMs !== undefined && nowMs - active.queuedAtMs > DELEGATED_TURN_FALLBACK_WINDOW_MS) {
+    return true;
+  }
   const compactNew = completedTranscript.replace(/\s+/g, '');
   const compactActive = (active.utterance ?? '').replace(/\s+/g, '');
+  // Only suppress when the late final transcript equals or strictly extends (ends with)
+  // the delegated fragment — never suppress short interjections like "停" or "好" whose
+  // text happens to match the tail of a longer active utterance (D1-FIX-10).
   if (
     compactNew
     && compactActive
-    && (compactNew === compactActive || compactNew.endsWith(compactActive) || compactActive.endsWith(compactNew))
+    && (compactNew === compactActive || compactNew.endsWith(compactActive))
   ) {
     return false;
   }

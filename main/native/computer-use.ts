@@ -262,7 +262,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     const task = new Promise<boolean>(resolve => {
       const operationId = randomUUID(), sequence = ++this.passwordSequence;
       let child: ChildProcessWithoutNullStreams;
-      try { child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: command.env ?? process.env }); }
+      try { child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...(command.env ?? process.env), KLAUS_HOST_PID: String(process.pid) } }); }
       catch { resolve(false); return; }
       let output = '', failed = false;
       const timer = setTimeout(() => { failed = true; child.kill('SIGKILL'); }, 5000);
@@ -399,6 +399,7 @@ export class NativeComputerUse implements ComputerUseBackend {
       closed: false,
     };
     let isReady = false;
+    let pendingExcludedSyncOpId: string | undefined;
     const readyTimer = setTimeout(() => {
       if (!isReady) {
         const err = new Error('Computer Use persistent session timed out');
@@ -440,15 +441,47 @@ export class NativeComputerUse implements ComputerUseBackend {
         session.buffer = session.buffer.slice(nl + 1);
         if (!line) continue;
         if (!isReady) {
+          if (pendingExcludedSyncOpId) {
+            try {
+              const syncAck = object(JSON.parse(line), 'excluded window sync ack');
+              if (syncAck.operationId === pendingExcludedSyncOpId) {
+                pendingExcludedSyncOpId = undefined;
+                isReady = true;
+                clearTimeout(readyTimer);
+                resolveReady();
+                continue;
+              }
+            } catch { /* fall through */ }
+            // Ignore unrelated push events while waiting for the inline handshake sync ack.
+            if (parseDeltaFrameLine(line) || parseCompanionGestureLine(line) || parseOverlayActionLine(line)) {
+              continue;
+            }
+            this.killPersistent(session, false);
+            failSession(new Error('Computer Use persistent excluded-window handshake failed'));
+            return;
+          }
           try {
             const ack = object(JSON.parse(line), 'persistent session ack');
             if (ack.ok === true && ack.event === 'sessionReady') {
+              // Synchronize explicit host overlay CGWindowIDs BEFORE resolving session.ready so
+              // the very first capture/stream RPC after cold start or crash restart never runs
+              // with an empty exclusion list (D1-FIX-03).
+              if (this.excludedWindowIds.length > 0 && !child.stdin.destroyed && child.stdin.writable) {
+                const opId = randomUUID();
+                pendingExcludedSyncOpId = opId;
+                child.stdin.write(`${JSON.stringify({
+                  resourceId: this.passwordResource,
+                  operationId: opId,
+                  generation: 1,
+                  sequence: ++this.passwordSequence,
+                  method: 'setExcludedWindowIds',
+                  args: { windowIds: this.excludedWindowIds },
+                })}\n`);
+                continue;
+              }
               isReady = true;
               clearTimeout(readyTimer);
               resolveReady();
-              if (this.excludedWindowIds.length > 0) {
-                this.pushExcludedWindowIdsToPersistent();
-              }
               continue;
             }
           } catch { /* fall through */ }
@@ -618,7 +651,7 @@ export class NativeComputerUse implements ComputerUseBackend {
       return;
     }
     let child: ChildProcessWithoutNullStreams;
-    try { child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: command.env ?? process.env }); }
+    try { child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...(command.env ?? process.env), KLAUS_HOST_PID: String(process.pid) } }); }
     catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use helper failed to spawn')); this.pump(); return; }
     let broken: Error | undefined, chunks: Buffer[] = [], size = 0, stderrBytes = 0, killTimer: NodeJS.Timeout | undefined;
     const framed = (this.options.platform ?? process.platform) === 'win32';

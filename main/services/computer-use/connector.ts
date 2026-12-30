@@ -217,11 +217,12 @@ const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
 const noteTools = new Set(['write_task_note', 'read_task_notes']);
 export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 5000;
-const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
-const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
+const BATCH_AX_ACTIONS = new Set(['click', 'drag', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
+const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_drag', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
 const BATCH_DESKTOP_COMPACT_ALIASES: Readonly<Record<string, string>> = {
   click: 'desktop_click',
   move: 'desktop_move',
+  drag: 'desktop_drag',
   scroll: 'desktop_scroll',
   type_text: 'desktop_type_text',
   press_key: 'desktop_press_key',
@@ -326,7 +327,9 @@ function isDestructiveKeyChord(action: string, validated: Row): boolean {
   const rawKey = typeof validated.key === 'string' ? validated.key.trim().toLowerCase() : '';
   if (!rawKey) return false;
   const normalized = rawKey.split('+').map(part => part.trim()).filter(Boolean).join('+');
-  return DESTRUCTIVE_KEY_CHORDS.has(normalized);
+  return DESTRUCTIVE_KEY_CHORDS.has(normalized)
+    || isHighRiskKeyCombo(normalized)
+    || hasMalformedKeyChord(normalized);
 }
 
 function isRiskyKeyStep(action: string, validated: Row): boolean {
@@ -568,7 +571,8 @@ export function validateAction(name: string, args: Row): Row {
   if (['perform_secondary_action', 'set_value', 'select_text'].includes(name) || (args.element_index != null && args.element_index !== '')) result.element_index = string(args.element_index, 'element_index', 16);
   if (name === 'click') {
     result.click_count = args.click_count === undefined ? 1 : number(args.click_count, 'click_count', 1, 5, true);
-    const button = typeof args.mouse_button === 'string' ? args.mouse_button.trim().toLowerCase() : args.mouse_button;
+    const rawButton = args.mouse_button !== undefined ? args.mouse_button : args.button;
+    const button = typeof rawButton === 'string' ? rawButton.trim().toLowerCase() : rawButton;
     result.mouse_button = enumValue(typeof button === 'string' ? ({ l: 'left', r: 'right', m: 'middle' } as Record<string, string>)[button] ?? button : button, 'mouse_button', ['left', 'right', 'middle'], 'left');
     if (args.key !== undefined) result.key = normalizeKeyChord(string(args.key, 'click key', 128));
     const confirmReason = optionalConfirmReason(args);
@@ -2339,7 +2343,20 @@ export class ComputerUseConnector {
               const pointerNote = !omitImage && postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
                 ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
                 : '';
-              const textBody = `${header}${focusNote}${pointerNote}${this.savedImageNotice(shotPath, 'leading')}`;
+              let batchAxNotice = '';
+              let batchAxPayload: Row | undefined;
+              if ((visionFallback || args.include_ax_tree === true) && postState.app?.pid && process.platform === 'darwin') {
+                try {
+                  const rawAx = await invoke('axState', { pid: postState.app.pid });
+                  if (rawAx && typeof rawAx === 'object' && !Array.isArray(rawAx)) {
+                    batchAxPayload = rawAx as Row;
+                    const elements = Array.isArray(batchAxPayload.elements) ? batchAxPayload.elements as Row[] : [];
+                    const topLines = elements.slice(0, 60).map(el => `[${String(el.ref ?? el.index ?? '')}] ${String(el.role ?? '')} ${String(el.title ?? el.label ?? el.value ?? '')}`.trim()).join('\n');
+                    batchAxNotice = `\n[ax_state rev=${String(batchAxPayload.axRevision ?? 0)} nodes=${elements.length}]\n${topLines}`;
+                  }
+                } catch { /* non-fatal when helper lacks axState */ }
+              }
+              const textBody = `${header}${focusNote}${pointerNote}${batchAxNotice}${this.savedImageNotice(shotPath, 'leading')}`;
               return {
                 content: omitImage
                   ? [{ type: 'text', text: textBody }]
@@ -2358,6 +2375,7 @@ export class ComputerUseConnector {
                   mimeType: postState.screenshot.mimeType,
                   saved: true,
                   ...(postState.pointer ? { pointer: postState.pointer } : {}),
+                  ...(batchAxPayload ? { axState: batchAxPayload } : {}),
                   ...(omitImage ? { imageOmitted: true } : {}),
                 },
                 _meta: {
@@ -2548,7 +2566,11 @@ export class ComputerUseConnector {
               } else if (step.action === 'click' || (step.action === 'scroll' && !stepAction.element_index)) {
                 values.point = coordinates(cached.snapshot, stepAction.x, stepAction.y);
               }
-              if (step.action === 'click') values.pointerSpeed = this.deps.policy.pointerSpeed();
+              if (step.action === 'drag') {
+                values.from = coordinates(cached.snapshot, stepAction.from_x, stepAction.from_y);
+                values.to = coordinates(cached.snapshot, stepAction.to_x, stepAction.to_y);
+              }
+              if (step.action === 'click' || step.action === 'drag') values.pointerSpeed = this.deps.policy.pointerSpeed();
               if (step.action === 'press_key' || step.action === 'type_text' || step.action === 'paste') {
                 const focused = cached.snapshot.elements.find(el => el.focused);
                 values.focusedElement = focused;

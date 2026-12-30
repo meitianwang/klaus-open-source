@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Bounds, Element, Row } from './types';
+import { hasMalformedKeyChord, isHighRiskKeyCombo } from './streaming-dsl-executor';
 
 export const IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS = 15_000;
 export const IN_PLACE_CONFIRM_CARD_WIDTH = 312;
@@ -247,7 +248,7 @@ export function classifyHighRiskAction(input: {
   }
 
   const normalizedKey = typeof input.key === 'string' ? input.key.trim().toLowerCase().replace(/\s+/g, '') : '';
-  if (normalizedKey && HIGH_RISK_KEY_CHORDS.has(normalizedKey)) {
+  if (normalizedKey && (HIGH_RISK_KEY_CHORDS.has(normalizedKey) || isHighRiskKeyCombo(normalizedKey) || hasMalformedKeyChord(normalizedKey))) {
     const isDeleteKey = normalizedKey.includes('backspace') || normalizedKey.includes('delete');
     return {
       highRisk: true,

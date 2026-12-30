@@ -13,7 +13,9 @@ import {
   type CompactDslDispatchEnvelope,
 } from '../main/services/computer-use/streaming-dsl-executor';
 import { buildMessageInput } from '../main/services/attachments';
-import { ComputerUseConnector, BATCH_WAIT_MAX_MS, validateDesktopAction } from '../main/services/computer-use/connector';
+import { ComputerUseConnector, BATCH_WAIT_MAX_MS, validateAction, validateDesktopAction } from '../main/services/computer-use/connector';
+import { classifyHighRiskAction } from '../main/services/computer-use/in-place-confirm';
+import { DesktopNotifications } from '../main/services/notifications';
 import { normalizeKeyChord } from '../main/services/computer-use/keys';
 import { COMPANION_CORE_TOOLS } from '../main/services/computer-use/tools';
 import { buildCompanionRealtimeInstructions } from '../main/services/session-init';
@@ -1737,11 +1739,67 @@ h.test('Batch D1: COMPANION_CORE_TOOLS schema-to-connector contract, fn/globe ch
     });
     await native.initialize();
     try {
+      // D1-FIX-03: Register excluded window IDs BEFORE the very first persistent RPC so
+      // cold-start handshake synchronizes setExcludedWindowIds before session.ready resolves.
+      native.setExcludedWindowIds([54321, 98765]);
+      // D1-FIX-01 & D1-FIX-02 & D1-FIX-04: First RPC on cold start must already see both
+      // HostPid (process.pid) and explicit excluded IDs; Klaus main window occludes buried
+      // Terminal (0 black rects), while Klaus overlay titles & explicit IDs do NOT occlude it.
+      const mainWindowCoversTerminal = await native.request({
+        resourceId: 'd1-fix02-test',
+        operationId: 'd1-fix02-main-occludes',
+        generation: 1,
+        sequence: 1,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 0, alpha: 1.0, ownerPid: process.pid, windowId: 11111, bundleId: 'com.klaus.desktop', ownerName: 'Klaus', title: 'Klaus', bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+            { layer: 0, alpha: 1.0, ownerPid: 99901, windowId: 22222, bundleId: 'com.apple.Terminal', ownerName: 'Terminal', title: 'zsh', bounds: { x: 100, y: 100, width: 600, height: 400 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as { protectedWindowCount?: number; rects?: unknown[] };
+      assertEqual(mainWindowCoversTerminal.protectedWindowCount, 0, 'D1-FIX-02: Klaus main window must occlude buried Terminal');
+      assertEqual(mainWindowCoversTerminal.rects?.length, 0, 'D1-FIX-02: Klaus main window must never be blacked out by buried Terminal');
+
+      // Explicit excluded window ID (synced BEFORE first RPC!) must NOT occlude Terminal
+      const explicitOverlayNoOcclude = await native.request({
+        resourceId: 'd1-fix03-test',
+        operationId: 'd1-fix03-explicit-id',
+        generation: 1,
+        sequence: 2,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 0, alpha: 1.0, ownerPid: process.pid, windowId: 54321, bundleId: 'com.klaus.desktop', ownerName: 'Klaus', title: 'Custom Floating Window', bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+            { layer: 0, alpha: 1.0, ownerPid: 99901, windowId: 22222, bundleId: 'com.apple.Terminal', ownerName: 'Terminal', title: 'zsh', bounds: { x: 100, y: 100, width: 600, height: 400 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as { protectedWindowCount?: number; rects?: unknown[] };
+      assertEqual(explicitOverlayNoOcclude.protectedWindowCount, 1, 'D1-FIX-03: pre-handshake setExcludedWindowIds must take effect on first RPC');
+
+      // D1-FIX-04: Additional host overlay titles must NOT act as occluders
+      for (const overlayTitle of ['Klaus Computer Use Yield', 'Klaus Pet', 'Klaus Voice Chat', 'Klaus Skill Recording']) {
+        const resOverlay = await native.request({
+          resourceId: 'd1-fix04-test',
+          operationId: `d1-fix04-${overlayTitle}`,
+          generation: 1,
+          sequence: 3,
+          method: 'evaluatePrivacyRedaction',
+          args: {
+            windows: [
+              { layer: 0, alpha: 1.0, ownerPid: process.pid, windowId: 33333, bundleId: 'com.klaus.desktop', ownerName: 'Klaus', title: overlayTitle, bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+              { layer: 0, alpha: 1.0, ownerPid: 99901, windowId: 22222, bundleId: 'com.apple.Terminal', ownerName: 'Terminal', title: 'zsh', bounds: { x: 100, y: 100, width: 600, height: 400 } },
+            ],
+          },
+        }, AbortSignal.timeout(3000)) as { protectedWindowCount?: number };
+        assertEqual(resOverlay.protectedWindowCount, 1, `D1-FIX-04: ${overlayTitle} must be treated as a host overlay, not a foreground occluder`);
+      }
+
       const res = await native.request({
         resourceId: 'd1-exclude-test',
         operationId: 'd1-set-excluded',
         generation: 1,
-        sequence: 1,
+        sequence: 4,
         method: 'setExcludedWindowIds',
         args: { windowIds: [12345, 67890] },
       }, AbortSignal.timeout(3000)) as { count?: number; hostPid?: number };
@@ -1750,6 +1808,184 @@ h.test('Batch D1: COMPANION_CORE_TOOLS schema-to-connector contract, fn/globe ch
     } finally {
       await native.close();
     }
+  }
+});
+
+h.test('Batch D1-Fix regressions: D1-FIX-10/11/12/13/14/17/18/19 contracts and security gates', async () => {
+  // D1-FIX-10: Short interjections matching the tail of an active utterance MUST preempt,
+  // and expired queuedAtMs windows (> 2500ms) MUST preempt.
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '帮我点一下然后停', queuedAtMs: 1000 }, undefined, '停', 1500),
+    true,
+    'D1-FIX-10: short interjection "停" must preempt active utterance ending with "停"',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '打开后点好', queuedAtMs: 1000 }, undefined, '好', 1500),
+    true,
+    'D1-FIX-10: short interjection "好" must preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '所在地区啊', queuedAtMs: 1000 }, undefined, '那你根据定位获取我所在地区啊', 4500),
+    true,
+    'D1-FIX-10: expired fallback window (> 2500ms) must preempt',
+  );
+  assertEqual(
+    shouldPreemptDelegatedVoiceTurn({ utterance: '所在地区啊', queuedAtMs: 1000 }, undefined, '那你根据定位获取我所在地区啊', 2200),
+    false,
+    'D1-FIX-10: late full transcript extending fragment within 2500ms window must not self-preempt',
+  );
+
+  // D1-FIX-13: batch_actions schema declares app for mode='ax' and validateAction('click') honors button alias
+  const batchTool = COMPANION_CORE_TOOLS.find(t => t.name === 'batch_actions') as { inputSchema: { properties: Record<string, unknown> } } | undefined;
+  assert(Boolean(batchTool && 'app' in batchTool.inputSchema.properties), 'D1-FIX-13: batch_actions schema must declare app');
+  const axClickRight = validateAction('click', { x: 40, y: 50, button: 'right' });
+  assertEqual(axClickRight.mouse_button, 'right', 'D1-FIX-13: validateAction(click) must normalize button alias');
+
+  // D1-FIX-14: fn/globe prefixed high-risk key chords MUST be flagged high-risk on MCP paths too
+  for (const chord of ['fn+cmd+backspace', 'globe+shift+delete', 'fn+cmd+q', 'fn+cmd+return', 'cmd+w', 'alt+f4']) {
+    const risk = classifyHighRiskAction({ action: 'desktop_press_key', key: chord });
+    assertEqual(risk.highRisk, true, `D1-FIX-14: classifyHighRiskAction must flag ${chord} as high-risk`);
+  }
+  assertEqual(classifyHighRiskAction({ action: 'desktop_press_key', key: 'ctrl+fn+right' }).highRisk, false, 'D1-FIX-14: safe tiling chord ctrl+fn+right must remain non-high-risk');
+
+  // D1-FIX-11 & D1-FIX-12 & D1-FIX-14 end-to-end via connector.call('batch_actions', ...)
+  const tmpConnectorDir = mkdtempSync(join(tmpdir(), 'klaus-d1-fix-conn-'));
+  try {
+    const tinyJpeg = '/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDABALChAYKDM9DAwOExo6PDcODRAYKDlFOA4RFh0zV1A+EhYlOERtZ00YIzdAUWhxXDFATldneXhlSFxfYnBkZ2P/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==';
+    const requestedMethods: Array<{ method: string; args: Record<string, unknown> }> = [];
+    const confirmPrompts: string[] = [];
+    const fakeBackend = {
+      availability: () => ({ available: true, platform: 'darwin', reason: '' }),
+      request: async (req: { method: string; args: Record<string, unknown> }) => {
+        requestedMethods.push({ method: req.method, args: req.args });
+        if (req.method === 'desktopState') {
+          return {
+            sourceWidth: 1440,
+            sourceHeight: 900,
+            virtualBounds: { x: 0, y: 0, width: 1440, height: 900 },
+            displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, width: 1440, height: 900, scale: 2, primary: true }],
+            app: { name: 'Finder', bundleId: 'com.apple.finder', path: '/System/Library/CoreServices/Finder.app', pid: 4242, input: 'Finder' },
+            screenshot: { data: tinyJpeg, mimeType: 'image/jpeg', width: 1, height: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 } },
+          };
+        }
+        if (req.method === 'batchExecute') {
+          const steps = Array.isArray(req.args.steps) ? req.args.steps : [];
+          return {
+            completedCount: steps.length,
+            results: steps.map((_s, idx) => ({ index: idx, ok: true })),
+          };
+        }
+        if (req.method === 'axState') {
+          return {
+            axRevision: 7,
+            elements: [{ ref: 'e1', role: 'AXButton', title: 'OK' }],
+          };
+        }
+        return {};
+      },
+      close: async () => ({ complete: true }),
+      loginPassword: { available: () => false, hasPassword: async () => false, prompt: async () => ({ cancelled: true, created: false, discard: async () => {} }), remove: async () => {} },
+    };
+    const policy = new ComputerUsePolicyService({
+      configRoot: tmpConnectorDir,
+      availability: fakeBackend.availability,
+      enabledChanged: async () => {},
+    });
+    await policy.setEnabled({ enabled: true });
+    const connector = new ComputerUseConnector({
+      backend: fakeBackend as unknown as import('../main/services/computer-use/types').ComputerUseBackend,
+      policy,
+      desktopAvailable: true,
+      saveScreenshot: () => join(tmpConnectorDir, 'shot.jpg'),
+      requestInPlaceConfirm: async req => {
+        confirmPrompts.push(req.actionLabel);
+        return { decision: 'deny', method: 'cancel', requestId: 'req-d1-fix14' };
+      },
+    });
+    connector.attachSession('sess-d1-fix-conn');
+    const ctx = {
+      sessionId: 'sess-d1-fix-conn',
+      turnId: 'turn-1',
+      signal: new AbortController().signal,
+      elicit: async () => ({ action: 'accept' as const }),
+    };
+    // Prime desktop observation first
+    await connector.call('get_desktop_screenshot', { view_mode: 'active_display' }, ctx);
+    // D1-FIX-11 & D1-FIX-12: batch_actions desktop mode accepts compact `drag` with from_x/y->to_x/y AND consumes include_ax_tree=true
+    const dragResult = await connector.call('batch_actions', {
+      mode: 'desktop',
+      include_ax_tree: true,
+      steps: [{ action: 'drag', from_x: 0, from_y: 0, to_x: 0.5, to_y: 0.5 }],
+    }, ctx);
+    const firstText = String((dragResult.content[0] as { text?: string })?.text ?? '');
+    assert(firstText.includes('[ax_state rev=7 nodes=1]'), `D1-FIX-12: batch_actions include_ax_tree=true must attach ax_state summary, got: ${firstText}`);
+    assert(Boolean((dragResult.structuredContent as { axState?: unknown })?.axState), 'D1-FIX-12: structuredContent.axState must be present');
+
+    // D1-FIX-14: batch_actions with fn+cmd+q MUST hit requestInPlaceConfirm (and deny instead of executing silently!)
+    let highRiskDenied = false;
+    try {
+      await connector.call('batch_actions', {
+        mode: 'desktop',
+        steps: [{ action: 'press_key', key: 'fn+cmd+q' }],
+      }, ctx);
+    } catch (err) {
+      highRiskDenied = String(err).includes('In-place confirmation denied');
+    }
+    assertEqual(highRiskDenied, true, 'D1-FIX-14: batch_actions fn+cmd+q must trigger in-place confirmation gate');
+    assert(confirmPrompts.length >= 1, 'D1-FIX-14: requestInPlaceConfirm must be called for fn+cmd+q');
+    await connector.close();
+  } finally {
+    rmSync(tmpConnectorDir, { recursive: true, force: true });
+  }
+
+  // D1-FIX-17 & D1-FIX-18: Companion session IDs persist across restart AND DesktopNotifications.input() stays silent
+  const tmpIxDir = mkdtempSync(join(tmpdir(), 'klaus-d1-fix-ix08-'));
+  try {
+    const makeRuntime = () => createComputerUseRuntime(new ChannelRegistry(), {
+      configRoot: tmpIxDir,
+      currentTurn: () => undefined,
+      pip: () => undefined,
+      enabledChanged: async () => {},
+      createRecorderWindow: () => { throw new Error('unused'); },
+      registerRecorderOwner: () => {},
+      unregisterRecorderOwner: () => {},
+      recordingEnded: async () => {},
+      log: () => {},
+    });
+    const rt1 = await makeRuntime();
+    rt1.markCompanionSession('sess-persisted-comp');
+    await rt1.shutdown();
+
+    // Simulate process restart with a brand-new runtime over the same configRoot
+    const rt2 = await makeRuntime();
+    try {
+      assertEqual(rt2.isCompanionSession('sess-persisted-comp'), true, 'D1-FIX-17: knownCompanionSessions must persist across restart');
+      const shown: unknown[] = [];
+      const sounds: unknown[] = [];
+      const notifications = new DesktopNotifications({
+        focused: () => false,
+        setting: () => 'true',
+        rendererId: id => id,
+        isBackground: id => rt2.isCompanionSession(id),
+        isPrivate: () => false,
+        show: n => { shown.push(n); return true; },
+        sound: k => { sounds.push(k); },
+        log: () => {},
+        broadcast: () => {},
+      });
+      notifications.input('permission:request', { sessionId: 'sess-persisted-comp', requestId: 'perm-1', message: 'Approve?' });
+      notifications.input('elicit:request', { sessionId: 'sess-persisted-comp', requestId: 'elicit-1', prompt: 'Answer?' });
+      assertEqual(shown.length, 0, 'D1-FIX-18: DesktopNotifications.input() must stay silent for companion sessions');
+      assertEqual(sounds.length, 0, 'D1-FIX-18: DesktopNotifications.input() must not play sound for companion sessions');
+      // Normal session must still notify when unfocused
+      notifications.input('permission:request', { sessionId: 'sess-normal-chat', requestId: 'perm-2', message: 'Approve normal?' });
+      assertEqual(shown.length, 1, 'D1-FIX-18: normal unfocused sessions must still receive input notifications');
+      notifications.close();
+    } finally {
+      await rt2.shutdown();
+    }
+  } finally {
+    rmSync(tmpIxDir, { recursive: true, force: true });
   }
 });
 

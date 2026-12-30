@@ -1108,13 +1108,17 @@ function stopRealtimeVoice(): void {
   }
 }
 
-function cancelAllVoice(): void {
+function cancelAllVoice(options?: { dispose?: boolean }): void {
   tier2ContinuousActive = false
   if (tier2RelistenTimer) {
     clearTimeout(tier2RelistenTimer)
     tier2RelistenTimer = undefined
   }
-  stopRealtimeVoice()
+  if (options?.dispose) {
+    void realtimeClient?.dispose().catch(() => {})
+  } else {
+    stopRealtimeVoice()
+  }
   cancelVoice()
   renderCompanion()
 }
@@ -2153,7 +2157,12 @@ window.addEventListener('blur', () => {
     setIslandForm('collapsed', { focusInput: false })
   }
 })
-window.addEventListener('pagehide', () => { pageGeneration++; islandVisible = false; cancelAllVoice(); orbController?.dispose() })
+window.addEventListener('pagehide', () => {
+  pageGeneration++;
+  islandVisible = false;
+  cancelAllVoice({ dispose: true });
+  orbController?.dispose();
+})
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && shouldHideOnBlur({
     form: islandForm,

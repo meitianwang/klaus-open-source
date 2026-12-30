@@ -4730,6 +4730,40 @@ export class SessionService {
     return this.companionSessions.has(id);
   }
 
+  /** Hydrate persisted `role = 'companion'` session IDs from the engine on startup (D1-FIX-17). */
+  async hydrateCompanionSessions(): Promise<string[]> {
+    const discovered = new Set<string>(this.companionSessions);
+    try {
+      const client = await this.client();
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      for (let page = 0; page < MAX_SESSION_PAGES; page += 1) {
+        const reply = wire(await client.requestWithTimeout('engine/listSessions', {
+          options: {
+            includeArchived: true,
+            role: 'companion',
+            limit: 200,
+            ...(cursor === undefined ? {} : { cursor }),
+          },
+        }, READ_TIMEOUT_MS, { priority: 'background', source: 'thread_catalog' }));
+        const parsed = extractPage(reply);
+        for (const row of parsed.rows) {
+          const id = String(object(row)?.id ?? '').trim();
+          if (id) {
+            this.companionSessions.add(id);
+            discovered.add(id);
+          }
+        }
+        if (!parsed.nextCursor || seen.has(parsed.nextCursor)) break;
+        seen.add(parsed.nextCursor);
+        cursor = parsed.nextCursor;
+      }
+    } catch {
+      /* Engine may still be starting; callers keep any disk-persisted IDs. */
+    }
+    return [...discovered];
+  }
+
   /** Clear both in-memory and persisted Screen Companion sessions, skipping any active/protected ids. */
   async clearCompanionSessions(protectedSessions?: ReadonlySet<string>): Promise<number> {
     const candidates = new Set<string>(this.companionSessions);
