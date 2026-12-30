@@ -8,6 +8,7 @@ import { createSystemPathOpener } from './system-path-opener.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AppshotRuntime, appshotCaptureApplication, registerAppshotHandlers } from './appshot-runtime';
 import { appshotContextText } from '../../contracts/appshot-context';
+import { allowsEmptyApiKeyForCustomEndpoint } from '../../contracts/network-proxy-settings';
 import type { PetAppshotContext } from '../../contracts/desktop-pet-composer';
 import { PetActivityStore } from '../pets/activity-store';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -3053,7 +3054,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         signal?.throwIfAborted(); if (client.isClosed() || sessions.engine()?.client !== client) throw new Error('The usage engine connection changed');
         const row = object(raw) ?? {}, credential = object(await client.requestWithTimeout('model/credential/read', { id: row.id! }, 15_000));
         if (!credential || credential.error != null || (credential.apiKey != null && typeof credential.apiKey !== 'string')) throw new Error('The engine returned an invalid model credential state');
-        configured.push({ name: row.name ?? null, provider: row.provider ?? null, model: row.model ?? null, hasCredential: typeof credential.apiKey === 'string' && !!credential.apiKey.trim() });
+        const hasCredential = (typeof credential.apiKey === 'string' && !!credential.apiKey.trim())
+          || allowsEmptyApiKeyForCustomEndpoint(typeof row.provider === 'string' ? row.provider : null, typeof row.baseUrl === 'string' ? row.baseUrl : null);
+        configured.push({ name: row.name ?? null, provider: row.provider ?? null, model: row.model ?? null, hasCredential });
       }
       signal?.throwIfAborted(); if (client.isClosed() || sessions.engine()?.client !== client) throw new Error('The usage engine connection changed'); return configured;
     },

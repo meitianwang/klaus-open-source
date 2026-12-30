@@ -382,6 +382,121 @@ function isPrivateOrLocalIpv4(host: string): boolean {
   );
 }
 
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = parts.map(part => (/^\d+$/u.test(part) ? Number(part) : -1));
+  if (octets.some(n => n < 0 || n > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function isLocalOrPrivateIpv4Octets([a, b, c, d]: [number, number, number, number]): boolean {
+  return (
+    (a === 0 && b === 0 && c === 0 && d === 0) ||
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  );
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const zoneIndex = raw.indexOf('%');
+  const host = zoneIndex >= 0 ? raw.slice(0, zoneIndex) : raw;
+  if (!host || !host.includes(':')) return null;
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+
+  const parseHalf = (segment: string, allowTrailingIpv4: boolean): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(':');
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (allowTrailingIpv4 && i === tokens.length - 1 && token.includes('.')) {
+        const v4 = parseIpv4Octets(token);
+        if (!v4) return null;
+        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/iu.test(token)) return null;
+      groups.push(parseInt(token, 16));
+    }
+    return groups;
+  };
+
+  const left = parseHalf(halves[0]!, halves.length === 1);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseHalf(halves[1]!, true);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isLocalOrPrivateIpv6(host: string): boolean {
+  const groups = parseIpv6Groups(host);
+  if (!groups) return false;
+  const allZeroPrefix = groups.slice(0, 7).every(g => g === 0);
+  if (allZeroPrefix && (groups[7] === 0 || groups[7] === 1)) {
+    return true;
+  }
+  // Unique local addresses (fc00::/7) and link-local addresses (fe80::/10).
+  if ((groups[0]! & 0xfe00) === 0xfc00 || (groups[0]! & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // IPv4-mapped IPv6 addresses (::ffff:0:0/96).
+  if (groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    return isLocalOrPrivateIpv4Octets([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+  }
+  return false;
+}
+
+/**
+ * Strict local/loopback/RFC1918/link-local endpoint check used for security-sensitive
+ * policies (keyless local custom endpoints and single-slot local KV-cache protection).
+ */
+export function isLocalOrPrivateEndpointUrl(baseUrl?: string | null): boolean {
+  const trimmed = (baseUrl ?? '').trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/gu, '').replace(/\.$/u, '').toLowerCase();
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'localhost.localdomain' ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) return isLocalOrPrivateIpv4Octets(v4);
+  return isLocalOrPrivateIpv6(host);
+}
+
+/** Only local/private OpenAI-compatible endpoints may omit an API key. */
+export function allowsEmptyApiKeyForCustomEndpoint(
+  provider?: string | null,
+  baseUrl?: string | null,
+): boolean {
+  return (provider ?? '').trim().toLowerCase() === 'openai' && isLocalOrPrivateEndpointUrl(baseUrl);
+}
+
 /** Smart default for a custom BYO model endpoint URL. */
 export function defaultUseProxyForCustomEndpoint(baseUrl?: string | null): boolean {
   const trimmed = (baseUrl ?? '').trim();

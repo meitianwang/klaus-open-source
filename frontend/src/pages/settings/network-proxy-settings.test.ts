@@ -5,9 +5,11 @@ import {
   DOMESTIC_MODEL_SOURCES,
   DUAL_SITE_MODEL_SOURCES,
   OVERSEAS_MODEL_SOURCES,
+  allowsEmptyApiKeyForCustomEndpoint,
   defaultUseProxyForCustomEndpoint,
   defaultUseProxyForSource,
   effectiveUseProxyForSource,
+  isLocalOrPrivateEndpointUrl,
   normalizeBypassList,
   isSupportedOverseasRegion,
 
@@ -370,6 +372,57 @@ describe('network proxy diagnostics, 4-state verdicts, and Fix with Klaus handof
     expect(metric).toContain('998 ms')
     expect(metric).toContain('Antigravity API 正常')
     expect(metric).not.toContain('✓')
+  })
+
+  test('enforces strict local/private endpoint boundary for keyless custom OpenAI-compatible models', () => {
+    for (const url of [
+      'http://localhost:11434/v1',
+      'http://LOCALHOST./v1',
+      'http://ollama.localhost:11434/v1',
+      'http://localhost.localdomain:8080/v1',
+      'http://mac-studio.local:1234/v1',
+      'http://127.0.0.1:11434/v1',
+      'http://127.0.0.2:8080/v1',
+      'http://0.0.0.0:8000/v1',
+      'http://[::1]:11434/v1',
+      'http://[::]:8000/v1',
+      'http://10.0.0.5:8000/v1',
+      'http://172.16.0.1:8000/v1',
+      'http://172.31.255.254:8000/v1',
+      'http://192.168.1.50:1234/v1',
+      'http://169.254.1.10:8080/v1',
+      'https://[fd00::1]:8443/v1',
+      'http://[fe80::1]:8080/v1',
+      'http://[::ffff:127.0.0.1]:11434/v1',
+      'http://[::ffff:192.168.1.2]:11434/v1',
+    ]) {
+      expect(isLocalOrPrivateEndpointUrl(url)).toBe(true)
+      expect(allowsEmptyApiKeyForCustomEndpoint('openai', url)).toBe(true)
+      expect(allowsEmptyApiKeyForCustomEndpoint('anthropic', url)).toBe(false)
+    }
+
+    for (const url of [
+      '',
+      'localhost:11434/v1',
+      'file:///etc/passwd',
+      'ftp://127.0.0.1:21/v1',
+      'https://api.openai.com/v1',
+      'https://fc.example.com/v1',
+      'https://fd.example.com/v1',
+      'https://localhost.example.com/v1',
+      'http://127.0.0.1.nip.io:8080/v1',
+      'http://172.32.0.1:8000/v1',
+      'http://100.64.0.1:8000/v1',
+      'http://8.8.8.8:8000/v1',
+      'http://[2001:db8::1]:8000/v1',
+      'http://[::ffff:8.8.8.8]:8000/v1',
+    ]) {
+      expect(isLocalOrPrivateEndpointUrl(url)).toBe(false)
+      expect(allowsEmptyApiKeyForCustomEndpoint('openai', url)).toBe(false)
+    }
+
+    expect(I18N.zh.model_api_key_local_optional_hint).toBeTruthy()
+    expect(I18N.en.model_api_key_local_optional_hint).toBeTruthy()
   })
 
   test('Fix with Klaus closes settings, starts a new chat, and submits full diagnostic context', () => {

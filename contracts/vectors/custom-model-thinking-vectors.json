@@ -1,5 +1,5 @@
 {
-  "reason": "The model editor retains user-declared thinking support independently of conversation preferences. Qwen3 Chat Completions selects the explicit boolean thinking switch; other endpoint dialects retain their own request contracts.",
+  "reason": "The model editor retains user-declared thinking support independently of conversation preferences. Qwen3 and Qwen4 Chat Completions select the explicit boolean thinking switch (including colon-tagged local ids); other endpoint dialects and unrelated model names retain their own request contracts.",
   "cases": [
     {
       "name": "compatible chat model with reasoning effort",
@@ -10,6 +10,41 @@
       "name": "namespaced compatible chat model",
       "payload": { "provider": "openai", "model": "Qwen/Qwen3-32B", "openaiApi": "chat", "reasoningEffort": "none" },
       "dialect": "qwen"
+    },
+    {
+      "name": "qwen4 chat model with hyphenated size",
+      "payload": { "provider": "openai", "model": "qwen4-35b-a3b", "openaiApi": "chat", "baseUrl": "http://localhost:11434/v1", "reasoningEffort": "std" },
+      "dialect": "qwen"
+    },
+    {
+      "name": "namespaced qwen4 chat model",
+      "payload": { "provider": "openai", "model": "Qwen/Qwen4-35B-A3B", "openaiApi": "chat", "reasoningEffort": "none" },
+      "dialect": "qwen"
+    },
+    {
+      "name": "colon-tagged local qwen4 chat model",
+      "payload": { "provider": "openai", "model": "qwen4:35b-a3b", "openaiApi": "chat", "baseUrl": "http://127.0.0.1:11434/v1", "reasoningEffort": "none" },
+      "dialect": "qwen"
+    },
+    {
+      "name": "bare qwen4 chat model",
+      "payload": { "provider": "openai", "model": "qwen4", "openaiApi": "chat", "reasoningEffort": "none" },
+      "dialect": "qwen"
+    },
+    {
+      "name": "qwen4 responses retains openai dialect",
+      "payload": { "provider": "openai", "model": "qwen4-35b-a3b", "openaiApi": "responses", "reasoningEffort": "std" },
+      "dialect": "openai"
+    },
+    {
+      "name": "non-qwen4 prefix does not false-match qwen dialect",
+      "payload": { "provider": "openai", "model": "qwen40-custom", "openaiApi": "chat", "reasoningEffort": "none" },
+      "dialect": "openai"
+    },
+    {
+      "name": "embedded qwen4 substring does not false-match qwen dialect",
+      "payload": { "provider": "openai", "model": "myqwen4-chat", "openaiApi": "chat", "reasoningEffort": "none" },
+      "dialect": "openai"
     },
     {
       "name": "Qwen responses retains its endpoint contract",

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerModelFeatureHandlers } from '../main/ipc/handlers/model-features';
-import { ModelFeatureSettings, readFeatureModelReference } from '../main/services/model-features';
+import { ModelFeatureSettings, readFeatureModelReference, resolveCustomProviderBaseUrl, shouldSkipBackgroundFeatureForLocalMain } from '../main/services/model-features';
 import { buildSessionInit, buildSessionInitAsync } from '../main/services/session-init';
 import { resolveFeatureTargets } from '../main/services/session-provider';
 import { setSessionModel } from '../main/services/session-store';
@@ -124,6 +124,25 @@ export function registerFeatureModelTargetTests(h: Harness, freshRoot: () => str
     assertEqual(object(targets.title).code, 'FEATURE_MODEL_SETTINGS_UNAVAILABLE', 'storage failure is isolated from the main provider');
     assertEqual(object(targets.memory).code, 'FEATURE_MODEL_SETTINGS_UNAVAILABLE', 'every engine-bound slot degrades together');
     assert(!JSON.stringify(targets).includes('private-database-detail'), 'raw storage diagnostics stay out of runtime status');
+  });
+
+  h.test('Background KV-sensitive slots skip local main endpoints only when no dedicated auxiliary model is configured', () => {
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('title', { mainIsLocalEndpoint: true, featureTarget: null }), true, 'unconfigured title skips local main');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('prediction', { mainIsLocalEndpoint: true, featureTarget: null }), true, 'unconfigured prediction skips local main');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('memory', { mainIsLocalEndpoint: true, featureTarget: null }), true, 'unconfigured memory skips local main');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('voice_refinement', { mainIsLocalEndpoint: true, featureTarget: null }), false, 'user-initiated voice refinement is not suppressed');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('computer_use_fast', { mainIsLocalEndpoint: true, featureTarget: null }), false, 'computer_use_fast is governed by its own slot');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('title', { mainIsLocalEndpoint: false, featureTarget: null }), false, 'remote main models run background tasks normally');
+    assertEqual(shouldSkipBackgroundFeatureForLocalMain('title', { mainIsLocalEndpoint: true, featureTarget: { source: 'codex', modelId: 'gpt-5-mini' } }), false, 'dedicated feature model overrides local-main suppression');
+
+    const providers: Record<string, Json> = {
+      localQwen: { provider: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', default: true },
+      remoteOpenai: { provider: 'openai', baseUrl: 'https://api.openai.com/v1' },
+    };
+    assertEqual(resolveCustomProviderBaseUrl(providers, 'custom:localQwen'), 'http://127.0.0.1:11434/v1', 'explicit custom id resolves local baseUrl');
+    assertEqual(resolveCustomProviderBaseUrl(providers, 'custom:remoteOpenai'), 'https://api.openai.com/v1', 'explicit custom id resolves remote baseUrl');
+    assertEqual(resolveCustomProviderBaseUrl(providers, 'auto'), 'http://127.0.0.1:11434/v1', 'auto mode falls back to default custom entry');
+    assertEqual(resolveCustomProviderBaseUrl(providers, 'low', { low: 'custom:remoteOpenai' }), 'https://api.openai.com/v1', 'tier alias resolves through tier mapping');
   });
 }
 

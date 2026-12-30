@@ -13,7 +13,10 @@ import {
 } from './model-shared'
 import { SettingsPage } from './kv'
 import { Loading, SUBSCRIPTION_SOURCES, SubscriptionCardBody } from './subscription-card'
-import { defaultUseProxyForCustomEndpoint } from '../../../../contracts/network-proxy-settings'
+import {
+  allowsEmptyApiKeyForCustomEndpoint,
+  defaultUseProxyForCustomEndpoint,
+} from '../../../../contracts/network-proxy-settings'
 import proxyStyles from './network-proxy-card.module.css'
 import styles from './settings.module.css'
 
@@ -143,6 +146,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   const [saveError, setSaveError] = useState('')
   const [provider, setProvider] = useState<string>(existing?.provider || 'anthropic')
   const [region, setRegion] = useState<string>(presetRegionOf(existing?.provider, existing?.baseUrl))
+  const [baseUrlValue, setBaseUrlValue] = useState<string>(existing?.baseUrl ?? '')
   const nameRef = useRef<HTMLInputElement>(null)
   const modelRef = useRef<HTMLInputElement>(null)
   const apiKeyRef = useRef<HTMLInputElement>(null)
@@ -179,9 +183,11 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
 
   const onSave = async () => {
     if (saving) return
-    // New model MUST have an API key; edit without re-typing keeps the existing one.
+    // Public custom models require an API key when created; local/LAN OpenAI-compatible
+    // endpoints may leave it blank, and edits without re-typing keep any saved key.
+    const currentBaseUrl = baseUrlRef.current?.value?.trim() || ''
     const keyValue = apiKeyRef.current?.value?.trim() || ''
-    if (!existing && !keyValue) {
+    if (!existing && !keyValue && !allowsEmptyApiKeyForCustomEndpoint(provider, currentBaseUrl)) {
       apiKeyRef.current?.focus()
       return
     }
@@ -231,7 +237,10 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   // 用户只剩 API Key 要填。能力两项走 ref + 重新 bind（下拉靠 bindKey 换值重绑）。
   const applyPreset = (preset: ProviderPreset, nextRegion: string) => {
     const baseUrl = preset.regions?.find(item => item.value === nextRegion)?.baseUrl ?? preset.baseUrl
-    if (baseUrl !== undefined && baseUrlRef.current) baseUrlRef.current.value = baseUrl
+    if (baseUrl !== undefined) {
+      if (baseUrlRef.current) baseUrlRef.current.value = baseUrl
+      setBaseUrlValue(baseUrl)
+    }
     if (!useProxyTouched) {
       setUseProxy(defaultUseProxyForCustomEndpoint(baseUrl ?? baseUrlRef.current?.value))
     }
@@ -271,13 +280,14 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   }
 
   const regions = MODEL_FORM_PROVIDER_PRESETS[provider]?.regions
+  const optionalLocalApiKey = allowsEmptyApiKeyForCustomEndpoint(provider, baseUrlValue)
 
   const formBody = (
     <>
       <div className="kls-modal-body">
             <div className="form-row"><label>{t('model_field_name')}</label><input id="mf-name" placeholder={t('model_placeholder_name')} defaultValue={existing?.name ?? ''} ref={nameRef} /></div>
             <div className="form-row"><label>{t('model_field_model_id')}</label><input id="mf-model" placeholder="claude-sonnet-4-20250514" defaultValue={existing?.model ?? ''} ref={modelRef} /></div>
-            <div className="form-row"><label>{t('model_field_api_key')}</label><input id="mf-apikey" type="password" autoComplete="off" data-1p-ignore data-lpignore="true" placeholder={existing ? t('model_api_key_keep_hint') : 'sk-ant-...'} defaultValue="" ref={apiKeyRef} /></div>
+            <div className="form-row"><label>{t('model_field_api_key')}</label><input id="mf-apikey" type="password" autoComplete="off" data-1p-ignore data-lpignore="true" data-optional-api-key={optionalLocalApiKey ? 'true' : 'false'} placeholder={existing ? t('model_api_key_keep_hint') : optionalLocalApiKey ? t('model_api_key_local_optional_hint') : 'sk-ant-...'} defaultValue="" ref={apiKeyRef} /></div>
             <div className="form-row">
               <label>{t('model_field_provider')}</label>
               <KlsSelect
@@ -350,6 +360,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
                 defaultValue={existing?.baseUrl ?? ''}
                 ref={baseUrlRef}
                 onChange={(event) => {
+                  setBaseUrlValue(event.target.value)
                   if (!useProxyTouched) {
                     setUseProxy(defaultUseProxyForCustomEndpoint(event.target.value))
                   }

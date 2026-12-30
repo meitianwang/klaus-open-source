@@ -66,6 +66,8 @@ import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirect
 import { ensureSessionVisualizationsDir } from '../services/visualizations';
 import { resolveModelTierTargets, type SessionProviderDeps } from '../services/session-provider';
 import { readModelTierMapping } from '../services/model-tier-settings';
+import { isLocalOrPrivateEndpointUrl } from '../../contracts/network-proxy-settings';
+import { readFeatureModelReference, resolveCustomProviderBaseUrl, shouldSkipBackgroundFeatureForLocalMain, type BackgroundKvSensitiveSlot } from '../services/model-features';
 import { MODEL_SOURCES, applySessionOrchestrationSelection, applySessionRuntimePolicy, applySessionThinkingSelection, applySessionUltraSelection, bindSessionWorkdir, forgetEphemeralPreferences, inheritSessionComposerPreferences, inheritSessionModelPreferences, modelSource, pinSessionModel, readSessionModel, readSessionThinkingLevel, restoreSessionModelOverrideState, setSessionModel, setSessionThinkingLevel, sessionWorkdir, snapshotSessionModelOverrideState, validModelSelection, validThinkingLevel } from '../services/session-store';
 import { applySessionAgent, assertSessionAgent, bindSessionAgent, sessionAgent, type SessionAgentProfile } from '../services/session-agent';
 import { requestAcknowledged } from '../engine/acknowledged';
@@ -768,8 +770,42 @@ export class SessionService {
       adaptiveTitlesEnabled: () => this.deps.adaptiveTitlesEnabled?.() ?? false,
       firstUserContent: id => readFirstUserContent(this.configRoot, id),
       ensureLive: id => this.titleSession(id) ? this.resolveLiveSession(id) : Promise.resolve(),
+      shouldSuppressGeneration: id => this.shouldSuppressBackgroundFeature(id, 'title'),
       log: (kind, detail) => this.deps.log?.(kind, detail),
     });
+  }
+
+  /**
+   * Avoid firing unconfigured background auxiliary requests (title generation,
+   * speculative input predictions) into a single-slot local custom endpoint
+   * where they would evict the active conversation's KV cache.
+   */
+  private async shouldSuppressBackgroundFeature(rendererId: string, slot: BackgroundKvSensitiveSlot): Promise<boolean> {
+    const featureTarget = readFeatureModelReference(slot, this.configRoot);
+    if (featureTarget !== null) return false;
+    const selected = readSessionModel(rendererId, this.configRoot);
+    if (selected.source !== 'custom') return false;
+    try {
+      const profile = object(await this.request('config/read', {}));
+      const providers = object(object(profile?.values)?.modelProviders);
+      const mapping = readModelTierMapping(this.configRoot);
+      if (selected.mode === 'high' || selected.mode === 'medium' || selected.mode === 'low') {
+        const tierRef = mapping[selected.mode];
+        if (tierRef && tierRef.source !== 'custom') return false;
+      }
+      const tierMap: Record<string, string | undefined> = {
+        high: mapping.high?.source === 'custom' ? `custom:${mapping.high.modelId}` : undefined,
+        medium: mapping.medium?.source === 'custom' ? `custom:${mapping.medium.modelId}` : undefined,
+        low: mapping.low?.source === 'custom' ? `custom:${mapping.low.modelId}` : undefined,
+      };
+      const baseUrl = resolveCustomProviderBaseUrl(providers, selected.mode, tierMap);
+      return shouldSkipBackgroundFeatureForLocalMain(slot, {
+        mainIsLocalEndpoint: isLocalOrPrivateEndpointUrl(baseUrl),
+        featureTarget,
+      });
+    } catch {
+      return false;
+    }
   }
 
   private titleSession(id: string): boolean {
@@ -4193,6 +4229,7 @@ export class SessionService {
     if (this.isSessionClosing(rendererId) || this.deleted.has(rendererId)
       || (sideTask !== undefined && (sideTask.phase !== 'active' || sideTask.archived))
       || this.deps.isPrivateThread?.(rendererId) || !this.deps.state.liveSession(rendererId)) return null;
+    if (await this.shouldSuppressBackgroundFeature(rendererId, 'prediction')) return null;
     this.scheduleIdleRetirement(rendererId);
     const context = await this.directories.run(async () => {
       signal?.throwIfAborted();
@@ -4218,6 +4255,7 @@ export class SessionService {
       source: readSessionModel(rendererId, this.configRoot).source };
   }
   async predictMessage(rendererId: string, sourceTurnId: string, prompt: string, effort: string | null, signal: AbortSignal): Promise<{ suggestion: string | null }> {
+    if (await this.shouldSuppressBackgroundFeature(rendererId, 'prediction')) return { suggestion: null };
     this.predictionQueries.set(rendererId, (this.predictionQueries.get(rendererId) ?? 0) + 1);
     try {
       return await this.directories.run(async () => this.resourceRoots(rendererId), async () => {

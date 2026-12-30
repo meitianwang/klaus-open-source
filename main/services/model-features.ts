@@ -92,6 +92,9 @@ function orchestratorTarget(db: DatabaseSync): AdvisorTarget {
 // screening) are read at call time and never enter the engine session init.
 export const FEATURE_MODEL_SLOTS = ['title', 'prediction', 'memory', 'voice_refinement', 'computer_use_fast'] as const;
 export type FeatureModelSlot = typeof FEATURE_MODEL_SLOTS[number];
+/** Background auxiliary slots that can contend with a single-slot local main endpoint's KV cache. */
+export const BACKGROUND_KV_SENSITIVE_SLOTS = ['title', 'prediction', 'memory'] as const;
+export type BackgroundKvSensitiveSlot = typeof BACKGROUND_KV_SENSITIVE_SLOTS[number];
 /** Bridge field names for the auxiliary slots; only the first three cross the facade. */
 export const FEATURE_MODEL_FIELDS = {
   title: 'title',
@@ -131,6 +134,51 @@ export function readFeatureModelReference(slot: FeatureModelSlot, configRoot = c
       return value ? qualifiedModelReference(value) ?? null : null;
     });
   } catch { return null; }
+}
+/**
+ * Decide whether a background auxiliary task should be skipped to avoid evicting
+ * a single-slot local main endpoint's KV cache. Skips only when the slot is a
+ * background KV-sensitive task, the session's main model points at a local/private
+ * endpoint, and no dedicated auxiliary model is configured for the slot.
+ */
+export function shouldSkipBackgroundFeatureForLocalMain(
+  slot: FeatureModelSlot,
+  options: { mainIsLocalEndpoint: boolean; featureTarget: { source: string; modelId: string } | null },
+): boolean {
+  if (!options.mainIsLocalEndpoint) return false;
+  if (options.featureTarget !== null) return false;
+  return (BACKGROUND_KV_SENSITIVE_SLOTS as readonly string[]).includes(slot);
+}
+/**
+ * Resolve the effective custom provider `baseUrl` for a custom-source session
+ * selection (`custom:<id>`, a tier alias like `high`/`medium`/`low`, or `auto`).
+ */
+export function resolveCustomProviderBaseUrl(
+  providers: Record<string, Json> | undefined,
+  mode: string,
+  tierMapping?: Record<string, string | undefined>,
+): string | undefined {
+  if (!providers) return undefined;
+  const entries = Object.entries(providers);
+  if (!entries.length) return undefined;
+  const candidateMode = mode === 'high' || mode === 'medium' || mode === 'low'
+    ? (tierMapping?.[mode] ?? mode)
+    : mode;
+  const explicitId = candidateMode.startsWith('custom:') ? candidateMode.slice('custom:'.length) : candidateMode;
+  if (explicitId && explicitId !== 'auto') {
+    const direct = providers[explicitId];
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      const baseUrl = (direct as Record<string, Json>).baseUrl;
+      if (typeof baseUrl === 'string' && baseUrl.trim()) return baseUrl.trim();
+    }
+  }
+  const defaultEntry = entries.find(([, value]) => value && typeof value === 'object' && !Array.isArray(value) && (value as Record<string, Json>).default === true);
+  const fallback = (defaultEntry ?? entries[0])?.[1];
+  if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+    const baseUrl = (fallback as Record<string, Json>).baseUrl;
+    if (typeof baseUrl === 'string' && baseUrl.trim()) return baseUrl.trim();
+  }
+  return undefined;
 }
 // One-time fold of the per-source advisor picks into the single global pick:
 // the first source (in migration order) holding either advisor row wins. The

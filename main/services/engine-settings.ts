@@ -9,6 +9,7 @@ import { APPROVAL_POLICIES, SANDBOX_MODES, APPROVAL_REVIEWERS, MODEL_VERBOSITIES
   RUNTIME_SETTING_KEYS, decodeApprovalPolicy, presetRuntimePolicy, resolveRuntimePolicy, resolveWebSearchAccess, sandboxWorkspaceWrite, runtimePolicyConfig, type GranularApprovalPolicy, type PermissionPreset, type LegacyPermissionPreset, type RuntimeConfigScope, type RuntimeConfigSnapshot, type RuntimeConfigMigrationWarning, type RuntimeSettingValues } from '../../contracts/runtime-settings';
 import { normalizeRetiredSearchSource, runtimeConfigValues } from './runtime-config-values';
 import { WINDOWS_SANDBOX_LEVELS, WINDOWS_SANDBOX_SETTING_KEY } from '../../contracts/windows-sandbox';
+import { allowsEmptyApiKeyForCustomEndpoint } from '../../contracts/network-proxy-settings';
 
 type Kind = 'bool' | 'csv' | 'text' | 'approval' | 'int' | 'number';
 type Pref = { path: string; kind: Kind; min?: number; max?: number };
@@ -359,6 +360,12 @@ export class EngineSettings {
       await this.request('config/batchWrite', { edits: [edit(modelProviderPath(id), entry)] });
       const apiKey = string(payload.apiKey).trim();
       if (apiKey) await this.request('model/credential/write', { id, apiKey });
+      else if (payload.clearApiKey === true) {
+        if (!allowsEmptyApiKeyForCustomEndpoint(string(entry.provider), string(entry.baseUrl))) {
+          throw new IpcHandlerError('BAD_REQUEST', 'API key cannot be cleared for non-local endpoints');
+        }
+        try { await this.request('model/credential/delete', { id }); } catch { /* Missing credential already represents a keyless local endpoint. */ }
+      }
       return null;
     });
   }
@@ -418,7 +425,7 @@ function modelCapabilities(payload: JsonObject): JsonObject {
   if (provider === 'openai') {
     const dialect = hay.includes('deepseek') ? 'deepseek'
       : ['qwen3.7-max', 'qwen3.7-plus'].includes(model.toLowerCase()) ? 'managedQwen'
-        : payload.openaiApi !== 'responses' && /(?:^|\/)qwen3(?:[.-]|$)/i.test(model) ? 'qwen' : 'openai';
+        : payload.openaiApi !== 'responses' && /(?:^|\/)qwen[34](?:[.:_-]|$)/i.test(model) ? 'qwen' : 'openai';
     caps.reasoningDialect = dialect;
     if (payload.openaiApi === 'responses') { caps.webSearch = true; caps.nativePdf = true; }
     if (payload.supportsThinking === true) caps.thinking = { adaptive: false, interleaved: false };

@@ -298,6 +298,12 @@ export interface SessionTitlesDeps<C extends AcknowledgedClient = AcknowledgedCl
    * it in this process, and generation needs a live session.
    */
   ensureLive?(sessionId: string): Promise<unknown>;
+  /**
+   * Suppress background LLM title generation (for example when the session runs
+   * on a single-slot local endpoint with no dedicated title model configured).
+   * Provisional first-message titles remain visible without firing extra inference.
+   */
+  shouldSuppressGeneration?(sessionId: string): boolean | Promise<boolean>;
   /** Override timer scheduling in deterministic tests; returns a cancel handle. */
   scheduleRetry?(callback: () => void, delayMs: number): () => void;
   log?(kind: string, detail: string): void;
@@ -465,6 +471,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
   }
 
   private async runPipeline(sessionId: string, input: string): Promise<boolean> {
+    if (await this.deps.shouldSuppressGeneration?.(sessionId)) return false;
     const attempt = await this.deps.serialize(sessionId, async (): Promise<TitleAttempt<C> | undefined> => {
       if (this.closed || this.attempts.has(sessionId)) return undefined;
       const previous = readSessionTitle(sessionId, this.deps.configRoot);
@@ -602,6 +609,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
 
   private async refresh(sessionId: string, cached: string): Promise<boolean> {
     if (!this.deps.adaptiveTitlesEnabled() || this.closed) return false;
+    if (await this.deps.shouldSuppressGeneration?.(sessionId)) return false;
     if (readSessionTitle(sessionId, this.deps.configRoot)?.title !== cached) return false;
     const liveId = this.deps.liveSession(sessionId);
     if (!liveId || this.closed) return false;

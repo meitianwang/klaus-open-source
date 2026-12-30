@@ -8,6 +8,7 @@ import { MODEL_SOURCES } from './session-store';
 import { object, string, type JsonObject } from './service-types';
 import { isQwenWorkRecoverable } from './subscription-auth';
 import { responseText } from './mobile/transport';
+import { allowsEmptyApiKeyForCustomEndpoint } from '../../contracts/network-proxy-settings';
 
 export interface UsageDeps {
   authMode(sessionId?: string): string; models(signal?: AbortSignal): Json[] | Promise<Json[]>;
@@ -1160,7 +1161,11 @@ export class UsageService {
         case 'ark': provider = arkUsage(await this.deps.request('ark/usage', {}, this.abort.signal)); break;
         case 'custom': {
           const rows = await this.deps.models(this.abort.signal); this.abort.signal.throwIfAborted();
-          const models = rows.map(object).filter(row => row.hasCredential === true || typeof row.apiKey === 'string' && row.apiKey.trim()).map(row => ({ name: row.name ?? null, provider: row.provider ?? null, model: row.model ?? null }));
+          const models = rows.map(object).filter(row =>
+            row.hasCredential === true
+            || (typeof row.apiKey === 'string' && row.apiKey.trim())
+            || allowsEmptyApiKeyForCustomEndpoint(string(row.provider), string(row.baseUrl)),
+          ).map(row => ({ name: row.name ?? null, provider: row.provider ?? null, model: row.model ?? null }));
           provider = { state: models.length ? 'ok' : 'signed_out', models }; break;
         }
         default: provider = { state: 'ok', models: [] };

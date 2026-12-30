@@ -519,6 +519,51 @@ export function registerServiceHandlerTests(h: Harness, freshRoot: () => string)
     assertDeepEqual(changes, ['thinking', 'thinking', 'thinking'], 'each chat selection invalidates the live configuration');
     assertEqual(object((await engine.listModels())[0]).supportsThinking, true, 'conversation off does not clear model support');
   });
+  h.test('local custom OpenAI-compatible endpoints allow keyless save and clearing credentials while non-local endpoints reject clearApiKey', async () => {
+    const fixture = configEngine(), engine = new EngineSettings(fixture.request);
+    await engine.upsertModel({
+      id: 'local-qwen4',
+      name: 'Local Qwen4',
+      provider: 'openai',
+      model: 'qwen4:35b-a3b',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      openaiApi: 'chat',
+      apiKey: '   ',
+    });
+    assertEqual(
+      fixture.calls.filter(call => call.method === 'model/credential/write').length,
+      0,
+      'whitespace apiKey never writes a blank credential',
+    );
+    await engine.upsertModel({
+      id: 'local-qwen4',
+      name: 'Local Qwen4',
+      provider: 'openai',
+      model: 'qwen4:35b-a3b',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      openaiApi: 'chat',
+      clearApiKey: true,
+    });
+    assertEqual(
+      fixture.calls.filter(call => call.method === 'model/credential/delete').length,
+      1,
+      'local OpenAI-compatible endpoint may clear a saved API key',
+    );
+    let rejected = false;
+    try {
+      await engine.upsertModel({
+        id: 'public-openai',
+        name: 'Public OpenAI',
+        provider: 'openai',
+        model: 'gpt-4o',
+        baseUrl: 'https://api.openai.com/v1',
+        clearApiKey: true,
+      });
+    } catch (error) {
+      rejected = error instanceof IpcHandlerError && error.code === 'BAD_REQUEST';
+    }
+    assertEqual(rejected, true, 'non-local endpoint refuses clearApiKey');
+  });
   h.test('catalog projection keeps provider thinking declarations including distinct xhigh and max levels', async () => {
     const root = freshRoot(), registry = new ChannelRegistry();
     registerComposerHandlers(registry, { configRoot: root, push: () => {}, onSessionConfigChanged: () => {},

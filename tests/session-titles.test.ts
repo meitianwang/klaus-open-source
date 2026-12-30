@@ -756,4 +756,40 @@ h.test('grapheme truncation preserves surrogate pairs, ZWJ emoji, skin tones, fl
   assertWellFormedUnicode(fallbackOut, 'fallback');
 });
 
+h.test('shouldSuppressGeneration keeps the provisional title without issuing session/generateTitle', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'klaus-titles-local-suppress-'));
+  const state: FixtureState = { engineTitles: {}, liveId: 'thread', current: true, authorized: true, clientReads: 0, adaptive: true, firstUserContent: 'Explain local KV cache behavior', now: 100 };
+  const client = new Client(state);
+  let suppressed = true;
+  const titles = new SessionTitles({
+    configRoot: root,
+    client: async () => client,
+    liveSession: () => state.liveId,
+    ensureCurrent: () => {},
+    authorizeGeneration: () => {},
+    engineTitle: async () => '',
+    serialize: async (_id, action) => action(),
+    publish: () => {},
+    adaptiveTitlesEnabled: () => true,
+    firstUserContent: async () => state.firstUserContent,
+    shouldSuppressGeneration: async () => suppressed,
+  });
+  try {
+    const provisional = await titles.seedFromSend('thread', 'Explain local KV cache behavior');
+    assertEqual(provisional, 'Explain local KV cache behavior', 'provisional first-message title is still persisted');
+    const ranWhileSuppressed = await titles.firstTurnReady('thread');
+    assertEqual(ranWhileSuppressed, false, 'title pipeline skips generation when suppressed');
+    assertDeepEqual(client.calls, [], 'no session/generateTitle RPC is sent while suppressed');
+
+    // Once a dedicated auxiliary title model is configured, suppression lifts cleanly.
+    suppressed = false;
+    const ranAfterDedicated = await titles.firstTurnReady('thread');
+    assertEqual(ranAfterDedicated, true, 'title pipeline runs normally once suppression lifts');
+    assertEqual(client.calls.some(call => call.method === 'session/generateTitle'), true, 'session/generateTitle fires after dedicated target is configured');
+  } finally {
+    titles.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 void h.finish(join(__dirname, 'session-titles-result.json'), 'session-titles').then(code => { process.exitCode = code; });
