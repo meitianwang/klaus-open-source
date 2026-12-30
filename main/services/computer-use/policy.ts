@@ -565,15 +565,9 @@ export class ComputerUsePolicyService {
     const managedDisabled = this.managedBlocksEverything(managed);
     const customRules = readCustomRules(db);
     const cuEnabled = enabled !== '0' && !managedDisabled;
-    const rawCompanion = read(db, COMPANION_ENABLED);
-    // When Screen Companion has not been toggled explicitly, default it to follow
-    // the Computer Use toggle so legacy profiles and existing disable semantics
-    // stay intact; once written explicitly it is fully independent.
-    const companionEnabled = managedDisabled
-      ? false
-      : rawCompanion === undefined
-        ? cuEnabled
-        : (rawCompanion === '1' || rawCompanion === 'true');
+    const companionEnabled = false;
+    void managedDisabled;
+    void read(db, COMPANION_ENABLED);
     return {
       enabled: cuEnabled,
       availableOnThisPlatform: this.deps.availability().available,
@@ -779,8 +773,8 @@ export class ComputerUsePolicyService {
     const settings = this.sessionSettings(sessionId);
     const refusal = this.managedRefusal(this.managed());
     if (refusal) throw new Error(refusal);
-    if (!settings.enabled && !settings.companionEnabled) {
-      throw new Error(this.taskScope(sessionId) ? 'Computer Use task authorization is inactive or has no approved applications' : 'Screen Companion and Computer Use are disabled');
+    if (!settings.companionEnabled) {
+      throw new Error(this.taskScope(sessionId) ? 'Computer Use task authorization is inactive or has no approved applications' : 'Screen Companion is disabled');
     }
     if (!settings.availableOnThisPlatform) throw new Error(this.deps.availability().error ?? 'Computer Use is unavailable on this platform');
     return settings;
@@ -1055,7 +1049,7 @@ export class ComputerUsePolicyService {
     const task = this.mutationQueue.then(() => {
       if (this.closed) throw new Error('Computer Use policy service is closed');
       const settings = withSettingsDb(this.deps.configRoot, db => transaction(db, () => {
-        if (typeof value.companionEnabled === 'boolean') write(db, COMPANION_ENABLED, value.companionEnabled ? '1' : '0');
+        // Screen Companion is disabled in this release build.
         if (typeof value.keepActiveOnHide === 'boolean') write(db, KEEP_ACTIVE_ON_HIDE, value.keepActiveOnHide ? '1' : '0');
         if (typeof value.reviewRecordingEnabled === 'boolean') write(db, REVIEW_RECORDING_ENABLED, value.reviewRecordingEnabled ? '1' : '0');
         if (typeof value.reviewRecordingDir === 'string') write(db, REVIEW_RECORDING_DIR, value.reviewRecordingDir.trim().slice(0, 1024));

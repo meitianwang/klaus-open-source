@@ -41,7 +41,6 @@ export const NAV_ENTRIES: NavEntry[] = [
   { kind: 'tab', stab: 'browser', i18n: 'browser_use_title', icon: 'browser', searchKeys: ['browser_settings', 'browser_use_desc'] },
   // The connector switch remains on the connectors page.
   { kind: 'tab', stab: 'computerUse', i18n: 'computer_use_title', icon: 'computer-use-pip' },
-  { kind: 'tab', stab: 'screenCompanion', i18n: 'settings_nav_screen_companion', icon: 'settings-nav-screen-companion', searchKeys: ['screen_companion_desc', 'computer_use_pointer_speed_title', 'computer_use_keep_active_title', 'computer_use_notes_title'] },
   { kind: 'tab', stab: 'computerHistory', i18n: 'computer_history_title', icon: 'settings-nav-computer-history' },
   { kind: 'tab', stab: 'mobile', i18n: 'mobile_bridge_settings', icon: 'settings-nav-mobile' },
   { kind: 'group', i18n: 'settings_group_system' },

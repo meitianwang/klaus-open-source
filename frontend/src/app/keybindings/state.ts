@@ -151,7 +151,10 @@ export async function resetAllKeybindings(): Promise<KeymapState> {
 /** The rows the settings page lists: configurable, available on this platform
  *  and in this build, minus the window's own Find command. */
 export function editableCommands(): KeybindingCommand[] {
-  return registry.visible().filter(command => command.id !== FIND_COMMAND_ID);
+  return registry.visible().filter(command =>
+    command.id !== FIND_COMMAND_ID
+    && command.id !== 'toggleScreenCompanion'
+    && command.id !== 'stopScreenCompanion');
 }
 
 /** The read-only dialog's data: every command with a binding in force, grouped.
@@ -159,7 +162,10 @@ export function editableCommands(): KeybindingCommand[] {
  *  too; `registeredHandlerCount` supplies that here. */
 export function activeShortcutRows(isRegistered: (commandId: string) => boolean): Array<{ command: KeybindingCommand; entries: ShortcutEntry[] }> {
   return registry.visible()
-    .filter(command => command.id === FIND_COMMAND_ID || isRegistered(command.id))
+    .filter(command =>
+      command.id !== 'toggleScreenCompanion'
+      && command.id !== 'stopScreenCompanion'
+      && (command.id === FIND_COMMAND_ID || isRegistered(command.id)))
     .map(command => ({ command, entries: entriesFor(command.id) }))
     .filter(row => row.entries.length > 0);
 }

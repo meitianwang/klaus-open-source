@@ -1005,6 +1005,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   let lastVoicePhase: 'idle' | 'listening' | 'speaking' | undefined;
   const syncNativeIslandInternal = (options?: { voicePhase?: 'idle' | 'listening' | 'speaking' }): void => {
     if (!nativeOverlay.available) return;
+    if (!policy.get().companionEnabled) return;
     if (options && 'voicePhase' in options) lastVoicePhase = options.voicePhase;
     const voicePhase = options?.voicePhase ?? lastVoicePhase;
     const quickInputOpen = deps.isCompanionIslandVisible?.() === true;
@@ -1659,16 +1660,27 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           return [...COMPANION_CORE_TOOLS];
         }
         if (policy.get().enabled) {
-          return [...connector.tools, ...RECORDING_TOOLS];
+          const allTools = [...connector.tools, ...RECORDING_TOOLS];
+          return policy.get().companionEnabled
+            ? allTools
+            : allTools.filter(tool => tool.name !== 'show_screen_guide' && tool.name !== 'clear_screen_guide');
         }
         for (const id of owners.keys()) {
-          try { if (policy.taskScope(id) && policy.sessionSettings(id).enabled) return [...connector.tools, ...RECORDING_TOOLS]; } catch { /* ignore */ }
+          try {
+            if (policy.taskScope(id) && policy.sessionSettings(id).enabled) {
+              const allTools = [...connector.tools, ...RECORDING_TOOLS];
+              return policy.get().companionEnabled
+                ? allTools
+                : allTools.filter(tool => tool.name !== 'show_screen_guide' && tool.name !== 'clear_screen_guide');
+            }
+          } catch { /* ignore */ }
         }
         if (policy.get().companionEnabled) {
           return connector.tools.filter(tool => COMPANION_READONLY_TOOLS.has(tool.name));
         }
       } catch { /* fall through */ }
-      return [...connector.tools, ...RECORDING_TOOLS];
+      return [...connector.tools, ...RECORDING_TOOLS].filter(tool =>
+        policy.get().companionEnabled || (tool.name !== 'show_screen_guide' && tool.name !== 'clear_screen_guide'));
     },
     call: async (name, args, context) => {
       const started = performance.now();
@@ -1704,6 +1716,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return connector.call(name, args, context);
     }
     if (recordingNames.has(name)) return recordingConnector.call(name, args, context);
+    if ((name === 'show_screen_guide' || name === 'clear_screen_guide') && !policy.get().companionEnabled) {
+      throw new Error('Screen Companion is disabled in this build.');
+    }
     // Read-only screen guide overlays never inject input and must not trigger
     // the active-control banner. Any already-armed Escape watch still clears
     // them immediately through onEscape and connector.stopTurn.

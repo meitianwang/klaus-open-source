@@ -57,8 +57,9 @@ const SETTINGS_TAB_ALIASES: Record<string, string> = {
   proxy: 'networkProxy',
   'mobile-bridge': 'mobile',
   'remote-control': 'mobile',
-  'computer-use': 'screenCompanion',
-  'screen-companion': 'screenCompanion',
+  'computer-use': 'computerUse',
+  screenCompanion: 'computerUse',
+  'screen-companion': 'computerUse',
 }
 
 export const SETTINGS_TAB_IDS = [
@@ -166,11 +167,6 @@ export function handleTrayOpenSettings(
   },
 ): void {
   const targetTab = payload?.tab ? resolveSettingsTab(payload.tab) : undefined
-  if (payload?.openOnboarding) {
-    if (typeof window !== 'undefined') {
-      w().__klausPendingCompanionOnboarding = true
-    }
-  }
   const active = overrides?.isActive ? overrides.isActive() : isSettingsViewActive()
   if (active) {
     if (targetTab) {
@@ -180,12 +176,6 @@ export function handleTrayOpenSettings(
   } else {
     if (overrides?.open) overrides.open(targetTab)
     else openSettings(targetTab)
-  }
-  if (payload?.openOnboarding) {
-    if (overrides?.dispatchOnboarding) overrides.dispatchOnboarding()
-    else if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('klaus:open-companion-onboarding'))
-    }
   }
 }
 
@@ -231,7 +221,7 @@ export function loadSettingsTab(tab: string): void {
     case 'mobile': w().loadMobileBridgeSettingsTab(content); break
     case 'browser': w().loadBrowserSettingsTab(content); break
     case 'computerUse': w().loadComputerUseSettingsTab(content); break
-    case 'screenCompanion': w().loadScreenCompanionSettingsTab(content); break
+    case 'screenCompanion': w().loadComputerUseSettingsTab(content); break
     case 'computerHistory': w().loadComputerHistorySettingsTab(content); break
     case 'voiceInput': w().loadVoiceInputSettingsTab(content); break
     case 'storage': w().loadStorageSettingsTab(content); break

@@ -1148,7 +1148,7 @@ export class ComputerUseConnector {
         const guide = this.deps.screenGuide;
         if (!guide) throw new Error('Screen guide overlay is unavailable on this computer');
         const settings = this.deps.policy.sessionSettings(context.sessionId);
-        if ((!settings.enabled && !settings.companionEnabled) || !settings.availableOnThisPlatform) {
+        if (!settings.companionEnabled || !settings.availableOnThisPlatform) {
           throw new Error('Screen Companion is unavailable or disabled');
         }
         if (name === 'clear_screen_guide' || args.clear === true) {
