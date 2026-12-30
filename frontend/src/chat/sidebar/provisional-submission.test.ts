@@ -140,6 +140,9 @@ function createSidebarSendHarness(options: {
     sidebarSortMode: 'updated_at',
     sidebarSortMenuOpen: false,
     sidebarActivityOpen: false,
+    sidebarFrame: undefined as number | undefined,
+    lastSidebarContent: '',
+    requestAnimationFrame: (callback: () => void): number | undefined => { callback(); return undefined },
     currentNonChatView: false,
     activeProjectWorkdir: workspace ? null : root,
     pendingNewChatWorkdir: workspace ? workspace.roots[0]! : root,
@@ -361,6 +364,7 @@ function createSidebarSendHarness(options: {
     'sortSessionRows',
     'buildSidebarSnapshot',
     'renderSessionList',
+    'renderSessionListFrame',
     'syncComposerContextRowVisibility',
     'currentPendingComposerSubmission',
     'createPendingComposerSubmissionRecord',
@@ -398,6 +402,23 @@ function createSidebarSendHarness(options: {
 }
 
 describe('sending a new chat into a sidebar project group', () => {
+  test('a burst schedules one frame and unchanged rows skip the next render', () => {
+    const harness = createSidebarSendHarness({ initialExpansion: {} })
+    const frames: Array<() => void> = []
+    harness.state.requestAnimationFrame = (callback: () => void) => frames.push(callback)
+    try {
+      for (let i = 0; i < 100; i++) harness.api.renderSessionList()
+      expect(frames).toHaveLength(1)
+      frames.shift()!()
+      expect(harness.snapshots).toHaveLength(1)
+      harness.api.renderSessionList()
+      frames.shift()!()
+      expect(harness.snapshots).toHaveLength(1)
+    } finally {
+      harness.cleanup()
+    }
+  })
+
   test('project pagination keeps the current chat and every pending request without expanding all activity', () => {
     const harness = createSidebarSendHarness({ initialExpansion: { '/repo/klaus': true }, existingTitles: Array.from({ length: 10 }, (_, i) => 'chat ' + i) })
     const state = harness.state
@@ -635,7 +656,9 @@ describe('sending a new chat into a sidebar project group', () => {
       // 2) Keep the sent message title (never revert to 'new_chat' / 'New Chat')
       // 3) Keep active=true and working=true continuously
       // 4) Keep the stable renderKey equal to pendingViewId once promoted
-      expect(harness.snapshots.length).toBeGreaterThanOrEqual(3)
+      // Acceptance leaves the promoted row unchanged, so only two renders are needed.
+      expect(harness.snapshots.map(snap => snap.projects.rows.find((row: any) => row.key === '/repo/klaus').threads.rows[0].id))
+        .toEqual([pendingViewId, 'created-title-session'])
       for (const snap of harness.snapshots) {
         const project = snap.projects.rows.find((row: any) => row.key === '/repo/klaus')
         expect(project.threads.rows).toHaveLength(1)

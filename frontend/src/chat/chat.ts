@@ -9601,11 +9601,38 @@ function stepSessionNeedingAttention(): boolean {
   return true
 }
 
-function renderSessionList() {
+let sidebarFrame: number | undefined
+let lastSidebarContent = ''
+function updateSidebarVisibility() {
+  document.documentElement.toggleAttribute('data-sidebar-hidden', document.hidden)
+}
+updateSidebarVisibility()
+document.addEventListener('visibilitychange', updateSidebarVisibility)
+
+function renderSessionList(immediate = false) {
+  if (immediate) {
+    if (sidebarFrame !== undefined) cancelAnimationFrame(sidebarFrame)
+    sidebarFrame = undefined
+    renderSessionListFrame()
+    return
+  }
+  if (sidebarFrame !== undefined) return
+  sidebarFrame = requestAnimationFrame(() => {
+    sidebarFrame = undefined
+    renderSessionListFrame()
+  })
+}
+
+function renderSessionListFrame() {
   const snapshot = buildSidebarSnapshot()
-  sidebarApi?.render(snapshot)
+  const content = JSON.stringify([window.currentLang, snapshot])
+  if (content !== lastSidebarContent) {
+    sidebarApi?.render(snapshot)
+    lastSidebarContent = content
+  }
+  // Module badges and approvals also depend on conversations outside this list.
   if (typeof syncSecondarySidebarModulePanes === 'function') syncSecondarySidebarModulePanes()
-  if (typeof syncPrimaryRailState === 'function') syncPrimaryRailState()
+  if (typeof syncPrimaryRailState === 'function') syncPrimaryRailState(true)
   syncTitlebarSessionTitle()
   syncSidebarToolbar()
   if (sidebarActivityOpen) renderSidebarActivityView()
@@ -13659,7 +13686,7 @@ function beginPendingComposerSubmission(draft: ComposerDraft, files: PendingFile
   messagesEl.style.display = 'block'
   syncTopModeButtons()
   updateScrollToBottomBtn()
-  renderSessionList()
+  renderSessionList(true)
   updateSendBtn()
   return pending
 }
@@ -13681,6 +13708,7 @@ function promotePendingComposerSubmission(pending: PendingComposerSubmission, se
     pending.viewId = sessionId
     if (typeof rebindInlineRenameSession === 'function') rebindInlineRenameSession(previousViewId, sessionId)
     movePendingUserTurn(previousViewId, sessionId, pending.uuid)
+    renderSessionList(true)
     // Rebind the mounted view in the same commit that removes its provisional source.
     if (visible) mountReactTranscript(sessionId, messagesEl, { scroll: 'main' })
   })
@@ -20452,7 +20480,7 @@ function jumpToModuleUnreadSession(module: SessionModuleOwner, sessionId: string
   })
 }
 
-function syncPrimaryRailState() {
+function syncPrimaryRailState(skipUnchanged = false) {
   const settingsOpen = !!document.getElementById('settings-view')?.classList.contains('active')
   const railSessionId = effectiveRailSessionId()
   const section = resolvePrimaryRailSection(
@@ -20461,6 +20489,10 @@ function syncPrimaryRailState() {
     detectSessionModuleOwner(railSessionId),
   )
   const prevSection = activePrimaryRailSection
+  if (skipUnchanged && section === prevSection) {
+    if (section === 'chats') captureCurrentChatsSurfaceTarget()
+    return
+  }
   if (prevSection === 'chats' && section !== 'chats') {
     if (section === 'settings') {
       captureCurrentChatsSurfaceTarget({ ignoreSettingsActive: true })

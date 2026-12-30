@@ -283,6 +283,10 @@
   animation: kls-spin 0.9s linear infinite;
 }
 
+:global(html[data-sidebar-hidden]) .s-lead svg {
+  animation-play-state: paused;
+}
+
 .s-lead :global(.s-lead-spinner-track) {
   opacity: 0.3;
 }
@@ -833,7 +837,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :global(.s-status-pill)-fill {
+  :global(.s-status-pill-fill) {
     animation-play-state: paused;
   }
 }

@@ -42,6 +42,22 @@
   display: inline-block;
 }
 
+.viewport:not([data-marquee-active]) .track {
+  display: block;
+  min-width: 0;
+}
+
+.viewport:not([data-marquee-active]) .content {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:global(html[data-sidebar-hidden]) .scrolling {
+  animation-play-state: paused !important;
+}
+
 /* Both edges fade rather than cut: a hard clip reads as a truncated string
    mid-glyph. Only applied while the title actually overflows. */
 .overflowingViewport {

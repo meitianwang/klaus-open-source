@@ -20,7 +20,7 @@
 // the row carries the `kls-marquee-group` marker and the title scrolls while
 // the pointer is over that row.
 
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, HTMLAttributes, ReactNode } from 'react'
 import styles from './sidebar-marquee.module.css'
 
@@ -63,8 +63,23 @@ function devicePixelRatio(): number {
   return typeof ratio === 'number' && ratio > 0 ? ratio : 1
 }
 
-function prefersReducedMotion(): boolean {
-  return !!window?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+let motionQuery: MediaQueryList | undefined
+const motionListeners = new Set<() => void>()
+function reducedMotion() {
+  if (typeof window === 'undefined') return false
+  motionQuery ??= window.matchMedia?.('(prefers-reduced-motion: reduce)')
+  return motionQuery?.matches ?? false
+}
+function notifyMotion() {
+  for (const listener of motionListeners) listener()
+}
+function subscribeMotion(listener: () => void) {
+  motionListeners.add(listener)
+  if (motionListeners.size === 1) motionQuery?.addEventListener?.('change', notifyMotion)
+  return () => {
+    motionListeners.delete(listener)
+    if (!motionListeners.size) motionQuery?.removeEventListener?.('change', notifyMotion)
+  }
 }
 
 /** One `linear()` stop: progress at a point in the total timeline. */
@@ -107,16 +122,7 @@ export function marqueeVars(scrollDistance: number, speedPxPerSecond: number, mo
 }
 
 export function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(prefersReducedMotion)
-  useLayoutEffect(() => {
-    const query = window?.matchMedia?.('(prefers-reduced-motion: reduce)')
-    if (!query) return
-    const onChange = () => setReduced(query.matches)
-    onChange()
-    query.addEventListener?.('change', onChange)
-    return () => query.removeEventListener?.('change', onChange)
-  }, [])
-  return reduced
+  return useSyncExternalStore(subscribeMotion, reducedMotion, () => false)
 }
 
 export function MarqueeText({
@@ -140,7 +146,7 @@ export function MarqueeText({
   const rootRef = useRef<HTMLSpanElement>(null)
   const contentRef = useRef<HTMLSpanElement>(null)
   const copyRef = useRef<HTMLSpanElement>(null)
-  const trackRef = useRef<HTMLSpanElement>(null)
+  const [hovered, setHovered] = useState(false)
   const [measure, setMeasure] = useState<MarqueeMeasure | null>(null)
   const reducedMotion = usePrefersReducedMotion()
 
@@ -152,7 +158,7 @@ export function MarqueeText({
 
     const contentBox = content.getBoundingClientRect()
     const roundedContent = roundToDevicePx(contentBox.width, dpr)
-    const contentWidth = roundedContent > 0 ? roundedContent : content.scrollWidth
+    const contentWidth = Math.max(roundedContent, content.scrollWidth)
     const roundedViewport = roundToDevicePx(root.getBoundingClientRect().width, dpr)
     const viewportWidth = roundedViewport > 0 ? roundedViewport : root.clientWidth
 
@@ -188,20 +194,27 @@ export function MarqueeText({
   }, [scrollMode])
 
   useLayoutEffect(() => {
-    measureNow()
-    if (typeof ResizeObserver === 'undefined') return
-    // The root, the content, the loop copy and the track all subscribe to
-    // one shared ResizeObserver rather than re-measuring on every render: a
-    // title change that does not change any box needs no new measurement, and
-    // one that does is caught by the observer.
-    const observer = new ResizeObserver(measureNow)
-    for (const el of [rootRef.current, contentRef.current, copyRef.current, trackRef.current]) {
-      if (el) observer.observe(el)
+    const root = rootRef.current
+    if (!root || animate) return
+    const target = (animateOnGroupHover && root.closest('.kls-marquee-group')) || root
+    const enter = () => setHovered(true)
+    const leave = () => { setHovered(false); setMeasure(null) }
+    target.addEventListener('mouseenter', enter)
+    target.addEventListener('mouseleave', leave)
+    return () => {
+      target.removeEventListener('mouseenter', enter)
+      target.removeEventListener('mouseleave', leave)
     }
-    return () => observer.disconnect()
-  }, [measureNow])
+  }, [animate, animateOnGroupHover])
 
-  const overflowing = measure != null
+  useLayoutEffect(() => {
+    if ((!hovered && !animate) || reducedMotion) return
+    measureNow()
+    window.addEventListener('resize', measureNow)
+    return () => window.removeEventListener('resize', measureNow)
+  }, [hovered, animate, reducedMotion, measureNow, children])
+
+  const overflowing = (animate || hovered) && measure != null
   const animatable = overflowing && !reducedMotion
   const loopCopy = scrollMode === 'loop' && overflowing && !reducedMotion
   const vars = animatable ? marqueeVars(measure!.scrollDistance, measure!.speedPxPerSecond, scrollMode) : undefined
@@ -213,19 +226,20 @@ export function MarqueeText({
       ref={rootRef}
       className={cx(
         styles.viewport,
-        animate && styles.animate,
+        (animate || (hovered && !animateOnGroupHover)) && styles.animate,
         animateOnGroupHover && styles.animateOnGroupHover,
         scrollMode === 'stop-at-end' && styles.stopAtEnd,
         className,
       )}
       style={style}
       data-marquee-text=""
+      data-marquee-active={((hovered || animate) && !reducedMotion) || undefined}
       data-marquee-overflowing={overflowing || undefined}
       data-marquee-animatable={animatable || undefined}
       draggable={false}
     >
       <span className={cx(styles.clipViewport, overflowing && styles.overflowingViewport)} style={vars}>
-        <span ref={trackRef} className={cx(styles.track, animatable && styles.scrolling)}>
+        <span className={cx(styles.track, animatable && styles.scrolling)}>
           <span ref={contentRef} className={styles.content} data-marquee-content="">{children}</span>
           {loopCopy ? (
             <span ref={copyRef} className={styles.content} aria-hidden="true" data-marquee-copy="" inert>

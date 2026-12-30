@@ -520,6 +520,15 @@
   flex-shrink: 0;
 }
 
+:global(html[data-sidebar-hidden]) .botSpinner,
+:global(html[data-sidebar-hidden]) .dotBusy {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .botSpinner, .dotBusy { animation: none; }
+}
+
 @keyframes botSpin {
   to {
     transform: rotate(360deg);
