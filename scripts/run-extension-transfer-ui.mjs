@@ -61,9 +61,11 @@ try {
   const pwModule = args.get('--playwright-module');
   if (!pwModule) throw new Error('--playwright-module is required');
   const { chromium } = await import(pathToFileURL(resolve(pwModule)).href);
+  const keychainArgs = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
   browser = await chromium.launch({
     executablePath: args.get('--chrome') ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true,
+    args: ['--password-store=basic', ...keychainArgs],
   });
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
   page.on('pageerror', err => result.pageErrors.push(err.stack ?? err.message));

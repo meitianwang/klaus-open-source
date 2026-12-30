@@ -34,6 +34,8 @@ const raw = execFileSync(chrome, [
   '--headless=new',
   '--disable-gpu',
   '--no-sandbox',
+  '--password-store=basic',
+  '--use-mock-keychain',
   '--allow-file-access-from-files',
   '--dump-dom',
   '--virtual-time-budget=8000',

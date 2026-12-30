@@ -31,6 +31,7 @@ spawnSync('cp', [join(desktopRoot, 'frontend/css/styles.css'), join(logs, 'style
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 const dump = spawnSync(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--password-store=basic', '--use-mock-keychain',
   '--virtual-time-budget=10000', '--window-size=900,1000',
   '--dump-dom', `file://${html}`,
 ], { encoding: 'utf8', timeout: 90_000 })
@@ -45,6 +46,7 @@ writeFileSync(join(logs, 'measure.json'), JSON.stringify(results, null, 2))
 
 const shot = spawnSync(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--password-store=basic', '--use-mock-keychain',
   '--force-device-scale-factor=2', '--virtual-time-budget=10000', '--window-size=900,1000',
   `--screenshot=${join(logs, 'submenu-ultra.png')}`, `file://${html}?shot`,
 ], { encoding: 'utf8', timeout: 90_000 })

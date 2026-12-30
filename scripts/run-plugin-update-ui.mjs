@@ -37,7 +37,8 @@ try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const module = args.get('--playwright-module'); if (!module) throw new Error('--playwright-module is required');
   const { chromium } = await import(pathToFileURL(resolve(module)).href);
-  browser = await chromium.launch({ executablePath: args.get('--chrome') ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  const keychainArgs = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
+  browser = await chromium.launch({ executablePath: args.get('--chrome') ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--password-store=basic', ...keychainArgs] });
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
   page.on('pageerror', error => { result.pageErrors.push(error.stack ?? error.message); log('PAGE_ERROR', error.stack ?? error.message); });
   page.on('console', message => { if (message.type() === 'error') { result.consoleErrors.push(message.text()); log('CONSOLE_ERROR', message.text()); } });

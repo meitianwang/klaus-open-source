@@ -41,6 +41,7 @@ spawnSync('cp', [join(desktopRoot, 'frontend/css/styles.css'), join(logs, 'style
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 const dump = spawnSync(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--password-store=basic', '--use-mock-keychain',
   '--autoplay-policy=no-user-gesture-required',
   '--virtual-time-budget=6000', '--window-size=900,1200',
   '--dump-dom', `file://${html}`,
@@ -56,6 +57,7 @@ writeFileSync(join(logs, 'measure.json'), JSON.stringify(results, null, 2))
 
 const shot = spawnSync(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--password-store=basic', '--use-mock-keychain',
   '--autoplay-policy=no-user-gesture-required', '--force-device-scale-factor=2',
   '--virtual-time-budget=6000', '--window-size=900,1200',
   `--screenshot=${join(logs, 'transcript.png')}`, `file://${html}`,
@@ -98,6 +100,7 @@ writeFileSync(lineHtml, '<!doctype html><html><head><meta charset="utf-8">'
   + '</div><script src="line-bundle.js"></script></body></html>')
 const lineDump = spawnSync(chrome, [
   '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
+  '--password-store=basic', '--use-mock-keychain',
   '--virtual-time-budget=6000', '--window-size=900,900',
   '--dump-dom', `file://${lineHtml}`,
 ], { encoding: 'utf8', timeout: 90_000 })

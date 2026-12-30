@@ -56,7 +56,8 @@ try {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const { chromium } = await import(pathToFileURL(required('--playwright-module')).href);
-  browser = await chromium.launch({ executablePath: options.get('--chrome') ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  const keychainArgs = process.platform === 'darwin' ? ['--use-mock-keychain'] : [];
+  browser = await chromium.launch({ executablePath: options.get('--chrome') ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--password-store=basic', ...keychainArgs] });
   const page = await browser.newPage({ viewport: { width: 512, height: 512 } });
   page.on('console', message => { log(`browser-${message.type()}`, message.text()); if (message.type() === 'error' || /GL_INVALID|GL_OUT_OF_MEMORY|THREE.WebGLProgram/.test(message.text())) report.browserErrors.push(message.text()); });
   page.on('pageerror', error => { report.browserErrors.push(error.stack ?? error.message); log('browser-pageerror', error.stack ?? error.message); });
