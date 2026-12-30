@@ -1415,6 +1415,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await browserMcp.releaseSession(id);
       await agentTasks?.remove(id);
     },
+    onLastViewReleased: id => files?.stopWatching(id),
     onClosed: async id => {
       cancelCompanionResponse(id);
       companionLatencyTracker.finishTurn(id, 'cancelled');

@@ -524,6 +524,7 @@ export interface SessionServiceDeps {
   /** Restore a storage-owned working copy before making its archived chat active. */
   beforeUnarchive?: (rendererId: string) => Promise<void>;
   onWorkspaceRemoved?: (path: string) => Promise<void>;
+  onLastViewReleased?: (rendererId: string) => void;
   onClosed?: (rendererId: string) => void | Promise<void>;
   /** Retain discovery watches for the roots of a successfully activated session. */
   onActivated?: (rendererId: string) => void | Promise<void>;
@@ -635,7 +636,10 @@ export class SessionService {
   private readonly inactiveLiveSessions = new Map<string, { engineId: string; since: number }>();
   private cancelIdleRetirementTimer?: () => void;
   private idleRetirementNextCheck?: number;
-  private readonly viewInterests = new SessionViewInterests(id => this.sessionInterestChanged(id));
+  private readonly viewInterests = new SessionViewInterests(id => {
+    this.sessionInterestChanged(id);
+    if (!this.viewInterests.has(id)) this.deps.onLastViewReleased?.(id);
+  });
   /** Engine-reported lifecycle status per engine session id; 'notLoaded' entries are dropped. */
   private readonly engineSessionStatus = new Map<string, 'idle' | 'active'>();
   /** When an unwatched, idle session became eligible for engine-stream release. */

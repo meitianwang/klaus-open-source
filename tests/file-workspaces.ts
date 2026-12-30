@@ -709,6 +709,29 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       finally { f.files.close(); }
     }
   });
+  h.test('shared roots coalesce changes, ignore build noise and release the last subscription', async () => {
+    let opens = 0, closes = 0;
+    let notify!: (kind: string, file: string) => void;
+    const f = await fixture(freshRoot(), { watch: true, watchDebounceMs: 5, createWatcher: (_, change) => {
+      opens++;
+      notify = change;
+      return { close() { closes++; }, on: () => undefined };
+    } });
+    try {
+      f.workspaces.bindSession('other', { workdir: f.dir });
+      for (const sessionId of ['s', 'other', 's']) await f.files.list({ sessionId });
+      assertEqual(opens, 1, 'one native subscription');
+      f.pushes.length = 0;
+      for (const path of ['dist/out', 'src/node_modules/a', '.git/index', 'target/test', 'one', 'one']) notify('change', path);
+      await waitFor(() => f.pushes.length >= 2, 1000, 'both sessions notified');
+      assertDeepEqual(f.pushes.map(event => object(event).sessionId).sort(), ['other', 's'], 'once per session');
+      for (const event of f.pushes) assertEqual((object(event).events as Json[]).length, 1, 'one distinct source event');
+      f.files.stopWatching('s');
+      assertEqual(closes, 0, 'still in use');
+      f.files.stopWatching('other');
+      assertEqual(closes, 1, 'released');
+    } finally { f.files.close(); }
+  });
   h.test('real file watcher pushes external edits and releases on workspace switch and close', async () => {
     const started = Date.now(), trace: unknown[] = [];
     const marker = 'native-watch-ready.txt';

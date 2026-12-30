@@ -145,7 +145,7 @@ export interface FileDeps {
   /** Which renderer owns the SSH connection a session's remote binding uses. */
   sshOwner?: (sessionId: string) => number | null;
 }
-interface WatchEntry { root: string; watcher: WorkspaceWatcher; patterns: string[]; timer?: NodeJS.Timeout; changes: Map<string, string> }
+interface WatchEntry { subscribers: Map<string, string>; root: string; watcher: WorkspaceWatcher; patterns: string[]; timer?: NodeJS.Timeout; changes: Map<string, string> }
 interface PreviewWatchEntry { watcher: WorkspaceWatcher; targets: Map<string, Set<string>>; pending: Set<string>; timer?: NodeJS.Timeout }
 
 function previewNameKey(name: string): string {
@@ -200,6 +200,8 @@ export class FileService {
   private closed = false;
   private readonly searchSnapshots = new Map<string, { key: string; created: number; promise: Promise<{ hits: JsonObject[]; truncated: boolean }> }>();
   private readonly externalDirCache = new Map<string, { entries: Array<{ name: string; isDir: boolean }>; truncated: boolean; expiresAt: number }>();
+  private readonly pendingWatches = new Map<string, object>();
+  private readonly watchedRoots = new Map<string, string>();
   private readonly watchers = new Map<string, WatchEntry>();
   private readonly previewWatches = new Map<string, Map<string, PreviewWatchEntry>>();
   private readonly pendingWrites = new Map<string, Promise<void>>();
@@ -913,8 +915,16 @@ export class FileService {
     return { hits, truncated: truncated || pending.length > 0 };
   }
   list(payload: JsonObject): Promise<Json> {
+    const id = string(payload.sessionId);
+    const request = {};
+    this.pendingWatches.set(id, request);
+    return this.listWorkspace(payload, id, request).finally(() => {
+      if (this.pendingWatches.get(id) === request) this.pendingWatches.delete(id);
+    });
+  }
+  private listWorkspace(payload: JsonObject, id: string, request: object): Promise<Json> {
     return this.run(payload, async (): Promise<Json> => {
-      const id = string(payload.sessionId); if (!id) return { error: 'invalid sessionId' };
+      if (!id) return { error: 'invalid sessionId' };
       const remote = this.remoteOf(payload);
       if (remote) return this.remoteList(remote, string(payload.filePath));
       const timeoutMs = typeof this.deps.listTimeoutMs === 'number' && Number.isFinite(this.deps.listTimeoutMs) && this.deps.listTimeoutMs >= 0
@@ -955,7 +965,7 @@ export class FileService {
       // Start before the snapshot so mutations during the scan are observable.
       // The watcher stays single-root per session by design; member folders
       // refresh on session switch and manual reload.
-      this.startWatching(id, root);
+      if (this.pendingWatches.get(id) === request) this.startWatching(id, root, realRoot);
       const seenDirs = new Set<string>(); let count = 0;
       const scan = async (dir: string, depth: number, base: string, realBase: string): Promise<{ tree: JsonObject[]; childrenLoaded: boolean; truncated: boolean }> => {
         if (timedOut || Date.now() >= deadlineAt) { timedOut = true; return { tree: [], childrenLoaded: false, truncated: true }; }
@@ -1105,9 +1115,9 @@ export class FileService {
     const saved = kvSet('workspace.excludes', JSON.stringify(patterns), this.deps.workspaces.configRoot);
     if (isFailure(saved)) throw new IpcHandlerError(saved.code, saved.message);
     this.searchSnapshots.clear();
-    for (const [sessionId, entry] of this.watchers) {
+    for (const entry of this.watchers.values()) {
       entry.patterns = [...BASE_WORKSPACE_EXCLUDES, ...patterns];
-      this.deps.push('chat:event', { type: 'workspace:invalidated', sessionId });
+      for (const sessionId of entry.subscribers.keys()) this.deps.push('chat:event', { type: 'workspace:invalidated', sessionId });
     }
     return { ok: true, patterns };
   }
@@ -1633,44 +1643,53 @@ export class FileService {
       return { ok: true, root, turns };
     });
   }
-  private startWatching(sessionId: string, root: string): void {
+  private startWatching(sessionId: string, requestedRoot: string, root: string): void {
     if (this.closed || this.deps.watch === false) return;
-    const old = this.watchers.get(sessionId);
-    if (old?.root === root) { this.watchers.delete(sessionId); this.watchers.set(sessionId, old); return; }
-    this.stopWatching(sessionId);
-    while (this.watchers.size >= 32) this.stopWatching(this.watchers.keys().next().value!);
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    if (this.watchedRoots.get(sessionId) !== key) this.stopWatching(sessionId);
+    const shared = this.watchers.get(key);
+    if (shared) {
+      shared.subscribers.set(sessionId, requestedRoot);
+      this.watchedRoots.set(sessionId, key);
+      this.watchers.delete(key);
+      this.watchers.set(key, shared);
+      return;
+    }
+    if (this.watchers.size >= 32) this.closeRoot(this.watchers.keys().next().value!);
     try {
       const patterns = [...BASE_WORKSPACE_EXCLUDES, ...this.patterns()];
       let owned: WatchEntry | undefined;
       const create = this.deps.createWatcher ?? ((root, listener) => watch(root, { recursive: true, persistent: false }, listener));
       const watcher = create(root, (kind, file) => {
-        if (this.closed || !owned || this.watchers.get(sessionId) !== owned) return;
+        if (this.closed || !owned || this.watchers.get(key) !== owned) return;
+        if (file && /(?:^|[\\/])(?:node_modules|\.git|dist|target|build|\.next|\.turbo|__pycache__)(?:[\\/]|$)/.test(String(file))) return;
         // A missing native filename invalidates the whole tree.
         const path = file ? resolve(root, String(file)) : root, entry = owned;
         if (!pathInside(path, root) || workspaceExcluded(relative(root, path).replaceAll('\\', '/'), entry.patterns)) return;
         if (entry.changes.size < 1000) entry.changes.set(path, kind); else entry.changes.set(root, 'rename');
         if (!entry.timer) {
-          entry.timer = setTimeout(() => { entry.timer = undefined; void this.flushChanges(sessionId, entry); }, this.deps.watchDebounceMs ?? 75);
+          entry.timer = setTimeout(() => { entry.timer = undefined; void this.flushChanges(key, entry); }, this.deps.watchDebounceMs ?? 75);
           entry.timer.unref();
         }
       });
       watcher.on('error', error => {
-        if (!owned || this.watchers.get(sessionId) !== owned) return;
-        this.deps.log?.('Workspace watch failed: ' + errorMessage(error)); this.stopWatching(sessionId);
+        if (!owned || this.watchers.get(key) !== owned) return;
+        this.deps.log?.('Workspace watch failed: ' + errorMessage(error)); this.closeRoot(key);
       });
-      owned = { root, watcher, patterns, changes: new Map() };
-      this.watchers.set(sessionId, owned);
+      owned = { root, watcher, patterns, changes: new Map(), subscribers: new Map([[sessionId, requestedRoot]]) };
+      this.watchers.set(key, owned);
+      this.watchedRoots.set(sessionId, key);
     } catch (error) { this.deps.log?.('Workspace watch unavailable: ' + errorMessage(error)); }
   }
-  private async flushChanges(sessionId: string, entry: WatchEntry): Promise<void> {
+  private async flushChanges(key: string, entry: WatchEntry): Promise<void> {
     const pending = [...entry.changes]; entry.changes.clear();
     try {
       await this.deps.workspaces.withDirectoryOperation(async () => [entry.root, ...pending.map(([path]) => path)], async () => {
-        const events: Json[] = [];
+        const events: Array<{ kind: string; path: string; isDir: boolean }> = [];
         for (const [path, kind] of pending) {
           try {
             const real = await realpath(path);
-            if (!pathInside(real, await realpath(entry.root))) continue;
+            if (!pathInside(real, entry.root)) continue;
             events.push({ kind: kind === 'change' ? 'change' : 'add', path, isDir: (await stat(real)).isDirectory() });
           } catch (error) {
             if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
@@ -1682,7 +1701,12 @@ export class FileService {
             else this.deps.log?.('Workspace change read failed: ' + errorMessage(error));
           }
         }
-        if (!this.closed && this.watchers.get(sessionId) === entry && events.length) this.changed(sessionId, events);
+        if (this.closed || this.watchers.get(key) !== entry || !events.length) return;
+        for (const [sessionId, requestedRoot] of entry.subscribers) {
+          this.changed(sessionId, requestedRoot === entry.root ? events : events.map(event => ({
+            ...event, path: resolve(requestedRoot, relative(entry.root, event.path)),
+          })));
+        }
       });
     } catch (error) {
       if (!(error instanceof IpcHandlerError && error.code === 'DIRECTORY_BUSY')) this.deps.log?.('Workspace change read failed: ' + errorMessage(error));
@@ -1691,13 +1715,28 @@ export class FileService {
   /** Uses the same lease as cwd creation so removal cannot race a file request's mkdir. */
   quiesceDirectory(root: string): Promise<() => void> {
     return this.deps.workspaces.quiesceDirectory(root, async roots => {
-      for (const [id, entry] of this.watchers) if (await this.deps.workspaces.directoryOverlaps([entry.root], roots)) this.stopWatching(id);
+      for (const [id, entry] of this.watchers) if (await this.deps.workspaces.directoryOverlaps([entry.root], roots) && this.watchers.get(id) === entry) this.closeRoot(id);
     });
   }
   stopWatching(sessionId: string): void {
-    const entry = this.watchers.get(sessionId); if (!entry) return;
-    if (entry.timer) clearTimeout(entry.timer); entry.watcher.close(); this.watchers.delete(sessionId);
+    this.pendingWatches.delete(sessionId);
+    const key = this.watchedRoots.get(sessionId);
+    if (!key) return;
+    this.watchedRoots.delete(sessionId);
+    const entry = this.watchers.get(key);
+    if (entry?.subscribers.delete(sessionId) && !entry.subscribers.size) this.closeRoot(key);
+  }
+  private closeRoot(key: string): void {
+    const entry = this.watchers.get(key);
+    if (!entry) return;
+    this.watchers.delete(key);
+    for (const id of entry.subscribers.keys()) this.watchedRoots.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.watcher.close();
+  }
+  watchesRoot(root: string): boolean {
+    return this.watchers.has(process.platform === 'win32' ? root.toLowerCase() : root);
   }
   watcherCount(): number { return this.watchers.size; }
-  close(): void { this.closed = true; this.mentionSnapshots.clear(); this.searchSnapshots.clear(); this.externalDirCache.clear(); this.unlisten(); for (const id of this.watchers.keys()) this.stopWatching(id); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
+  close(): void { this.closed = true; this.mentionSnapshots.clear(); this.searchSnapshots.clear(); this.externalDirCache.clear(); this.unlisten(); for (const key of this.watchers.keys()) this.closeRoot(key); for (const id of [...this.previewWatches.keys()]) this.stopPreviewWatches(id); }
 }
