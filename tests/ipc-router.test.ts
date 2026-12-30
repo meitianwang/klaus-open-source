@@ -78,6 +78,52 @@ class RecordingTransport implements PushTransport {
 // The contract itself
 // ---------------------------------------------------------------------------
 
+/** Invoke channels owned exclusively by non-main window roles (never granted to `main`). */
+const ROLE_EXCLUSIVE_INVOKE_OWNERS: ReadonlyArray<readonly [channel: string, owner: string]> = [
+  ['canvas:action', 'canvas'],
+  ['canvas:load', 'canvas'],
+  ['canvas:state-write', 'canvas'],
+  ['computer-use:set-pointer-speed', 'quick-input'],
+  ['design:save-file', 'design'],
+  ['design:transport-ready', 'design'],
+  ['equity-research:runtime-action', 'equity-research'],
+  ['motion-graphics:runtime-action', 'motion-graphics'],
+  ['novel-studio:runtime-action', 'novel-studio'],
+  ['photo-editing:runtime-action', 'photo-editing'],
+  ['ppt:save-file', 'ppt'],
+  ['ppt:transport-ready', 'ppt'],
+  ['prototype:runtime-action', 'prototype'],
+  ['quick-input:hide', 'quick-input'],
+  ['quick-input:language', 'quick-input'],
+  ['quick-input:set-form', 'quick-input'],
+  ['screen-companion:end-realtime', 'quick-input'],
+  ['screen-companion:negotiate-realtime', 'quick-input'],
+  ['screen-companion:realtime-audio', 'quick-input'],
+  ['screen-companion:realtime-control', 'quick-input'],
+  ['screen-companion:realtime-state', 'quick-input'],
+  ['video-editing:runtime-action', 'video-editing'],
+  ['voice:overlay:control', 'voice-chat'],
+  ['voice:overlay:drag', 'voice-chat'],
+  ['voice:overlay:interaction', 'voice-chat'],
+  ['voice:overlay:state', 'voice-chat'],
+];
+
+/** Screen-collaboration and floating-bar channels exclusive to `quick-input`. */
+const SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS: readonly string[] = [
+  'computer-use:set-pointer-speed',
+  'quick-input:set-form',
+  'screen-companion:end-realtime',
+  'screen-companion:negotiate-realtime',
+  'screen-companion:realtime-audio',
+  'screen-companion:realtime-control',
+  'screen-companion:realtime-state',
+];
+
+const SCREEN_COLLABORATION_EXCLUSIVE_PUSH_CHANNELS: readonly string[] = [
+  'quick-input:state',
+  'screen-companion:realtime-event',
+];
+
 h.test('the derived contract describes every window role', async () => {
   const contract = loadContract();
   assertEqual(contract.version, 1, 'the contract version this host reads');
@@ -90,16 +136,23 @@ h.test('the derived contract describes every window role', async () => {
   // The registry is the whole point of the contract: main is the only role with the
   // full surface, and the others are measured from their own bridge sources.
   const byRole = new Map(contract.roles.map((r) => [r.role, r]));
-  assertEqual(byRole.get('main')?.invoke.length, contract.summary.registeredInvoke - 19,
-    'main covers all but the nineteen role-exclusive channels');
+  assertEqual(ROLE_EXCLUSIVE_INVOKE_OWNERS.length, 26, 'twenty-six role-exclusive invoke channels are tracked');
+  assertEqual(byRole.get('main')?.invoke.length, contract.summary.registeredInvoke - ROLE_EXCLUSIVE_INVOKE_OWNERS.length,
+    'main covers all but the twenty-six role-exclusive channels');
   assertEqual(byRole.get('canvas')?.invoke.length, 6, 'canvas keeps its six-channel surface');
   assertDeepEqual(byRole.get('quick-input')?.invoke, [
-    'quick-input:hide', 'quick-input:language', 'quick-input:submit',
+    'computer-use:control-state', 'computer-use:fast-command', 'computer-use:resume-turn',
+    'computer-use:set-pointer-speed', 'computer-use:stop-turn',
+    'quick-input:hide', 'quick-input:language', 'quick-input:set-form', 'quick-input:submit',
+    'screen-companion:end-realtime', 'screen-companion:negotiate-realtime',
+    'screen-companion:realtime-audio', 'screen-companion:realtime-availability',
+    'screen-companion:realtime-control', 'screen-companion:realtime-state',
     'voice:config:get', 'voice:mic-permission', 'voice:session:audio',
     'voice:session:cancel', 'voice:session:start', 'voice:session:stop', 'voice:transcribe',
-  ], 'quick input exposes only text submission and owned voice operations');
-  assertDeepEqual(byRole.get('quick-input')?.push, ['quick-input:focus', 'voice:session:event'],
-    'quick input receives focus and its owned voice results');
+  ], 'quick input exposes only text submission, screen companion controls, and owned voice operations');
+  assertDeepEqual(byRole.get('quick-input')?.push, [
+    'quick-input:focus', 'quick-input:state', 'screen-companion:realtime-event', 'voice:session:event',
+  ], 'quick input receives focus, companion state, realtime events, and owned voice results');
   assertEqual(byRole.get('overlay')?.invoke.length, 0, 'the overlay invokes nothing');
 });
 
@@ -108,27 +161,16 @@ h.test('role-exclusive channels are not reachable from main', async () => {
   // are the ones only their own window may call, so their absence from main is what
   // proves the split is enforced rather than decorative.
   const roles = RoleTable.load();
-  const mainExclusiveGaps = [
-    'canvas:load', 'canvas:action', 'canvas:state-write',
-    'prototype:runtime-action', 'video-editing:runtime-action', 'photo-editing:runtime-action', 'motion-graphics:runtime-action', 'equity-research:runtime-action', 'novel-studio:runtime-action',
-    'ppt:save-file', 'ppt:transport-ready',
-    'design:save-file', 'design:transport-ready',
-    'quick-input:hide', 'quick-input:language',
-    'voice:overlay:control', 'voice:overlay:drag', 'voice:overlay:interaction', 'voice:overlay:state',
-  ];
-  for (const channel of mainExclusiveGaps) {
+  const mainInvokeSet = new Set(roles.invokeChannels('main'));
+  const actualExclusive = [...roles.everyInvokeChannel()].filter((channel) => !mainInvokeSet.has(channel)).sort();
+  const expectedExclusive = ROLE_EXCLUSIVE_INVOKE_OWNERS.map(([channel]) => channel).sort();
+  assertDeepEqual(actualExclusive, expectedExclusive, 'the exact set of non-main invoke channels matches the tracked table');
+
+  for (const [channel, owner] of ROLE_EXCLUSIVE_INVOKE_OWNERS) {
     assertEqual(roles.mayInvoke('main', channel), false, `main may NOT call ${channel}`);
-  }
-  // And each belongs to exactly the role that uses it.
-  assertEqual(roles.mayInvoke('canvas', 'canvas:load'), true, 'canvas owns canvas:load');
-  assertEqual(roles.mayInvoke('quick-input', 'quick-input:hide'), true, 'quick input owns quick-input:hide');
-  assertEqual(roles.mayInvoke('prototype', 'prototype:runtime-action'), true, 'prototype owns its runtime action');
-  assertEqual(roles.mayInvoke('photo-editing', 'photo-editing:runtime-action'), true, 'photo-editing owns its runtime action');
-  assertEqual(roles.mayInvoke('motion-graphics', 'motion-graphics:runtime-action'), true, 'motion-graphics owns its runtime action');
-  assertEqual(roles.mayInvoke('equity-research', 'equity-research:runtime-action'), true, 'equity-research owns its runtime action');
-  assertEqual(roles.mayInvoke('novel-studio', 'novel-studio:runtime-action'), true, 'novel-studio owns its runtime action');
-  for (const channel of mainExclusiveGaps.filter(channel => channel.startsWith('voice:overlay:'))) {
-    assertEqual(roles.mayInvoke('voice-chat', channel), true, `voice chat owns ${channel}`);
+    assertEqual(roles.mayInvoke(owner, channel), true, `${owner} owns ${channel}`);
+    const permittedRoles = roles.roles().filter((role) => roles.mayInvoke(role, channel));
+    assertDeepEqual(permittedRoles, [owner], `only ${owner} may call ${channel}`);
   }
   // The union still covers everything, so no registered channel is orphaned.
   assertEqual(roles.everyInvokeChannel().size, roles.contract.summary.registeredInvoke,
@@ -198,6 +240,57 @@ h.test('a permitted channel outside a role is refused as FORBIDDEN, not NOT_MIGR
   // about the caller and not about the channel being unimplemented.
   const allowed = await router.route(caller('canvas'), 'canvas:load', []);
   assertEqual(allowed.ok, true, 'canvas may call canvas:load');
+});
+
+h.test('screen-collaboration exclusive channels are isolated from main', async () => {
+  const roles = RoleTable.load();
+  const sharedAvailability = 'screen-companion:realtime-availability';
+  const registry = registryWith([...SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS, sharedAvailability]);
+  const router = new IpcRouter({ registry, roles });
+
+  for (const channel of SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS) {
+    const refused = await router.route(caller('main'), channel, []);
+    assertEqual(refused.ok, false, `main may NOT route ${channel}`);
+    if (!refused.ok) {
+      assertEqual(refused.error.error.code, FORBIDDEN_CHANNEL_CODE, `${channel} is refused as FORBIDDEN_CHANNEL for main`);
+      assert(refused.error.error.message.includes("'main'"), `refusal names main for ${channel}: ${refused.error.error.message}`);
+      assert(refused.error.error.message.includes(channel), `refusal names ${channel}: ${refused.error.error.message}`);
+    }
+    const allowed = await router.route(caller('quick-input'), channel, []);
+    assertEqual(allowed.ok, true, `quick-input may route ${channel}`);
+  }
+
+  // Availability is shared with settings in main, but stays closed to unrelated surfaces.
+  assertEqual((await router.route(caller('main'), sharedAvailability, [])).ok, true, 'main may check realtime availability');
+  assertEqual((await router.route(caller('quick-input'), sharedAvailability, [])).ok, true, 'quick-input may check realtime availability');
+  const canvasRefused = await router.route(caller('canvas'), sharedAvailability, []);
+  assertEqual(canvasRefused.ok, false, 'canvas may NOT check realtime availability');
+  if (!canvasRefused.ok) {
+    assertEqual(canvasRefused.error.error.code, FORBIDDEN_CHANNEL_CODE, 'unrelated role is refused as FORBIDDEN_CHANNEL');
+  }
+
+  // Exclusive screen-collaboration pushes stay confined to quick-input and never reach main.
+  const transport = new RecordingTransport();
+  const broadcaster = new PushBroadcaster(
+    transport,
+    new RendererReadyLatch(),
+    (role, channel) => roles.mayListen(role, channel),
+    new Set(roles.coldStartDeferred()),
+  );
+  broadcaster.addTarget({ id: 1, role: 'main' });
+  broadcaster.addTarget({ id: 2, role: 'canvas' });
+  broadcaster.addTarget({ id: 3, role: 'quick-input' });
+  broadcaster.markRendererReady();
+
+  for (const channel of SCREEN_COLLABORATION_EXCLUSIVE_PUSH_CHANNELS) {
+    assertEqual(roles.mayListen('main', channel), false, `main may NOT listen to ${channel}`);
+    assertEqual(roles.mayListen('quick-input', channel), true, `quick-input may listen to ${channel}`);
+    const before = transport.sent.length;
+    const delivered = broadcaster.emit(channel, { ok: true });
+    assertEqual(delivered, 1, `only quick-input receives ${channel}`);
+    assertEqual(transport.sent[before]?.target.role, 'quick-input', `${channel} targets quick-input`);
+    assertEqual(transport.sent[before]?.event, pushEventName(channel), `${channel} keeps the ipc: prefix`);
+  }
 });
 
 h.test('an unregistered channel answers NOT_MIGRATED with the channel echoed back', async () => {
