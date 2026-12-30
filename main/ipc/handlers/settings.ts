@@ -49,9 +49,9 @@ async function sourceSignedIn(deps: SettingsDeps, source: string): Promise<boole
 }
 
 export function registerSettingsHandlers(registry: ChannelRegistry, deps: SettingsDeps): EngineSettings {
-  registerModelFeatureHandlers(registry, deps);
   const root = deps.configRoot ?? configRootFrom();
   const engine = deps.engineSettings ?? new EngineSettings(deps.request);
+  registerModelFeatureHandlers(registry, { ...deps, models: () => engine.listModels() });
   const checked = (result: unknown): Json => {
     if (isFailure(result)) throw new IpcHandlerError(result.code, result.message);
     return result as Json;

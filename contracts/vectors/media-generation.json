@@ -146,7 +146,13 @@
     ]
   },
   "selection": {
-    "reason": "Every media kind uses the backend explicitly chosen in default model settings, independently of the conversation's language source. Saving a custom endpoint must not override a selected subscription's route or credentials; Subscription model preferences migrate once into independent source-specific slots; the existing shared speech voice preference is preserved. An unavailable or failed selection returns its own error without falling back. Audio choices include native subscription speech services and configured custom endpoints.",
+    "reason": "Each global choice is independent. Google routes bind a saved custom model by ID without copying its key. A missing binding or failed request must never switch accounts or providers.",
+    "googleModels": {
+      "image": { "gemini": ["gemini-nano-banana-3"], "vertex": ["gemini-nano-banana-3"] },
+      "video": { "gemini": ["gemini-omni-1.2-flash"], "vertex": ["gemini-omni-1.2-flash", "veo-3.1-generate-001"] },
+      "music": { "gemini": ["lyria-4"], "vertex": ["lyria-3-pro-preview"] },
+      "audio": { "gemini": ["gemini-3.8-flash-tts"], "vertex": ["gemini-3.8-flash-tts"] }
+    },
     "globalForImage": true,
     "globalForVideo": true,
     "globalForAudio": true,
@@ -165,7 +171,9 @@
       "antigravity",
       "trae",
       "bailian",
-      "minimax"
+      "minimax",
+      "gemini",
+      "vertex"
     ],
     "videoChoices": [
       "none",
@@ -173,9 +181,11 @@
       "workbuddy",
       "qwenwork",
       "trae",
-      "bailian"
+      "bailian",
+      "gemini",
+      "vertex"
     ],
-    "videoChoiceReason": "A source is listed only when its subscription product provably serves a video route. The TRAE CN account route uses the service default without a fabricated model ID. Source and model support are verified during integration and recorded in the registry; listing choices never repeats remote capability discovery. A configurable endpoint is not a video source.",
+    "videoChoiceReason": "Video uses registered protocols only. Gemini returns inline video and Vertex polls a regional long-running operation.",
     "videoSubscriptionModels": {
       "minimax": [
         "MiniMax-H3",
@@ -207,16 +217,18 @@
       "cursor",
       "minimax",
       "bailian",
-      "workbuddy"
+      "workbuddy",
+      "gemini",
+      "vertex"
     ],
     "audioCustomSelectionRetired": true,
     "audioDefaultSelection": "none",
     "audioRetiredSelection": { "custom": "none" },
-    "audioChoiceReason": "Speech generation uses verified subscription routes only. Custom speech endpoints and their add/edit UI are retired. Fresh installations and saved custom selections resolve to none, with no invented model identity. Historical endpoint data remains inert; subscription voice preferences retain their existing storage. Verified speech-plan routes stay selectable and save their model before the account connects, like the other subscription registries; account-gated and capability-gated speech backends keep their own readiness gates.",
+    "audioChoiceReason": "Speech generation uses registered subscription and Google API routes. Custom speech endpoints and their add/edit UI are retired. Fresh installations and saved custom selections resolve to none, with no invented model identity. Historical endpoint data remains inert; subscription voice preferences retain their existing storage. Verified speech-plan routes stay selectable and save their model before the account connects, like the other subscription registries; account-gated and capability-gated speech backends keep their own readiness gates.",
     "audioSubscriptionSourcesSelectableWithoutCredential": true,
     "audioDisconnectedSelectionShowsToast": true,
     "availabilityRequiresCredential": true,
-    "availabilityRule": "Image, video and music sources come from the verified subscription registry regardless of local credentials: a disconnected choice stays selectable and saves its model. A successful explicit source change shows a connection toast; initial load, remount and account refresh do not repeat it or add inline notices. Generation still requires the account and never falls back. Verified speech-plan routes follow the same registry contract, while capability-gated native speech backends and account-gated speech routes keep their readiness gates. Retired custom media endpoints keep their stored rows inert: a saved custom selection resolves to none. Account configuration sections appear only on the sources page.",
+    "availabilityRule": "Google entries stay selectable and show a binding form. Image, video and music subscriptions come from the registry regardless of local credentials: a disconnected choice stays selectable and saves its model. A successful explicit source change shows a connection toast; initial load, remount and account refresh do not repeat it or add inline notices. Generation still requires the account and never falls back. Verified speech-plan routes follow the same registry contract, while capability-gated native speech backends and account-gated speech routes keep their readiness gates. Retired custom media endpoints keep their stored rows inert: a saved custom selection resolves to none. Account configuration sections appear only on the sources page.",
     "imageSourcesVisibleWithoutCredential": true,
     "imageEnumerationProbesCapabilities": false,
     "imageDisconnectedSelectionShowsToast": true,
@@ -257,9 +269,11 @@
     },
     "musicChoices": [
       "none",
-      "qwenwork"
+      "qwenwork",
+      "gemini",
+      "vertex"
     ],
-    "musicChoiceReason": "Music uses only verified subscription product routes, with no custom endpoint source. Source and model support are verified during integration and recorded in the registry; listing choices never repeats remote capability discovery. Local connection state affects generation readiness and its notice, not enumeration. Music and spoken-text synthesis retain independent selections and preferences.",
+    "musicChoiceReason": "Music accepts a description and optional lyrics independently of speech. Google choices require a matching saved API key entry.",
     "musicSourcesVisibleWithoutCredential": true,
     "musicEnumerationProbesCapabilities": false,
     "musicDisconnectedSelectionShowsToast": true,

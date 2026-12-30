@@ -2289,7 +2289,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "imageGen",
-    "about": "Settings → Multimodal Models lists connected subscription sources only: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
+    "about": "Settings → Multimodal Models offers Google Gemini and Google Vertex with saved API keys alongside subscriptions: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
     "reads": [
       {
         "action": "config",
@@ -2316,7 +2316,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "imageSelection",
-    "about": "Settings → Multimodal Models lists connected subscription sources only: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
+    "about": "Settings → Multimodal Models offers Google Gemini and Google Vertex with saved API keys alongside subscriptions: Codex, Cursor, Qoder, QwenWork, WorkBuddy, Antigravity, TRAE, Bailian, and MiniMax. Native model preferences are available for QwenWork, WorkBuddy, Antigravity, Bailian, and MiniMax.",
     "reads": [
       {
         "action": "selection",
@@ -2330,7 +2330,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:image-selection:set",
-        "args": "{ selection: 'none'|'codex'|'cursor'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'bailian'|'minimax', model?: string } — the optional concrete image model is validated and saved atomically with the source; generation and editing use that same model, and editing requires that model to support references",
+        "args": "{ selection: 'none'|'codex'|'cursor'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'bailian'|'minimax'|'gemini'|'vertex', model?: string } — the optional concrete image model is validated and saved atomically with the source; generation and editing use that same model, and editing requires that model to support references",
         "confirm": false,
         "currentSession": false
       }
@@ -2343,7 +2343,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "videoSelection",
-    "about": "Settings → Multimodal Models lists connected subscription sources only: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
+    "about": "Settings → Multimodal Models offers Google Gemini and Google Vertex with saved API keys alongside subscriptions: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
     "reads": [
       {
         "action": "selection",
@@ -2357,7 +2357,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:video-selection:set",
-        "args": "{ selection: 'none'|'minimax'|'workbuddy'|'qwenwork'|'trae'|'bailian', model?: string } — an optional concrete model is validated and saved atomically with the source",
+        "args": "{ selection: 'none'|'minimax'|'workbuddy'|'qwenwork'|'trae'|'bailian'|'gemini'|'vertex', model?: string } — an optional concrete model is validated and saved atomically with the source",
         "confirm": false,
         "currentSession": false
       }
@@ -2370,7 +2370,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "videoGen",
-    "about": "Settings → Multimodal Models lists connected subscription sources only: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
+    "about": "Settings → Multimodal Models offers Google Gemini and Google Vertex with saved API keys alongside subscriptions: MiniMax, WorkBuddy, QwenWork, TRAE, and Bailian (wan3.0-video). Custom video selection is rejected at runtime.",
     "reads": [
       {
         "action": "config",
@@ -2397,7 +2397,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "audioSelection",
-    "about": "The global speech backend for generate_audio in every chat: none disables speech; Cursor, MiniMax, Bailian and WorkBuddy synthesize spoken text. Custom speech endpoints are retired and saved custom selections resolve to none. Music has an independent musicSelection and generate_music tool. Changing either selection never changes the other. Unavailable sources return errors without fallback.",
+    "about": "The global speech backend for generate_audio in every chat: none disables speech; Cursor, MiniMax, Bailian, WorkBuddy, Google Gemini and Google Vertex synthesize spoken text. Custom speech endpoints are retired and saved custom selections resolve to none. Music has an independent musicSelection and generate_music tool. Changing either selection never changes the other. Unavailable sources return errors without fallback.",
     "reads": [
       {
         "action": "selection",
@@ -2411,7 +2411,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:audio-selection:set",
-        "args": "{ selection: 'none'|'cursor'|'minimax'|'bailian'|'workbuddy', model?: string } — an optional concrete model is validated and saved atomically with the source",
+        "args": "{ selection: 'none'|'cursor'|'minimax'|'bailian'|'workbuddy'|'gemini'|'vertex', model?: string } — an optional concrete model is validated and saved atomically with the source",
         "confirm": false,
         "currentSession": false
       }
@@ -2451,7 +2451,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "musicSelection",
-    "about": "The independent global backend for generate_music. none disables music; qwenwork generates music from a prompt and optional lyrics. Speech configuration is unchanged.",
+    "about": "The independent global backend for generate_music. none disables music; QwenWork, Google Gemini and Google Vertex generate music from a prompt and optional lyrics. Speech configuration is unchanged.",
     "reads": [
       {
         "action": "selection",
@@ -2465,7 +2465,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setSelection",
         "channel": "settings:music-selection:set",
-        "args": "{ selection: 'none'|'qwenwork', model?: string } — an optional concrete model is validated and saved atomically with the source",
+        "args": "{ selection: 'none'|'qwenwork'|'gemini'|'vertex', model?: string } — an optional concrete model is validated and saved atomically with the source",
         "confirm": false,
         "currentSession": false
       }
@@ -2478,12 +2478,12 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "musicGen",
-    "about": "Native music model preference for the connected QwenWork account, independent of speech and custom endpoints. No API key or endpoint is stored here.",
+    "about": "Music preferences for QwenWork, Google Gemini or Google Vertex, independent of speech. No API key or endpoint is stored here.",
     "reads": [
       {
         "action": "config",
         "channel": "settings:music-gen:get",
-        "args": "{ source: 'qwenwork' } — returns model and native capabilities",
+        "args": "{ source: 'qwenwork'|'gemini'|'vertex' } — returns model preferences",
         "confirm": false,
         "currentSession": false
       }
@@ -2492,7 +2492,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setConfig",
         "channel": "settings:music-gen:set",
-        "args": "{ source: 'qwenwork', model?: string } — updates the native music model preference",
+        "args": "{ source: 'qwenwork'|'gemini'|'vertex', model?: string } — updates the music model preference",
         "confirm": false,
         "currentSession": false
       }

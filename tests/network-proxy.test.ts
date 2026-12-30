@@ -640,6 +640,11 @@ void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback
     const fakeBrowserSession = {
       setProxy: async (cfg: unknown) => { appliedBrowserConfigs.push(cfg); },
     } as unknown as Electron.Session;
+    const modelRoute: unknown[] = [];
+    const fakeModel = {
+      setProxy: async (cfg: unknown) => { modelRoute.push(cfg); },
+      fetch: async (_url: string, init: RequestInit) => { modelRoute.push(init.credentials); return new Response('ok'); },
+    } as unknown as Electron.Session;
     const fakeSubSession = {
       setProxy: async (cfg: unknown) => { appliedSubConfigs.push(cfg); },
     } as unknown as Electron.Session;
@@ -654,7 +659,7 @@ void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback
           : '',
       browserSessions: () => [fakeBrowserSession],
       defaultSession: () => undefined,
-      createPartitionSession: name => (name === 'network-proxy-subscriptions' ? fakeSubSession : undefined),
+      createPartitionSession: name => (name === 'network-proxy-subscriptions' ? fakeSubSession : name === 'network-proxy-models' ? fakeModel : undefined),
       request: async (method, params) => {
         if (method === 'config/read') {
           return {
@@ -693,6 +698,8 @@ void h.test('preserves Chromium system PAC mode, honors HTTPS_PROXY env fallback
     );
 
     await service.updateConfig({ browserAndSearch: false });
+    await service.customModelFetch('https://example.invalid', {}, true);
+    assertDeepEqual(modelRoute, [{ mode: 'system' }, 'omit'], 'custom route retains PAC without browser cookies');
     assertDeepEqual(
       appliedBrowserConfigs.at(-1),
       { mode: 'direct' },
@@ -742,6 +749,7 @@ void h.test('guards zombie proxies and persists protection across restart', asyn
     assertEqual((await first.ensureSourceEgressAllowed('subscription')).allowed, false, 'subscription is blocked');
     assert(applied.some(value => (value as { proxyRules?: string }).proxyRules === 'http=127.0.0.1:1;https=127.0.0.1:1'), 'applies sink proxy');
     assertEqual(await first.subscriptionFetch('https://example.invalid').then(() => '', (error: Error) => error.message), 'proxy_guard_blocked', 'rejects before fetch');
+    assertEqual(await first.customModelFetch('https://example.invalid', {}, true).then(() => '', (error: Error) => error.message), 'proxy_guard_blocked', 'model route cannot leak to direct');
     const bypass = await first.updateConfig({ allowDirectOnce: true });
     assertEqual(bypass.protection.blocked, false, 'allows direct despite advertised dead proxy');
     assertDeepEqual(applied.at(-2), { mode: 'direct' }, 'does not reuse dead OS proxy');

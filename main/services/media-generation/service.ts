@@ -1,4 +1,6 @@
 import { MediaGenerationError, mediaGenerationErrorText, MediaGenerationTimeout } from './errors';
+import { isGoogleMediaSource } from '../../../contracts/effective-media-models';
+import { generateGoogle, googleMediaConnection, type GoogleMediaAccess } from './google';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, realpath, rm } from 'node:fs/promises';
@@ -56,6 +58,7 @@ export interface MediaGenerationDeps {
   minimax?: { credential(signal: AbortSignal): Promise<{ apiKey: string; baseUrl: string; region: string } | undefined> };
   /** The Bailian audio route uses bailian/mediaCredential; the host runs the plan's speech protocol itself. */
   bailian?: { credential(signal: AbortSignal): Promise<{ apiKey: string; baseUrl: string; region: string } | undefined> };
+  google?: GoogleMediaAccess;
   fetch?: typeof fetch;
   onPublished?: (sessionId: string, paths: string[]) => void;
   providerOptions?: Omit<ProviderOptions, 'onImageRequest'>;
@@ -102,10 +105,11 @@ export class MediaGenerationService {
           : kind === 'music' ? string(object(this.deps.features.getMusicSelection()).selection) || 'none'
           : string(object(this.deps.features.getAudioSelection()).selection) || 'none';
       if (selection === 'none') throw new MediaGenerationError(`${kind === 'image' ? 'Image' : kind === 'music' ? 'Music' : kind === 'video' ? 'Video' : 'Speech'} generation is disabled. Select a source in Settings → Multimodal Models.`);
-      if (kind === 'video' && selection === 'custom') throw new MediaGenerationError('Video generation uses a subscription source. Open Settings → Multimodal Models and select one.');
-      if (kind === 'audio' && selection === 'custom') throw new MediaGenerationError('Speech generation uses a subscription source. Open Settings → Multimodal Models and select one.');
+      if (kind === 'video' && selection === 'custom') throw new MediaGenerationError('Video generation requires a supported source. Open Settings → Multimodal Models and select one.');
+      if (kind === 'audio' && selection === 'custom') throw new MediaGenerationError('Speech generation requires a supported source. Open Settings → Multimodal Models and select one.');
       if (kind === 'audio' && selection === 'qwenwork') throw new MediaGenerationError('This source generates music. Select a speech source in Settings → Multimodal Models.');
-      if (kind === 'music' && selection !== 'qwenwork') throw new MediaGenerationError('The selected music source is unavailable. Select a supported source in Settings → Multimodal Models.');
+      const googleSource = isGoogleMediaSource(selection) ? selection : undefined;
+      if (kind === 'music' && selection !== 'qwenwork' && !googleSource) throw new MediaGenerationError('The selected music source is unavailable. Select a supported source in Settings → Multimodal Models.');
       if (selection === 'antigravity' && kind !== 'image') throw new MediaGenerationError('This media operation is unavailable. Check Settings → Multimodal Models.');
       if (selection === 'trae' && kind !== 'image' && kind !== 'video') throw new MediaGenerationError('This media operation is unavailable. Check Settings → Multimodal Models.');
       const cursor = selection === 'cursor', nativeSource = selection === 'workbuddy' || selection === 'qwenwork' || selection === 'antigravity' || selection === 'trae' ? selection : undefined;
@@ -119,7 +123,7 @@ export class MediaGenerationService {
       // A subscription selection (image or MiniMax audio/video) owns its credentials,
       // so a saved custom endpoint must never redirect or block it; only the `custom`
       // selection reads the stored endpoint row.
-      let config: JsonObject = cursor || nativeSource || kind === 'image' && selection !== 'custom' && selection !== MINIMAX_MEDIA_SOURCE && selection !== BAILIAN_MEDIA_SOURCE ? {} : object(this.deps.features.getMedia(kind, { source: selection })); current();
+      let config: JsonObject = cursor || nativeSource || !googleSource && kind === 'image' && selection !== 'custom' && selection !== MINIMAX_MEDIA_SOURCE && selection !== BAILIAN_MEDIA_SOURCE ? {} : object(this.deps.features.getMedia(kind, { source: selection })); current();
       if (string(config.apiKey)) secrets.push(string(config.apiKey));
       const milliseconds = kind === 'image' ? this.deps.deadlines?.image ?? LIMITS.imageMs
         : kind === 'video' ? this.deps.deadlines?.video ?? LIMITS.videoMs
@@ -132,6 +136,8 @@ export class MediaGenerationService {
       // backend is the global selection; a subscription choice must still be
       // signed in at call time.
       let codex: { accessToken: string; accountId: string } | undefined, qoder = false;
+      if (googleSource && !this.deps.google) throw new MediaGenerationError('Generation connection unavailable. Check Settings → Multimodal Models.');
+      const google = googleSource ? await googleMediaConnection(this.deps.google!, googleSource, kind, config, combined, current, this.deps.deadlines?.request) : undefined;
       if (nativeSource) {
         if (!native) throw new MediaGenerationError(`The media generation connection is unavailable.`);
         const status = object(await native.status(combined)); current();
@@ -162,7 +168,7 @@ export class MediaGenerationService {
         try { qoder = object(await this.deps.qoder.status(combined)).loggedIn === true; } catch { current(); }
         current();
       }
-      if (kind === 'image' && !cursor && !nativeSource && selection !== MINIMAX_MEDIA_SOURCE && selection !== BAILIAN_MEDIA_SOURCE && !string(config.provider) && !codex?.accessToken && !qoder) throw new MediaGenerationError(`Image generation is not configured. Open Settings → Multimodal Models and check the image settings.`);
+      if (kind === 'image' && !cursor && !google && !nativeSource && selection !== MINIMAX_MEDIA_SOURCE && selection !== BAILIAN_MEDIA_SOURCE && !string(config.provider) && !codex?.accessToken && !qoder) throw new MediaGenerationError(`Image generation is not configured. Open Settings → Multimodal Models and check the image settings.`);
       // The MiniMax audio and video routes spend the plan's own subscription, so their
       // credential comes from the engine rather than from any stored endpoint row. The
       // global selection IS the explicit choice here — the user picked the MiniMax
@@ -198,16 +204,18 @@ export class MediaGenerationService {
         config = { provider: 'bailian', baseUrl: bailian.baseUrl, apiKey: bailian.apiKey,
           ...(string(config.model) ? { model: string(config.model) } : {}), ...(string(config.voice) ? { voice: string(config.voice) } : {}) };
       }
-      if (kind === 'audio' && !cursor && !nativeSource && !string(config.provider)) throw new MediaGenerationError(`Audio generation is not configured. Open Settings → Multimodal Models and check the speech settings.`);
+      if (kind === 'audio' && !cursor && !google && !nativeSource && !string(config.provider)) throw new MediaGenerationError(`Audio generation is not configured. Open Settings → Multimodal Models and check the speech settings.`);
       const minimaxLegacyImage = selection === MINIMAX_MEDIA_SOURCE && (string(config.model) === 'image-01' || string(config.model) === 'image-01-live');
       if (args.paths.length && (qoder || kind === 'image' && (selection === BAILIAN_MEDIA_SOURCE || minimaxLegacyImage))) throw new MediaGenerationError('This provider is text-to-image only; source images are not supported.');
-      if (kind === 'video' && args.paths.length && !nativeSource && selection !== BAILIAN_MEDIA_SOURCE) throw new MediaGenerationError('The selected video backend does not support reference images.');
+      if (kind === 'video' && args.paths.length && !google && !nativeSource && selection !== BAILIAN_MEDIA_SOURCE) throw new MediaGenerationError('The selected video backend does not support reference images.');
       input.sources = await this.sources(args.paths, current); current();
       if ((cursor || nativeSource === 'qwenwork') && (input.sources.some(source => source.bytes.length > 4 * 1024 * 1024) || input.sources.reduce((total, source) => total + source.bytes.length, 0) > 8 * 1024 * 1024)) {
         throw new MediaGenerationError(`Reference images must be no larger than 4 MiB each and 8 MiB combined.`);
       }
       let files: GeneratedFile[];
-      if (nativeSource) {
+      if (google) {
+        files = [await generateGoogle(google, kind, input, args.lyrics, combined, { ...this.deps.providerOptions, onImageRequest })];
+      } else if (nativeSource) {
         const references: JsonObject = input.sources.length ? { referenceImages: input.sources.map(source => ({ dataBase64: source.bytes.toString('base64'), mimeType: source.mime })) } : {};
         const session: JsonObject = nativeSource === 'workbuddy' || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(context.sessionId) ? { sessionId: context.sessionId } : {};
         const model: JsonObject = string(config.model) ? { model: string(config.model) } : {};

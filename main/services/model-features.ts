@@ -6,7 +6,7 @@ import { isCursorModelAlias } from './model-sources';
 import { antigravityReplacementModelId, isAntigravityHarnessAlias } from '../../shared/antigravity-model-catalog';
 import { withSettingsTransaction } from './settings';
 import { MODEL_SOURCES } from './session-store';
-import { configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_IMAGE_SOURCES, SUBSCRIPTION_MUSIC_SOURCES, SUBSCRIPTION_VIDEO_SOURCES } from '../../contracts/effective-media-models';
+import { isGoogleMediaModel, GOOGLE_MEDIA_SOURCES, isGoogleMediaSource, validVertexProject, configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_IMAGE_SOURCES, SUBSCRIPTION_MUSIC_SOURCES, SUBSCRIPTION_VIDEO_SOURCES } from '../../contracts/effective-media-models';
 import { type JsonObject, object, string, errorMessage } from './service-types';
 
 function get(db: DatabaseSync, key: string): string | undefined { return db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value as string | undefined; }
@@ -235,18 +235,18 @@ function mediaKey(kind: MediaKind, selected: string): string { return `${kind}_g
 // one custom endpoint configuration. Other media kinds keep independent global choices.
 const IMAGE_CONFIG_KEY = 'image_generation.model_config';
 const IMAGE_SELECTION_KEY = 'image_generation.selection';
-export const IMAGE_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_IMAGE_SOURCES] as const;
+export const IMAGE_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_IMAGE_SOURCES, ...GOOGLE_MEDIA_SOURCES] as const;
 export type ImageSelection = typeof IMAGE_SELECTION_SOURCES[number];
 // Video generation is one global choice too, and independent of the language
 // source: which video route runs generate_video for every chat. The list holds
-// only subscription products whose video route was verified once during
+// only services whose video route was verified once during
 // integration and recorded in the shared registry; a configurable endpoint is
 // not a video source. Every listed source stays visible and selectable even
 // before its account is connected, because an unconnected subscription is a
 // state the user needs to see and act on, with a connection notice beside the
 // choice, not a backend that silently cannot run.
 const VIDEO_SELECTION_KEY = 'video_generation.selection';
-export const VIDEO_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_VIDEO_SOURCES] as const;
+export const VIDEO_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_VIDEO_SOURCES, ...GOOGLE_MEDIA_SOURCES] as const;
 export type VideoSelection = typeof VIDEO_SELECTION_SOURCES[number];
 // The global video endpoint slot. It reuses the key name the legacy unsuffixed
 // video row had: that row was already global in effect (the old per-source rows
@@ -255,13 +255,13 @@ export type VideoSelection = typeof VIDEO_SELECTION_SOURCES[number];
 const VIDEO_CONFIG_KEY = 'video_generation.model_config';
 // Audio generation is the third global media choice, with the same shape as video:
 // which audio route runs generate_audio for every chat, independent of the language
-// source. Speech generation uses subscription routes only. Retired custom
+// source. Speech generation uses registered routes. Retired custom
 // endpoint settings stay inert and cannot become an active selection.
 const AUDIO_SELECTION_KEY = 'audio_generation.selection';
-export const AUDIO_SELECTION_SOURCES = ['none', 'cursor', 'minimax', 'bailian', 'workbuddy'] as const;
+export const AUDIO_SELECTION_SOURCES = ['none', 'cursor', 'minimax', 'bailian', 'workbuddy', ...GOOGLE_MEDIA_SOURCES] as const;
 export type AudioSelection = typeof AUDIO_SELECTION_SOURCES[number];
 const MUSIC_SELECTION_KEY = 'music_generation.selection';
-export const MUSIC_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_MUSIC_SOURCES] as const;
+export const MUSIC_SELECTION_SOURCES = ['none', ...SUBSCRIPTION_MUSIC_SOURCES, ...GOOGLE_MEDIA_SOURCES] as const;
 // The global audio endpoint slot, keyed exactly like the image and video ones.
 const AUDIO_CONFIG_KEY = 'audio_generation.model_config';
 // Migration order: the first source holding a saved custom configuration wins
@@ -300,6 +300,7 @@ function nativeMedia(db: DatabaseSync, kind: MediaKind, selected: string): JsonO
 
 /** Called in the same transaction as the backend write, after all fields validate. */
 function selectMediaModels(db: DatabaseSync, kind: MediaKind, source: string, payload: JsonObject): string | null {
+  if (isGoogleMediaSource(source) && payload.model !== undefined && !isGoogleMediaModel(kind, source, payload.model)) return 'media_model_invalid';
   if (payload.imageEditModel !== undefined) return 'media_model_invalid';
   const supplied = ['model'].filter(field => payload[field] !== undefined);
   if (!supplied.length) return null;
@@ -368,7 +369,8 @@ function audioSelection(db: DatabaseSync): string {
   return AUDIO_SELECTION_SOURCES.some(source => source === stored) ? stored : 'none';
 }
 function musicSelection(db: DatabaseSync): string {
-  return get(db, MUSIC_SELECTION_KEY) === 'qwenwork' ? 'qwenwork' : 'none';
+  const stored = string(get(db, MUSIC_SELECTION_KEY)).trim();
+  return MUSIC_SELECTION_SOURCES.some(source => source === stored) ? stored : 'none';
 }
 /** Preserve music intent without activating an unselected speech credential. */
 function migrateMusicConfig(db: DatabaseSync): void {
@@ -557,12 +559,16 @@ export class ModelFeatureSettings {
   setMedia(kind: MediaKind, payload: JsonObject): Json {
     return this.transaction((db): Json => {
       if (kind === 'image' && payload.imageEditModel !== undefined) return { ok: false, error: 'media_model_invalid' };
-      if (kind === 'music' && payload.source !== 'qwenwork' || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { ok: false, error: 'media_source_unsupported' };
+      if (kind === 'music' && payload.source !== 'qwenwork' && !isGoogleMediaSource(payload.source) || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { ok: false, error: 'media_source_unsupported' };
       if (payload.source === 'trae' && kind !== 'image' && kind !== 'video') return { ok: false, error: 'media_source_unsupported' };
       if (mediaPreferenceFields(kind, string(payload.source))) {
         const selected = string(payload.source);
         const fields = mediaPreferenceFields(kind, selected)!;
         if (Object.keys(payload).some(key => key !== 'source' && !fields.includes(key)) || fields.some(key => payload[key] !== undefined && (typeof payload[key] !== 'string' || string(payload[key]).length > 512 || /[\u0000-\u001f\u007f]/u.test(string(payload[key]))))) return { ok: false, error: 'native_media_config_invalid' };
+        if (isGoogleMediaSource(selected)) {
+          if (payload.model !== undefined && !isGoogleMediaModel(kind, selected, payload.model)) return { ok: false, error: 'media_model_invalid' };
+          if (payload.projectId !== undefined && !validVertexProject(string(payload.projectId))) return { ok: false, error: 'media_project_invalid' };
+        }
         const previous = nativeMedia(db, kind, selected);
         const config = Object.fromEntries(fields.flatMap(key => { const value = payload[key] ?? previous[key]; return typeof value === 'string' && value.trim() ? [[key, value.trim()]] : []; }));
         put(db, `${kind}_generation.native_model:${selected}`, JSON.stringify(config));

@@ -8,9 +8,8 @@ export interface GenerationContext { sessionId: string; turnId?: string; callId?
 export interface SourceImage { bytes: Buffer; mime: string; name: string }
 export interface GeneratedFile { bytes: Buffer; extension: string; mime: string }
 export interface GenerationInput { prompt: string; sources: SourceImage[]; size?: string; seconds?: number; voice?: string; emotion?: string; speed?: number }
-/** The delivery styles a speech route can be asked for by name. MiniMax's T2A
- *  protocol is the only route that takes one; omitting it leaves the model to
- *  match the delivery to the words on its own. */
+/** Supported delivery styles. Routes with a style control translate these
+ *  names into their own speech options; omission keeps the default delivery. */
 export const SPEECH_EMOTIONS = ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'calm', 'fluent', 'whisper'] as const;
 /** The speech-rate multiplier every honoured route accepts: the overlap of the
  *  ranges the MiniMax and the OpenAI-compatible speech protocols document, so one

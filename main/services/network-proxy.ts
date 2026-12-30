@@ -165,6 +165,7 @@ export class NetworkProxyService {
   private activeAppProxyCredentials: { host: string; port: number; username: string; password: string } | null = null;
   private appLoginBound = false;
   private readonly loginAttemptCounts = new Map<string, number>();
+  private modelPartition?: Session;
   private subscriptionPartition?: Session;
   private channelPartition?: Session;
   private systemWatchTimer?: NodeJS.Timeout;
@@ -323,17 +324,18 @@ export class NetworkProxyService {
     }
   }
 
-  private getOrCreatePartition(kind: 'subscription' | 'channel'): Session | undefined {
-    const current = kind === 'subscription' ? this.subscriptionPartition : this.channelPartition;
+  private getOrCreatePartition(kind: 'subscription' | 'channel' | 'model'): Session | undefined {
+    const current = kind === 'model' ? this.modelPartition : kind === 'subscription' ? this.subscriptionPartition : this.channelPartition;
     if (current) return current;
-    const name = kind === 'subscription' ? 'network-proxy-subscriptions' : 'network-proxy-channels';
+    const name = kind === 'model' ? 'network-proxy-models' : kind === 'subscription' ? 'network-proxy-subscriptions' : 'network-proxy-channels';
     try {
       const created = this.deps.createPartitionSession
         ? this.deps.createPartitionSession(name)
         : typeof session?.fromPartition === 'function'
           ? session.fromPartition(name, { cache: false })
           : undefined;
-      if (kind === 'subscription') this.subscriptionPartition = created;
+      if (kind === 'model') this.modelPartition = created;
+      else if (kind === 'subscription') this.subscriptionPartition = created;
       else this.channelPartition = created;
       return created;
     } catch {
@@ -410,8 +412,12 @@ export class NetworkProxyService {
 
   async ensureSourceEgressAllowed(source: string) {
     if (!effectiveUseProxyForSource(this.cachedConfig, source, this.cachedInternationalSources)) {
-      return { allowed: true, useProxy: false, hasIsolatedProxy: false };
+      return { allowed: true, useProxy: false, hasIsolatedProxy: false, error: undefined };
     }
+    return this.ensureProxyEgressAllowed();
+  }
+
+  private async ensureProxyEgressAllowed() {
     if (this.cachedConfig.mode === 'manual') {
       const wasBlocked = this.getProtectionStatus().blocked;
       await this.updateGuard();
@@ -484,6 +490,20 @@ export class NetworkProxyService {
       effectiveUseProxyForSource(config, 'codex', this.cachedInternationalSources);
     await this.applyToSession(this.getOrCreatePartition('subscription'), config.mode, subProxied, endpoint, bypass).catch(() => {});
     await this.applyToSession(this.getOrCreatePartition('channel'), config.mode, config.channels, endpoint, bypass).catch(() => {});
+  }
+
+  /** Custom models have their own route; never inherit a subscription or browser toggle. */
+  async customModelFetch(url: string, init: RequestInit, useProxy: boolean): Promise<Response> {
+    this.ensureLoaded();
+    if (!useProxy || this.cachedConfig.mode === 'direct') return fetch(url, init);
+    const decision = await this.ensureProxyEgressAllowed();
+    if (!decision.allowed) throw new Error(decision.error);
+    const sess = this.getOrCreatePartition('model');
+    if (!sess?.fetch) throw new Error('Model proxy session unavailable');
+    const config = this.cachedConfig;
+    await this.applyToSession(sess, config.mode, true, this.resolveEffectiveEndpoint(), [...this.cachedSystem.bypass, ...config.bypass]);
+    init.signal?.throwIfAborted();
+    return sess.fetch(url, { ...init, credentials: 'omit' });
   }
 
   /** Fetch helper for overseas subscription OAuth & usage endpoints. */

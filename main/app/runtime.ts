@@ -3020,6 +3020,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const imageFailures = new ImageFailureLog(configRoot);
   mediaGeneration = new MediaGenerationService({
     features: new ModelFeatureSettings(configRoot), workspaces, imageFailures, imageTrace: log,
+    google: {
+      models: () => engineSettings.listModels(),
+      credential: async (id, signal) => {
+        const client = await sessions.client();
+        signal.throwIfAborted();
+        const value = object(await client.requestWithTimeout('model/credential/read', { id }, 15_000));
+        if (client.isClosed() || sessions.engine()?.client !== client || value?.error) throw new Error('Credential unavailable');
+        return typeof value?.apiKey === 'string' ? value.apiKey.trim() : '';
+      },
+      fetch: (url, init, useProxy) => networkProxy!.customModelFetch(url, init, useProxy),
+    },
     subscriptions: account.subscriptions, qoder: createQoderMediaFacade(() => sessions.engine()),
     qwenwork: createQwenworkNativeMediaFacade(() => sessions.engine()),
     cursor: createCursorMediaFacade(() => sessions.engine()),

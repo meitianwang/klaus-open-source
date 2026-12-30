@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { isGoogleMediaSource } from '../../../../contracts/effective-media-models'
+import { GoogleMediaBinding } from './google-media-binding'
 import type { EffectiveMediaModelCatalog, EffectiveMediaModelOption, MediaModelKind } from '../../../../contracts/effective-media-models'
 import { useT } from '../../i18n'
 import { KlsSelect, ModelSourceSelect, sourceLabel } from './model-shared'
@@ -76,7 +78,7 @@ export function EffectiveMediaModels({ kind, id, label }: { kind: MediaModelKind
     }, () => {
       const connectionKey = kind === 'image' ? 'image_source_connection_required'
         : kind === 'video' ? 'video_source_connection_required' : kind === 'music' ? 'music_source_connection_required' : 'audio_source_connection_required'
-      if (field === 'source' && connectionKey && reply.options.some(option => option.source === change.source && option.connected === false)) {
+      if (field === 'source' && !isGoogleMediaSource(change.source) && connectionKey && reply.options.some(option => option.source === change.source && option.connected === false)) {
         ;(window as any).showToast?.(t(connectionKey).replace('{source}', source(change.source)))
       }
     })
@@ -112,6 +114,7 @@ export function EffectiveMediaModels({ kind, id, label }: { kind: MediaModelKind
     </div> : <ModelSourceSelect id={id} className="kls-select kls-select-block" ariaLabel={label} items={modeItems}
       value={reply?.selection ?? ''} disabled={disabled}
       bindKey={JSON.stringify([modeItems, reply?.selection])} onChange={value => { void save(value, 'source') }} />}
+    {reply && isGoogleMediaSource(reply.selection) && <GoogleMediaBinding key={reply.selection} source={reply.selection} model={reply.current.modelId} kind={kind} id={id} pending={Boolean(snapshot.pending)} />}
     {snapshot.error ? <p className="card-meta" role="alert">{snapshot.error} <button className="btn-sm" type="button" onClick={() => { setSnapshot(current => ({ ...current, error: undefined, saveError: false })); setRetry(value => value + 1) }}>{t('auth_status_retry')}</button></p> : null}
   </div>
 }

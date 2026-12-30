@@ -96,6 +96,8 @@ export async function activateLocalModelSource(source: string): Promise<void> {
 
 // 模型来源的名字：设置页的档位行、生图「跟随来源」文案用同一份，避免两处各叫一名。
 export function sourceLabel(source: string, translate: (key: string) => string = tGlobal): string {
+  if (source === 'gemini') return 'Google Gemini'
+  if (source === 'vertex') return 'Google Vertex'
   if (source === 'subscription') return translate('auth_subscription')
   if (source === 'codex') return translate('auth_codex')
   if (source === 'cursor') return translate('auth_cursor')

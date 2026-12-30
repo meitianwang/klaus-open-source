@@ -1241,7 +1241,7 @@ expose('klaus', {
     imageGen: {
       get: (source?: string) =>
         source ? call('settings:image-gen:get', { source }) : call('settings:image-gen:get'),
-      set: (config: { source?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; localModel?: string }) =>
+      set: (config: { source?: string; credentialId?: string; projectId?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; localModel?: string }) =>
         call('settings:image-gen:set', config),
     },
     // The global image backend: which source's own image API (or the global
@@ -1277,7 +1277,7 @@ expose('klaus', {
     videoGen: {
       get: (source?: string) =>
         source ? call('settings:video-gen:get', { source }) : call('settings:video-gen:get'),
-      set: (config: { source?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; localModel?: string }) =>
+      set: (config: { source?: string; credentialId?: string; projectId?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; localModel?: string }) =>
         call('settings:video-gen:set', config),
     },
     // The global audio backend: which audio route runs generate_audio for every
@@ -1292,7 +1292,7 @@ expose('klaus', {
     audioGen: {
       get: (source?: string) =>
         source ? call('settings:audio-gen:get', { source }) : call('settings:audio-gen:get'),
-      set: (config: { source?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; voice?: string }) =>
+      set: (config: { source?: string; credentialId?: string; projectId?: string; provider?: string; baseUrl?: string; apiKey?: string; model?: string; voice?: string }) =>
         call('settings:audio-gen:set', config),
     },
     musicSelection: {
@@ -1301,7 +1301,7 @@ expose('klaus', {
     },
     musicGen: {
       get: (source: string) => call('settings:music-gen:get', { source }),
-      set: (config: { source: string; model?: string }) => call('settings:music-gen:set', config),
+      set: (config: { source: string; credentialId?: string; projectId?: string; model?: string }) => call('settings:music-gen:set', config),
     },
     browserUse: {
       discoverProfiles: () => browserDataReply(call('settings:browser-use:discover-profiles')),

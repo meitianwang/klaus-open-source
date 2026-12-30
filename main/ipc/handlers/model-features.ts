@@ -1,7 +1,7 @@
 import type { Json } from '../contract';
 import { providerCapabilities, type ProviderCapabilities } from '../../../contracts/provider-capabilities';
 import { ChannelRegistry } from '../registry';
-import { SUBSCRIPTION_MEDIA_MODELS, type MediaModelKind } from '../../../contracts/effective-media-models';
+import { configuredMediaModel, isGoogleMediaSource, supportsGoogleMediaEndpoint, SUBSCRIPTION_MEDIA_MODELS, type MediaModelKind } from '../../../contracts/effective-media-models';
 import { mediaModelCatalog } from '../../services/media-model-catalog';
 import { ModelFeatureSettings } from '../../services/model-features';
 import { object, string, type JsonObject, type EngineRequest } from '../../services/service-types';
@@ -24,6 +24,7 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   onSettingsChanged: (key: string) => void | Promise<void>;
   /** Connection status affects readiness, independently of supported choices. */
   request?: EngineRequest;
+  models?: () => Promise<unknown[]>;
   sourceStatus?: (source: string) => Promise<unknown>;
 }): ModelFeatureSettings {
   const features = deps.features ?? new ModelFeatureSettings(deps.configRoot);
@@ -45,7 +46,7 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   };
   const readMedia = async (kind: 'image' | 'video' | 'audio' | 'music', payload: JsonObject): Promise<Json> => {
     if (payload.source === 'trae' && kind !== 'image' && kind !== 'video') return { error: 'This source does not offer the requested media operation.' };
-    if (kind === 'music' && payload.source !== 'qwenwork' || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { error: 'This source does not offer the requested media operation.' };
+    if (kind === 'music' && payload.source !== 'qwenwork' && !isGoogleMediaSource(payload.source) || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { error: 'This source does not offer the requested media operation.' };
     if (kind === 'video' && (payload.source === 'custom' || payload.source === 'cursor')) return { error: 'This source does not offer the requested media operation.' };
     const config = features.getMedia(kind, payload);
     if (!(kind === 'image' && ['workbuddy', 'qwenwork', 'antigravity'].includes(string(payload.source)) || payload.source === 'trae' && (kind === 'image' || kind === 'video'))) return config;
@@ -54,9 +55,16 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   };
   const writeMedia = async (kind: 'image' | 'video' | 'audio' | 'music', payload: JsonObject): Promise<Json> => {
     if (payload.source === 'trae' && kind !== 'image' && kind !== 'video') return { ok: false, error: 'This source does not offer the requested media operation.' };
-    if (kind === 'music' && payload.source !== 'qwenwork' || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { ok: false, error: 'This source does not offer the requested media operation.' };
+    if (kind === 'music' && payload.source !== 'qwenwork' && !isGoogleMediaSource(payload.source) || kind === 'audio' && payload.source === 'qwenwork' || kind !== 'image' && payload.source === 'antigravity') return { ok: false, error: 'This source does not offer the requested media operation.' };
     if (kind === 'video' && (payload.source === 'custom' || payload.source === 'cursor')) return { ok: false, error: 'This source does not offer the requested media operation.' };
-    if (kind === 'music' || kind === 'image' || kind === 'video') {
+    const requested = payload.source;
+    if (isGoogleMediaSource(requested)) {
+      const model = configuredMediaModel(kind, requested, { ...object(features.getMedia(kind, { source: requested })), ...payload });
+      if (payload.credentialId !== undefined && !(await deps.models?.())?.some(row => object(row).id === payload.credentialId
+        && object(row).provider === requested && supportsGoogleMediaEndpoint(requested, model, object(row).baseUrl))) {
+        return { ok: false, error: 'Choose a matching API key in Model Sources.' };
+      }
+    } else if (kind === 'music' || kind === 'image' || kind === 'video') {
       if (!subscriptionModelValid(kind, string(payload.source), payload.model)) return { ok: false, error: 'The selected media model is unavailable.' };
     } else if (['workbuddy', 'qwenwork', 'antigravity'].includes(string(payload.source))) {
       const source = string(payload.source), name = source === 'workbuddy' ? 'WorkBuddy' : source === 'antigravity' ? 'Antigravity' : 'QwenWork';
@@ -89,8 +97,8 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   const cachedSignedIn = (source: string): Promise<boolean> => cachedProbe(`status:${source}`, () => signedIn(source))
   const cachedCapabilities = (source: string): Promise<ProviderCapabilities> => cachedProbe(`capabilities:${source}`, () => nativeCapabilities(source))
   const catalog = (kind: MediaModelKind, fresh = false) => mediaModelCatalog(kind, features, fresh
-    ? { signedIn, capabilities: nativeCapabilities }
-    : { signedIn: cachedSignedIn, capabilities: cachedCapabilities })
+    ? { models: deps.models, signedIn, capabilities: nativeCapabilities }
+    : { models: deps.models, signedIn: cachedSignedIn, capabilities: cachedCapabilities })
   const readSelection = async (kind: MediaModelKind): Promise<Json> => await catalog(kind) as unknown as Json;
   const writeSelection = async (kind: MediaModelKind, payload: JsonObject): Promise<Json> => {
     const requested = string(payload.selection).trim();

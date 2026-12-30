@@ -17,7 +17,10 @@ async function until(check: () => unknown) {
 }
 function catalog(): EffectiveMediaModelCatalog {
   const none = { source: 'none', modelId: '' }, qwenwork = { source: 'qwenwork', modelId }
-  return { ok: true, selection, current: selection === 'none' ? none : qwenwork, currentBySource: { none, qwenwork }, options: [
+  const vertex = { source: 'vertex', modelId: 'lyria-3-pro-preview' }, gemini = { source: 'gemini', modelId: 'lyria-4' }
+  const currentBySource: EffectiveMediaModelCatalog['currentBySource'] = { none, qwenwork, vertex, gemini }
+  return { ok: true, selection, current: currentBySource[selection]!, currentBySource, options: [
+    { ...vertex, available: false, selectable: true }, { ...gemini, available: false, selectable: true },
     { ...none, available: true, connected: true, selectable: true },
     { ...qwenwork, available: connected, connected, selectable: true },
   ] }
@@ -42,18 +45,18 @@ const render = () => flushSync(() => root.render(<div style={{ maxWidth: 360, ma
 const get = (selector: string) => document.querySelector<HTMLElement>(selector)!
 const value = () => (get('#fixture-music') as any).__klsSelect?.getValue()
 const idle = () => get('[data-effective-media-model="music"]')?.getAttribute('aria-busy') === 'false'
-function choose(source: string) { get('#fixture-music .kls-select-trigger').click(); get(`#fixture-music [data-value="${source}"]`).click() }
+function choose(source: string) { get('#fixture-music .kls-select-trigger').click(); get(`[data-select-owner-id="fixture-music"] [data-value="${source}"]`).click() }
 async function run() {
   render(); await until(() => value() === 'none')
   get('#fixture-music .kls-select-trigger').click()
-  const sources = [...document.querySelectorAll<HTMLElement>('#fixture-music [data-value]')].map(node => node.dataset.value)
+  const sources = [...document.querySelectorAll<HTMLElement>('[data-select-owner-id="fixture-music"] [data-value]')].map(node => node.dataset.value)
   assert(sources.includes('qwenwork'), 'A verified subscription is visible before connecting its account')
   assert(!sources.includes('custom'), 'Music has no custom endpoint option')
   assert(SUBSCRIPTION_MUSIC_SOURCES.every(source => sources.includes(source)), 'The menu includes every verified music subscription')
-  get('#fixture-music [data-value="qwenwork"]').click()
+  get('[data-select-owner-id="fixture-music"] [data-value="qwenwork"]').click()
   assert(value() === 'qwenwork', 'A disconnected selection is immediately visible')
   await until(() => selection === 'qwenwork' && idle())
-  assert(toasts.length === 1 && toasts[0]!.includes('尚未连接 千问办公 订阅'), 'A saved disconnected choice shows one localized toast')
+  assert(toasts.length === 1 && toasts[0] === '请先在“模型来源”中连接 千问办公，再生成音乐。', 'A saved disconnected choice shows one localized toast')
   assert(!get('[data-media-connection-required]'), 'The settings column has no inline connection notice')
   assert(JSON.stringify(writes) === JSON.stringify([{ source: 'qwenwork', model: modelId }]), 'Source and concrete model are saved without a credential')
   flushSync(() => root.render(null)); render()
@@ -73,6 +76,25 @@ async function run() {
   choose('qwenwork'); await until(() => selection === 'qwenwork' && idle())
   assert(toasts.length === 2, 'Explicitly selecting the disconnected source again shows a new toast')
   assert(!get('[data-media-connection-required]'), 'Repeated selections never create an inline notice')
+  const bindings: unknown[] = []
+  w.klaus.settings.models = { list: async () => [
+    { id: 'cloud', provider: 'vertex', name: 'Cloud' }, { id: 'studio', provider: 'gemini', name: 'Studio' },
+    { id: 'gateway', provider: 'vertex', name: 'Gateway', baseUrl: 'https://example.invalid' },
+  ] }
+  w.klaus.settings.musicGen = { get: async () => ({}), set: async (row: unknown) => { bindings.push(row); return { ok: true } } }
+  choose('vertex'); await until(() => selection === 'vertex' && idle() && get('#fixture-music-binding .kls-select-trigger'))
+  get('#fixture-music-binding .kls-select-trigger').click()
+  assert(!get('[data-select-owner-id="fixture-music-binding"] [data-value="gateway"], [data-select-owner-id="fixture-music-binding"] [data-value="studio"]'), 'Other providers and gateways are not eligible')
+  get('[data-select-owner-id="fixture-music-binding"] [data-value="cloud"]').click()
+  const project = get('[data-google-media] input') as HTMLInputElement
+  const submit = get('[data-google-media] .btn-sm') as HTMLButtonElement
+  assert(submit.disabled && !get('[data-google-media] input[type="password"]'), 'Requires a project, never another secret')
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(project, 'demo-project')
+  project.dispatchEvent(new Event('input', { bubbles: true }))
+  await until(() => !submit.disabled); submit.click(); await until(() => bindings.length === 1)
+  assert(JSON.stringify(bindings[0]) === JSON.stringify({ source: 'vertex', credentialId: 'cloud', projectId: 'demo-project' }), 'Saves the explicit project and key reference')
+  choose('gemini'); await until(() => selection === 'gemini' && idle() && get('#fixture-music-binding .kls-select-trigger'))
+  assert(!get('[data-google-media] input') && toasts.length === 2, 'Gemini neither requires a project nor prompts for a subscription')
   let retiredReads = 0
   w.klsLoading = { render: () => '<div role="status">Loading</div>' }
   w.settingsApi = {
@@ -80,6 +102,7 @@ async function run() {
     models: { list: async () => [], getTiers: async () => ({ ok: true, mapping: { revision: 0, high: null, medium: null, low: null } }) },
     audioGen: { get: async () => { retiredReads++; return { provider: 'openai-compatible', model: 'gpt-4o-mini-tts', apiKey: 'legacy-fixture-key' } } },
   }
+  w.klaus.settings = w.settingsApi
   const { ModelsTab } = await import('../frontend/src/pages/settings/models-tab')
   flushSync(() => root.render(<ModelsTab />))
   await until(() => get('#custom-model-add'))

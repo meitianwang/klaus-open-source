@@ -20,6 +20,8 @@ import { registerAntigravityNativeMediaTests } from './antigravity-native-media'
 import { registerCursorMediaTests } from './cursor-media-generation';
 import { registerMediaConversationBoundaryTests } from './media-conversation-boundary';
 import { registerCodexImageGenerationTests } from './codex-image-generation';
+import { GOOGLE_MEDIA_MODELS } from '../contracts/effective-media-models';
+import { registerGoogleMediaTests } from './google-media-generation';
 import { registerMediaHttpTests } from './media-generation-http';
 import { Harness, waitFor as waitForCondition } from './harness';
 import { generationVector, mediaFixture, mp3, mp4, png, resultText, wav, webp } from './media-generation-fixture';
@@ -27,6 +29,7 @@ import { generationVector, mediaFixture, mp3, mp4, png, resultText, wav, webp } 
 const h = new Harness();
 registerCodexImageGenerationTests(h);
 registerMediaHttpTests(h);
+registerGoogleMediaTests(h);
 registerAntigravityNativeMediaTests(h);
 registerCursorMediaTests(h);
 registerWorkbuddyMediaTests(h);
@@ -64,11 +67,12 @@ h.test('committed vectors pin fixed tool declarations and bounded generation con
   const vector = await generationVector(); deepEqual(GENERATION_TOOL_SPECS.map(spec => spec.name), vector.declarations);
   for (const [key, value] of Object.entries(object(vector.limits))) equal((LIMITS as Record<string, number>)[key], value, key);
   const selection = object(vector.selection);
+  deepEqual(selection.googleModels, GOOGLE_MEDIA_MODELS);
   equal(selection.globalForImage, true); equal(selection.globalForVideo, true); equal(selection.globalForAudio, true);
-  deepEqual(selection.imageChoices, ['none', 'codex', 'cursor', 'qoder', 'qwenwork', 'workbuddy', 'antigravity', 'trae', 'bailian', 'minimax']);
-  deepEqual(selection.videoChoices, ['none', 'minimax', 'workbuddy', 'qwenwork', 'trae', 'bailian']);
-  deepEqual(selection.audioChoices, ['none', 'cursor', 'minimax', 'bailian', 'workbuddy']);
-  deepEqual(selection.musicChoices, ['none', 'qwenwork']);
+  deepEqual(selection.imageChoices, ['none', 'codex', 'cursor', 'qoder', 'qwenwork', 'workbuddy', 'antigravity', 'trae', 'bailian', 'minimax', 'gemini', 'vertex']);
+  deepEqual(selection.videoChoices, ['none', 'minimax', 'workbuddy', 'qwenwork', 'trae', 'bailian', 'gemini', 'vertex']);
+  deepEqual(selection.audioChoices, ['none', 'cursor', 'minimax', 'bailian', 'workbuddy', 'gemini', 'vertex']);
+  deepEqual(selection.musicChoices, ['none', 'qwenwork', 'gemini', 'vertex']);
   equal(selection.imageSourcesVisibleWithoutCredential, true);
   equal(selection.imageEnumerationProbesCapabilities, false);
   equal(selection.imageDisconnectedSelectionShowsToast, true);
@@ -698,7 +702,7 @@ h.test('committed vectors pin the four speech protocols generate_audio dispatche
   deepEqual(GENERATION_TOOL_SPECS.map(spec => spec.name), ['generate_image', 'generate_video', 'generate_audio', 'generate_music']);
   const selection = object(vector.selection);
   equal(selection.globalForAudio, true);
-  deepEqual(selection.audioChoices, ['none', 'cursor', 'minimax', 'bailian', 'workbuddy']);
+  deepEqual(selection.audioChoices, ['none', 'cursor', 'minimax', 'bailian', 'workbuddy', 'gemini', 'vertex']);
   equal(selection.audioSubscriptionModelAndVoicePreserved, true);
   const limits = object(vector.limits);
   equal(limits.audioBytes, LIMITS.audioBytes); equal(limits.audioMs, LIMITS.audioMs);

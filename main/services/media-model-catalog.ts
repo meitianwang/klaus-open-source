@@ -1,10 +1,11 @@
-import { configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_MEDIA_MODELS, type EffectiveMediaModelCatalog, type EffectiveMediaModelOption, type MediaModelKind } from '../../contracts/effective-media-models';
+import { GOOGLE_MEDIA_MODELS, GOOGLE_MEDIA_SOURCES, isGoogleMediaSource, supportsGoogleMediaEndpoint, validVertexProject, configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_MEDIA_MODELS, type EffectiveMediaModelCatalog, type EffectiveMediaModelOption, type MediaModelKind } from '../../contracts/effective-media-models';
 import { providerCapabilities, type ProviderCapabilities } from '../../contracts/provider-capabilities';
 import { ModelFeatureSettings, IMAGE_SELECTION_SOURCES, VIDEO_SELECTION_SOURCES, AUDIO_SELECTION_SOURCES, MUSIC_SELECTION_SOURCES } from './model-features';
 import { object, string, type JsonObject } from './service-types';
 
 /** Project only public model identities; account keys and endpoints never enter catalog rows. */
 export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFeatureSettings, deps: {
+  models?: () => Promise<unknown[]>;
   signedIn(source: string): Promise<boolean>;
   capabilities(source: string): Promise<ProviderCapabilities>;
 }): Promise<EffectiveMediaModelCatalog & { availability: Record<string, boolean>; config?: unknown }> {
@@ -14,6 +15,25 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
   const availability: Record<string, boolean> = {};
   const options: EffectiveMediaModelOption[] = [];
   const currentBySource: Record<string, EffectiveMediaModelCatalog['current']> = {};
+  const appendGoogle = async () => {
+    let entries: unknown[] | undefined;
+    for (const source of GOOGLE_MEDIA_SOURCES) {
+      const config = object(features.getMedia(kind, { source }));
+      const modelId = configuredMediaModel(kind, source, config);
+      if (config.credentialId && !entries) entries = await deps.models?.().catch(() => []) ?? [];
+      const connected = (id: string) => Boolean(config.credentialId && (source !== 'vertex' || validVertexProject(string(config.projectId)))
+        && entries?.some(row => object(row).provider === source && object(row).id === config.credentialId
+          && supportsGoogleMediaEndpoint(source, id, object(row).baseUrl)));
+      const models: readonly string[] = GOOGLE_MEDIA_MODELS[kind][source];
+      availability[source] = models.includes(modelId) && connected(modelId);
+      currentBySource[source] = { source, modelId };
+      for (const id of models) {
+        const ready = connected(id);
+        options.push({ source, modelId: id, available: ready, connected: ready, selectable: true });
+      }
+      if (!models.includes(modelId)) options.push({ source, modelId, available: false, connected: false, selectable: false });
+    }
+  };
   let current = { source: selection, modelId: '' };
   if (kind === 'music' || kind === 'image' || kind === 'video') {
     const registry = kind === 'image' ? SUBSCRIPTION_MEDIA_MODELS.image : kind === 'video' ? SUBSCRIPTION_MEDIA_MODELS.video : SUBSCRIPTION_MEDIA_MODELS.music;
@@ -30,13 +50,14 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
       for (const modelId of models) options.push({ source, modelId, available: connected, selectable: true, connected });
       if (!models.some(model => model === saved)) options.push({ source, modelId: saved, available: false, selectable: false, connected });
     }
+    await appendGoogle();
     current = currentBySource[selection] ?? { source: selection, modelId: '' };
     return { ok: true, selection, current, currentBySource, options, availability };
   }
   // Each source probe is independent. Keep the source order for the returned
   // catalog, but do not make the page wait for one account/status request before
   // starting the next one.
-  const rows = await Promise.all(sources.map(async source => {
+  const rows = await Promise.all(sources.filter(source => !isGoogleMediaSource(source)).map(async source => {
     const config = object(features.getMedia(kind, { source }));
     const connected = source === 'none' || await deps.signedIn(source);
     const native = source === 'workbuddy' || source === 'qwenwork' || source === 'antigravity' || source === 'trae';
@@ -74,7 +95,9 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
     options.push(...row.options);
     if (row.source === selection) current = { source: row.source, modelId: row.modelId };
   }
+  await appendGoogle();
+  current = currentBySource[selection] ?? current;
   if (!options.some(option => option.source === current.source && option.modelId === current.modelId)) options.push({ ...current, available: false });
   currentBySource[current.source] = current;
-  return { ok: true, selection, current, currentBySource, options, availability, ...(stored.config ? { config: stored.config as JsonObject } : {}) };
+  return { ok: true, selection, current, currentBySource, options, availability, ...(!isGoogleMediaSource(selection) && stored.config ? { config: stored.config as JsonObject } : {}) };
 }

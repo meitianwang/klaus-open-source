@@ -4,7 +4,7 @@ import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry, IpcHandlerError } from '../main/ipc/registry';
 import { registerSettingsHandlers } from '../main/ipc/handlers/settings';
 import { registerCronSettingsHandlers, CRON_STORE_CHANNELS } from '../main/ipc/handlers/cron';
-import { MODEL_FEATURE_CHANNELS } from '../main/ipc/handlers/model-features';
+import { MODEL_FEATURE_CHANNELS, registerModelFeatureHandlers } from '../main/ipc/handlers/model-features';
 import { ModelFeatureSettings } from '../main/services/model-features';
 import { CronStore } from '../main/services/cron-store';
 import { PowerSaveSettings } from '../main/services/cron-power';
@@ -17,6 +17,31 @@ async function invoke(registry: ChannelRegistry, channel: string, payload?: Json
   return handler({ channel, role: 'main', senderId: 1, args: payload === undefined ? [] : [payload] });
 }
 export function registerFeatureSettingsTests(h: Harness, freshRoot: () => string): void {
+  h.test('Google choices bind only same-provider entries and keep keys and projects out of catalogs', async () => {
+    const registry = new ChannelRegistry();
+    let models = [{ id: 'one', provider: 'vertex', baseUrl: 'https://aiplatform.googleapis.com' }];
+    const root = freshRoot();
+    kvSet('audio_generation.model_config', JSON.stringify({ apiKey: 'old-speech-key' }), root);
+    registerModelFeatureHandlers(registry, { configRoot: root, models: async () => models, onSettingsChanged: () => {} });
+    for (const kind of ['image', 'video', 'audio', 'music']) {
+      const select = 'settings:' + kind + '-selection:', config = 'settings:' + kind + '-gen:';
+      const binding = { source: 'vertex', credentialId: 'one', projectId: 'demo-project' };
+      assertEqual(object(await invoke(registry, select + 'set', { selection: 'vertex' })).ok, true, 'selectable before binding');
+      assertEqual(object(object(await invoke(registry, select + 'get')).availability).vertex, false, 'not ready yet');
+      for (const bad of [{ ...binding, source: 'gemini' }, { ...binding, apiKey: 'not-allowed' }, { ...binding, projectId: '../invalid' }, { ...binding, model: 'unknown' }]) {
+        assertEqual(object(await invoke(registry, config + 'set', bad)).ok, false, 'reject invalid binding');
+      }
+      assertEqual(object(await invoke(registry, config + 'set', binding)).ok, true, 'bind saved entry');
+      const ready = object(await invoke(registry, select + 'get'));
+      assertEqual(object(ready.availability).vertex, true, 'bound choice');
+      assert(!/credentialId|demo-project|aiplatform.googleapis.com|old-speech-key/.test(JSON.stringify(ready)), 'no credential metadata in catalog');
+      const model = object(ready.current).modelId!;
+      assertEqual(object(await invoke(registry, select + 'set', { selection: 'vertex', model })).ok, true, 'reselect');
+      assertDeepEqual(await invoke(registry, config + 'get', { source: 'vertex' }), { ...binding, model }, 'bound project preserved');
+    }
+    models = [];
+    assertEqual(object(object(await invoke(registry, 'settings:music-selection:get')).availability).vertex, false, 'deleted entry disconnects');
+  });
   h.test('speech excludes custom endpoints and retires saved custom selections without a default model', async () => {
     const root = freshRoot(), registry = new ChannelRegistry();
     registerSettingsHandlers(registry, { configRoot: root, request: async () => ({}), onSettingsChanged: () => {}, sourceStatus: async () => ({ loggedIn: false }) });
@@ -170,7 +195,7 @@ export function registerFeatureSettingsTests(h: Harness, freshRoot: () => string
     const readsBeforeCatalog = musicCapabilityReads;
     const disconnected = object(await invoke(registry, 'settings:music-selection:get'));
     const rows = disconnected.options as JsonObject[];
-    assertDeepEqual(rows.map(row => row.source), ['none', 'qwenwork'], 'verified subscriptions are listed without custom endpoints');
+    assertDeepEqual(rows.map(row => row.source), ['none', 'qwenwork', 'gemini', 'vertex'], 'only registered music protocols are listed');
     assert(rows.some(row => row.source === 'qwenwork' && row.available === false && row.selectable === true && row.connected === false), 'a disconnected subscription stays selectable and exposes its missing connection');
     assertEqual(object(await invoke(registry, 'settings:music-selection:set', { selection: 'qwenwork', model: 'minimax-music-2.5' })).ok, true, 'a supported music choice saves before credentials are configured');
     assertEqual(object(await invoke(registry, 'settings:music-gen:set', { source: 'qwenwork', model: 'minimax-music-2.5' })).ok, true, 'a known model preference can be configured before connecting');

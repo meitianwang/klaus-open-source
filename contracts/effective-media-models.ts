@@ -9,6 +9,34 @@ export interface EffectiveMediaModelCatalog {
   options: EffectiveMediaModelOption[];
 }
 
+export const GOOGLE_MEDIA_SOURCES = ['gemini', 'vertex'] as const;
+export type GoogleMediaSource = typeof GOOGLE_MEDIA_SOURCES[number];
+export function isGoogleMediaSource(source: unknown): source is GoogleMediaSource {
+  return source === 'gemini' || source === 'vertex';
+}
+export const VERTEX_VEO_MODEL = 'veo-3.1-generate-001';
+export const GOOGLE_MEDIA_MODELS = {
+  image: { gemini: ['gemini-nano-banana-3'], vertex: ['gemini-nano-banana-3'] },
+  video: { gemini: ['gemini-omni-1.2-flash'], vertex: ['gemini-omni-1.2-flash', VERTEX_VEO_MODEL] },
+  audio: { gemini: ['gemini-3.8-flash-tts'], vertex: ['gemini-3.8-flash-tts'] },
+  music: { gemini: ['lyria-4'], vertex: ['lyria-3-pro-preview'] },
+} as const;
+export function isGoogleMediaModel(kind: MediaModelKind, source: GoogleMediaSource, model: unknown): boolean {
+  return GOOGLE_MEDIA_MODELS[kind][source].some(id => id === model);
+}
+/** A gateway key must never be forwarded to a different origin. */
+export function supportsGoogleMediaEndpoint(source: GoogleMediaSource, model: string, baseUrl: unknown): boolean {
+  if (baseUrl == null || baseUrl === '') return true;
+  if (typeof baseUrl !== 'string') return false;
+  const base = baseUrl.trim().replace(/\/+$/u, '');
+  const origins = source === 'gemini' ? ['https://generativelanguage.googleapis.com']
+    : ['https://aiplatform.googleapis.com', ...(model === VERTEX_VEO_MODEL ? ['https://us-central1-aiplatform.googleapis.com'] : [])];
+  return origins.some(origin => base === origin || base === origin + '/v1' || base === origin + '/v1beta');
+}
+export function validVertexProject(id: string): boolean {
+  return /^(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]{6,20})$/u.test(id);
+}
+
 export const CODEX_IMAGE_MODEL = 'gpt-image-2.6-sunburst';
 
 export const SUBSCRIPTION_MEDIA_MODELS = {
@@ -40,6 +68,7 @@ export function configuredMediaModel(kind: MediaModelKind, source: string, confi
   if (kind === 'image' && source === 'qoder') return '';
   const saved = typeof config.model === 'string' ? config.model.trim() : '';
   if (saved) return saved;
+  if (isGoogleMediaSource(source)) return GOOGLE_MEDIA_MODELS[kind][source][0];
   if (source === 'minimax') return kind === 'image' ? 'MiniMax-H3-Image' : kind === 'video' ? 'MiniMax-H3' : 'speech-2.8-turbo';
   if (source === 'bailian') return kind === 'image' ? 'qwen-image-3.0-pro' : kind === 'video' ? 'wan3.0-video' : 'qwen-audio-3.0-tts-plus';
   if (kind === 'image') return config.provider === 'google' ? 'gemini-2.5-flash-image' : config.provider === 'doubao-ark' ? '' : CODEX_IMAGE_MODEL;
@@ -49,6 +78,7 @@ export function configuredMediaModel(kind: MediaModelKind, source: string, confi
 
 /** Preference fields never include account credentials or a service endpoint. */
 export function mediaPreferenceFields(kind: MediaModelKind, source: string): string[] | null {
+  if (isGoogleMediaSource(source)) return source === 'vertex' ? ['model', 'credentialId', 'projectId'] : ['model', 'credentialId'];
   if (source === 'trae') return kind === 'image' || kind === 'video' ? [] : null;
   if (source === 'antigravity') return kind === 'image' ? ['model'] : null;
   if (source === 'qwenwork') return kind === 'image' ? ['model'] : kind === 'video' || kind === 'music' ? ['model'] : null;
