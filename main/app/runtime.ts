@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AppshotRuntime, appshotCaptureApplication, registerAppshotHandlers } from './appshot-runtime';
 import { appshotContextText } from '../../contracts/appshot-context';
 import { allowsEmptyApiKeyForCustomEndpoint } from '../../contracts/network-proxy-settings';
+import { affectsDiffSummary } from '../../contracts/git-changes';
 import type { PetAppshotContext } from '../../contracts/desktop-pet-composer';
 import { PetActivityStore } from '../pets/activity-store';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -645,6 +646,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     companionDslStreams.set(sid, entry);
     return entry;
   };
+  let summaryCache: ReturnType<typeof registerGitHandlers> | undefined;
   const chat = new ChatEventForwarder(emit, events => {
     const isCompanionEvent = (event: unknown): boolean => {
       const sid = object(event)?.sessionId;
@@ -723,6 +725,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
     for (const event of nonCompanionEvents) {
       const value = object(event);
+      if (typeof value?.sessionId === 'string' && affectsDiffSummary(value)) {
+        const paths: string[] = [];
+        if (Array.isArray(value.events)) for (const change of value.events) {
+          const path = object(change)?.path;
+          if (typeof path === 'string') paths.push(path);
+        }
+        summaryCache?.invalidateSummary(value.sessionId, paths);
+      }
       const terminal = value?.type === 'done' || value?.type === 'interrupted' || value?.type === 'api_error' && value.terminal === true;
       if (terminal && typeof value?.sessionId === 'string' && typeof value.turnId === 'string') {
         // The owner prepares live predictions even when another chat is visible.
@@ -2713,6 +2723,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }));
   const git = registerGitHandlers(registry, {
     workspaces, push,
+    watchesRoot: root => files?.watchesRoot(root) ?? false,
     readLastTurn: async (id, turnId) => {
       const cwd = await workspaces.sessionDirectory(id), liveSessionId = state.liveSession(id);
       if (!liveSessionId) return readLastTurnFromHistory(id, cwd, (method, params) => sessions.request(method, params), turnId);
@@ -2722,6 +2733,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     openPath: async path => { const error = await shell.openPath(path); if (error) throw new Error(error); },
     revealPath: path => shell.showItemInFolder(path), sideQuestion: (id, question) => sessions.sideQuestion(id, question),
   });
+  summaryCache = git;
   early.add(() => git.close());
   registerDeviceProjectHandlers(registry, { workspaces });
   async function quiesceResources(path: string): Promise<() => void> {

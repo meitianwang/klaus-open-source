@@ -557,6 +557,62 @@ function serviceFor(f: Awaited<ReturnType<typeof fixture>>, readLastTurn?: () =>
     openPath: async () => {}, revealPath: () => {}, sideQuestion: async () => ({ response: '' }), push: () => {}, readLastTurn });
 }
 
+h.test('branch badge shares concurrent queries, avoids per-file Git and invalidates on writes', async () => {
+  const f = await fixture();
+  try {
+    await f.remote('origin', 'main', f.base, false);
+    for (let i = 0; i < 100; i++) await writeFile(join(f.dir, 'extra-' + i), 'first\nlast');
+    const service = serviceFor(f);
+    const commands: string[][] = [];
+    const run = f.process.run.bind(f.process);
+    f.process.run = (cwd, args, options) => { commands.push(args); return run(cwd, args, options); };
+    const badge = (sessionId: string) => service.summary({ sessionId, source: 'branch', statsOnly: true });
+    const [first, second]: any[] = await Promise.all([badge('a'), badge('b')]);
+    deepEqual(first.stats, { filesCount: 100, linesAdded: 200, linesRemoved: 0 });
+    deepEqual(first, second);
+    equal(first.snapshotId, undefined);
+    const cold = commands.length;
+    ok(cold < 15);
+    equal(commands.filter(args => args.includes('--numstat')).length, 1);
+    ok(!commands.some(args => args.includes('show') || args.includes('--no-index') || args.includes('ls-tree')));
+    await badge('a');
+    equal(commands.length, cold);
+    await writeFile(join(f.dir, 'extra-0'), 'one');
+    service.invalidateSummary('b');
+    const fresh: any = await badge('a');
+    equal(fresh.stats.linesAdded, 199);
+    const panel: any = await service.summary({ sessionId: 'a', source: 'branch' });
+    ok(panel.snapshotId);
+    deepEqual(panel.stats, fresh.stats);
+  } finally { await f.process.close(); }
+});
+
+h.test('watched review summaries reuse snapshots only until a matching change', async () => {
+  const f = await fixture();
+  try {
+    let watching = true, commands = 0;
+    const service = new GitService({ process: f.process, watchesRoot: root => watching && root === f.dir,
+      workspaces: { sessionDirectory: async () => f.dir, sessionRoots: () => [f.dir] } as any,
+      openPath: async () => {}, revealPath: () => {}, sideQuestion: async () => ({ response: '' }), push: () => {} });
+    const run = f.process.run.bind(f.process);
+    f.process.run = (cwd, args, options) => { commands++; return run(cwd, args, options); };
+    const panel = (sessionId: string) => service.summary({ sessionId, source: 'uncommitted' });
+    const initial = await panel('first');
+    const count = commands;
+    service.invalidateSummary('other', [join(f.root, 'unrelated')]);
+    deepEqual(await panel('second'), initial);
+    equal(commands, count);
+    await writeFile(join(f.dir, 'new'), 'edit');
+    service.invalidateSummary('other', [join(f.dir, 'new')]);
+    const changed: any = await panel('second');
+    equal(changed.stats.filesCount, 1);
+    watching = false;
+    await writeFile(join(f.dir, 'more'), 'edit');
+    const latest: any = await panel('second');
+    equal(latest.stats.filesCount, 2);
+  } finally { await f.process.close(); }
+});
+
 h.test('summary identities reject same-count working and index edits before detail hydration', async () => {
   const f = await fixture();
   try {

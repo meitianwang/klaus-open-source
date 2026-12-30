@@ -1,3 +1,4 @@
+import { affectsDiffSummary } from '../../../../contracts/git-changes'
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 
 let savedWindow: any, savedDocument: any
@@ -31,6 +32,21 @@ beforeAll(async () => {
   store = await import('./store')
 })
 afterAll(() => { (globalThis as any).window = savedWindow; (globalThis as any).document = savedDocument })
+test('read-only and skipped tools preserve a summary while possible writes invalidate it', () => {
+  expect(affectsDiffSummary({ type: 'tool_end', toolName: 'Read' })).toBe(false)
+  expect(affectsDiffSummary({ type: 'tool_end', toolName: 'Edit', skipped: true })).toBe(false)
+  expect(affectsDiffSummary({ type: 'tool_end', toolName: 'Bash', isError: true })).toBe(true)
+  expect(affectsDiffSummary({ type: 'workspace:changed' })).toBe(true)
+})
+test('the checkout badge reuses a simultaneous panel request only for the same session', async () => {
+  const count = summaries.length
+  const badge = store.checkoutStats('diff-initial')
+  await store.reload(true)
+  expect((await badge).stats).toEqual(store.state.summary?.stats)
+  expect(summaries).toHaveLength(count + 1)
+  await store.checkoutStats('another')
+  expect(summaries.at(-1)).toEqual(['another', { source: 'branch', statsOnly: true }])
+})
 test('automatic remote base stays automatic while explicit local and remote bases remain distinct', async () => {
   await store.reload(true)
   expect(summaries.at(-1)[1].source).toBe('branch')

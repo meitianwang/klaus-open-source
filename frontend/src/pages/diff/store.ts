@@ -4,7 +4,7 @@ import { t } from '../../i18n'
 
 const w = () => window as any
 
-import type { DiffOptions, DiffSource } from '../../../../contracts/git-changes'
+import { affectsDiffSummary, type DiffOptions, type DiffSource } from '../../../../contracts/git-changes'
 export type { DiffOptions, DiffSource } from '../../../../contracts/git-changes'
 export interface DiffFile {
   path: string
@@ -402,6 +402,33 @@ export async function startCommitFlow(): Promise<void> {
 
 // ---- 加载 ----
 
+let branchRequest: { sessionId: string; pending: Promise<DiffSummary>; expires: number } | undefined
+
+export async function checkoutStats(sessionId: string): Promise<DiffSummary> {
+  // Let a panel mounted in this same turn publish its request first.
+  await Promise.resolve()
+  if (scheduledReload && state.sessionId === sessionId && state.source === 'branch' && !state.baseBranch) {
+    await scheduledReload
+  }
+  if (branchRequest?.sessionId === sessionId && branchRequest.expires > Date.now()) return branchRequest.pending
+  return w().klaus.diff.summary(sessionId, { source: 'branch', statsOnly: true })
+}
+
+function loadPanelSummary(sessionId: string): Promise<DiffSummary> {
+  const options = requestOptions()
+  const pending: Promise<DiffSummary> = w().klaus.diff.summary(sessionId, options)
+  if (options.source === 'branch' && !options.baseBranch && (!options.repositoryRoot || options.repositoryRoot === state.summary?.repositories?.[0]?.root)) {
+    const request = { sessionId, pending, expires: Infinity }
+    branchRequest = request
+    const release = () => { if (branchRequest === request) branchRequest = undefined }
+    void pending.then(() => {
+      request.expires = Date.now() + 300
+      setTimeout(release, 300)
+    }, release)
+  }
+  return pending
+}
+
 export async function reload(force: boolean): Promise<void> {
   if (state.ownerSessionId !== chatSessionId()) { state.reviewSessionId = null; state.ownerSessionId = chatSessionId() }
   const sessionId = activeSessionId()
@@ -461,7 +488,7 @@ export async function reload(force: boolean): Promise<void> {
   state.hunkErrors = new Map()
   emit()
   try {
-    const summary = await w().klaus.diff.summary(sessionId, requestOptions())
+    const summary = await loadPanelSummary(sessionId)
     if (seq !== state.seq || activeSessionId() !== sessionId) return
     const unchanged = new Set<string>()
     for (const file of summary?.files ?? []) {
@@ -554,15 +581,21 @@ async function loadHunks(seq: number, sessionId: string | null, selected: DiffFi
   return pending
 }
 
-let scheduledReload: ReturnType<typeof setTimeout> | null = null
+let scheduledReload: Promise<void> | undefined
 function scheduleReload(): void {
-  if (!summaryWanted()) return
-  if (scheduledReload) return
-  scheduledReload = setTimeout(() => {
-    scheduledReload = null
-    if (state.loading) { scheduleReload(); return }
-    void reload(true)
-  }, 250)
+  if (!summaryWanted() || scheduledReload) return
+  scheduledReload = new Promise<void>(resolve => {
+    const start = () => {
+      if (summaryWanted() && state.loading) {
+        setTimeout(start, 250)
+        return
+      }
+      scheduledReload = undefined
+      if (summaryWanted()) void reload(true)
+      resolve()
+    }
+    setTimeout(start, 250)
+  })
 }
 
 // ---- Show / hide 协议（chat.js 消费，签名与旧版逐一对应） ----
@@ -632,9 +665,8 @@ export function installDiffViewProtocol(): void {
   })
 
   w().klaus.on?.chatEvent?.((event: any) => {
-    if (!event || event.sessionId !== state.sessionId) return
-    if (event.type === 'workspace:changed' || event.type === 'workspace:invalidated' || event.type === 'diff_update' || event.type === 'tool_end' || event.type === 'done') {
-      scheduleReload()
-    }
+    if (!event || !affectsDiffSummary(event)) return
+    if (event.sessionId === branchRequest?.sessionId) branchRequest = undefined
+    if (event.sessionId === state.sessionId) scheduleReload()
   })
 }

@@ -5,8 +5,9 @@ import fileDiffSvg from 'lucide-static/icons/file-diff.svg?raw'
 import { useT } from '../../i18n'
 import { fileIconSvg } from '../../chat/file-icon'
 import type { ArtifactTurn } from '../../chat/overview/artifacts'
+import { affectsDiffSummary } from '../../../../contracts/git-changes'
 import { ChangeStats } from './review-controls'
-import { openTurnChanges, show } from './store'
+import { checkoutStats, openTurnChanges, show } from './store'
 import styles from './diff.module.css'
 
 export function visibleTurnChanges(turn: ArtifactTurn | null): ArtifactTurn | null {
@@ -72,14 +73,15 @@ export function ChangesEntry({ sessionId }: { sessionId: string }) {
     const load = async () => {
       const request = ++sequence
       try {
-        const result = await (window as any).klaus.diff.summary(sessionId, { source: 'branch' })
+        const result = await checkoutStats(sessionId)
         if (active && request === sequence) setSummary(result)
       } catch (error: any) { if (active && request === sequence) setSummary({ error: error?.message || t('error') }) }
     }
+    setSummary(null)
     void load()
     const dispose = (window as any).klaus.on?.chatEvent?.((event: any) => {
       if (event.sessionId !== sessionId) return
-      if (!['diff_update', 'tool_end', 'done', 'workspace:changed', 'workspace:invalidated'].includes(event.type)) return
+      if (!affectsDiffSummary(event)) return
       clearTimeout(timer); timer = setTimeout(() => void load(), 250)
     })
     return () => { active = false; clearTimeout(timer); if (typeof dispose === 'function') dispose() }

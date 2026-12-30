@@ -31,6 +31,7 @@ interface DiffContext {
 }
 export interface GitDeps {
   workspaces: WorkspaceStore;
+  watchesRoot?: (root: string) => boolean;
   openPath: (path: string) => Promise<void>;
   revealPath: (path: string) => void | Promise<void>;
   sideQuestion: (sessionId: string, question: string) => Promise<{ response: string }>;
@@ -239,7 +240,7 @@ export class GitService {
     if (!entry) { entry = { queue: new SerialMutations(), users: 0 }; this.mutations.set(key, entry); }
     entry.users++;
     try { return await entry.queue.run(async () => { if (this.closed) throw new Error('The git service is closed'); return operation(); }); }
-    finally { entry.users--; if (!entry.users) this.mutations.delete(key); }
+    finally { this.invalidateSummary('', [root]); entry.users--; if (!entry.users) this.mutations.delete(key); }
   }
   private workdir(payload: JsonObject): string | undefined {
     const raw = string(payload.workdir).trim();
@@ -273,6 +274,12 @@ export class GitService {
     const roots = [...new Set(await Promise.all([root, ...(sessionId ? this.deps.workspaces.sessionRoots(sessionId) : [])]
       .filter(path => !path.startsWith('ssh://')).map(path => canonicalDirectory(path))))];
     let lastTurn: LastTurnChanges | undefined;
+    const primary = payload.statsOnly === true && source === 'branch' && payload.repositoryRoot == null && roots[0]
+      ? await this.findRoot(roots[0]) : undefined;
+    if (primary) {
+      const gitRoot = await realpath(primary);
+      return { root, gitRoot, repositoryRoot: gitRoot, repositories: repositoryLabels([gitRoot]), gitRoots: [gitRoot], roots, source };
+    }
     if (sessionId && this.deps.readLastTurn) {
       try {
         const recorded = await this.deps.readLastTurn(sessionId, string(payload.turnId) || undefined);
@@ -493,25 +500,73 @@ export class GitService {
       }
       if (!gitRoot) return { ok: true, ...base, currentBranch: null, defaultBaseBranch: null, baseBranches: [], commits: [],
         comparison: null, stats: jsonStats(emptyStats()), files: [] };
-      const metadata = await this.reader.metadata(gitRoot);
-      if (await this.isTransient(gitRoot)) return { ok: true, ...base, ...metadata, comparison: null,
-        transient: true, stats: jsonStats(emptyStats()), files: [] };
-      const commitSha = source === 'commit' ? (payload.commitSha == null ? metadata.commits[0]?.sha : string(payload.commitSha)) : undefined;
-      if (source === 'commit' && !commitSha) return { ok: true, ...base, ...metadata, commitSha: null,
-        comparison: { type: 'expected', reason: 'commit_unavailable' }, stats: jsonStats(emptyStats()), files: [] };
-      const comparison = source === 'branch' && payload.baseBranch == null && metadata.defaultBaseBranch === null
-        ? { type: 'expected' as const, reason: 'default_branch_unavailable', baseBranch: null, headRevision: null }
-        : await this.reader.comparison(gitRoot, source,
-          payload.baseBranch == null ? undefined : string(payload.baseBranch), commitSha);
-      if (comparison.type === 'expected') return { ok: true, ...base, ...metadata, commitSha: commitSha ?? null, comparison: { ...comparison }, stats: jsonStats(emptyStats()), files: [] };
-      const summary = await this.reader.summaryWithSnapshots(gitRoot, comparison, source);
-      const status = assertGit(await this.process.run(gitRoot, ['--no-optional-locks', 'status', '--porcelain', '-z']), 'git status failed');
-      return { ok: true, ...base, ...metadata, commitSha: commitSha ?? null, comparison: { ...comparison }, stats: { ...summary.stats },
-        ...(summary.snapshotId ? { snapshotId: summary.snapshotId } : {}),
-        files: summary.files.map(file => ({ ...file, repositoryRoot: gitRoot })), detailsTruncated: summary.detailsTruncated,
-        statsIncomplete: summary.statsIncomplete, ...(summary.generatedAttributesUnavailable ? { generatedAttributesUnavailable: summary.generatedAttributesUnavailable } : {}), ...(summary.untrackedFilesOmitted ? { untrackedFilesOmitted: { ...summary.untrackedFilesOmitted } } : {}),
-        canCommit: source !== 'commit' && Boolean(status) };
+      const statsOnly = payload.statsOnly === true && source === 'branch';
+      const key = JSON.stringify([gitRoot, source, payload.baseBranch ?? null, payload.commitSha ?? null, statsOnly]);
+      const sessionId = string(payload.sessionId);
+      const cached = this.summaries.get(key);
+      const cacheable = statsOnly || this.deps.watchesRoot?.(gitRoot);
+      if (cached && (cached.expires === Infinity || (cacheable && cached.expires > Date.now()))) {
+        cached.sessions.add(sessionId);
+        return { ...base, ...await cached.pending };
+      }
+      const pending = this.repositorySummary(gitRoot, source, payload, statsOnly);
+      const entry = { gitRoot, sessions: new Set([sessionId]), pending, expires: Infinity };
+      if (this.summaries.size >= 64) this.summaries.delete(this.summaries.keys().next().value!);
+      this.summaries.set(key, entry);
+      try {
+        const result = await pending;
+        // Explicit review refreshes must observe edits even without a file watcher.
+        if (cacheable) {
+          entry.expires = Date.now() + 1500;
+          setTimeout(() => {
+            if (this.summaries.get(key) === entry) this.summaries.delete(key);
+          }, 1500).unref();
+        } else if (this.summaries.get(key) === entry) this.summaries.delete(key);
+        return { ...base, ...result };
+      } catch (error) {
+        if (this.summaries.get(key) === entry) this.summaries.delete(key);
+        throw error;
+      }
     });
+  }
+
+  private readonly summaries = new Map<string, {
+    gitRoot: string; sessions: Set<string>; expires: number; pending: Promise<JsonObject>;
+  }>();
+
+  invalidateSummary(sessionId: string, paths: string[] = []): void {
+    for (const [key, entry] of this.summaries) {
+      if ((sessionId && entry.sessions.has(sessionId)) || paths.some(path => pathInside(path, entry.gitRoot) || pathInside(entry.gitRoot, path))) {
+        this.summaries.delete(key);
+      }
+    }
+  }
+
+  private async repositorySummary(gitRoot: string, source: GitDiffSource, payload: JsonObject, statsOnly: boolean): Promise<JsonObject> {
+    if (statsOnly) {
+      const comparison = await this.reader.comparison(gitRoot, source, payload.baseBranch == null ? undefined : string(payload.baseBranch));
+      if (comparison.type === 'expected' || await this.isTransient(gitRoot)) return { ok: true, stats: jsonStats(emptyStats()) };
+      const summary = await this.reader.summary(gitRoot, comparison, source, true);
+      return { ok: true, stats: { ...summary.stats }, statsIncomplete: summary.statsIncomplete };
+    }
+    const metadata = await this.reader.metadata(gitRoot);
+    if (await this.isTransient(gitRoot)) return { ok: true, ...metadata, comparison: null,
+      transient: true, stats: jsonStats(emptyStats()), files: [] };
+    const commitSha = source === 'commit' ? (payload.commitSha == null ? metadata.commits[0]?.sha : string(payload.commitSha)) : undefined;
+    if (source === 'commit' && !commitSha) return { ok: true, ...metadata, commitSha: null,
+      comparison: { type: 'expected', reason: 'commit_unavailable' }, stats: jsonStats(emptyStats()), files: [] };
+    const comparison = source === 'branch' && payload.baseBranch == null && metadata.defaultBaseBranch === null
+      ? { type: 'expected' as const, reason: 'default_branch_unavailable', baseBranch: null, headRevision: null }
+      : await this.reader.comparison(gitRoot, source,
+        payload.baseBranch == null ? undefined : string(payload.baseBranch), commitSha);
+    if (comparison.type === 'expected') return { ok: true, ...metadata, commitSha: commitSha ?? null, comparison: { ...comparison }, stats: jsonStats(emptyStats()), files: [] };
+    const summary = await this.reader.summaryWithSnapshots(gitRoot, comparison, source);
+    const status = assertGit(await this.process.run(gitRoot, ['--no-optional-locks', 'status', '--porcelain', '-z']), 'git status failed');
+    return { ok: true, ...metadata, commitSha: commitSha ?? null, comparison: { ...comparison }, stats: { ...summary.stats },
+      ...(summary.snapshotId ? { snapshotId: summary.snapshotId } : {}),
+      files: summary.files.map(file => ({ ...file, repositoryRoot: gitRoot })), detailsTruncated: summary.detailsTruncated,
+      statsIncomplete: summary.statsIncomplete, ...(summary.generatedAttributesUnavailable ? { generatedAttributesUnavailable: summary.generatedAttributesUnavailable } : {}), ...(summary.untrackedFilesOmitted ? { untrackedFilesOmitted: { ...summary.untrackedFilesOmitted } } : {}),
+      canCommit: source !== 'commit' && Boolean(status) };
   }
   private filePath(root: string, value: unknown, allowRoot = false): { absolute: string; relative: string } {
     const file = string(value); if (!file || file.includes('\0')) throw new Error('invalid filePath');
@@ -697,5 +752,5 @@ export class GitService {
       });
     });
   }
-  async close(): Promise<void> { this.closed = true; this.authoredPathCache.clear(); await this.process.close(); }
+  async close(): Promise<void> { this.closed = true; this.summaries.clear(); this.authoredPathCache.clear(); await this.process.close(); }
 }

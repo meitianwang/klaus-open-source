@@ -191,6 +191,21 @@ async function concurrently<T, R>(items: T[], read: (item: T) => Promise<R>): Pr
   return output;
 }
 
+// Keep quoted arguments well below the Windows command-line length limit.
+function* pathBatches(paths: string[]): Generator<string[]> {
+  let batch: string[] = [], length = 0;
+  for (const path of paths) {
+    if (batch.length && (batch.length >= 256 || length + path.length > 12000)) {
+      yield batch;
+      batch = [];
+      length = 0;
+    }
+    batch.push(path);
+    length += path.length + 3;
+  }
+  if (batch.length) yield batch;
+}
+
 /** Read-only comparisons share one resolved base between file statistics and patches. */
 export class GitDiffReader {
   constructor(private readonly process: GitProcess) {}
@@ -204,9 +219,17 @@ export class GitDiffReader {
     return sha;
   }
 
-  private async emptyTree(root: string): Promise<string> {
-    // Hashing the empty stdin writes no object and supports both Git object formats.
-    return expect(await this.process.run(root, ['hash-object', '-t', 'tree', '--stdin']), 'empty git tree lookup failed').trim();
+  private readonly emptyTrees = new Map<string, Promise<string>>();
+
+  private emptyTree(root: string): Promise<string> {
+    const cached = this.emptyTrees.get(root);
+    if (cached) return cached;
+    const pending = this.process.run(root, ['hash-object', '-t', 'tree', '--stdin'])
+      .then(result => expect(result, 'empty git tree lookup failed').trim());
+    if (this.emptyTrees.size >= 128) this.emptyTrees.delete(this.emptyTrees.keys().next().value!);
+    this.emptyTrees.set(root, pending);
+    void pending.catch(() => { if (this.emptyTrees.get(root) === pending) this.emptyTrees.delete(root); });
+    return pending;
   }
 
   private async orderedRemotes(root: string): Promise<string[]> {
@@ -222,11 +245,6 @@ export class GitDiffReader {
       const symbolic = await this.process.run(root, ['symbolic-ref', '--quiet', `refs/remotes/${remote}/HEAD`]);
       const prefix = `refs/remotes/${remote}/`;
       if (symbolic.code === 0 && symbolic.stdout.trim().startsWith(prefix)) branch = symbolic.stdout.trim().slice(prefix.length);
-      if (!branch) {
-        const shown = await this.process.run(root, ['remote', 'show', remote], { timeoutMs: 10_000 });
-        const parsed = shown.code === 0 ? /HEAD branch:\s*(.+)/.exec(shown.stdout)?.[1]?.trim() : null;
-        branch = parsed && parsed !== '(unknown)' ? parsed : null;
-      }
       if (!branch) {
         for (const candidate of ['main', 'master']) {
           const exists = await this.process.run(root, ['show-ref', '--verify', '--quiet', `refs/remotes/${remote}/${candidate}`]);
@@ -340,6 +358,22 @@ export class GitDiffReader {
     return output.split('\0').filter(Boolean).map(path => path.replace(/\/$/, ''));
   }
 
+  // Match Git's default binary probe and incomplete final line semantics. Limit
+  // memory per concurrent read and let Git handle larger or changing files.
+  private async countLines(path: string, size: number): Promise<number | null | undefined> {
+    if (size > PATCH_BYTES) return undefined;
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const bytes = Buffer.allocUnsafe(size + 1);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      if (bytesRead !== size) return undefined;
+      if (bytes.subarray(0, Math.min(size, 8000)).includes(0)) return null;
+      let lines = size && bytes[size - 1] !== 10 ? 1 : 0;
+      for (let index = 0; index < size; index++) if (bytes[index] === 10) lines++;
+      return lines;
+    } finally { await handle.close(); }
+  }
+
   private async untrackedFile(root: string, path: string): Promise<GitDiffFile> {
     const selected = await this.filePath(root, path), info = await lstat(resolve(root, selected));
     let additions: number | null = null, deletions: number | null = 0;
@@ -350,6 +384,9 @@ export class GitDiffReader {
       expect(await this.process.run(resolve(root, selected), ['rev-parse', '--verify', 'HEAD^{commit}']), 'embedded repository HEAD unavailable');
       additions = 1;
     } else {
+      const lines = info.isFile() ? await this.countLines(resolve(root, selected), info.size).catch(() => undefined) : undefined;
+      if (lines !== undefined) return { path, additions: lines, deletions: lines == null ? null : 0,
+        changes: lines, isBinary: lines == null, isUntracked: true };
       const output = expect(await this.process.run(root, ['diff', ...DIFF_FLAGS, '--no-index', '--numstat', '-z', '--', '/dev/null', selected]),
         'untracked file statistics failed', [0, 1]);
       const file = parseNumstat(output, true)[0];
@@ -436,14 +473,17 @@ export class GitDiffReader {
 
   /** Read the two sides selected by the comparison; never follow a final symlink. */
   async contents(root: string, comparison: GitDiffResolvedComparison, source: GitDiffSource, path: string,
-    previousPath?: string, isUntracked?: boolean, includeContents = true): Promise<GitDiffContents> {
+    previousPath?: string, isUntracked?: boolean, includeContents = true,
+    oldObjects?: Map<string, SnapshotSide>, newObjects?: Map<string, SnapshotSide>): Promise<GitDiffContents> {
     try {
       const selected = await this.filePath(root, path), previous = previousPath == null ? selected : await this.filePath(root, previousPath);
       const untracked = isUntracked ?? (previousPath == null && (await this.untracked(root, source)).includes(selected));
       const oldSide = untracked ? missingSide()
         : source === 'staged' && comparison.baseRevision == null ? missingSide()
+        : oldObjects ? oldObjects.get(previousPath ?? path) ?? missingSide()
         : await this.objectSide(root, previous, source === 'unstaged' ? null : comparison.baseRevision, includeContents);
-      const newSide = source === 'commit' ? await this.objectSide(root, selected, comparison.args[1]!, includeContents)
+      const newSide = newObjects ? newObjects.get(path) ?? missingSide()
+        : source === 'commit' ? await this.objectSide(root, selected, comparison.args[1]!, includeContents)
         : source === 'staged' ? await this.objectSide(root, selected, null, includeContents)
         : await this.workingSide(root, selected, previousPath == null && oldSide.identity.startsWith('160000:'), includeContents);
       const snapshotId = digest(JSON.stringify([source, comparison.args, selected, previous, oldSide.identity, newSide.identity]));
@@ -456,6 +496,32 @@ export class GitDiffReader {
     } catch { return { contentsUnavailable: 'unavailable' }; }
   }
 
+  private async snapshotObjects(root: string, revision: string | null, paths: string[]): Promise<Map<string, SnapshotSide> | undefined> {
+    const sides = new Map<string, SnapshotSide>();
+    if (!paths.length || (revision && revision === await this.emptyTree(root))) return sides;
+    for (const batch of pathBatches(paths)) {
+      const args = revision ? ['ls-tree', '-z', revision] : ['ls-files', '--stage', '-z'];
+      const result = await this.process.run(root, [...args, '--', ...batch]);
+      if (result.code || result.truncated) return undefined;
+      for (const line of result.stdout.split('\0')) {
+        if (!line) continue;
+        const match = /^([0-7]{6}) (?:blob |commit )?([0-9a-f]{40}|[0-9a-f]{64})(?: 0)?\t([\s\S]+)$/.exec(line);
+        if (!match) return undefined;
+        sides.set(match[3]!, { identity: match[1] + ':' + match[2] });
+      }
+    }
+    return sides;
+  }
+
+  private async snapshotFiles(root: string, comparison: GitDiffResolvedComparison, source: GitDiffSource, files: GitDiffFile[]) {
+    const previous = files.filter(file => !file.isUntracked).map(file => file.previousPath ?? file.path);
+    const oldObjects = await this.snapshotObjects(root, source === 'unstaged' ? null : comparison.baseRevision, previous);
+    const newObjects = source === 'staged' || source === 'commit'
+      ? await this.snapshotObjects(root, source === 'staged' ? null : comparison.args[1]!, files.map(file => file.path)) : undefined;
+    return concurrently(files, file => this.contents(root, comparison, source, file.path, file.previousPath,
+      file.isUntracked, false, oldObjects, newObjects));
+  }
+
   /** Bracket statistics with file identities so counts and later details share a snapshot. */
   async summaryWithSnapshots(root: string, comparison: GitDiffResolvedComparison, source: GitDiffSource): Promise<GitDiffSummary> {
     const comparisonData = (value: GitDiffSummary) => {
@@ -464,10 +530,10 @@ export class GitDiffReader {
     };
     for (let attempt = 0; attempt < 2; attempt++) {
       const first = await this.summary(root, comparison, source);
-      const before = await concurrently(first.files, file => this.contents(root, comparison, source, file.path, file.previousPath, file.isUntracked, false));
+      const before = await this.snapshotFiles(root, comparison, source, first.files);
       const summary = await this.summary(root, comparison, source);
       if (JSON.stringify(comparisonData(first)) !== JSON.stringify(comparisonData(summary))) continue;
-      const after = await concurrently(summary.files, file => this.contents(root, comparison, source, file.path, file.previousPath, file.isUntracked, false));
+      const after = await this.snapshotFiles(root, comparison, source, summary.files);
       if (before.some((value, index) => value.snapshotId !== after[index]?.snapshotId)) continue;
       const files = summary.files.map((file, index) => ({ ...file, ...(after[index]?.snapshotId ? { snapshotId: after[index]!.snapshotId } : {}) }));
       const complete = !summary.detailsTruncated && !summary.untrackedFilesOmitted && files.every(file => file.snapshotId);
@@ -508,7 +574,7 @@ export class GitDiffReader {
     } catch (error) { return unavailable(error instanceof Error ? error.message : String(error)); }
   }
 
-  async summary(root: string, comparison: GitDiffResolvedComparison, source: GitDiffSource): Promise<GitDiffSummary> {
+  async summary(root: string, comparison: GitDiffResolvedComparison, source: GitDiffSource, statsOnly = false): Promise<GitDiffSummary> {
     const [tracked, paths] = await Promise.all([
       this.process.run(root, ['--no-optional-locks', 'diff', ...DIFF_FLAGS, '--numstat', '-z', ...comparison.args, '--'], { maxBytes: SUMMARY_BYTES }),
       this.untracked(root, source),
@@ -528,8 +594,20 @@ export class GitDiffReader {
       const deleted = parseRawChanges(expect(raw, 'raw git diff metadata failed')).filter(change => change.status === 'D' && change.previousPath == null);
       if (deleted.length) {
         const matches = new Map<string, string>();
+        const hashes = new Map<string, string>();
+        const regular = await concurrently(untracked, async file => {
+          const selected = await this.filePath(root, file.path);
+          return (await lstat(resolve(root, selected))).isFile() ? file.path : null;
+        });
+        for (const batch of pathBatches(regular.filter((path): path is string => path != null))) {
+          const result = await this.process.run(root, ['hash-object', '--', ...batch]);
+          const ids = result.stdout.trim().split('\n');
+          if (!result.code && !result.truncated && ids.length === batch.length) {
+            batch.forEach((path, index) => hashes.set(path, ids[index]!));
+          }
+        }
         await concurrently(untracked, async file => {
-          const oid = await this.workingOid(root, file.path);
+          const oid = hashes.get(file.path) ?? await this.workingOid(root, file.path);
           const candidates = deleted.filter(change => oid.startsWith(change.oldOid));
           if (candidates.length === 1) matches.set(file.path, candidates[0]!.path);
         });
@@ -545,7 +623,7 @@ export class GitDiffReader {
     // retain their previous path so they remain separate comparisons.
     const files = [...new Map(combined
       .map(file => [`${file.previousPath ?? ''}\0${file.path}`, file])).values()];
-    const generated = await this.generatedFiles(root, source, files);
+    const generated = statsOnly ? { files: [] } : await this.generatedFiles(root, source, files);
     return { stats: { filesCount: files.length + (omitted?.count ?? 0), linesAdded: omitted ? null : sum(files, 'additions'),
       linesRemoved: omitted ? null : sum(files, 'deletions') }, ...generated, detailsTruncated: false,
       statsIncomplete: omitted != null || files.some(file => file.additions == null || file.deletions == null), ...(omitted ? { untrackedFilesOmitted: omitted } : {}) };
