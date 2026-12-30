@@ -3,6 +3,7 @@ import { BaseWindow, Menu, WebContentsView, ipcMain, session as electronSession,
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { ParkedPages } from './parked-pages';
 import { PageDebugger } from './cdp';
 import { FIT_ZOOM_EPS, INTRINSIC_WIDTH_EXPRESSION, SETTLE_FRAME_EXPRESSION, fitZoomForViewport } from './fit-zoom';
 import { BrowserDialogs } from './dialogs';
@@ -130,6 +131,21 @@ export class BrowserManager {
   readonly profilePath: string;
   readonly dialogs: BrowserDialogs;
   private readonly parking: BaseWindow;
+  private readonly popupParents = new Map<number, number>();
+  private readonly lastKeyInput = new WeakMap<BrowserPage, number>();
+  private readonly parked = new ParkedPages<BrowserPage>(page => {
+    if (!this.alive(page) || page === this.shown || this.operationControllers.has(page.owner)
+      || this.agentPageLeases.has(page.handle) || this.pendingMainFrameAuthorizations.has(page.handle)
+      || this.credentialGuardActive() || this.dialogs.state(page)
+      || Date.now() - (this.lastKeyInput.get(page) ?? 0) < 5 * 60_000
+      || this.popupParents.has(page.handle) || [...this.popupParents.values()].includes(page.handle)) return true;
+    const contents = page.view.webContents;
+    return contents.isLoading() || contents.isFocused() || contents.isCurrentlyAudible() || contents.isDevToolsOpened()
+      || /(?:login|sign[-_]?in|oauth|authenticat|authorize|sso|password|passkey|verification)/i.test(contents.getURL());
+  }, async (page, frozen) => {
+    if (!this.alive(page)) return;
+    await page.cdp.command('Page.setWebLifecycleState', { state: frozen ? 'frozen' : 'active' });
+  });
   private readonly dialogPreloadId: string;
   private readonly elementPickerPreloadId: string;
   private readonly elementPicker: BrowserElementPickerController;
@@ -629,6 +645,8 @@ export class BrowserManager {
     const page = this.find(sessionId, handle);
     if (!page || !this.alive(page)) throw new BrowserError('stale_tab', 'The tab is no longer open. Call tabs to obtain current handles.');
     if (page.owner !== sessionId) throw new BrowserError('refused_by_policy', 'The tab belongs to another task.');
+    this.parked.activate(page);
+    if (this.shown !== page) this.parked.park(page);
     return page;
   }
 
@@ -649,12 +667,14 @@ export class BrowserManager {
       nodeIntegrationInSubFrames: true, webviewTag: false, webSecurity: true, spellcheck: true,
     };
     const view = new WebContentsView(contents ? { webContents: contents } : { webPreferences: preferences });
+    view.webContents.setBackgroundThrottling(true);
     this.parking.contentView.addChildView(view);
     // Background pages retain a viewport without displaying a window.
     view.setBounds({ x: 0, y: 0, width: 1280, height: 800 });
     const handle = this.nextHandle++;
     const page: BrowserPage = { handle, id: `iab-${handle}`, owner: sessionId, view, contentsId: view.webContents.id, cdp: new PageDebugger(view.webContents), ready: Promise.resolve(), lastOpened: Date.now() };
     this.pages.set(handle, page);
+    this.parked.park(page);
     const conversation = this.conversation(sessionId);
     conversation.tabs.push(handle);
     if (activate) this.elementPicker.stop({ sessionId, publish: false });
@@ -833,6 +853,7 @@ export class BrowserManager {
           // createWindow example; its constructor option type does not include it.
           const adopted = (options as Electron.BrowserWindowConstructorOptions & { webContents?: WebContents }).webContents;
           const child = this.addPage(page.owner, adopted, details.disposition !== 'background-tab', false, agentPopup);
+          this.popupParents.set(child.handle, page.handle);
           if (agentPopup) {
             this.pendingMainFrameAuthorizations.set(child.handle, this.operationSignals.get(page.owner));
             this.agentPageLeases.add(child.handle);
@@ -844,6 +865,7 @@ export class BrowserManager {
       };
     });
     contents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && this.shown === page) this.lastKeyInput.set(page, Date.now());
       if (input.type === 'keyDown' && input.key === 'Escape' && this.elementPicker.isActive(undefined, page.handle)) {
         event.preventDefault();
         this.elementPicker.stop({ pageHandle: page.handle });
@@ -1064,6 +1086,8 @@ export class BrowserManager {
     this.navigationSerials.delete(page.handle);
     if (this.shown === page) this.detach();
     if (!this.parking.isDestroyed()) this.parking.contentView.removeChildView(page.view);
+    this.parked.remove(page);
+    this.popupParents.delete(page.handle);
     this.pages.delete(page.handle);
     this.settlePanelOpenWaiters(false, waiter => waiter.sessionId === page.owner && waiter.targetId === page.id);
     const conversation = this.conversation(page.owner);
@@ -1132,6 +1156,7 @@ export class BrowserManager {
     if (!window.isDestroyed()) window.contentView.removeChildView(page.view);
     if (!this.disposed && !this.parking.isDestroyed() && this.alive(page)) {
       this.parking.contentView.addChildView(page.view);
+      this.parked.park(page);
       const bounds = page.view.getBounds();
       page.view.setBounds({ ...bounds, x: 0, y: 0 });
     }
@@ -1170,6 +1195,7 @@ export class BrowserManager {
     }
     if (this.shown !== page) {
       this.detach();
+      this.parked.activate(page);
       this.parking.contentView.removeChildView(page.view);
       window.contentView.addChildView(page.view); this.shown = page;
     }
@@ -1195,7 +1221,7 @@ export class BrowserManager {
    * chain or a drag settles before paying for one CDP round trip.
    */
   private scheduleContentProbe(page: BrowserPage): void {
-    if (this.disposed || !this.alive(page)) return;
+    if (this.disposed || this.shown !== page || !this.alive(page)) return;
     if (this.contentProbeTimer) clearTimeout(this.contentProbeTimer);
     this.contentProbeTimer = setTimeout(() => {
       this.contentProbeTimer = undefined;
@@ -1664,6 +1690,8 @@ export class BrowserManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.parked.dispose();
+    this.popupParents.clear();
     this.elementPicker.stop({ publish: false });
     this.tabAudio.clear();
     this.closedTabs.clear();

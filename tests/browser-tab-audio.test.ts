@@ -11,7 +11,29 @@ import { registerBrowserHandlers } from '../main/ipc/handlers/browser';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { Harness } from './harness';
 
+import { ParkedPages } from '../main/browser/parked-pages';
+
 const h = new Harness();
+
+h.test('parked pages suspend in LRU order and exclude protected and visible tabs', () => {
+  let now = 0;
+  const transitions: string[] = [];
+  const pool = new ParkedPages<string>(page => page === 'login', async (page, frozen) => {
+    transitions.push(page + (frozen ? ':sleep' : ':wake'));
+  }, () => now);
+  for (const page of ['login', 'a', 'b', 'c', 'd', 'e']) pool.park(page);
+  pool.activate('a');
+  pool.park('a');
+  pool.sweep();
+  assert.deepEqual(transitions, ['b:sleep']);
+  pool.activate('b');
+  pool.activate('a');
+  pool.remove('d');
+  now += 300_000;
+  pool.sweep();
+  assert.deepEqual(transitions, ['b:sleep', 'b:wake', 'c:sleep', 'e:sleep']);
+  pool.dispose();
+});
 
 interface SimulatedAudioPage {
   target: BrowserTabAudioTarget;
