@@ -208,6 +208,18 @@ export class MobileError extends Error {
   }
 }
 export const badRequest = (message: string): MobileError => new MobileError(400, 'bad_request', message);
+const CONFLICT_IPC_ERROR_CODES = new Set([
+  'PLANNING_UNAVAILABLE',
+  'WORK_MODE_UNAVAILABLE',
+  'GOAL_UNAVAILABLE',
+  'GOAL_CONFLICT',
+  'GOAL_INTENT_CONFLICT',
+]);
+export function mobileHttpStatusForErrorCode(code: string): number {
+  if (code === 'export_session_empty') return 422;
+  if (CONFLICT_IPC_ERROR_CODES.has(code)) return 409;
+  return 500;
+}
 export function mobileError(error: unknown): MobileError {
   if (error instanceof MobileError) {
     if (error.rawMessage !== undefined) return error;
@@ -238,7 +250,7 @@ export function mobileError(error: unknown): MobileError {
   const raw = error instanceof Error ? error.message : string(nested.message) || string(value.message) || 'Desktop request failed';
   const code = string(value.code) || string(nested.code) || 'desktop_error';
   const providerCode = string(value.providerCode) || string(nested.providerCode) || extractMobileProviderCode(raw) || extractMobileProviderCode(code);
-  return new MobileError(500, code, friendlyMobileErrorMessage(raw, providerCode), providerCode, raw);
+  return new MobileError(mobileHttpStatusForErrorCode(code), code, friendlyMobileErrorMessage(raw, providerCode), providerCode, raw);
 }
 export function sameOwner(a: MobileEngineOwner | undefined, b: MobileEngineOwner | undefined): boolean {
   return !!a && !!b && a.engine === b.engine && a.generation === b.generation;

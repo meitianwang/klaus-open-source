@@ -74,6 +74,22 @@ function taskFromAgent(agent: JsonObject, previous: JsonObject = {}): JsonObject
 }
 
 /** Renderer presentation cache; the engine alone supplies live sub-agent state. */
+const UNKNOWN_SESSION_MESSAGE = /^unknown session(?::\s|\s*$)/iu;
+
+function isUnloadedSessionError(error: unknown): boolean {
+  if (error instanceof IpcHandlerError) {
+    if (error.code === 'SESSION_NOT_LOADED') return true;
+    if (error.code === 'HOST_ERROR' && UNKNOWN_SESSION_MESSAGE.test(error.message.trim())) return true;
+    return false;
+  }
+  if (error === null || typeof error !== 'object') return false;
+  const record = error as Record<string, unknown>;
+  if (record.kind === 'server' && record.code === -32004) {
+    return typeof record.message !== 'string' || UNKNOWN_SESSION_MESSAGE.test(record.message.trim());
+  }
+  return error instanceof Error && UNKNOWN_SESSION_MESSAGE.test(error.message.trim());
+}
+
 export class AgentTaskService {
   private readonly root: string;
   private readonly files = new Map<string, { queue: SerialMutations; pending: number }>();
@@ -189,9 +205,9 @@ export class AgentTaskService {
         try {
           reply = await this.options.agents(id);
         } catch (error) {
-          // An unloaded conversation has no live sub-agents in the engine;
+          // An unloaded or evicted conversation has no live sub-agents in the engine;
           // reconcile the saved sidecar against an empty live set instead of failing.
-          if (error instanceof IpcHandlerError && error.code === 'SESSION_NOT_LOADED') {
+          if (isUnloadedSessionError(error)) {
             unloaded = true;
             reply = { agents: [] };
           } else {

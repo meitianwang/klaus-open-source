@@ -17,8 +17,8 @@ import { PNG_FIXTURE_BASE64 } from './fixtures/media';
 import type { Json } from '../main/ipc/contract';
 import { projectRows, projectWorkspaceGroups } from '../main/services/mobile/projection';
 import { ensureProfileScopedDeviceSeed, formatFallbackDeviceName, mobileDeviceId, MobileSettingsStore, readDefaultMobileDeviceName } from '../main/services/mobile/settings';
-import { DEFAULT_FULL_REGISTER_INTERVAL_MS, DEFAULT_HEARTBEAT_MS, HEARTBEAT_JITTER_RATIO, jitterHeartbeatDelay, MobileRelay } from '../main/services/mobile/relay';
-import { MobileBridgeService } from '../main/services/mobile/service';
+import { DEFAULT_FULL_REGISTER_INTERVAL_MS, DEFAULT_HEARTBEAT_MS, HEARTBEAT_JITTER_RATIO, isLoopbackTimeoutError, isRetryableLoopbackSocketError, jitterHeartbeatDelay, MobileRelay } from '../main/services/mobile/relay';
+import { MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS, MOBILE_LOOPBACK_KEEP_ALIVE_TIMEOUT_MS, MobileBridgeService } from '../main/services/mobile/service';
 import { ClientMessageChunks, ReliableDelivery, ReliableDeliveryStore, stopSocket } from '../main/services/mobile/transport';
 import { activeFollowEvents, followQuestions } from '../main/services/mobile/follow-snapshot';
 import { MobileTaskStreams } from '../main/services/mobile/task-stream';
@@ -125,7 +125,7 @@ void (async () => {
       const settersSince = (start: number) => f.calls.slice(start).filter(row => /^session:set-(spec|ultra|orchestration)-mode$/.test(row.channel));
       for (const write of empty.writes) {
         const start = f.calls.length;
-        const expected = { sessionId: empty.sessionId, workMode: write.workMode, planMode: write.workMode === 'plan', executionMode: write.executionMode };
+        const expected = { sessionId: empty.sessionId, workMode: write.workMode, planMode: write.workMode === 'plan', executionMode: write.executionMode, planModeEditable: true };
         const reply = await f.request('POST', emptyRoute, write.input);
         assert.equal(reply.status, 202);
         assert.deepEqual(reply.body, { ok: true, ...expected });
@@ -137,7 +137,7 @@ void (async () => {
       for (const write of vector.startedSessionPlanWrites) {
         const reply = await f.request('POST', `${base}/work-mode`, write.input);
         assert.equal(reply.status, 202);
-        assert.deepEqual(reply.body, { ok: true, sessionId: vector.sessionId, workMode: write.planMode ? 'plan' : 'parallel', planMode: write.planMode, executionMode: 'parallel' });
+        assert.deepEqual(reply.body, { ok: true, sessionId: vector.sessionId, workMode: write.planMode ? 'plan' : 'parallel', planMode: write.planMode, executionMode: 'parallel', planModeEditable: true });
       }
       const rejected = vector.startedSessionRejectedExecutionWrites;
       for (const workMode of rejected.workModes) {
@@ -3841,6 +3841,181 @@ void (async () => {
       assert.equal(object(brokenResp.body.error).type, 'ENGINE_REQUEST_FAILED');
     } finally {
       await agentTasks.close();
+      await f.close();
+    }
+  });
+  await h.test('GET /api/mobile/sessions/:id/agents reconciles stale unknown session errors to 200', async () => {
+    const f = await mobileFixture();
+    const staleId = randomUUID();
+    f.sessions.push({ id: staleId, title: 'Stale engine handle', workdir: f.root, updatedAt: 8 });
+    const agentTasks = new AgentTaskService({
+      configRoot: f.root,
+      agents: async id => {
+        throw { kind: 'server', code: -32004, message: `unknown session: ${id}` };
+      },
+      withFiles: work => work(),
+    });
+    try {
+      await agentTasks.save(staleId, {
+        'tool-stale': { agentId: 'child-stale', agentName: 'Worker', status: 'running', isIdle: true },
+      });
+      f.intercept(async (channel, payload) => (channel === 'agents:snapshot' ? agentTasks.snapshot(string(payload.sessionId)) : undefined));
+      await f.enable();
+      const resp = await f.request('GET', `/api/mobile/sessions/${staleId}/agents`);
+      assert.equal(resp.status, 200);
+      assert.equal(resp.body.sessionId, staleId);
+      assert.deepEqual(resp.body.agents, [
+        { taskId: 'tool-stale', id: 'child-stale', agentId: 'child-stale', toolCallId: 'tool-stale', agentName: 'Worker', status: 'stopped', isIdle: false },
+      ]);
+    } finally {
+      await agentTasks.close();
+      await f.close();
+    }
+  });
+  await h.test('work-mode maps business unavailability codes to 409 and advertises planModeEditable for bot coordinators', async () => {
+    for (const code of ['PLANNING_UNAVAILABLE', 'WORK_MODE_UNAVAILABLE', 'GOAL_UNAVAILABLE', 'GOAL_CONFLICT', 'GOAL_INTENT_CONFLICT']) {
+      const converted = mobileError(new IpcHandlerError(code, `${code} detail`));
+      assert.equal(converted.status, 409);
+      assert.equal(converted.code, code);
+    }
+    const botHomeId = randomUUID();
+    const botMetaId = randomUUID();
+    const f = await mobileFixture({
+      isBotCoordinatorSession: id => id === botHomeId,
+    });
+    f.sessions.push(
+      { id: botHomeId, title: 'Bot home', workdir: f.root, updatedAt: 9 },
+      { id: botMetaId, title: 'Bot role row', workdir: f.root, updatedAt: 10, threadSource: 'bot', botRole: 'home' },
+    );
+    f.intercept(async (channel, payload) => {
+      if (channel === 'session:set-spec-mode' && (payload.sessionId === botHomeId || payload.sessionId === botMetaId)) {
+        throw new IpcHandlerError('PLANNING_UNAVAILABLE', 'Bot coordinator conversations do not support plan mode');
+      }
+      if ((channel === 'session:set-ultra-mode' || channel === 'session:set-orchestration-mode') && payload.sessionId === botHomeId) {
+        throw new IpcHandlerError('WORK_MODE_UNAVAILABLE', 'Bot coordinator conversations always run in default mode');
+      }
+      if (channel === 'goal:set' && payload.sessionId === botHomeId) {
+        throw new IpcHandlerError('GOAL_UNAVAILABLE', 'This task cannot pursue persistent goals');
+      }
+      return undefined;
+    });
+    try {
+      await f.enable();
+      const normalGet = await f.request('GET', '/api/mobile/sessions/s1/work-mode');
+      assert.equal(normalGet.status, 200);
+      assert.equal(normalGet.body.planModeEditable, true);
+
+      const botGet = await f.request('GET', `/api/mobile/sessions/${botHomeId}/work-mode`);
+      assert.equal(botGet.status, 200);
+      assert.equal(botGet.body.planModeEditable, false);
+
+      const botMetaGet = await f.request('GET', `/api/mobile/sessions/${botMetaId}/work-mode`);
+      assert.equal(botMetaGet.status, 200);
+      assert.equal(botMetaGet.body.planModeEditable, false);
+
+      const planReject = await f.request('POST', `/api/mobile/sessions/${botHomeId}/work-mode`, { workMode: 'plan', planMode: true });
+      assert.equal(planReject.status, 409);
+      assert.equal(object(planReject.body.error).type, 'PLANNING_UNAVAILABLE');
+      assert.equal(object(planReject.body.error).message, 'Bot coordinator conversations do not support plan mode');
+
+      const execReject = await f.request('POST', `/api/mobile/sessions/${botHomeId}/work-mode`, { workMode: 'parallel' });
+      assert.equal(execReject.status, 409);
+      assert.equal(object(execReject.body.error).type, 'WORK_MODE_UNAVAILABLE');
+
+      const goalReject = await f.request('POST', `/api/mobile/sessions/${botHomeId}/goal-set`, { objective: 'ship' });
+      assert.equal(goalReject.status, 409);
+      assert.equal(object(goalReject.body.error).type, 'GOAL_UNAVAILABLE');
+    } finally {
+      await f.close();
+    }
+  });
+  await h.test('loopback server sets keep-alive timeouts and MobileRelay retries idempotent socket resets once and reports 504 on timeout', async () => {
+    const resetErr = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }) });
+    const undiciClosed = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('other side closed'), { name: 'SocketError', code: 'UND_ERR_SOCKET' }) });
+    const refusedErr = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) });
+    const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    assert.equal(isRetryableLoopbackSocketError(resetErr), true);
+    assert.equal(isRetryableLoopbackSocketError(undiciClosed), true);
+    assert.equal(isRetryableLoopbackSocketError(refusedErr), false);
+    assert.equal(isRetryableLoopbackSocketError(timeoutErr), false);
+    assert.equal(isLoopbackTimeoutError(timeoutErr), true);
+    assert.equal(isLoopbackTimeoutError(resetErr), false);
+
+    let getResetAttempts = 0;
+    let getDoubleFailAttempts = 0;
+    let postResetAttempts = 0;
+    const f = await mobileFixture({
+      requestTimeoutMs: 120,
+      fetch: (async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (url.pathname === '/api/mobile/sessions/s1/queue') {
+          getResetAttempts++;
+          if (getResetAttempts === 1) throw undiciClosed;
+          return new Response(JSON.stringify({ sessionId: 's1', items: [] }), { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } });
+        }
+        if (url.pathname === '/api/mobile/sessions/s1/work-mode' && (init?.method ?? 'GET') === 'GET') {
+          getDoubleFailAttempts++;
+          throw resetErr;
+        }
+        if (url.pathname === '/api/mobile/sessions/s1/pin' && init?.method === 'POST') {
+          postResetAttempts++;
+          throw resetErr;
+        }
+        if (url.pathname === '/api/mobile/sessions/s1/agents') {
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => reject(init?.signal?.reason ?? timeoutErr);
+            if (init?.signal?.aborted) onAbort();
+            else init?.signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        return fetch(input, init);
+      }) as typeof fetch,
+    });
+    try {
+      f.account({ token: 'fixture-account-token', userId: 'fixture-user' });
+      await f.enable();
+      const server = (f.bridge as unknown as { run?: { server?: { keepAliveTimeout: number; headersTimeout: number; requestTimeout: number } } }).run?.server;
+      assert(server, 'loopback http server is active');
+      assert.equal(server.keepAliveTimeout, MOBILE_LOOPBACK_KEEP_ALIVE_TIMEOUT_MS);
+      assert.equal(server.headersTimeout, MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS);
+      assert(server.headersTimeout > server.keepAliveTimeout, 'headersTimeout must exceed keepAliveTimeout');
+      assert(server.requestTimeout >= server.headersTimeout, 'requestTimeout must be >= headersTimeout');
+
+      await waitFor(() => !!f.relays[0]?.frames.some(row => row.type === 'desktop_hello'), 2000, 'Relay hello');
+      const relay = f.relays[0]!;
+
+      // 1) Idempotent GET socket reset retries once and succeeds.
+      relay.socket.send(JSON.stringify({ type: 'http_request', requestId: 'retry-get-ok', method: 'GET', path: '/api/mobile/sessions/s1/queue' }));
+      await waitFor(() => relay.frames.some(row => row.requestId === 'retry-get-ok'), 2000, 'Retried GET reply');
+      const retryOk = relay.frames.find(row => row.requestId === 'retry-get-ok')!;
+      assert.equal(retryOk.type, 'http_response');
+      assert.equal(retryOk.status, 200);
+      assert.equal(getResetAttempts, 2);
+
+      // 2) Idempotent GET failing twice returns desktop_request_failed after exactly 2 attempts.
+      relay.socket.send(JSON.stringify({ type: 'http_request', requestId: 'retry-get-fail', method: 'GET', path: '/api/mobile/sessions/s1/work-mode' }));
+      await waitFor(() => relay.frames.some(row => row.requestId === 'retry-get-fail'), 2000, 'Double-failed GET reply');
+      const retryFail = relay.frames.find(row => row.requestId === 'retry-get-fail')!;
+      assert.equal(retryFail.type, 'error');
+      assert.equal(retryFail.code, 'desktop_request_failed');
+      assert.equal(getDoubleFailAttempts, 2);
+
+      // 3) Non-idempotent POST never retries on socket reset.
+      relay.socket.send(JSON.stringify({ type: 'http_request', requestId: 'post-no-retry', method: 'POST', path: '/api/mobile/sessions/s1/pin', body: JSON.stringify({ pinned: true }) }));
+      await waitFor(() => relay.frames.some(row => row.requestId === 'post-no-retry'), 2000, 'Non-retried POST reply');
+      const postFail = relay.frames.find(row => row.requestId === 'post-no-retry')!;
+      assert.equal(postFail.type, 'error');
+      assert.equal(postFail.code, 'desktop_request_failed');
+      assert.equal(postResetAttempts, 1);
+
+      // 4) Local TimeoutError emits 504 desktop_request_timeout instead of 502 desktop_request_failed.
+      relay.socket.send(JSON.stringify({ type: 'http_request', requestId: 'local-timeout', method: 'GET', path: '/api/mobile/sessions/s1/agents' }));
+      await waitFor(() => relay.frames.some(row => row.requestId === 'local-timeout'), 2000, 'Timeout 504 reply');
+      const timeoutReply = relay.frames.find(row => row.requestId === 'local-timeout')!;
+      assert.equal(timeoutReply.type, 'http_response');
+      assert.equal(timeoutReply.status, 504);
+      assert.equal(object(object(JSON.parse(string(timeoutReply.body))).error).type, 'desktop_request_timeout');
+    } finally {
       await f.close();
     }
   });

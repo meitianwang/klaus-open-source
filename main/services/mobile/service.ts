@@ -16,7 +16,7 @@ import type { Json } from '../../ipc/contract';
 import { object, SerialMutations, string, type JsonObject } from '../service-types';
 import { modelSource, readSessionModel, THINKING_LEVELS } from '../session-store';
 import { composerMenu, isBotInternalSessionRow, MobileProjection, projectRows } from './projection';
-import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, extractMobileProviderCode, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, stripMobileErrorEnvelope, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
+import { attachmentUpload, authMode, authorized, badRequest, elicitationResponse, extractMobileProviderCode, mainModel, mediaItems, messageText, MOBILE_BODY_LIMIT, MOBILE_FEATURES, MobileError, mobileError, mobileHttpStatusForErrorCode, nonempty, optionText, pathBase, permissionResponse, questionAnswer, required, sameOwner, short, slashName, stripMobileErrorEnvelope, thinking, title, workdir, workspaceId, type DesktopNativeTransport, type IncomingMedia, type MobileAccount, type MobileCall, type MobileCallContext, type MobileDispatch, type MobileEngineOwner } from './protocol';
 import { MobileRelay } from './relay';
 import { DirectDesktopServer } from './direct-server';
 import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
@@ -50,6 +50,11 @@ import {
   type ParsedMobileHistoryPageOptions,
 } from './session-search';
 
+/** Loopback HTTP keep-alive stays well above undici's pooled reuse window to prevent 5s FIN races. */
+export const MOBILE_LOOPBACK_KEEP_ALIVE_TIMEOUT_MS = 65_000;
+/** Strictly greater than keepAliveTimeout as required by Node's HTTP server timeout invariants. */
+export const MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS = 66_000;
+
 export interface MobileThreadContext {
   accountId: string; localHostId: string; signal: AbortSignal; owner: MobileEngineOwner; assertCurrent(): void;
 }
@@ -82,6 +87,8 @@ export interface MobileBridgeDeps {
   catalogVisible?: (sessionId: string) => boolean;
   /** True for active Bot group member coordinator sessions so mobile group turns can preview read-only media. */
   isGroupMemberSession?: (sessionId: string) => boolean;
+  /** True for Bot coordinator conversations that always run in default mode and disallow plan mode. */
+  isBotCoordinatorSession?: (sessionId: string) => boolean;
   threadRequest?: (name: RemoteThreadOperation, payload: JsonObject, context: MobileThreadContext) => Promise<JsonObject>;
   mediaPreview?: (sessionId: string, path: string, signal: AbortSignal, options?: { offset?: unknown; length?: unknown }) => Promise<JsonObject>;
   inlineVisualizationPreview?: (sessionId: string, path: string) => Promise<JsonObject>;
@@ -501,11 +508,14 @@ export class MobileBridgeService {
       && !!status && !status.enableFailed && (status.status === 'connecting' || status.status === 'connected');
   }
   private async start(config: MobileSettings): Promise<void> {
-    const server = createServer(), ws = new WebSocketServer({ noServer: true, maxPayload: MOBILE_BODY_LIMIT, perMessageDeflate: false });
+    const server = createServer({
+      keepAliveTimeout: MOBILE_LOOPBACK_KEEP_ALIVE_TIMEOUT_MS,
+      headersTimeout: MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS,
+      requestTimeout: Math.max(this.deps.requestTimeoutMs ?? 30_000, MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS),
+    }), ws = new WebSocketServer({ noServer: true, maxPayload: MOBILE_BODY_LIMIT, perMessageDeflate: false });
     const account = this.deps.account();
     const run: Run = { nativeResets: new Map(), desktopClients: new Map(), desktopNativePeers: new Map(), desktopInstanceId: randomUUID(), desktopRequests: new Map(), desktopResultBytes: 0, server, ws, controller: new AbortController(), sockets: new Set(), peers: new Set(), jobs: new Set(), config, account: account ? { ...account } : undefined, port: 0, recent: new Map(), pendingSendBytes: 0, pendingSendCount: 0, promotions: new Map(), followUps: new MobileFollowUpControls(this.deps.configRoot), deliveries: new ReliableDeliveryStore(join(this.deps.configRoot, 'mobile-transport-v1.json')), stateRefreshAgain: false, livePredictionOwnerId: this.allocatePredictionOwnerId() };
     server.maxConnections = 128;
-    server.requestTimeout = this.deps.requestTimeoutMs ?? 30_000; server.headersTimeout = Math.min(server.requestTimeout, 30_000);
     server.on('connection', socket => { run.sockets.add(socket); socket.on('close', () => run.sockets.delete(socket)); });
     server.on('request', (request, response) => this.track(run, this.http(run, request, response)));
     server.on('upgrade', (request, socket, head) => {
@@ -658,7 +668,7 @@ export class MobileBridgeService {
         const providerCode = string(nestedError.providerCode) || extractMobileProviderCode(rawError) || extractMobileProviderCode(string(nestedError.message));
         const code = (enveloped ? (providerCode || 'desktop_error') : rawError) || string(nestedError.code) || 'desktop_error';
         const detail = string(nestedError.message) || (code === 'export_session_empty' ? 'This conversation has no messages to export.' : rawError);
-        throw mobileError(new MobileError(code === 'export_session_empty' ? 422 : 500, code, detail || 'Desktop request failed', providerCode));
+        throw mobileError(new MobileError(mobileHttpStatusForErrorCode(code), code, detail || 'Desktop request failed', providerCode));
       }
       return answer;
     };
@@ -935,10 +945,19 @@ export class MobileBridgeService {
       throw new MobileError(409, 'session_has_messages', 'Execution mode can only be changed before the conversation has messages');
     }
   }
-  private async readSessionWorkModeState(call: MobileCall, id: string) {
+  private isBotCoordinatorSession(id: string, session?: JsonObject): boolean {
+    if (this.deps.isBotCoordinatorSession?.(id) === true) return true;
+    if (!session) return false;
+    const threadSource = string(session.threadSource).trim().toLowerCase();
+    if (threadSource === 'automation') return false;
+    if (threadSource === 'bot') return true;
+    return string(session.botRole).trim().length > 0;
+  }
+  private async readSessionWorkModeState(call: MobileCall, id: string, session?: JsonObject) {
     const { spec, ultra, orchestrate } = await this.readSessionWorkModeFlags(call, id);
     const executionMode = ultra ? 'parallel' : orchestrate ? 'orchestrate' : 'default';
-    return { workMode: spec ? 'plan' : executionMode, planMode: spec, executionMode };
+    const planModeEditable = !this.isBotCoordinatorSession(id, session);
+    return { workMode: spec ? 'plan' : executionMode, planMode: spec, executionMode, planModeEditable };
   }
   private async writeSessionPlanMode(call: MobileCall, id: string, enabled: boolean): Promise<void> {
     const { spec } = await this.readSessionWorkModeFlags(call, id);
@@ -1324,8 +1343,8 @@ export class MobileBridgeService {
     }
     if (method === 'GET' && action === 'work-mode') {
       const account = run.account;
-      await this.knownSession(call, id);
-      const state = await this.readSessionWorkModeState(call, id);
+      const session = await this.knownSessionSummary(call, id);
+      const state = await this.readSessionWorkModeState(call, id, session);
       this.assertReadCurrent(run, owner, signal, account);
       return result(200, { sessionId: id, ...state });
     }
@@ -1339,7 +1358,7 @@ export class MobileBridgeService {
     if (method !== 'POST' || action === 'history' || action === 'history-page' || action === 'summary' || action === 'goal' || action === 'respond') throw new MobileError(404, 'not_found', 'Not found');
     const allowHiddenGroupPreview = (action === 'media' || action === 'inline-visualization' || action === 'file-preview')
       && this.deps.isGroupMemberSession?.(id) === true;
-    if (!allowHiddenGroupPreview) await this.knownSession(call, id);
+    const sessionSummary = allowHiddenGroupPreview ? undefined : await this.knownSessionSummary(call, id);
     if (action === 'media') {
       if (!this.deps.mediaPreview) throw new MobileError(501, 'media_preview_unavailable', 'Media preview is unavailable');
       const options = payload.offset !== undefined || payload.length !== undefined
@@ -1482,7 +1501,7 @@ export class MobileBridgeService {
           await this.assertExecutionModeEditable(call, id);
           await this.writeSessionExecutionMode(call, id, workMode);
         }
-        Object.assign(base, await this.readSessionWorkModeState(call, id));
+        Object.assign(base, await this.readSessionWorkModeState(call, id, sessionSummary));
         run.modelRevision = (run.modelRevision ?? 0) + 1;
         this.scheduleModelConfigs(run, owner);
         await this.broadcastState(run, call);

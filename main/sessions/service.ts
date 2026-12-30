@@ -169,10 +169,18 @@ const ENGINE_INVALID_REQUEST_CODE = -32600;
  * A binding that outlives its engine session is undeletable and unretirable, because both
  * paths close the live session first.
  */
+const UNKNOWN_SESSION_MESSAGE = /^unknown session(?::\s|\s*$)/iu;
+
 function isUnknownLiveSessionError(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false;
   const record = error as Record<string, unknown>;
   return record.kind === 'server' && record.code === ENGINE_UNKNOWN_SESSION_CODE;
+}
+
+function isUnknownSessionMessage(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const message = (error as Record<string, unknown>).message;
+  return typeof message !== 'string' || UNKNOWN_SESSION_MESSAGE.test(message.trim());
 }
 
 /** The endpoint's mid-unload refusal: transient by design, retry with backoff. */
@@ -2941,10 +2949,24 @@ export class SessionService {
       const current = (): void => {
         this.ensureCurrentClient(client);
         this.assertWorkflowThread(rendererId);
-        if (this.deps.state.liveSession(rendererId) !== captured) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation changed during inspection.');
+        const live = this.deps.state.liveSession(rendererId);
+        if (!live) throw new IpcHandlerError('SESSION_NOT_LOADED', 'Live state is unavailable while this conversation is unloaded.');
+        if (live !== captured) throw new IpcHandlerError('SESSION_UNAVAILABLE', 'The conversation changed during inspection.');
       };
       current();
-      const reply = object(await this.request(method, { ...extra, sessionId: captured }, timeoutMs, scheduling)) ?? {};
+      let reply: JsonObject;
+      try {
+        reply = object(await this.request(method, { ...extra, sessionId: captured }, timeoutMs, scheduling)) ?? {};
+      } catch (error) {
+        if (isUnknownLiveSessionError(error) && isUnknownSessionMessage(error)) {
+          // noteUnknownLiveSession() already marked the binding stale inside this.request().
+          // Verify client and public thread invariants before normalizing to SESSION_NOT_LOADED.
+          this.ensureCurrentClient(client);
+          this.assertWorkflowThread(rendererId);
+          throw new IpcHandlerError('SESSION_NOT_LOADED', 'Live state is unavailable while this conversation is unloaded.');
+        }
+        throw error;
+      }
       current();
       return reply;
     }));

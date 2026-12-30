@@ -34,6 +34,53 @@ const RELAY_CLOSE_DESKTOP_REPLACED = 4000;
 /** Cooldown floor when a duplicate desktop claims the same bridge, avoiding rapid slot ping-pong. */
 const RELAY_REPLACED_BACKOFF_INITIAL_MS = 60_000;
 const RELAY_REPLACED_BACKOFF_CAP_MS = 300_000;
+const RETRYABLE_LOOPBACK_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED']);
+const LOOPBACK_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+
+function walkErrorChain(error: unknown, visit: (record: Record<string, unknown>) => boolean): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== null && typeof current === 'object'; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const record = current as Record<string, unknown>;
+    if (visit(record)) return true;
+    current = record.cause;
+  }
+  return false;
+}
+
+function errorCauseCode(error: unknown): string | undefined {
+  let found: string | undefined;
+  walkErrorChain(error, record => {
+    if (typeof record.code === 'string' && record.code.trim()) {
+      found = record.code.trim();
+      return true;
+    }
+    return false;
+  });
+  return found;
+}
+
+export function isRetryableLoopbackSocketError(error: unknown): boolean {
+  return walkErrorChain(error, record => {
+    const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+    if (code && RETRYABLE_LOOPBACK_SOCKET_CODES.has(code)) return true;
+    const name = typeof record.name === 'string' ? record.name : '';
+    const message = typeof record.message === 'string' ? record.message : '';
+    return name === 'SocketError' && /other side closed|socket hang up/iu.test(message);
+  });
+}
+
+export function isLoopbackTimeoutError(error: unknown): boolean {
+  return walkErrorChain(error, record => {
+    const name = typeof record.name === 'string' ? record.name : '';
+    if (name === 'TimeoutError') return true;
+    const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+    return code !== '' && LOOPBACK_TIMEOUT_CODES.has(code);
+  });
+}
+
 /** Default routine device keepalive interval; stays well within the 45s server online TTL even at max jitter. */
 export const DEFAULT_HEARTBEAT_MS = 20_000;
 /** Bounded symmetric jitter ratio (±12.5%, i.e. ±2.5s at 20s) to decorrelate devices behind a shared NAT. */
@@ -659,23 +706,73 @@ export class MobileRelay {
         body: JSON.stringify({ error: { type: 'remote_access_disabled', message: 'Remote access is disabled' } }) });
       return;
     }
+    let timeout: AbortSignal | undefined;
     try {
       const path = string(message.path), method = string(message.method) || 'GET';
       const url = new URL(path, this.config.localBaseURL);
-      if (!['GET', 'POST'].includes(method) || !path.startsWith('/api/mobile/') || url.origin !== this.config.localBaseURL || !url.pathname.startsWith('/api/mobile/') || path.includes('\\')) throw new Error('Invalid desktop request');
+      if (!['GET', 'HEAD', 'POST'].includes(method) || !path.startsWith('/api/mobile/') || url.origin !== this.config.localBaseURL || !url.pathname.startsWith('/api/mobile/') || path.includes('\\')) throw new Error('Invalid desktop request');
       const body = typeof message.body === 'string' ? message.body : undefined;
       if (body && Buffer.byteLength(body) > MOBILE_BODY_LIMIT) throw new Error('Desktop request is too large');
-      const timeout = AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000);
-      const response = await (this.deps.fetch ?? fetch)(url, { method, headers: { authorization: 'Bearer ' + this.config.token, 'content-type': 'application/json' }, body: method === 'POST' ? body : undefined, signal: AbortSignal.any([signal, timeout]), redirect: 'error' });
-      const text = await responseText(response, MOBILE_BODY_LIMIT);
-      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'http_response', requestId, status: response.status, body: text, contentType: response.headers.get('content-type') || 'application/json; charset=utf-8' });
+      const isIdempotent = method === 'GET' || method === 'HEAD';
+      timeout = AbortSignal.timeout(this.deps.requestTimeoutMs ?? 30_000);
+      const requestSignal = AbortSignal.any([signal, timeout]);
+      const requestFetch = this.deps.fetch ?? fetch;
+      const runOnce = async (): Promise<{ status: number; body: string; contentType: string }> => {
+        const response = await requestFetch(url, {
+          method,
+          headers: { authorization: 'Bearer ' + this.config.token, 'content-type': 'application/json' },
+          body: method === 'POST' ? body : undefined,
+          signal: requestSignal,
+          redirect: 'error',
+        });
+        const text = await responseText(response, MOBILE_BODY_LIMIT);
+        return {
+          status: response.status,
+          body: text,
+          contentType: response.headers.get('content-type') || 'application/json; charset=utf-8',
+        };
+      };
+      let reply: { status: number; body: string; contentType: string };
+      try {
+        reply = await runOnce();
+      } catch (firstError) {
+        if (!isIdempotent || signal.aborted || timeout.aborted || !this.live() || !isRetryableLoopbackSocketError(firstError)) {
+          throw firstError;
+        }
+        // Retry once on a pooled keep-alive socket reset for idempotent loopback reads only.
+        const retryCause = errorCauseCode(firstError);
+        this.deps.log?.('relay_http_forward_retry', {
+          method,
+          path,
+          error: errorMessage(firstError),
+          ...(retryCause ? { causeCode: retryCause } : {}),
+        });
+        reply = await runOnce();
+      }
+      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'http_response', requestId, status: reply.status, body: reply.body, contentType: reply.contentType });
     } catch (error) {
+      const timedOut = !signal.aborted && (timeout?.aborted === true || isLoopbackTimeoutError(error));
+      const causeCode = errorCauseCode(error);
       this.deps.log?.('relay_http_forward_failed', {
         method: string(message.method) || 'GET',
         path: string(message.path),
         error: errorMessage(error),
+        ...(causeCode ? { causeCode } : {}),
+        timedOut,
       });
-      if (!signal.aborted && this.live()) this.sendRelayFrame(socket, { type: 'error', requestId, code: 'desktop_request_failed', message: 'Desktop request failed' });
+      if (!signal.aborted && this.live()) {
+        if (timedOut) {
+          this.sendRelayFrame(socket, {
+            type: 'http_response',
+            requestId,
+            status: 504,
+            body: JSON.stringify({ error: { type: 'desktop_request_timeout', message: 'Desktop request timed out' } }),
+            contentType: 'application/json; charset=utf-8',
+          });
+        } else {
+          this.sendRelayFrame(socket, { type: 'error', requestId, code: 'desktop_request_failed', message: 'Desktop request failed' });
+        }
+      }
     }
   }
   private openLocal(id: string, relay: WebSocket, signal: AbortSignal, catalogSync = false): void {

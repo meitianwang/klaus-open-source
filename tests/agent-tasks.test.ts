@@ -265,6 +265,41 @@ h.test('unloaded sessions reconcile persisted history with empty live state and 
     assertEqual(observedSnapshots[0]!.id, loadedId, 'tracker notification targets loaded session');
   } finally { await service.close(); }
 });
+h.test('stale unknown session errors degrade to cold sidecar reconciliation without swallowing real failures', async () => {
+  const f = await fixture(), id = randomUUID();
+  const persisted = {
+    'call-done': { agentId: 'child-done', description: 'Finished', status: 'completed', isIdle: false },
+    'call-running': { agentId: 'child-running', description: 'Interrupted run', status: 'running', isIdle: true },
+  };
+  const expected = {
+    tasks: {
+      'call-done': { agentId: 'child-done', description: 'Finished', status: 'completed', isIdle: false },
+      'call-running': { agentId: 'child-running', description: 'Interrupted run', status: 'stopped', isIdle: false },
+    },
+  };
+  try {
+    await f.service.save(id, persisted);
+    for (const staleError of [
+      { kind: 'server', code: -32004, message: `unknown session: ${id}` },
+      new IpcHandlerError('HOST_ERROR', `unknown session: ${id}`),
+      new Error(`unknown session: ${id}`),
+    ]) {
+      f.query(async () => { throw staleError; });
+      assertDeepEqual(await f.service.snapshot(id), expected, 'stale unknown session reconciles saved sidecar');
+    }
+    for (const realFailure of [
+      { kind: 'server', code: -32004, message: 'The thread does not exist' },
+      { kind: 'server', code: -32000, message: 'engine internal error' },
+      new IpcHandlerError('HOST_ERROR', 'engine transport crashed'),
+      new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was not found'),
+      new IpcHandlerError('BAD_REQUEST', 'A conversation UUID is required'),
+    ]) {
+      f.query(async () => { throw realFailure; });
+      await assertRejects(() => f.service.snapshot(id), 'non-stale failure must still reject');
+    }
+    await assertRejects(() => f.service.snapshot('not-a-uuid'), 'invalid UUID still rejects');
+  } finally { await f.service.close(); }
+});
 h.test('deletion does not wait behind a live query and late replies cannot resurrect its cache', async () => {
   const f = await fixture(), id = randomUUID(); let release!: (reply:JsonObject)=>void;
   try {

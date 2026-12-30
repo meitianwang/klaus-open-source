@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
+import { IpcHandlerError } from '../main/ipc/registry';
 import { object } from '../main/services/service-types';
 import { HostState } from '../main/services/host-state';
 import { SessionService, type EngineClientLike } from '../main/sessions/service';
@@ -402,6 +403,44 @@ h.test('only admitted unsolicited queue frames advance the mirror, without read 
   assertEqual(object(f.pushed[0]).sessionId, 'renderer-id', 'UI identity is used');
   f.state.markStale('renderer-id'); f.state.takeStaleBinding('renderer-id');
   assertEqual(f.state.queueSnapshot('renderer-id'), undefined, 'a replaced binding cannot retain its old queue');
+});
+
+h.test('requestExistingSession normalizes stale unknown session to SESSION_NOT_LOADED while preserving real failures', async () => {
+  const f = fixture();
+  const staleEngineId = '00000000-0000-4000-8000-000000000001';
+  f.client.respond = (method, params) => {
+    assertEqual(method, 'session/subagentLifecycle', 'named facade method');
+    assertEqual(object(params).sessionId, 'engine-id', 'live engine id sent');
+    throw { kind: 'server', code: -32004, message: `unknown session: ${staleEngineId}` };
+  };
+  let caught: unknown;
+  try {
+    await f.queries.agents('renderer-id');
+  } catch (error) {
+    caught = error;
+  }
+  assert(caught instanceof IpcHandlerError && caught.code === 'SESSION_NOT_LOADED', 'stale unknown session normalizes to SESSION_NOT_LOADED');
+  assertEqual(f.state.isStale('renderer-id'), true, 'stale binding remains flagged for later re-resume');
+
+  // Non-stale -32004 or generic server failures must not be swallowed into SESSION_NOT_LOADED.
+  f.client.respond = () => { throw { kind: 'server', code: -32004, message: 'The thread does not exist' }; };
+  caught = undefined;
+  try {
+    await f.queries.agents('renderer-id');
+  } catch (error) {
+    caught = error;
+  }
+  assert(!(caught instanceof IpcHandlerError && caught.code === 'SESSION_NOT_LOADED'), 'thread-missing -32004 does not normalize to SESSION_NOT_LOADED');
+
+  f.client.respond = () => { throw { kind: 'server', code: -32000, message: 'engine internal failure' }; };
+  caught = undefined;
+  try {
+    await f.queries.agents('renderer-id');
+  } catch (error) {
+    caught = error;
+  }
+  assert(!(caught instanceof IpcHandlerError && caught.code === 'SESSION_NOT_LOADED'), 'generic engine failure does not normalize to SESSION_NOT_LOADED');
+  f.forwarder.close();
 });
 
 h.test('queue mutations use the mapped engine identity and advance only from the acknowledged outcome', async () => {

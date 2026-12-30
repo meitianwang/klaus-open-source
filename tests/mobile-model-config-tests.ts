@@ -434,7 +434,7 @@ export async function registerMobileModelConfigTests(h: Harness): Promise<void> 
         [{ planMode: true }, true], [{ planMode: false }, false]] as const) {
         const response = await f.request('POST', startedMode, input);
         assert.equal(response.status, 202);
-        assert.deepEqual(response.body, { ok: true, sessionId: 's2', workMode: planMode ? 'plan' : 'orchestrate', planMode, executionMode: 'orchestrate' });
+        assert.deepEqual(response.body, { ok: true, sessionId: 's2', workMode: planMode ? 'plan' : 'orchestrate', planMode, executionMode: 'orchestrate', planModeEditable: true });
         assert.equal(object(await composer.getOrchestrationMode('')).enabled, true);
       }
       for (const update of [{ orchestrationMode: false }, { ultraMode: true }] as JsonObject[]) {
