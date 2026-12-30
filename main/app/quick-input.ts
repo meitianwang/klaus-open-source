@@ -293,6 +293,8 @@ export interface QuickInputDependencies {
   onShow?(): void;
   /** Invoked when a quick-input owner window hides or closes (used to release active realtime calls). */
   onHide?(ownerId: number): void;
+  /** Invoked when the macOS native companion capsule hides (releases active companion voice and stale buffers). */
+  onNativeHide?(): void;
   /** Invoked whenever the island window transitions between visible and hidden so secondary banners stay suppressed or re-arm safely. */
   onVisibilityChange?(visible: boolean): void;
   /** Invoked whenever the set of visible macOS host overlay CGWindowIDs changes for SCContentFilter exclusion. */
@@ -344,6 +346,13 @@ const NETWORK_FAILURE_PATTERN =
   /timed? ?out|\btimeout\b|connection (?:refused|reset|closed|failed)|network (?:is )?unreachable|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|dns (?:lookup )?(?:failed|error)/i;
 const MODEL_MISSING_PATTERN =
   /no (?:active )?(?:model|provider)|model (?:is )?not configured|select a model|no model source/i;
+
+export function formatNativeReplyPreview(text: string, maxChars = 260): string {
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
 
 function stripInternalWrappers(raw: string): string {
   let text = raw.trim();
@@ -990,16 +999,18 @@ export class QuickInputRuntime {
     const surface: QuickInputSurface = options?.surface ?? 'quick-input';
     if (surface === 'companion' && this.isNativePanelAvailable()) {
       return this.nativeVisible
-        ? this.hide().then(() => ({ ok: true }))
+        ? this.hide(undefined, undefined, 'companion').then(() => ({ ok: true }))
         : this.show({ surface: 'companion' });
     }
     const owner = this.current;
     return owner && !owner.destroyed && owner.window.isVisible() && owner.window.isFocused()
-      ? this.hide().then(() => ({ ok: true }))
+      ? this.hide(owner.id, owner.activationId, 'quick-input').then(() => ({ ok: true }))
       : this.show({ surface: 'quick-input' });
   }
-  async hide(ownerId?: number, activationId?: unknown): Promise<{ ok: true; complete: boolean }> {
-    if (ownerId === undefined && this.nativeVisible && this.isNativePanelAvailable()) {
+  async hide(ownerId?: number, activationId?: unknown, surface?: QuickInputSurface): Promise<{ ok: true; complete: boolean }> {
+    const hideNative = surface === 'companion'
+      || (surface === undefined && ownerId === undefined && this.nativeVisible && this.isNativePanelAvailable());
+    if (hideNative && this.isNativePanelAvailable()) {
       this.showing?.abort.abort();
       const companion = this.deps.companionState?.();
       if (companion?.mode === 'control-companion' && companion.keepActiveOnHide === false && companion.sessionId && companion.status === 'controlling') {
@@ -1007,7 +1018,10 @@ export class QuickInputRuntime {
       }
       this.nativeVisible = false;
       this.nativeDraftText = '';
+      this.nativeReplyText = '';
+      this.nativeVoiceTelemetry = undefined;
       await this.pushNativeSync({ visible: false });
+      try { this.deps.onNativeHide?.(); } catch { /* ignore */ }
       try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       return { ok: true, complete: true };
     }
@@ -1143,7 +1157,7 @@ export class QuickInputRuntime {
   setNativeVoiceTelemetry(telemetry: NativeCompanionVoiceTelemetry): void {
     this.nativeVoiceTelemetry = telemetry;
     if (telemetry.error && !this.nativeReplyText) {
-      this.nativeReplyText = telemetry.error.trim().slice(0, 260);
+      this.nativeReplyText = formatNativeReplyPreview(telemetry.error);
     }
     if (this.nativeVisible && this.isNativePanelAvailable() && !this.closing) {
       void this.pushNativeSync({ visible: true });
@@ -1161,7 +1175,7 @@ export class QuickInputRuntime {
     });
   }
   setNativeReplyText(text: string): void {
-    this.nativeReplyText = text.trim().slice(0, 260);
+    this.nativeReplyText = formatNativeReplyPreview(text);
     if (this.isNativePanelAvailable() && this.nativeVisible && !this.closing) {
       void this.pushNativeSync({ visible: true });
     }

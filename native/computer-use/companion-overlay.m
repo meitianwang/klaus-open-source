@@ -85,6 +85,7 @@ typedef struct {
 
 static KlausOverlayEventEmitter gOverlayEventEmitter = nil;
 static _Atomic BOOL gIslandVisibleAtomic = NO;
+static _Atomic BOOL gIslandInputFocusedAtomic = NO;
 static const CGFloat kKlausIslandShadowPad = 14.0;
 
 static void EmitOverlayEvent(NSDictionary *payload) {
@@ -1404,9 +1405,11 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 @property(nonatomic, copy) NSString *markedText;
 @property(nonatomic, assign) NSRange markedSelectedRange;
 @property(nonatomic, assign) NSUInteger cursorIndex;
+@property(nonatomic, assign) NSRange selectionRange;
 @property(nonatomic, copy) NSString *placeholderString;
 @property(nonatomic, assign) BOOL darkTheme;
 @property(nonatomic, assign) BOOL inputFocused;
+@property(nonatomic, strong) CALayer *selectionHighlightLayer;
 @property(nonatomic, strong) CATextLayer *textLayer;
 @property(nonatomic, strong) CALayer *caretLayer;
 @property(nonatomic, strong) NSMutableArray<NSString *> *undoStack;
@@ -1416,6 +1419,8 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 @property(nonatomic, copy, nullable) void (^onEscape)(void);
 - (NSString *)stringValue;
 - (void)setStringValue:(NSString *)value;
+- (void)selectAllText;
+- (void)discardMarkedText;
 - (void)refreshAppearance;
 @end
 
@@ -1429,8 +1434,16 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     _markedText = @"";
     _markedSelectedRange = NSMakeRange(0, 0);
     _cursorIndex = 0;
+    _selectionRange = NSMakeRange(0, 0);
     _placeholderString = @"Speak or type...";
     _undoStack = [NSMutableArray array];
+
+    CALayer *selLayer = [CALayer layer];
+    selLayer.frame = CGRectZero;
+    selLayer.cornerRadius = 3.0;
+    selLayer.hidden = YES;
+    [self.layer addSublayer:selLayer];
+    _selectionHighlightLayer = selLayer;
 
     CATextLayer *tl = KlausMakeTextLayer(CGRectMake(0, 1, MAX(40.0, frame.size.width), 20.0), 13.5, NO, NO);
     [self.layer addSublayer:tl];
@@ -1465,8 +1478,42 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     NSString *next = value ?: @"";
     [self.storage setString:next];
     self.markedText = @"";
+    self.markedSelectedRange = NSMakeRange(0, 0);
+    self.cursorIndex = self.storage.length;
+    self.selectionRange = NSMakeRange(self.cursorIndex, 0);
+    [self refreshAppearance];
+}
+
+- (void)selectAllText {
+    if (self.markedText.length > 0) {
+        [self unmarkText];
+    }
+    self.selectionRange = NSMakeRange(0, self.storage.length);
     self.cursorIndex = self.storage.length;
     [self refreshAppearance];
+}
+
+- (void)discardMarkedText {
+    if (self.markedText.length > 0) {
+        self.markedText = @"";
+        self.markedSelectedRange = NSMakeRange(0, 0);
+        [self refreshAppearance];
+    }
+}
+
+- (NSRange)clampedSelectionRange {
+    NSUInteger len = self.storage.length;
+    NSUInteger loc = MIN(self.selectionRange.location, len);
+    NSUInteger selLen = MIN(self.selectionRange.length, len - loc);
+    return NSMakeRange(loc, selLen);
+}
+
+- (NSString *)combinedLogicalString {
+    if (self.markedText.length == 0) return [self.storage copy];
+    NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+    NSString *before = [self.storage substringToIndex:idx];
+    NSString *after = [self.storage substringFromIndex:idx];
+    return [[before stringByAppendingString:self.markedText] stringByAppendingString:after];
 }
 
 - (void)pushUndoSnapshot {
@@ -1501,29 +1548,35 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     }
     if ([chars isEqualToString:@"c"]) {
         if (self.storage.length > 0) {
+            NSRange sel = [self clampedSelectionRange];
+            NSString *copied = sel.length > 0 ? [self.storage substringWithRange:sel] : [self.storage copy];
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             [pb clearContents];
-            [pb setString:[self.storage copy] forType:NSPasteboardTypeString];
+            [pb setString:copied forType:NSPasteboardTypeString];
         }
         return YES;
     }
     if ([chars isEqualToString:@"x"]) {
         if (self.storage.length > 0) {
             [self pushUndoSnapshot];
+            NSRange sel = [self clampedSelectionRange];
+            NSRange cutRange = sel.length > 0 ? sel : NSMakeRange(0, self.storage.length);
+            NSString *cut = [self.storage substringWithRange:cutRange];
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             [pb clearContents];
-            [pb setString:[self.storage copy] forType:NSPasteboardTypeString];
-            [self.storage setString:@""];
-            self.cursorIndex = 0;
+            [pb setString:cut forType:NSPasteboardTypeString];
+            [self.storage deleteCharactersInRange:cutRange];
+            self.cursorIndex = cutRange.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             self.markedText = @"";
+            self.markedSelectedRange = NSMakeRange(0, 0);
             [self refreshAppearance];
             if (self.onTextChanged) self.onTextChanged([self.storage copy]);
         }
         return YES;
     }
     if ([chars isEqualToString:@"a"]) {
-        self.cursorIndex = self.storage.length;
-        [self refreshAppearance];
+        [self selectAllText];
         return YES;
     }
     if ([chars isEqualToString:@"z"]) {
@@ -1532,7 +1585,9 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
             [self.undoStack removeLastObject];
             [self.storage setString:prev ?: @""];
             self.cursorIndex = self.storage.length;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             self.markedText = @"";
+            self.markedSelectedRange = NSMakeRange(0, 0);
             [self refreshAppearance];
             if (self.onTextChanged) self.onTextChanged([self.storage copy]);
         }
@@ -1543,7 +1598,9 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
             [self pushUndoSnapshot];
             [self.storage setString:@""];
             self.cursorIndex = 0;
+            self.selectionRange = NSMakeRange(0, 0);
             self.markedText = @"";
+            self.markedSelectedRange = NSMakeRange(0, 0);
             [self refreshAppearance];
             if (self.onTextChanged) self.onTextChanged([self.storage copy]);
         }
@@ -1560,13 +1617,17 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
         : ([string isKindOfClass:NSString.class] ? (NSString *)string : @"");
     self.markedText = @"";
     self.markedSelectedRange = NSMakeRange(0, 0);
-    if (plain.length > 0) {
+    NSRange activeSel = [self clampedSelectionRange];
+    if (plain.length > 0 || activeSel.length > 0) {
         [self pushUndoSnapshot];
         NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
         if (replacementRange.location != NSNotFound && replacementRange.location <= self.storage.length) {
             NSUInteger len = MIN(replacementRange.length, self.storage.length - replacementRange.location);
             [self.storage replaceCharactersInRange:NSMakeRange(replacementRange.location, len) withString:plain];
             idx = replacementRange.location + plain.length;
+        } else if (activeSel.length > 0) {
+            [self.storage replaceCharactersInRange:activeSel withString:plain];
+            idx = activeSel.location + plain.length;
         } else {
             if (self.storage.length + plain.length <= 2000) {
                 [self.storage insertString:plain atIndex:idx];
@@ -1574,26 +1635,57 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
             }
         }
         self.cursorIndex = MIN(idx, self.storage.length);
+        self.selectionRange = NSMakeRange(self.cursorIndex, 0);
     }
     [self refreshAppearance];
     if (self.onTextChanged) self.onTextChanged([self.storage copy]);
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     NSString *plain = [string isKindOfClass:NSAttributedString.class]
         ? [(NSAttributedString *)string string]
         : ([string isKindOfClass:NSString.class] ? (NSString *)string : @"");
+    if (replacementRange.location != NSNotFound && replacementRange.location <= self.storage.length) {
+        NSUInteger len = MIN(replacementRange.length, self.storage.length - replacementRange.location);
+        if (len > 0) {
+            [self pushUndoSnapshot];
+            [self.storage deleteCharactersInRange:NSMakeRange(replacementRange.location, len)];
+        }
+        self.cursorIndex = replacementRange.location;
+    } else {
+        NSRange activeSel = [self clampedSelectionRange];
+        if (activeSel.length > 0) {
+            [self pushUndoSnapshot];
+            [self.storage deleteCharactersInRange:activeSel];
+            self.cursorIndex = activeSel.location;
+        }
+    }
+    self.selectionRange = NSMakeRange(MIN(self.cursorIndex, self.storage.length), 0);
     self.markedText = plain ?: @"";
-    self.markedSelectedRange = selectedRange;
+    NSUInteger mLen = self.markedText.length;
+    NSUInteger sLoc = MIN(selectedRange.location, mLen);
+    NSUInteger sLen = MIN(selectedRange.length, mLen - sLoc);
+    self.markedSelectedRange = NSMakeRange(sLoc, sLen);
     [self refreshAppearance];
 }
 
 - (void)unmarkText {
     if (self.markedText.length > 0) {
+        // Per AppKit NSTextInputClient contract, unmarkText commits the currently marked
+        // text into the backing storage rather than silently discarding it.
+        NSString *committed = [self.markedText copy];
         self.markedText = @"";
         self.markedSelectedRange = NSMakeRange(0, 0);
+        [self pushUndoSnapshot];
+        NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+        if (self.storage.length + committed.length <= 2000) {
+            [self.storage insertString:committed atIndex:idx];
+            idx += committed.length;
+        }
+        self.cursorIndex = MIN(idx, self.storage.length);
+        self.selectionRange = NSMakeRange(self.cursorIndex, 0);
         [self refreshAppearance];
+        if (self.onTextChanged) self.onTextChanged([self.storage copy]);
     }
 }
 
@@ -1607,15 +1699,22 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 }
 
 - (NSRange)selectedRange {
-    return NSMakeRange(MIN(self.cursorIndex, self.storage.length), 0);
+    if (self.markedText.length > 0) {
+        NSUInteger base = MIN(self.cursorIndex, self.storage.length);
+        NSUInteger loc = MIN(self.markedSelectedRange.location, self.markedText.length);
+        NSUInteger len = MIN(self.markedSelectedRange.length, self.markedText.length - loc);
+        return NSMakeRange(base + loc, len);
+    }
+    return [self clampedSelectionRange];
 }
 
 - (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
-    if (range.location >= self.storage.length) return nil;
-    NSUInteger len = MIN(range.length, self.storage.length - range.location);
+    NSString *full = [self combinedLogicalString];
+    if (range.location >= full.length) return nil;
+    NSUInteger len = MIN(range.length, full.length - range.location);
     NSRange clamped = NSMakeRange(range.location, len);
     if (actualRange) *actualRange = clamped;
-    return [[NSAttributedString alloc] initWithString:[self.storage substringWithRange:clamped]];
+    return [[NSAttributedString alloc] initWithString:[full substringWithRange:clamped]];
 }
 
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
@@ -1623,10 +1722,11 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 }
 
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
-    (void)range;
-    if (actualRange) *actualRange = NSMakeRange(MIN(self.cursorIndex, self.storage.length), 0);
+    NSString *full = [self combinedLogicalString];
+    NSUInteger pos = range.location == NSNotFound ? MIN(self.cursorIndex, full.length) : MIN(range.location, full.length);
+    if (actualRange) *actualRange = NSMakeRange(pos, 0);
     NSFont *font = [NSFont fontWithName:KlausBodyFont().fontName size:13.5] ?: KlausBodyFont();
-    NSString *prefix = [self.storage substringToIndex:MIN(self.cursorIndex, self.storage.length)];
+    NSString *prefix = [full substringToIndex:pos];
     CGFloat xOff = fmin(self.bounds.size.width - 8.0, KlausMeasureCoreTextWidth(prefix, font));
     NSRect localRect = NSMakeRect(xOff, 2.0, 2.0, 18.0);
     NSRect winRect = [self convertRect:localRect toView:nil];
@@ -1641,7 +1741,7 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 - (void)doCommandBySelector:(SEL)selector {
     if (selector == @selector(insertNewline:) || selector == @selector(insertNewlineIgnoringFieldEditor:)) {
         if ([self hasMarkedText]) {
-            [self insertText:self.markedText replacementRange:NSMakeRange(NSNotFound, 0)];
+            [self unmarkText];
             return;
         }
         if (self.onSubmit) self.onSubmit();
@@ -1649,7 +1749,7 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     }
     if (selector == @selector(cancelOperation:)) {
         if ([self hasMarkedText]) {
-            [self unmarkText];
+            [self discardMarkedText];
             return;
         }
         if (self.onEscape) self.onEscape();
@@ -1657,7 +1757,20 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
     }
     if (selector == @selector(deleteBackward:)) {
         if ([self hasMarkedText]) {
-            [self unmarkText];
+            NSRange rng = [self.markedText rangeOfComposedCharacterSequenceAtIndex:self.markedText.length - 1];
+            self.markedText = [self.markedText substringToIndex:rng.location];
+            self.markedSelectedRange = NSMakeRange(self.markedText.length, 0);
+            [self refreshAppearance];
+            return;
+        }
+        NSRange sel = [self clampedSelectionRange];
+        if (sel.length > 0) {
+            [self pushUndoSnapshot];
+            [self.storage deleteCharactersInRange:sel];
+            self.cursorIndex = sel.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
             return;
         }
         if (self.cursorIndex > 0 && self.storage.length > 0) {
@@ -1666,44 +1779,70 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
             NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:idx - 1];
             [self.storage deleteCharactersInRange:rng];
             self.cursorIndex = rng.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             [self refreshAppearance];
             if (self.onTextChanged) self.onTextChanged([self.storage copy]);
         }
         return;
     }
     if (selector == @selector(deleteForward:)) {
+        NSRange sel = [self clampedSelectionRange];
+        if (sel.length > 0) {
+            [self pushUndoSnapshot];
+            [self.storage deleteCharactersInRange:sel];
+            self.cursorIndex = sel.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+            return;
+        }
         if (self.cursorIndex < self.storage.length) {
             [self pushUndoSnapshot];
             NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex];
             [self.storage deleteCharactersInRange:rng];
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             [self refreshAppearance];
             if (self.onTextChanged) self.onTextChanged([self.storage copy]);
         }
         return;
     }
     if (selector == @selector(moveLeft:)) {
-        if (self.cursorIndex > 0) {
+        NSRange sel = [self clampedSelectionRange];
+        if (sel.length > 0) {
+            self.cursorIndex = sel.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
+            [self refreshAppearance];
+        } else if (self.cursorIndex > 0) {
             NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex - 1];
             self.cursorIndex = rng.location;
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             [self refreshAppearance];
         }
         return;
     }
     if (selector == @selector(moveRight:)) {
-        if (self.cursorIndex < self.storage.length) {
+        NSRange sel = [self clampedSelectionRange];
+        if (sel.length > 0) {
+            self.cursorIndex = NSMaxRange(sel);
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
+            [self refreshAppearance];
+        } else if (self.cursorIndex < self.storage.length) {
             NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex];
             self.cursorIndex = NSMaxRange(rng);
+            self.selectionRange = NSMakeRange(self.cursorIndex, 0);
             [self refreshAppearance];
         }
         return;
     }
     if (selector == @selector(moveToBeginningOfLine:) || selector == @selector(moveToBeginningOfDocument:)) {
         self.cursorIndex = 0;
+        self.selectionRange = NSMakeRange(0, 0);
         [self refreshAppearance];
         return;
     }
     if (selector == @selector(moveToEndOfLine:) || selector == @selector(moveToEndOfDocument:)) {
         self.cursorIndex = self.storage.length;
+        self.selectionRange = NSMakeRange(self.cursorIndex, 0);
         [self refreshAppearance];
         return;
     }
@@ -1718,6 +1857,20 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    NSRange sel = [self clampedSelectionRange];
+    if (self.inputFocused && sel.length > 0 && self.markedText.length == 0) {
+        CGFloat x0 = KlausMeasureCoreTextWidth([self.storage substringToIndex:sel.location], font);
+        CGFloat x1 = KlausMeasureCoreTextWidth([self.storage substringToIndex:NSMaxRange(sel)], font);
+        CGFloat maxW = MAX(0.0, self.bounds.size.width - x0);
+        self.selectionHighlightLayer.hidden = NO;
+        self.selectionHighlightLayer.frame = CGRectMake(x0, 2.0, fmin(maxW, MAX(4.0, x1 - x0)), 18.0);
+        self.selectionHighlightLayer.backgroundColor = (dark
+            ? [NSColor colorWithRed:0.24 green:0.56 blue:0.96 alpha:0.40]
+            : [NSColor colorWithRed:0.16 green:0.52 blue:0.96 alpha:0.24]).CGColor;
+    } else {
+        self.selectionHighlightLayer.hidden = YES;
+    }
+
     if (!hasContent) {
         self.textLayer.string = self.placeholderString ?: @"Speak or type...";
         self.textLayer.foregroundColor = phColor.CGColor;
@@ -1741,8 +1894,8 @@ static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
         self.textLayer.foregroundColor = textColor.CGColor;
     }
 
-    self.caretLayer.hidden = !self.inputFocused;
-    if (self.inputFocused) {
+    self.caretLayer.hidden = (!self.inputFocused || sel.length > 0);
+    if (self.inputFocused && sel.length == 0) {
         self.caretLayer.backgroundColor = (dark
             ? [NSColor colorWithRed:0.36 green:0.76 blue:1.0 alpha:0.95]
             : [NSColor colorWithRed:0.08 green:0.48 blue:0.96 alpha:0.95]).CGColor;
@@ -2115,6 +2268,7 @@ typedef NS_ENUM(NSInteger, KlausIconKind) {
 @property(nonatomic, strong, nullable) NSView *islandPublicGlassView;
 @property(nonatomic, copy) NSString *islandBlurEngine;
 @property(nonatomic, strong, nullable) CALayer *islandTintLayer;
+@property(nonatomic, strong, nullable) CALayer *islandBorderLayer;
 @property(nonatomic, strong, nullable) NSView *islandContainer;
 @property(nonatomic, strong, nullable) KlausHaloView *islandHaloView;
 @property(nonatomic, strong, nullable) KlausTextView *islandLabel;
@@ -2497,6 +2651,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         ((KlausCompanionPanel *)self.islandPanel).allowsKeyInput = YES;
     }
     self.islandInputFocused = YES;
+    atomic_store(&gIslandInputFocusedAtomic, YES);
     self.islandTextField.inputFocused = YES;
     [self.islandPanel makeKeyAndOrderFront:nil];
     [self.islandPanel makeFirstResponder:self.islandTextField];
@@ -2507,6 +2662,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     BOOL wasFocused = self.islandInputFocused;
     NSRunningApplication *prevApp = self.previousFocusedApp;
     self.islandInputFocused = NO;
+    atomic_store(&gIslandInputFocusedAtomic, NO);
     self.previousFocusedApp = nil;
     if (self.islandTextField) {
         [self.islandTextField unmarkText];
@@ -2661,12 +2817,14 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         tintLayer.frame = CGRectMake(0, 0, initW, initH);
         tintLayer.cornerRadius = 24.0;
         tintLayer.cornerCurve = kCACornerCurveContinuous;
-        tintLayer.borderWidth = 1.0;
+        tintLayer.borderWidth = 0.0;
         [clipLayer addSublayer:tintLayer];
 
         // Single shared CAMetalLayer for both the Companion Island (haloPipeline) and
         // the mutually exclusive 3D Receipt Card (receiptCardPipeline).
-        KlausHaloView *halo = [[KlausHaloView alloc] initWithFrame:NSMakeRect(pad, pad, initW, initH)];
+        // Start at the compact header orb+waveform strip size (116x48) so we never allocate
+        // a full-width swapchain buffer before the first island layout.
+        KlausHaloView *halo = [[KlausHaloView alloc] initWithFrame:NSMakeRect(pad, pad, 116.0, 48.0)];
         halo.maxRenderScale = 1.0;
         halo.clickTarget = self;
         halo.clickAction = @selector(onReceiptClicked:);
@@ -2677,6 +2835,16 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         box.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         box.layer.backgroundColor = [NSColor clearColor].CGColor;
         [root addSubview:box];
+
+        // Specular rim layer hosted on box.layer (ABOVE all glass tiers and below content controls)
+        // so NSGlassEffectView / NSVisualEffectView never obscure the 1pt continuous rounded border.
+        CALayer *borderLayer = [CALayer layer];
+        borderLayer.frame = CGRectMake(0, 0, initW, initH);
+        borderLayer.cornerRadius = 24.0;
+        borderLayer.cornerCurve = kCACornerCurveContinuous;
+        borderLayer.borderWidth = 1.0;
+        borderLayer.backgroundColor = [NSColor clearColor].CGColor;
+        [box.layer addSublayer:borderLayer];
 
         KlausTextView *lbl = [KlausTextView labelWithString:@"Screen Companion"];
         lbl.font = KlausTitleFont();
@@ -2739,6 +2907,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         self.islandClipLayer = clipLayer;
         self.islandBackdropLayer = backdropLayer;
         self.islandTintLayer = tintLayer;
+        self.islandBorderLayer = borderLayer;
         self.islandContainer = box;
         self.islandHaloView = halo;
         self.islandLabel = lbl;
@@ -2845,6 +3014,42 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
             @"ok": @YES,
             @"isInputFocused": self.islandInputFocused ? @YES : @NO,
             @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+        };
+    }
+    if ([args[@"testImeProtocolProbe"] boolValue]) {
+        [self focusIslandTextField];
+        if (!self.islandTextField) return @{@"ok": @NO, @"error": @"islandTextField missing"};
+        // 1. Seed prefix + marked preedit, inspect markedRange/selectedRange/attributedSubstringForProposedRange.
+        [self.islandTextField setStringValue:@"你好"];
+        [self.islandTextField setMarkedText:@"shijie"
+                              selectedRange:NSMakeRange(2, 4)
+                           replacementRange:NSMakeRange(NSNotFound, 0)];
+        NSRange mr = [self.islandTextField markedRange];
+        NSRange sr = [self.islandTextField selectedRange];
+        NSRange actual = NSMakeRange(0, 0);
+        NSAttributedString *sub = [self.islandTextField attributedSubstringForProposedRange:mr actualRange:&actual];
+        NSString *markedSub = sub ? sub.string : @"";
+        // 2. Call unmarkText -> MUST commit markedText into storage rather than dropping it.
+        [self.islandTextField unmarkText];
+        NSString *afterUnmark = [self.islandTextField stringValue];
+        BOOL hasMarkedAfterUnmark = [self.islandTextField hasMarkedText];
+        // 3. Cmd+A selectAllText -> real full selection range, then deleteBackward clears all.
+        [self.islandTextField selectAllText];
+        NSRange selAll = [self.islandTextField selectedRange];
+        [self.islandTextField doCommandBySelector:@selector(deleteBackward:)];
+        NSString *afterDeleteAll = [self.islandTextField stringValue];
+        return @{
+            @"ok": @YES,
+            @"markedRangeLocation": @(mr.location),
+            @"markedRangeLength": @(mr.length),
+            @"selectedRangeLocation": @(sr.location),
+            @"selectedRangeLength": @(sr.length),
+            @"attributedMarkedSubstring": markedSub ?: @"",
+            @"afterUnmark": afterUnmark ?: @"",
+            @"hasMarkedAfterUnmark": hasMarkedAfterUnmark ? @YES : @NO,
+            @"selectAllLocation": @(selAll.location),
+            @"selectAllLength": @(selAll.length),
+            @"afterDeleteAll": afterDeleteAll ?: @"",
         };
     }
     if ([args[@"testImeCommit"] isKindOfClass:NSString.class]) {
@@ -3011,6 +3216,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
     BOOL wantAnimate = [args[@"animate"] isKindOfClass:NSNumber.class] ? [args[@"animate"] boolValue] : NO;
     NSRect targetWinRect = NSMakeRect(round(x - pad), round(y - pad), winW, winH);
+    BOOL sizeChanged = !NSEqualSizes(self.islandPanel.frame.size, targetWinRect.size);
     if (wantAnimate && !reduced && self.islandActive && !NSEqualRects(self.islandPanel.frame, targetWinRect)) {
         [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
             ctx.duration = 0.18;
@@ -3021,6 +3227,9 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         if (!NSEqualRects(self.islandPanel.frame, targetWinRect)) {
             [self.islandPanel setFrame:targetWinRect display:NO];
         }
+    }
+    if (sizeChanged) {
+        malloc_zone_pressure_relief(NULL, 0);
     }
 
     // Configure tiered frosted-glass stack:
@@ -3112,7 +3321,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.islandShadowLayer.shadowRadius = 11.0;
     self.islandShadowLayer.shadowOffset = CGSizeMake(0.0, -4.0);
 
-    self.islandClipLayer.hidden = NO;
+    self.islandClipLayer.hidden = !usingBackdropLayer;
     self.islandClipLayer.frame = innerRect;
     self.islandClipLayer.cornerRadius = cornerR;
     self.islandClipLayer.cornerCurve = kCACornerCurveContinuous;
@@ -3123,13 +3332,29 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.islandTintLayer.frame = CGRectMake(0, 0, w, h);
     self.islandTintLayer.cornerRadius = cornerR;
     self.islandTintLayer.cornerCurve = kCACornerCurveContinuous;
-    CGFloat tintAlpha = usingBackdropLayer ? (dark ? 0.80 : 0.82) : (dark ? 0.34 : 0.40);
-    self.islandTintLayer.backgroundColor = (dark
-        ? [NSColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:tintAlpha]
-        : [NSColor colorWithRed:0.97 green:0.98 blue:0.995 alpha:tintAlpha]).CGColor;
-    self.islandTintLayer.borderColor = (dark
-        ? [NSColor colorWithWhite:1.0 alpha:0.16]
-        : [NSColor colorWithWhite:1.0 alpha:0.78]).CGColor;
+    self.islandTintLayer.borderWidth = 0.0;
+    self.islandTintLayer.backgroundColor = usingBackdropLayer
+        ? (dark
+            ? [NSColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.80]
+            : [NSColor colorWithRed:0.97 green:0.98 blue:0.995 alpha:0.82]).CGColor
+        : [NSColor clearColor].CGColor;
+    if (self.islandBorderLayer) {
+        self.islandBorderLayer.hidden = NO;
+        self.islandBorderLayer.frame = CGRectMake(0, 0, w, h);
+        self.islandBorderLayer.cornerRadius = cornerR;
+        self.islandBorderLayer.cornerCurve = kCACornerCurveContinuous;
+        self.islandBorderLayer.borderWidth = 1.0;
+        self.islandBorderLayer.borderColor = (dark
+            ? [NSColor colorWithWhite:1.0 alpha:0.18]
+            : [NSColor colorWithWhite:1.0 alpha:0.82]).CGColor;
+        if ([blurEngine isEqualToString:@"NSVisualEffectView"]) {
+            self.islandBorderLayer.backgroundColor = (dark
+                ? [NSColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.20]
+                : [NSColor colorWithRed:0.98 green:0.985 blue:1.0 alpha:0.30]).CGColor;
+        } else {
+            self.islandBorderLayer.backgroundColor = [NSColor clearColor].CGColor;
+        }
+    }
     [CATransaction commit];
 
     if (!NSEqualRects(self.islandContainer.frame, innerNsRect)) {
@@ -3330,6 +3555,8 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"glassBackdropApplied": blurApplied ? @YES : @NO,
         @"backgroundBlurEngine": self.islandBlurEngine ?: @"CABackdropLayer",
         @"publicGlassFallbackAvailable": @YES,
+        @"borderAboveGlass": @YES,
+        @"clipLayerHiddenForPublicGlass": (!usingBackdropLayer && self.islandClipLayer.hidden) ? @YES : @NO,
         @"roundedShadow": @YES,
         @"windowShadow": self.islandPanel.hasShadow ? @YES : @NO,
         @"bounds": boundsDict,
@@ -4459,13 +4686,20 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         [[NSColor clearColor] setFill];
         NSRectFill(b);
         CGContextRef cgCtx = NSGraphicsContext.currentContext.CGContext;
-        if (cgCtx && self.islandClipLayer) {
+        CGFloat snapRadius = self.islandBorderLayer ? self.islandBorderLayer.cornerRadius : (self.islandClipLayer ? self.islandClipLayer.cornerRadius : 24.0);
+        if (cgCtx) {
             CGContextSaveGState(cgCtx);
-            CGPathRef clipPath = CGPathCreateWithRoundedRect(b, self.islandClipLayer.cornerRadius, self.islandClipLayer.cornerRadius, NULL);
+            CGPathRef clipPath = CGPathCreateWithRoundedRect(b, snapRadius, snapRadius, NULL);
             CGContextAddPath(cgCtx, clipPath);
             CGContextClip(cgCtx);
-            if (self.islandTintLayer) {
+            if (self.islandClipLayer && !self.islandClipLayer.hidden && self.islandTintLayer) {
                 [self.islandTintLayer renderInContext:cgCtx];
+            } else if (self.islandPublicGlassView && !self.islandPublicGlassView.hidden) {
+                NSColor *glassFill = self.islandDarkTheme
+                    ? [NSColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.76]
+                    : [NSColor colorWithRed:0.95 green:0.96 blue:0.98 alpha:0.78];
+                [glassFill setFill];
+                NSRectFill(b);
             }
             CGPathRelease(clipPath);
             CGContextRestoreGState(cgCtx);
@@ -4473,7 +4707,13 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         if (metalSubView) {
             NSData *metalPng = [metalSubView renderSnapshotPngData];
             NSImage *metalImg = metalPng ? [[NSImage alloc] initWithData:metalPng] : nil;
-            [metalImg drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+            NSRect haloRect = self.islandRootView
+                ? [self.islandRootView convertRect:metalSubView.frame toView:targetView]
+                : b;
+            [metalImg drawInRect:haloRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        }
+        if (cgCtx && self.islandBorderLayer && !self.islandBorderLayer.hidden) {
+            [self.islandBorderLayer renderInContext:cgCtx];
         }
         for (NSView *sub in targetView.subviews) {
             if (sub.hidden) continue;
@@ -4778,7 +5018,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     [self.guideInkView destroyDrawableBacking];
     [self.islandPanel close];
     self.islandPanel = nil; self.islandRootView = nil; self.islandShadowLayer = nil; self.islandClipLayer = nil;
-    self.islandBackdropLayer = nil; self.islandPublicGlassView = nil; self.islandTintLayer = nil; self.islandContainer = nil; self.islandHaloView = nil;
+    self.islandBackdropLayer = nil; self.islandPublicGlassView = nil; self.islandTintLayer = nil; self.islandBorderLayer = nil; self.islandContainer = nil; self.islandHaloView = nil;
     self.islandTextField = nil; self.previousFocusedApp = nil;
     self.receiptOverlayView = nil;
     [self.pointerPanel close]; self.pointerPanel = nil; self.pointerView = nil;
@@ -4891,6 +5131,14 @@ BOOL KlausOverlayHandleVirtualKeyEvent(int64_t keyCode, NSString *text, BOOL has
     if ([NSThread isMainThread]) work();
     else dispatch_sync(dispatch_get_main_queue(), work);
     return consumed;
+}
+
+BOOL KlausOverlayIsIslandVisible(void) {
+    return atomic_load(&gIslandVisibleAtomic);
+}
+
+BOOL KlausOverlayIsInputFocused(void) {
+    return atomic_load(&gIslandInputFocusedAtomic);
 }
 
 void KlausOverlayShutdown(void) {

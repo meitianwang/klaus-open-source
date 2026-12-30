@@ -391,9 +391,13 @@ export class ScreenCompanionVoiceHost {
   }
 
   private async endPushToTalk(): Promise<void> {
-    if (this.pttStartedDictation && this.dictationActive) {
+    if (this.pttStartedDictation) {
       this.pttStartedDictation = false;
-      await this.finishDictation();
+      if (this.dictationActive) {
+        await this.finishDictation();
+      } else if (this.dictationOperationId !== null) {
+        await this.cancelDictation();
+      }
       return;
     }
     if (this.pttUnmutedRealtime && this.realtimeState.phase === 'active' && this.realtimeClient) {
@@ -403,21 +407,25 @@ export class ScreenCompanionVoiceHost {
   }
 
   private async startDictation(): Promise<void> {
-    if (!this.deps.dictation || this.dictationActive) return;
+    if (!this.deps.dictation || this.dictationActive || this.dictationOperationId !== null) return;
     const operationId = `companion-dict-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.dictationOperationId = operationId;
+    const isStale = (): boolean => this.disposed || this.dictationOperationId !== operationId;
     try {
       const perm = await this.deps.dictation.micPermission?.(operationId);
+      if (isStale()) return;
       if (perm && perm.granted === false) {
+        this.dictationOperationId = null;
         this.pushTelemetry({ force: true, error: 'Microphone permission denied' });
         return;
       }
       const cfg = await this.deps.dictation.config(operationId).catch(() => ({ source: 'system' }));
+      if (isStale()) return;
       const source = typeof cfg?.source === 'string' && cfg.source ? cfg.source : 'system';
       const stream = this.deps.requestMediaStream
         ? await this.deps.requestMediaStream()
         : await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (this.disposed) {
+      if (isStale()) {
         this.releaseDictationStream(stream);
         return;
       }
@@ -434,13 +442,14 @@ export class ScreenCompanionVoiceHost {
         livePartials: true,
         hooks: {
           partial: text => {
-            if (!this.dictationActive) return;
+            if (!this.dictationActive || this.dictationOperationId !== operationId) return;
             const trimmed = (text || '').trim();
             if (trimmed) {
               this.pushTelemetry({ force: true, transcript: trimmed });
             }
           },
           final: result => {
+            if (this.dictationOperationId !== operationId) return;
             const trimmed = (result?.text || '').trim();
             this.cleanupDictationLocal();
             this.pushTelemetry({
@@ -449,10 +458,12 @@ export class ScreenCompanionVoiceHost {
             });
           },
           empty: () => {
+            if (this.dictationOperationId !== operationId) return;
             this.cleanupDictationLocal();
             this.pushTelemetry({ force: true });
           },
           error: code => {
+            if (this.dictationOperationId !== operationId) return;
             this.cleanupDictationLocal();
             this.pushTelemetry({ force: true, error: String(code) });
           },
@@ -461,8 +472,14 @@ export class ScreenCompanionVoiceHost {
       this.dictationPipeline = pipeline;
       this.dictationActive = true;
       await pipeline.start(stream);
+      if (isStale()) {
+        await pipeline.cancel().catch(() => {});
+        this.releaseDictationStream(stream);
+        return;
+      }
       this.pushTelemetry({ force: true });
     } catch (err) {
+      if (isStale()) return;
       this.cleanupDictationLocal();
       this.pushTelemetry({ force: true, error: err instanceof Error ? err.message : String(err) });
     }

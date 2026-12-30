@@ -22796,7 +22796,9 @@ klausApi.voice.chat.onToggle(({ action }: { action: 'start' | 'stop' }) => {
 })
 let screenCompanionVoiceHost: { handleCommand(cmd: unknown): Promise<void>; dispose(): Promise<void> } | undefined
 let screenCompanionVoiceHostPromise: Promise<typeof screenCompanionVoiceHost> | undefined
+let screenCompanionVoiceDisposed = false
 const screenCompanionVoiceCommandUnsub = klausApi.computerUse?.companionVoice?.onCommand?.((command: unknown) => {
+  if (screenCompanionVoiceDisposed) return
   if (screenCompanionVoiceHost) {
     // Already mounted and subscribed directly to onCommand.
     return
@@ -22804,15 +22806,24 @@ const screenCompanionVoiceCommandUnsub = klausApi.computerUse?.companionVoice?.o
   if (!screenCompanionVoiceHostPromise) {
     screenCompanionVoiceHostPromise = import('./screen-companion-voice-host')
       .then(mod => {
+        if (screenCompanionVoiceDisposed) return undefined
         const host = mod.mountScreenCompanionVoiceHost()
+        if (screenCompanionVoiceDisposed) {
+          void host?.dispose().catch(() => {})
+          return undefined
+        }
         screenCompanionVoiceHost = host
         return host
       })
       .catch(() => undefined)
   }
-  void screenCompanionVoiceHostPromise.then(host => host?.handleCommand(command)).catch(() => {})
+  void screenCompanionVoiceHostPromise.then(host => {
+    if (!screenCompanionVoiceDisposed) return host?.handleCommand(command)
+    return undefined
+  }).catch(() => {})
 })
 window.addEventListener('pagehide', () => {
+  screenCompanionVoiceDisposed = true
   for (const runtime of sidePaneRuntimes.values()) runtime.dispose?.()
   voiceChatUi?.dispose()
   try { screenCompanionVoiceCommandUnsub?.() } catch {}

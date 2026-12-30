@@ -667,13 +667,39 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     const steadyRss = Number(steadySt.rssBytes ?? 0);
     assert(steadyRss > 0 && steadyRss <= 43.5 * 1024 * 1024, `D2-FIX-06 active native glass panel RSS <= 43.5 MB (got ${(steadyRss / 1048576).toFixed(2)} MB)`);
 
-    // 8. D2-FIX-02 (IME focus): Hybrid key focus -> CJK marked Pinyin preedit -> commit -> submit -> immediate resign & external app resign.
+    // 8. D2-FIX-02 (IME focus & full NSTextInputClient protocol):
+    //    - Hybrid key focus -> markedRange/selectedRange/attributedSubstringForProposedRange consistency
+    //    - unmarkText commits marked text (never silently drops it)
+    //    - Cmd+A real full-text selection + deleteBackward clears all
+    //    - setVirtualInputRouting(true) while native panel visible/focused NEVER swallows external or IME keys
     const focusRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       testFocusInput: true,
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(focusRes.isInputFocused, true, 'explicit input focus activates hybrid NSTextInputClient focus');
     assertEqual(focusRes.canBecomeKeyWindow, true, 'canBecomeKeyWindow temporarily enabled during IME input');
+
+    const vrProbe = await native.request(req('setVirtualInputRouting', { enabled: true }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(vrProbe.nativeOverlayActive, true, 'D2-FIX-02: setVirtualInputRouting observes active native overlay');
+    assertEqual(vrProbe.inputFocused, true, 'D2-FIX-02: setVirtualInputRouting observes focused native IME input');
+    assertEqual(vrProbe.swallowsExternalKeys, false, 'D2-FIX-02: VirtualInputTap never swallows external or IME keys while native panel is active');
+    await native.request(req('setVirtualInputRouting', { enabled: false }, seq++), AbortSignal.timeout(5000));
+
+    const imeProtoRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testImeProtocolProbe: true,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(imeProtoRes.ok, true, 'D2-FIX-02: NSTextInputClient protocol probe succeeded');
+    assertEqual(imeProtoRes.markedRangeLocation, 2, 'D2-FIX-02: markedRange starts after committed CJK prefix');
+    assertEqual(imeProtoRes.markedRangeLength, 6, 'D2-FIX-02: markedRange covers full marked preedit');
+    assertEqual(imeProtoRes.selectedRangeLocation, 4, 'D2-FIX-02: selectedRange incorporates markedSelectedRange offset');
+    assertEqual(imeProtoRes.selectedRangeLength, 4, 'D2-FIX-02: selectedRange incorporates markedSelectedRange length');
+    assertEqual(imeProtoRes.attributedMarkedSubstring, 'shijie', 'D2-FIX-02: attributedSubstringForProposedRange includes markedText');
+    assertEqual(imeProtoRes.afterUnmark, '你好shijie', 'D2-FIX-02: unmarkText commits markedText instead of dropping it');
+    assertEqual(imeProtoRes.hasMarkedAfterUnmark, false, 'D2-FIX-02: hasMarkedText is false after unmarkText');
+    assertEqual(imeProtoRes.selectAllLocation, 0, 'D2-FIX-02: Cmd+A selects from location 0');
+    assertEqual(imeProtoRes.selectAllLength, 8, 'D2-FIX-02: Cmd+A selects full storage length');
+    assertEqual(imeProtoRes.afterDeleteAll, '', 'D2-FIX-02: deleteBackward after Cmd+A clears entire draft');
 
     const imeRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
@@ -700,7 +726,8 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     assertEqual(externalRes.isInputFocused, false, 'activating another app immediately resigns input focus');
     assertEqual(externalRes.canBecomeKeyWindow, false, 'activating another app immediately restores canBecomeKeyWindow=false');
 
-    // 9. D2-FIX-04: Tiered public glass fallback (NSGlassEffectView on macOS 26+, NSVisualEffectView on macOS 13-25).
+    // 9. D2-FIX-04: Tiered public glass fallback (NSGlassEffectView on macOS 26+, NSVisualEffectView on macOS 13-25)
+    //    with border layer strictly ABOVE public glass and islandClipLayer hidden underneath.
     const pubGlassRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       form: 'collapsed',
@@ -711,6 +738,8 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
       animate: false,
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(pubGlassRes.glassBackdropApplied, true, 'D2-FIX-04: public glass fallback preserves true system blur');
+    assertEqual(pubGlassRes.borderAboveGlass, true, 'D2-FIX-04: 1pt specular border renders above public glass view');
+    assertEqual(pubGlassRes.clipLayerHiddenForPublicGlass, true, 'D2-FIX-04: islandClipLayer hidden underneath behindWindow public glass');
     assert(
       pubGlassRes.backgroundBlurEngine === 'NSGlassEffectView' || pubGlassRes.backgroundBlurEngine === 'NSVisualEffectView',
       `D2-FIX-04: public fallback selects NSGlassEffectView or NSVisualEffectView (got ${String(pubGlassRes.backgroundBlurEngine)})`,
@@ -727,6 +756,8 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(vevGlassRes.glassBackdropApplied, true, 'D2-FIX-04: NSVisualEffectView fallback preserves true system blur');
     assertEqual(vevGlassRes.backgroundBlurEngine, 'NSVisualEffectView', 'D2-FIX-04: NSVisualEffectView engine active when forced');
+    assertEqual(vevGlassRes.borderAboveGlass, true, 'D2-FIX-04: 1pt specular border renders above NSVisualEffectView');
+    assertEqual(vevGlassRes.clipLayerHiddenForPublicGlass, true, 'D2-FIX-04: islandClipLayer hidden underneath NSVisualEffectView');
 
     // Even after loading macOS IMK + both public glass views in the same process, RSS stays tightly bounded <= 68 MB (vs ~79 MB with NSTextField).
     const postFallbackSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;

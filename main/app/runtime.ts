@@ -589,6 +589,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return shouldSuppressBotRoutedSessionCompletion(false, dupPref);
   };
   const companionAssistantReplyBuffer = new Map<string, string>();
+  const COMPANION_REPLY_BUFFER_MAX_CHARS = 4000;
   const chat = new ChatEventForwarder(emit, events => {
     const isCompanionEvent = (event: unknown): boolean => {
       const sid = object(event)?.sessionId;
@@ -603,20 +604,27 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!sid) continue;
       if (value?.type === 'user_message' || value?.type === 'turn_started') {
         companionAssistantReplyBuffer.delete(sid);
+        quickInputRef.setNativeReplyText('');
       } else if (value?.type === 'text_delta' && typeof value.text === 'string' && value.text.length > 0) {
-        const next = `${companionAssistantReplyBuffer.get(sid) ?? ''}${value.text}`.slice(-600);
+        const prev = companionAssistantReplyBuffer.get(sid) ?? '';
+        const next = prev.length >= COMPANION_REPLY_BUFFER_MAX_CHARS
+          ? prev
+          : `${prev}${value.text}`.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
         companionAssistantReplyBuffer.set(sid, next);
         quickInputRef.setNativeReplyText(next);
       } else if (value?.type === 'message_complete') {
         const text = typeof value.text === 'string' ? value.text.trim() : '';
         if (text) {
-          companionAssistantReplyBuffer.set(sid, text.slice(-600));
-          quickInputRef.setNativeReplyText(text);
+          const bounded = text.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
+          companionAssistantReplyBuffer.set(sid, bounded);
+          quickInputRef.setNativeReplyText(bounded);
         }
       } else if (value?.type === 'api_error' && typeof value.message === 'string' && value.message.trim()) {
         quickInputRef.setNativeReplyText(value.message.trim());
-      } else if (value?.type === 'done') {
+        if (value.terminal === true) companionAssistantReplyBuffer.delete(sid);
+      } else if (value?.type === 'done' || value?.type === 'interrupted') {
         const finalText = companionAssistantReplyBuffer.get(sid)?.trim();
+        companionAssistantReplyBuffer.delete(sid);
         if (finalText) quickInputRef.setNativeReplyText(finalText);
       }
     }
@@ -4098,13 +4106,58 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     });
     companionPrewarmFlight = flight;
   };
+  let companionVoiceOwnerWindowId: number | undefined;
+  const companionUnthrottledWindowIds = new Set<number>();
+  const resolveCompanionVoiceOwnerWindow = (): BrowserWindow | undefined => {
+    const activeId = companionRealtime?.activeOwnerId() ?? companionVoiceOwnerWindowId;
+    if (activeId !== undefined) {
+      const owned = mainWindows.get(activeId);
+      if (owned && !owned.isDestroyed() && !owned.webContents.isDestroyed()) return owned;
+    }
+    const focused = focusedMainWindow();
+    if (focused && !focused.isDestroyed() && !focused.webContents.isDestroyed()) return focused;
+    for (const candidate of mainWindows.values()) {
+      if (!candidate.isDestroyed() && !candidate.webContents.isDestroyed()) return candidate;
+    }
+    return undefined;
+  };
+  const setCompanionMainBackgroundThrottling = (throttled: boolean): void => {
+    if (!throttled) {
+      const target = resolveCompanionVoiceOwnerWindow();
+      if (target && !target.isDestroyed() && !target.webContents.isDestroyed()) {
+        try {
+          target.webContents.setBackgroundThrottling(false);
+          companionUnthrottledWindowIds.add(target.webContents.id);
+        } catch { /* ignore */ }
+      }
+      return;
+    }
+    for (const wid of [...companionUnthrottledWindowIds]) {
+      companionUnthrottledWindowIds.delete(wid);
+      const win = mainWindows.get(wid);
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+        try { win.webContents.setBackgroundThrottling(true); } catch { /* ignore */ }
+      }
+    }
+  };
   const sendCompanionVoiceCommand = (command: {
     action: 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
     muted?: boolean;
     sessionId?: string;
     autoVoice?: boolean;
   }): boolean => {
-    const owner = focusedMainWindow();
+    if (command.action === 'stop') {
+      companionVoiceOwnerWindowId = undefined;
+      let delivered = false;
+      for (const win of mainWindows.values()) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          sendToMainWindow(win, 'screen-companion:voice-command', command as unknown as Json);
+          delivered = true;
+        }
+      }
+      return delivered;
+    }
+    const owner = resolveCompanionVoiceOwnerWindow();
     if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return false;
     sendToMainWindow(owner, 'screen-companion:voice-command', command as unknown as Json);
     return true;
@@ -4279,6 +4332,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       syncTrayStateRef?.();
       void companionRealtime?.release(ownerId).catch(error => log.write('companion-realtime-hide', String(error)));
     },
+    onNativeHide: () => {
+      companionAssistantReplyBuffer.clear();
+      sendCompanionVoiceCommand({ action: 'stop' });
+      void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-native-hide', String(error)));
+      setCompanionMainBackgroundThrottling(true);
+      computerUse?.syncBannerVisibility();
+      syncTrayStateRef?.();
+    },
     onVisibilityChange: () => {
       computerUse?.syncBannerVisibility();
       syncTrayStateRef?.();
@@ -4331,7 +4392,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'hangup') {
         computerUse?.stopTurn();
         sendCompanionVoiceCommand({ action: 'stop' });
-        void companionRealtime?.close().catch(() => {});
+        void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-hangup', String(error)));
+        quickInput.setNativeVoiceTelemetry({ phase: 'inactive', muted: false, activity: 'idle', audioLevel: 0 });
         quickInput.refreshCompanionState();
       } else if (ev.action === 'toggleMute') {
         sendCompanionVoiceCommand({
@@ -5103,8 +5165,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   registry.register('screen-companion:realtime-availability', async () => {
     return await companionRealtimeOptions() as unknown as Json;
   }, 'screen-companion-realtime');
-  registry.register('screen-companion:set-user-busy', async raw => {
-    const payload = object(raw);
+  registry.register('screen-companion:set-user-busy', async context => {
+    const payload = object(context.args[0]);
     computerUse?.setUserBusy({
       ...(typeof payload?.composing === 'boolean' ? { composing: payload.composing } : {}),
       ...(typeof payload?.menuOpen === 'boolean' ? { menuOpen: payload.menuOpen } : {}),
@@ -5138,6 +5200,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       ? payload.bars.slice(0, 12).map(v => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0))
       : undefined;
     const dictationText = typeof payload?.dictationText === 'string' ? payload.dictationText.trim() : '';
+    if (phase === 'connecting' || phase === 'active' || phase === 'dictating') {
+      companionVoiceOwnerWindowId = context.senderId;
+    } else if (companionVoiceOwnerWindowId === context.senderId) {
+      companionVoiceOwnerWindowId = undefined;
+    }
     quickInput.setNativeVoiceTelemetry({
       phase,
       muted: payload?.muted === true,
@@ -5158,7 +5225,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }, 'screen-companion-realtime');
   companionRealtime = new DesktopPetRealtime({
     owns: id => quickInput.ownsWebContents(id) || (quickInput.isNativePanelAvailable() && mainWindows.has(id)),
-    visible: () => quickInput.isVisible() || (quickInput.isNativePanelAvailable() && Boolean(computerUse?.nativeOverlay.available)),
+    visible: () => quickInput.isVisible(),
     beforeStart: () => {
       if (petRealtime?.reserved() || chatRealtime?.reserved() || chatVoiceRequestId !== undefined) {
         throw new IpcHandlerError('VOICE_BUSY', 'Another voice conversation is already active');
@@ -5341,6 +5408,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     onPhaseChange: phase => {
       const live = phase === 'connecting' || phase === 'active';
       quickInput.setBackgroundThrottling(!live);
+      if (quickInput.isNativePanelAvailable()) {
+        setCompanionMainBackgroundThrottling(!live);
+      }
       if (!live) {
         companionVoicePhase = 'idle';
         lastSyncedRealtimeContextDigest = '';
@@ -5654,6 +5724,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       void browserAnnotations.releaseWindow(id).catch(error => log.write('browser-annotation-cleanup', String(error)));
       sessions.releaseViewOwner(id);
       void chatRealtime?.release(id).catch(error => log.write('voice-chat-cleanup', String(error)));
+      const ownedCompanionVoice = companionRealtime?.activeOwnerId() === id || companionVoiceOwnerWindowId === id;
+      void companionRealtime?.release(id).catch(error => log.write('companion-realtime-cleanup', String(error)));
+      companionUnthrottledWindowIds.delete(id);
+      if (ownedCompanionVoice) {
+        if (companionVoiceOwnerWindowId === id) companionVoiceOwnerWindowId = undefined;
+        quickInput.setNativeVoiceTelemetry({ phase: 'inactive', muted: false, activity: 'idle', audioLevel: 0 });
+      }
       releaseChatVoiceLease(id);
       voicePresentation?.releaseOwner(id);
       nativeContentFind.closeOwner(id);

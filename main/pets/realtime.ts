@@ -149,6 +149,8 @@ export class DesktopPetRealtime {
   constructor(private readonly deps: PetRealtimeDependencies) {}
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
   reserved(): boolean { return this.value.phase !== 'inactive'; }
+  activeOwnerId(): number | undefined { return this.call?.ownerId; }
+  lastOwnerId(): number | undefined { return this.lastOwner; }
   postStopPrewarmCount(): number { return this.postStopPrewarms; }
   private owner(id: number, visible = true): void {
     if (this.closed || !this.deps.owns(id) || visible && !this.deps.visible(id) || this.call && this.call.ownerId !== id) throw new IpcHandlerError('RESOURCE_NOT_OWNED', 'The caller does not own this voice session');

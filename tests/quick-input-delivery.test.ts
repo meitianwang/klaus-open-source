@@ -9,7 +9,9 @@ import {
   computeQuickInputFormSize,
   extractQuickInputOffset,
   extractQuickInputErrorText,
+  formatNativeReplyPreview,
 } from '../main/app/quick-input';
+import { DesktopPetRealtime } from '../main/pets/realtime';
 import { DesktopShortcuts } from '../main/app/shortcuts';
 import { buildLoginItemSettings, shouldStartHidden } from '../main/app/login-item';
 import { filterActivationArgv, instanceActivation } from '../main/native/instance-guard';
@@ -627,14 +629,63 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.focusInput, true, 'expanding from click forwards focusInput=true for NSTextField IME');
   darwinRuntime.setNativeReplyText('已打开 Safari 并定位到目标页面。');
   assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.replyText, '已打开 Safari 并定位到目标页面。', 'normal agent text reply reaches nativePanel.sync');
-  await darwinRuntime.hide();
+  // D2-FIX-07: >800-char reply preserves coherent start (never slices last 600 then first 260 into a mid-sentence fragment),
+  // clears cleanly on new turn and on native hide, and invokes onNativeHide for voice release.
+  const longReply = `${'第一句完整结论：已定位目标开关。'.repeat(20)}${'后续补充说明内容。'.repeat(60)}`;
+  assertEqual(longReply.length > 800, true, 'test reply exceeds 800 characters');
+  const formattedLong = formatNativeReplyPreview(longReply);
+  assertEqual(formattedLong.startsWith('第一句完整结论：已定位目标开关。'), true, 'D2-FIX-07: >800-char reply preserves coherent beginning');
+  assertEqual(formattedLong.length <= 260 && formattedLong.endsWith('…'), true, 'D2-FIX-07: >800-char reply caps cleanly at 260 chars with ellipsis');
+  darwinRuntime.setNativeReplyText(longReply);
+  assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.replyText, formattedLong, 'D2-FIX-07: setNativeReplyText forwards coherent head preview');
+  darwinRuntime.setNativeReplyText('');
+  assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.replyText, '', 'D2-FIX-07: new turn explicitly clears stale native reply on native panel');
+  darwinRuntime.setNativeReplyText('这一轮的新回复');
 
-  // D2-FIX-03: Ordinary Quick Input (`surface: 'quick-input'`) opens the full Electron Quick Input window.
+  // D2-FIX-03: Opening ordinary Quick Input while native companion capsule is visible keeps both surfaces distinct,
+  // and toggling ordinary Quick Input hides ONLY the Electron window without closing the native capsule.
   const quickRes = await darwinRuntime.show({ surface: 'quick-input' });
   assertEqual(quickRes.ok, true, 'ordinary Quick Input opens Electron window on macOS without being hijacked');
   assertEqual(electronWindowsCreated, 1, 'ordinary Quick Input created its Electron BrowserWindow');
   assertEqual(darwinRuntime.isUsingNativePanel(), false, 'ordinary Quick Input does not report companion native panel active');
+  await darwinRuntime.toggle({ surface: 'quick-input' });
+  assertEqual(darwinRuntime.isUsingNativePanel('companion'), true, 'toggling ordinary Quick Input preserves companion native panel routing');
+  await darwinRuntime.hide(undefined, undefined, 'companion');
+  assertEqual(darwinRuntime.isVisible(), false, 'explicit companion hide closes native capsule');
   await darwinRuntime.shutdown();
+
+  // D2-FIX-01: Hangup must call releaseActive() (NEVER close()) so subsequent realtime calls can re-negotiate,
+  // and visible() must reflect actual capsule visibility (false when hidden).
+  let capsuleVisible = true;
+  let negotiateCount = 0;
+  const companionRt = new DesktopPetRealtime({
+    owns: id => id === 42,
+    visible: () => capsuleVisible,
+    availability: async () => ({ available: true, protocol: 'v1', transcriptSource: 'engine' }),
+    prepare: async () => ({ sessionId: 'comp-s1', engineId: 'eng-s1', authMode: 'codex', protocol: 'v1' }),
+    request: async method => {
+      if (method === 'session/realtimeStart') {
+        negotiateCount += 1;
+        return { ok: true, callId: `call-${negotiateCount}`, answerSdp: 'v=0\r\n', transport: 'webrtc', protocol: 'v1', transcriptSource: 'engine' };
+      }
+      return { ok: true, callId: '', answerSdp: '', transport: 'webrtc', protocol: 'v1', transcriptSource: 'engine' };
+    },
+    emit: () => {},
+  });
+  const firstNeg = await companionRt.negotiate(42, { requestId: 'req-1', offerSdp: 'v=0\r\n', targetSessionId: 'comp-s1', microphoneMuted: false, speakerMuted: false });
+  assertEqual(firstNeg.requestId, 'req-1', 'D2-FIX-01: initial realtime negotiate succeeds');
+  assertEqual(companionRt.activeOwnerId(), 42, 'D2-FIX-01: activeOwnerId tracks owning main window');
+  await companionRt.releaseActive();
+  assertEqual(companionRt.reserved(), false, 'D2-FIX-01: releaseActive resets call without permanently closing');
+  const secondNeg = await companionRt.negotiate(42, { requestId: 'req-2', offerSdp: 'v=0\r\n', targetSessionId: 'comp-s1', microphoneMuted: false, speakerMuted: false });
+  assertEqual(secondNeg.requestId, 'req-2', 'D2-FIX-01: re-negotiating after hangup releaseActive succeeds');
+  await companionRt.releaseActive();
+  capsuleVisible = false;
+  await assertRejects(
+    () => companionRt.negotiate(42, { requestId: 'req-3', offerSdp: 'v=0\r\n', targetSessionId: 'comp-s1', microphoneMuted: false, speakerMuted: false }),
+    'D2-FIX-01: hidden capsule rejects realtime negotiation when visible() is false',
+  );
+  await companionRt.close();
 
   // Verify non-darwin preserves Electron fallback cleanly.
   let winCreated = 0;

@@ -652,10 +652,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       && !yieldBarOwner
       && Boolean(overlayOwner && policy.isCompanionSession(overlayOwner))
       && policy.get().companionFocusLock === true;
-    // Inline typing in the native companion capsule now uses a real NSTextField with
-    // hybrid key focus and full CJK/IME support; never arm global VirtualInputRouter
-    // for expanded composer typing so other apps never have keystrokes swallowed (D2-FIX-02).
-    const want = !closing && controlFocusLock;
+    // When the macOS native non-activating NSPanel is available, focus isolation is
+    // enforced natively by NSWindowStyleMaskNonactivatingPanel and inline typing uses
+    // hybrid-focus NSTextInputClient; never arm the global kCGHIDEventTap VirtualInputRouter
+    // on top of it so neither other apps nor the native IME view ever have keystrokes swallowed.
+    const want = !closing && !nativeOverlay.available && controlFocusLock;
     setVirtualInputRoutingNative(want);
   };
   const syncWorkspaceSettings = (): void => {

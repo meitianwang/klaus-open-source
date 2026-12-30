@@ -3036,6 +3036,13 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
         return event;
     }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+    // Never swallow physical or IME keystrokes when the native AppKit companion input
+    // holds key focus, nor hijack unrelated applications while the native non-activating
+    // glass capsule is visible (hybrid focus handles inline typing directly without a
+    // global HID key swallow tap).
+    if (KlausOverlayIsInputFocused()) {
+        return event;
+    }
     int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     CGEventFlags flags = CGEventGetFlags(event);
     BOOL hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
@@ -3052,6 +3059,9 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
     }
     if (hasCmd && hasShift && keyCode == 47) return event;
     if (hasCmd && (keyCode == 48 || keyCode == 49 || keyCode == 12)) return event;
+    if (KlausOverlayIsIslandVisible()) {
+        return event;
+    }
     if (type == kCGEventKeyUp) {
         // Swallow matching key-up for routed physical keys so the target app stays clean.
         return NULL;
@@ -3081,8 +3091,16 @@ static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType typ
 
 static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
     BOOL enable = [args[@"enabled"] isKindOfClass:NSNumber.class] && [args[@"enabled"] boolValue];
+    BOOL islandVisible = KlausOverlayIsIslandVisible();
+    BOOL inputFocused = KlausOverlayIsInputFocused();
     if (enable == VirtualInputRoutingEnabled) {
-        return @{@"enabled": (VirtualInputRoutingEnabled ? @YES : @NO), @"tapActive": (VirtualInputTap != NULL ? @YES : @NO)};
+        return @{
+            @"enabled": (VirtualInputRoutingEnabled ? @YES : @NO),
+            @"tapActive": (VirtualInputTap != NULL ? @YES : @NO),
+            @"nativeOverlayActive": islandVisible ? @YES : @NO,
+            @"inputFocused": inputFocused ? @YES : @NO,
+            @"swallowsExternalKeys": (VirtualInputRoutingEnabled && !islandVisible && !inputFocused) ? @YES : @NO,
+        };
     }
     if (enable) {
         if (!VirtualInputTap) {
@@ -3112,7 +3130,13 @@ static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
             VirtualInputTap = NULL;
         }
     }
-    return @{@"enabled": (VirtualInputRoutingEnabled ? @YES : @NO), @"tapActive": (VirtualInputTap != NULL ? @YES : @NO)};
+    return @{
+        @"enabled": (VirtualInputRoutingEnabled ? @YES : @NO),
+        @"tapActive": (VirtualInputTap != NULL ? @YES : @NO),
+        @"nativeOverlayActive": islandVisible ? @YES : @NO,
+        @"inputFocused": inputFocused ? @YES : @NO,
+        @"swallowsExternalKeys": (VirtualInputRoutingEnabled && !islandVisible && !inputFocused) ? @YES : @NO,
+    };
 }
 
 static CFMachPortRef CompanionGestureTap = NULL;

@@ -194,4 +194,82 @@ describe('ScreenCompanionVoiceHost (D2-FIX-01)', () => {
 
     await h.host.dispose();
   });
+
+  test('pttEnd or stop arriving while getUserMedia is pending releases late microphone stream without starting dictation', async () => {
+    let resolveStream!: (stream: MediaStream) => void;
+    let markStreamRequested!: () => void;
+    const streamRequested = new Promise<void>(resolve => { markStreamRequested = resolve; });
+    let lateTracksStopped = 0;
+    let pipelineStarted = 0;
+
+    const host = new ScreenCompanionVoiceHost({
+      bridge: {
+        realtimeAvailability: async () => ({ available: false, reason: 'unavailable' }),
+        realtimeState: async () => ({
+          generation: 1,
+          available: false,
+          phase: 'inactive',
+          activity: 'inactive',
+          microphoneMuted: false,
+          speakerMuted: false,
+          transcript: [],
+        }),
+        negotiateRealtime: async () => { throw new Error('unused'); },
+        endRealtime: async () => ({
+          generation: 1,
+          available: false,
+          phase: 'inactive',
+          activity: 'inactive',
+          microphoneMuted: false,
+          speakerMuted: false,
+          transcript: [],
+        }),
+        realtimeControl: async () => ({
+          generation: 1,
+          available: false,
+          phase: 'inactive',
+          activity: 'inactive',
+          microphoneMuted: false,
+          speakerMuted: false,
+          transcript: [],
+        }),
+        sendTelemetry: async () => ({ ok: true }),
+        onRealtimeEvent: () => () => {},
+        onRealtimeSessionUpdate: () => () => {},
+        onCommand: () => () => {},
+      },
+      dictation: {
+        config: async () => ({ source: 'system', enabled: true }),
+        micPermission: async () => ({ granted: true, status: 'granted' }),
+        transcribe: async () => ({ text: 'should never run' }),
+        cancel: async () => ({ ok: true }),
+      },
+      requestMediaStream: () => {
+        markStreamRequested();
+        return new Promise<MediaStream>(resolve => { resolveStream = resolve; });
+      },
+      createDictationPipeline: () => ({
+        start: async () => { pipelineStarted += 1; },
+        stop: async () => {},
+        cancel: async () => {},
+      }),
+    });
+
+    const pttStartPromise = host.handleCommand({ action: 'pttStart' });
+    await streamRequested;
+
+    // User releases PTT before getUserMedia resolves.
+    await host.handleCommand({ action: 'pttEnd' });
+
+    // Now getUserMedia resolves late — its tracks MUST be stopped immediately and pipeline never started.
+    resolveStream({
+      getTracks: () => [{ stop: () => { lateTracksStopped += 1; } }],
+    } as unknown as MediaStream);
+    await pttStartPromise;
+
+    expect(lateTracksStopped).toBe(1);
+    expect(pipelineStarted).toBe(0);
+    expect(host.snapshot().dictationActive).toBe(false);
+    await host.dispose();
+  });
 });
