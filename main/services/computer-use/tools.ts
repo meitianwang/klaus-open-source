@@ -1397,7 +1397,7 @@ export const COMPUTER_USE_TOOLS = [
 export const COMPANION_CORE_TOOLS = [
   {
     name: 'get_desktop_screenshot',
-    description: 'Capture current desktop frame with live cursor.',
+    description: 'Desktop and cursor.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1409,7 +1409,7 @@ export const COMPANION_CORE_TOOLS = [
   },
   {
     name: 'batch_actions',
-    description: 'Run 1-16 desktop steps atomically (click/move/drag/scroll/type_text/press_key/paste/window_frame/focus_app/wait/confirm) and return one fresh frame.',
+    description: '1-16 steps: click/move/drag/scroll/type_text/press_key/paste/window_frame/focus_app/wait/confirm.',
     inputSchema: {
       type: 'object',
       required: ['steps'],
@@ -1455,7 +1455,7 @@ export const COMPANION_CORE_TOOLS = [
   },
   {
     name: 'open_app',
-    description: 'Focus or launch an app and return a fresh frame.',
+    description: 'Focus or launch.',
     inputSchema: {
       type: 'object',
       required: ['app'],
@@ -1464,7 +1464,7 @@ export const COMPANION_CORE_TOOLS = [
   },
   {
     name: 'open_url',
-    description: 'Open an http(s) URL in the default browser.',
+    description: 'HTTP(S) only.',
     inputSchema: {
       type: 'object',
       required: ['url'],
@@ -1473,7 +1473,7 @@ export const COMPANION_CORE_TOOLS = [
   },
   {
     name: 'show_screen_guide',
-    description: 'Draw or clear on-screen highlight/arrow/platter guides.',
+    description: 'Highlight/arrow/platter.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -18,7 +18,7 @@ import { extract12BandLogSpectrum } from '../quick-input-helpers';
 import { DictationPipeline, type PipelineTransport } from './voice-pipeline';
 
 export type CompanionVoiceCommand = {
-  action: 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
+  action: 'prewarm' | 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
   muted?: boolean;
   sessionId?: string;
   autoVoice?: boolean;
@@ -67,7 +67,7 @@ export interface ScreenCompanionVoiceHostDeps {
   dictation?: ScreenCompanionDictationBridge;
   createRealtimeClient?: (options: RealtimeVoiceOptions) => Pick<
     PetRealtimeClient,
-    'start' | 'stop' | 'microphone' | 'interrupt' | 'dispose' | 'applyState' | 'audio' | 'speechStarted' | 'sendSessionUpdate' | 'snapshot'
+    'start' | 'stop' | 'microphone' | 'interrupt' | 'dispose' | 'applyState' | 'audio' | 'speechStarted' | 'sendSessionUpdate' | 'snapshot' | 'reservePeer'
   >;
   createDictationPipeline?: (options: ConstructorParameters<typeof DictationPipeline>[0]) => Pick<
     DictationPipeline,
@@ -242,6 +242,10 @@ export class ScreenCompanionVoiceHost {
     if (this.disposed || !command) return;
     if (command.sessionId) this.activeSessionId = command.sessionId;
     switch (command.action) {
+      case 'prewarm':
+        // Local SDP/ICE only. Never acquire audio tracks or start a call on show.
+        if (this.realtimeState.phase === 'inactive' && !this.dictationActive) this.ensureRealtimeClient().reservePeer();
+        return;
       case 'start':
       case 'doubleTap':
         await this.startVoice(command.sessionId);
@@ -310,7 +314,7 @@ export class ScreenCompanionVoiceHost {
     if (this.dictationActive) {
       await this.cancelDictation();
     }
-    if (this.realtimeClient && (this.realtimeState.phase === 'active' || this.realtimeState.phase === 'connecting')) {
+    if (this.realtimeClient) {
       try {
         await this.realtimeClient.stop(true);
       } catch {

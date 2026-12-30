@@ -184,6 +184,7 @@ export interface ComputerUseDependencies {
   availableModelsForSource?(source: string): Promise<readonly SameSourceCatalogModel[]> | readonly SameSourceCatalogModel[];
   /** Privacy-minimized local action ledger sink. */
   onLedgerEntry?(entry: ComputerUseLedgerInput): void;
+  onActionStarted?(sessionId: string, dsl: boolean): (() => void) | undefined;
   /** Optional fast-track text/AX screening helper (`feature_models.computer_use_fast`). */
   fastTrack?: Pick<ComputerUseFastTrack, 'configuredTarget' | 'screenAccessibilityTargets'>
     & Partial<Pick<ComputerUseFastTrack, 'hasMultimodalTrack' | 'screenVisualTargets'>>;
@@ -455,6 +456,7 @@ const PURE_APP_LAUNCH_ZH_RE = /^(?:帮我|请|麻烦)?(?:打开|启动|切到|�
 const PURE_APP_LAUNCH_EN_RE = /^(?:please\s+)?(?:open|launch|switch\s+to|focus)\s+[A-Za-z0-9 ._-]{1,32}[.!]?$/i;
 const PURE_LOCAL_CLOCK_ZH_RE = /^(?:请问|告诉我|帮我查一下)?(?:今天|现在)?(?:是)?(?:几月几号|几号|什么日期|星期几|周几|礼拜几|几点(?:了|钟)?|什么时间|日期和?时间)[？?。！!]?$/;
 const PURE_LOCAL_CLOCK_EN_RE = /^(?:what(?:'s| is)\s+(?:today(?:'s)?\s+date|the\s+(?:date|time|day(?:\s+of\s+the\s+week)?))|what\s+time\s+is\s+it|what\s+day\s+is\s+(?:it|today))[?.!]*$/i;
+const PURE_FOREGROUND_RE = /^(?:(?:当前|现在)(?:前台|正在使用的)?(?:应用|程序|窗口)(?:是哪个|是什么)|(?:哪个|什么)(?:应用|窗口)在前台|what (?:app|window) is (?:active|in (?:the )?foreground))[？?。！!]*$/i;
 const VISUAL_INTENT_RE = /(?:屏幕|画面|窗口|截屏|截图|右上角|左上角|菜单栏|看看|看下|帮我看|点击|打开|切换|screen|window|screenshot|look|click|open|check)/i;
 const COMPOUND_ACTION_RE = /(?:并|并且|然后|再去|再帮|给他|给她|给|发送|发消息|点击|点一下|输入|搜索|查找|看看|帮我看|回复|删除|关闭|截图|\band\b|\bthen\b|\bclick\b|\bsend\b|\bsearch\b|\btype\b|\breply\b)/i;
 
@@ -466,6 +468,7 @@ const COMPOUND_ACTION_RE = /(?:并|并且|然后|再去|再帮|给他|给她|给
 export function shouldCaptureCompanionFirstFrame(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
+  if (PURE_FOREGROUND_RE.test(trimmed)) return false;
   if (!COMPOUND_ACTION_RE.test(trimmed) && (PURE_APP_LAUNCH_ZH_RE.test(trimmed) || PURE_APP_LAUNCH_EN_RE.test(trimmed))) {
     return false;
   }
@@ -913,6 +916,29 @@ export class ComputerUseConnector {
   private lastCapturedForegroundSelector?: string;
   private cachedForeground?: { appName: string; bundleId?: string; windowTitle?: string; atMs: number };
   constructor(private readonly deps: ComputerUseDependencies) {}
+  private async dispatch(
+    sessionId: string, request: NativeRequest, signal: AbortSignal, dsl = false,
+  ): Promise<unknown> {
+    signal.throwIfAborted();
+    const action = request.method === 'activate' || request.method === 'windowFrame'
+      || request.method === 'desktopAction' || request.method === 'action'
+      || (request.method === 'batchExecute' && Array.isArray(request.args.steps)
+        && request.args.steps.some(step => object(step).kind !== 'wait'));
+    const done = action ? this.deps.onActionStarted?.(sessionId, dsl) : undefined;
+    try {
+      const result = await this.deps.backend.request(request, signal);
+      if (dsl && request.method === 'batchExecute') {
+        const row = object(result);
+        if (row.displayChanged === true || row.ok === false ||
+          (Array.isArray(row.steps) && row.steps.some(step => object(step).aborted === true || object(step).ok === false))) {
+          throw new Error('Desktop action did not complete; check the current display before continuing');
+        }
+      }
+      return result;
+    } finally {
+      done?.();
+    }
+  }
   setCachedForegroundContext(fg?: { appName: string; bundleId?: string; windowTitle?: string }): void {
     if (!fg || (!fg.appName && !fg.bundleId)) return;
     if (fg.bundleId && computerUseSafetyForbidden({ input: fg.bundleId, bundleId: fg.bundleId })) return;
@@ -981,7 +1007,7 @@ export class ComputerUseConnector {
     };
     const invoke = async (method: NativeRequest['method'], values: Row, signal = controller.signal): Promise<unknown> => {
       current(); signal.throwIfAborted();
-      const result = await this.deps.backend.request({ resourceId: owner.resourceId, operationId: randomUUID(), generation: owner.generation,
+      const result = await this.dispatch(context.sessionId, { resourceId: owner.resourceId, operationId: randomUUID(), generation: owner.generation,
         sequence: ++owner.sequence, method, args: { ...values, ...(restricted ? { friendTaskRestricted: true } : {}) } }, signal);
       current(); signal.throwIfAborted(); return result;
     };
@@ -2966,7 +2992,8 @@ export class ComputerUseConnector {
         if (!this.deps.openUrl) {
           throw new Error('External URL opener is unavailable on this host');
         }
-        await this.deps.openUrl(safeUrl);
+        const done = this.deps.onActionStarted?.(context.sessionId, false);
+        try { await this.deps.openUrl(safeUrl); } finally { done?.(); }
         ledgerMeta.targetSummary = `open_url ${safeUrl.slice(0, 100)}`;
         return {
           content: [{ type: 'text', text: `Opened ${safeUrl} in the default browser.` }],
@@ -3693,6 +3720,7 @@ export class ComputerUseConnector {
     sessionId: string,
     action: { kind: string; payload: Row; requiresConfirmation?: boolean; rawLine?: string },
     signal: AbortSignal,
+    turnId?: string,
   ): Promise<void> {
     if (signal.aborted) throw new Error('Streaming DSL action aborted');
     const settings = this.deps.policy.sessionSettings(sessionId);
@@ -3724,7 +3752,9 @@ export class ComputerUseConnector {
         throw new Error('External URL opener is unavailable on this host');
       }
       await this.deps.guardInteraction?.(sessionId, signal);
-      await this.deps.openUrl(parsed.toString());
+      signal.throwIfAborted();
+      const done = this.deps.onActionStarted?.(sessionId, true);
+      try { await this.deps.openUrl(parsed.toString()); } finally { done?.(); }
       return;
     }
 
@@ -3752,14 +3782,16 @@ export class ComputerUseConnector {
         this.deps.policy.guardInput(sessionId, alias);
         resolved = await resolveApp(alias);
       }
-      await this.deps.backend.request({
+      this.deps.policy.guardInput(sessionId, resolved.name);
+      if (resolved.bundleId) this.deps.policy.guardInput(sessionId, resolved.bundleId);
+      await this.dispatch(sessionId, {
         resourceId: owner.resourceId,
         operationId: randomUUID(),
         generation: owner.generation,
         sequence: ++owner.sequence,
         method: 'activate',
         args: { app: resolved, inputAction: false },
-      }, signal);
+      }, signal, true);
       return;
     }
 
@@ -3793,22 +3825,25 @@ export class ComputerUseConnector {
           method: 'resolve',
           args: { input: selector },
         }, signal));
+        this.deps.policy.guardInput(sessionId, resolved.name);
+        if (resolved.bundleId) this.deps.policy.guardInput(sessionId, resolved.bundleId);
         frameArgs.app = resolved;
       } else {
         const fg = this.cachedForeground && (Date.now() - this.cachedForeground.atMs) <= 5000
           ? this.cachedForeground
           : await this.captureForegroundContext().catch(() => undefined);
-        if (fg?.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
+        if (!fg) throw new Error('No safe foreground window to reposition');
+        if (fg.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
         if (fg?.appName) this.deps.policy.guardInput(sessionId, fg.appName);
       }
-      await this.deps.backend.request({
+      await this.dispatch(sessionId, {
         resourceId: owner.resourceId,
         operationId: randomUUID(),
         generation: owner.generation,
         sequence: ++owner.sequence,
         method: 'windowFrame',
         args: frameArgs,
-      }, signal);
+      }, signal, true);
       return;
     }
 
@@ -3821,9 +3856,12 @@ export class ComputerUseConnector {
     await this.deps.waitIfSoftYielding?.(sessionId, signal);
     if (signal.aborted) throw new Error('Streaming DSL action aborted');
 
+    let targetApp: { pid?: number; bundleId?: string } | undefined;
     if (action.kind !== 'wait') {
       const fg = await this.captureForegroundContext().catch(() => undefined);
+      if (turnId && !fg) throw new Error('No safe foreground window for this desktop action');
       if (fg) {
+        targetApp = { pid: fg.pid, bundleId: fg.bundleId };
         if (fg.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
         if (fg.appName) this.deps.policy.guardInput(sessionId, fg.appName);
       }
@@ -3865,26 +3903,39 @@ export class ComputerUseConnector {
       }
     }
 
+    const map = (x: unknown, y: unknown): { x: number; y: number } => {
+      const frame = turnId && this.resolveTurnDesktop(sessionId, owner, turnId);
+      if (!frame || frame.secureInputActive || !frame.capturedAtMs ||
+        Date.now() - frame.capturedAtMs > COMPANION_PREFRAME_TTL_MS ||
+        (this.deps.isFrameFresh && !this.deps.isFrameFresh(sessionId, frame.capturedAtMs))) {
+        throw new Error('A fresh screen frame is required for a pointer action');
+      }
+      const mapped = desktopActionValues('desktop_move', { x, y }, frame);
+      return { x: mapped.x as number, y: mapped.y as number };
+    };
     const step: Row = (() => {
       switch (action.kind) {
-        case 'move': return { kind: 'move', x: p.x, y: p.y };
-        case 'click': return { kind: 'click', ...(typeof p.x === 'number' ? { x: p.x, y: p.y } : {}), button: p.button ?? 'left', clickCount: p.clickCount ?? 1 };
-        case 'drag': return { kind: 'drag', x: p.fromX, y: p.fromY, toX: p.toX, toY: p.toY };
-        case 'scroll': return { kind: 'scroll', x: p.x, y: p.y, deltaX: p.deltaX ?? 0, deltaY: p.deltaY ?? 0 };
+        case 'move': return { kind: 'move', ...map(p.x, p.y) };
+        case 'click': return { kind: 'click', ...map(p.x, p.y), mouse_button: p.button ?? 'left', click_count: p.clickCount ?? 1 };
+        case 'drag': {
+          const from = map(p.fromX, p.fromY), to = map(p.toX, p.toY);
+          return { kind: 'drag', path: [from, to], from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y };
+        }
+        case 'scroll': return { kind: 'scroll', ...map(p.x, p.y), delta_x: p.deltaX ?? 0, delta_y: p.deltaY ?? 0 };
         case 'type': return { kind: 'type', text: p.text ?? '' };
         case 'key': return { kind: 'key', key: p.combo ?? p.key ?? '' };
         case 'wait': return { kind: 'wait', durationMs: p.durationMs ?? 50 };
-        default: return { kind: 'wait', durationMs: 10 };
+        default: throw new Error('Unsupported streaming action');
       }
     })();
 
-    if (action.kind === 'move' && typeof p.x === 'number' && typeof p.y === 'number') {
-      this.deps.onPointerActivity?.({ kind: 'move', point: { x: p.x, y: p.y }, space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
-    } else if (action.kind === 'click' && typeof p.x === 'number' && typeof p.y === 'number') {
-      this.deps.onPointerActivity?.({ kind: 'click', point: { x: p.x, y: p.y }, button: p.button === 'right' ? 'right' : 'left', space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
+    if (action.kind === 'move' && typeof step.x === 'number' && typeof step.y === 'number') {
+      this.deps.onPointerActivity?.({ kind: 'move', point: { x: step.x, y: step.y }, space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
+    } else if (action.kind === 'click' && typeof step.x === 'number' && typeof step.y === 'number') {
+      this.deps.onPointerActivity?.({ kind: 'click', point: { x: step.x, y: step.y }, button: p.button === 'right' ? 'right' : 'left', space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
     }
 
-    await this.deps.backend.request({
+    await this.dispatch(sessionId, {
       resourceId: owner.resourceId,
       operationId: randomUUID(),
       generation: owner.generation,
@@ -3892,10 +3943,26 @@ export class ComputerUseConnector {
       method: 'batchExecute',
       args: {
         steps: [step],
-        pointerBackend: 'auto',
+        // A streamed action has no enclosing desktop batch lease. Preserve
+        // native foreground identity, click-through and mouse-held guards.
+        ...(targetApp ? { app: targetApp } : {}),
+        pointerBackend: 'cgEvent',
         captureTailFrame: false,
       },
-    }, signal);
+    }, signal, true);
+  }
+  primeCompanionFrame(sessionId: string, frame: { width: number; height: number; capturedAtMs: number }, bounds: Bounds): void {
+    if (this.closing || !sessionId || !this.deps.policy.isCompanionSession(sessionId)) return;
+    if (!this.owners.has(sessionId)) this.attachSession(sessionId);
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing) return;
+    owner.pendingPreFrame = {
+      capturedAtMs: frame.capturedAtMs,
+      desktop: {
+        app: null, screenshot: { width: frame.width, height: frame.height, bounds },
+        virtualBounds: bounds, source: { width: bounds.width, height: bounds.height },
+      },
+    };
   }
   private resolveTurnDesktop(sessionId: string, owner: Owner, turnId: string): Owner['desktop'] {
     if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
@@ -4004,7 +4071,7 @@ export class ComputerUseConnector {
    * summon context. Strictly returns undefined for privacy-protected apps,
    * private browsing windows, or active Secure Input.
    */
-  async captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string } | undefined> {
+  async captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string; pid?: number } | undefined> {
     if (this.closing) return undefined;
     try {
       const result = object(await this.deps.backend.request({
@@ -4030,6 +4097,7 @@ export class ComputerUseConnector {
       this.lastCapturedForegroundSelector = bundleId ? `bundle:${bundleId}` : appName;
       const snapshot = {
         appName: appName || bundleId!,
+        ...(typeof result.pid === 'number' && result.pid > 0 ? { pid: result.pid } : {}),
         ...(bundleId ? { bundleId } : {}),
         ...(windowTitle ? { windowTitle: windowTitle.slice(0, 160) } : {}),
       };

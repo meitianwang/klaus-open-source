@@ -858,7 +858,29 @@ h.test('Batch 1 fixup regressions: logical coordinate label, list_apps privacy f
   strict.ok(macHelper.includes('GuardDesktopIdentity(args, frontBefore)'));
   strict.ok(macHelper.includes('GuardNoMouseHeld()'));
   strict.ok(macHelper.includes('IsPrivateBrowsingTitleForBundle(fgTitle, frontBefore.bundleIdentifier)'));
-  strict.ok(macHelper.includes('win.windowLayer >= 0'));
+  // Redaction now consumes ordered window-server rows, not SCWindow layers.
+  // A floating password prompt must still be protected while a desktop background is ignored.
+  if (process.platform === 'darwin') {
+    const native = new NativeComputerUse({
+      command: { executable: join(desktopRoot, 'resources/computer-use', `darwin-${process.arch}`, 'klaus-computer-use-helper') },
+      autoUnlockEnabled: () => false,
+    });
+    try {
+      await native.initialize();
+      const redacted = await native.request({
+        resourceId: 'desktop-privacy', operationId: 'layers', generation: 1, sequence: 1,
+        method: 'evaluatePrivacyRedaction',
+        args: { windows: [-1, 0, 10].map((layer, index) => ({
+          ownerPid: 90001 + index, bundleId: 'com.apple.passwords', layer,
+          bounds: { x: index * 180, y: 40, width: 120, height: 100 },
+        })) },
+      }, AbortSignal.timeout(3000)) as { protectedWindowCount: number; rects: { x: number }[] };
+      strict.equal(redacted.protectedWindowCount, 2);
+      strict.deepEqual(redacted.rects.map(rect => rect.x).sort((a, b) => a - b), [180, 360]);
+    } finally {
+      strict.equal((await native.close()).complete, true);
+    }
+  }
   strict.ok(macHelper.includes('CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)'));
   strict.ok(macHelper.includes('CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kc)'));
   strict.ok(macHelper.includes('BOOL unlocked = isRelease ? NO : GuardInteraction(args);'));

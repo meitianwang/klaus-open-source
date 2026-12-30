@@ -45,7 +45,8 @@ function isFenceCloseLine(trimmed: string, kind: FenceKind): boolean {
 function looksLikePartialFencePrefix(fragment: string): boolean {
   if (!fragment) return false;
   const trimmedStart = fragment.replace(/^[ \t]+/, '');
-  if (!trimmedStart) return false;
+  if (!trimmedStart) return true;
+  if (isFenceOpenLine(trimmedStart.trimEnd())) return true;
   if ('<<<ACTION_DSL'.startsWith(trimmedStart.toUpperCase())) return true;
   if ('```action-dsl'.startsWith(trimmedStart.toLowerCase())) return true;
   if ('```action_dsl'.startsWith(trimmedStart.toLowerCase())) return true;
@@ -59,6 +60,7 @@ export class CompanionTurnDslStream {
   private activeFence: FenceKind | null = null;
   private lineBuffer = '';
   private discardingOversizeLine = false;
+  private proseLineStarted = false;
   private dslLineCount = 0;
   private dslDispatchedBeforeCompletionCount = 0;
   private firstDslDispatchedAtMs: number | null = null;
@@ -95,6 +97,7 @@ export class CompanionTurnDslStream {
     ) {
       const prose = this.lineBuffer;
       this.lineBuffer = '';
+      this.proseLineStarted = true;
       this.callbacks.onProseDelta?.(prose);
     }
   }
@@ -142,6 +145,7 @@ export class CompanionTurnDslStream {
         // Flush prose outside a fence rather than dropping normal reply text.
         const out = this.lineBuffer + fragment;
         this.lineBuffer = '';
+        this.proseLineStarted = true;
         this.callbacks.onProseDelta?.(out);
       } else {
         this.lineBuffer = '';
@@ -163,7 +167,9 @@ export class CompanionTurnDslStream {
     const trimmed = rawLine.trim();
 
     if (!this.activeFence) {
-      const opened = isFenceOpenLine(trimmed);
+      // A delta boundary in ordinary prose is not a new command line.
+      const opened = this.proseLineStarted ? null : isFenceOpenLine(trimmed);
+      this.proseLineStarted = false;
       if (opened) {
         this.activeFence = opened;
         return;
@@ -179,7 +185,7 @@ export class CompanionTurnDslStream {
       return;
     }
 
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
+    if (!hadNewline || !trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) {
       return;
     }
 

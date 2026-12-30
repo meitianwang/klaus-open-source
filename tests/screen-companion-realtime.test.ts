@@ -392,9 +392,12 @@ async function run(): Promise<void> {
   assert.equal(shouldCaptureCompanionFirstFrame('open Safari'), false, 'English app launch skips pre-frame capture');
   assert.equal(shouldCaptureCompanionFirstFrame('帮我点击右上角的发送按钮'), true, 'visual click instruction requests pre-frame capture');
   const runtimeSrc = readFileSync(join(__dirname, '../../main/app/runtime.ts'), 'utf8');
-  const taskQueuedIdx = runtimeSrc.indexOf("event.kind === 'task.queued' || event.kind === 'task.started'");
-  assert.ok(taskQueuedIdx > 0, 'located task.queued handler in runtime.ts');
-  const taskQueuedSlice = runtimeSrc.slice(taskQueuedIdx, taskQueuedIdx + 240);
+  const taskQueuedIdx = runtimeSrc.indexOf("event.kind === 'task.queued'");
+  const taskStartedIdx = runtimeSrc.indexOf("event.kind === 'task.started'", taskQueuedIdx);
+  const taskSupersededIdx = runtimeSrc.indexOf("event.kind === 'task.superseded'", taskStartedIdx);
+  assert.ok(taskQueuedIdx > 0 && taskStartedIdx > taskQueuedIdx && taskSupersededIdx > taskStartedIdx,
+    'located the queued and started handlers in runtime.ts');
+  const taskQueuedSlice = runtimeSrc.slice(taskQueuedIdx, taskSupersededIdx);
   assert.equal(
     taskQueuedSlice.includes('primeRealtimePreFrame'),
     false,

@@ -97,6 +97,7 @@ export interface ComputerUseRuntimeDependencies {
   computerUseRefusal?(sessionId: string): string | undefined;
   /** Fires whenever active control, guide visibility, or soft-pause state changes. */
   onControlStateChange?(): void;
+  onActionStarted?(sessionId: string, dsl: boolean): (() => void) | undefined;
   /** Returns true when Klaus's companion floating input bar currently holds focus so typing steers instead of triggering yield. */
   isSelfCompanionFocused?(): boolean;
   /** Returns true when the top-center Screen Companion island is visible and owns the single active-control status and stop affordance. */
@@ -267,17 +268,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   };
   const stopCompanionDeltaStream = (): Promise<void> => {
     if (!deltaFrameStream.isActive() && !deltaStreamStartFlight) return Promise.resolve();
+    deltaStreamStartFlight = undefined;
     return deltaFrameStream.stop().then(() => {
       deps.log('delta-frame-stream', 'stopped');
     }).catch(err => {
       deps.log('delta-frame-stream', `stop failed: ${String(err)}`);
     });
   };
+  const dslOwners = new Map<string, string>();
   const streamingDslExecutor = new StreamingDslExecutor({
     executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const action = envelope.action;
       const p = action.payload;
-      const sessionId = activeCompanionSessionId ?? 'companion-dsl';
+      const sessionId = dslOwners.get(envelope.responseId) ?? activeCompanionSessionId ?? 'companion-dsl';
       const dslTurnId = deps.currentTurn(sessionId) ?? turns.get(sessionId) ?? envelope.responseId ?? 'companion-dsl';
       if (action.kind !== 'guide') {
         escapeWatcher.ensure(sessionId, dslTurnId);
@@ -302,11 +305,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (!connectorRef) {
         throw new Error('Computer Use connector is not initialized');
       }
-      await connectorRef.executeCompanionDslAction(sessionId, action, signal);
+      await connectorRef.executeCompanionDslAction(sessionId, action, signal, dslTurnId);
     },
     confirmAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const p = envelope.action.payload;
-      const sessionId = activeCompanionSessionId ?? 'companion-dsl';
+      const sessionId = dslOwners.get(envelope.responseId) ?? activeCompanionSessionId ?? 'companion-dsl';
       const result = await confirmCoordinator.request({
         sessionId,
         turnId: deps.currentTurn(sessionId) ?? envelope.responseId,
@@ -322,6 +325,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return result.decision === 'allow';
     },
     onStatusChange: status => {
+      if (status.phase === 'cancelled') dslOwners.delete(status.responseId);
       deps.log('companion-dsl', `${status.phase} response=${status.responseId}${status.actionId ? ` action=${status.actionId}` : ''}${status.reason ? ` reason=${status.reason}` : ''}`);
     },
   });
@@ -915,6 +919,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
   syncWorkspaceSettings();
   const connector = new ComputerUseConnector({ policy, backend,
+    onActionStarted: deps.onActionStarted,
     screenGuide,
     screenGuideCoordinateSpace: process.platform === 'win32' ? 'physical' : 'logical',
     // The full-desktop surface stitches every visible display and drives global
@@ -1878,6 +1883,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   registerRecordingHandlers(registry, panel);
 
   async function releaseSession(id: string): Promise<void> {
+    for (const [responseId, sid] of dslOwners) {
+      if (sid !== id) continue;
+      streamingDslExecutor.cancelResponse(responseId, 'session_closed');
+      dslOwners.delete(responseId);
+    }
     if (activeCompanionSessionId === id) {
       activeCompanionSessionId = undefined;
       void stopCompanionDeltaStream();
@@ -2048,9 +2058,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     streamingDslExecutor,
     handleRealtimeDslEvent(sessionId: string, event: Record<string, unknown>): boolean {
-      if (sessionId) activeCompanionSessionId = sessionId;
       const targetSession = sessionId || activeCompanionSessionId || 'companion-dsl';
       const evType = typeof event.type === 'string' ? event.type : '';
+      const responseId = typeof event.responseId === 'string'
+        ? event.responseId
+        : (typeof event.response_id === 'string' ? event.response_id : 'default');
+      const owner = dslOwners.get(responseId);
+      if (owner && owner !== targetSession) return false;
       if (
         evType === 'companion.dsl.action'
         || evType === 'response.output_text.delta'
@@ -2058,13 +2072,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         || evType === 'response.companion_dsl.delta'
         || evType === 'conversation.output_transcript.delta'
       ) {
-        const responseId = typeof event.responseId === 'string'
-          ? event.responseId
-          : (typeof event.response_id === 'string' ? event.response_id : 'companion-dsl');
+        if (!owner && dslOwners.size >= 32) return false;
+        dslOwners.set(responseId, targetSession);
+        activeCompanionSessionId = targetSession;
         const turnId = deps.currentTurn(targetSession) ?? turns.get(targetSession) ?? responseId;
         escapeWatcher.ensure(targetSession, turnId);
       }
-      return streamingDslExecutor.handleEngineRealtimeEvent(event);
+      const handled = streamingDslExecutor.handleEngineRealtimeEvent(event);
+      if (evType === 'companion.dsl.completed' || evType === 'response.completed' || evType === 'response.done') {
+        void streamingDslExecutor.waitForResponse(responseId).finally(() => dslOwners.delete(responseId));
+      }
+      return handled;
     },
     async startHotkeyDaemon(options?: { stateDir?: string; hotkey?: string }): Promise<HotkeyDaemonStatus | null> {
       if (process.platform !== 'darwin' || !deps.command?.executable) return null;
@@ -2159,6 +2177,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       const fresh = deltaFrameStream.getFreshFrame(1500);
       if (fresh && fresh.imageBase64) {
         const mimeType = fresh.mimeType || 'image/jpeg';
+        if (!fresh.windowId && !fresh.secureInputProtected) {
+          const display = screen?.getAllDisplays?.().find(item => item.id === fresh.displayId);
+          if (display) connector.primeCompanionFrame(sessionId, fresh, display.bounds);
+        }
         return Promise.resolve({
           path: '',
           mimeType,

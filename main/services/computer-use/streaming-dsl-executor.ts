@@ -581,6 +581,9 @@ export class StreamingDslExecutor {
           status: cancelled ? 'cancelled' : 'error',
           error: err instanceof Error ? err.message : String(err),
         });
+        // A failed focus or resize invalidates every subsequent coordinate.
+        // Do not let a queued click fall through to the previous application.
+        if (!cancelled) this.cancelResponse(state.responseId, 'action_failed');
       }
     });
     return true;

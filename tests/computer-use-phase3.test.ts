@@ -1058,9 +1058,10 @@ h.test('Batch B: batch_actions enforces allowlist, mode isolation, 16-step cap, 
 
   await connector.call('get_app_state', { app: 'Notes' }, ctx('t-g1'));
 
-  // 1. Disallowed action (drag), mode mismatch, >16 steps, wait >1000ms all reject with 0 native actions.
+  // Standalone tools, mode mismatches and steps beyond the batch limits
+  // must reject before any native input. AX now supports coordinate drags.
   await strict.rejects(
-    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'drag', from_x: 0, from_y: 0, to_x: 1, to_y: 1 }] }, ctx('t-g1')),
+    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'open_url', url: 'https://example.org' }] }, ctx('t-g1')),
     /Disallowed batch_actions step/,
   );
   await strict.rejects(
@@ -1076,10 +1077,16 @@ h.test('Batch B: batch_actions enforces allowlist, mode isolation, 16-step cap, 
     /between 1 and 16/,
   );
   await strict.rejects(
-    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'wait', duration_ms: 1500 }] }, ctx('t-g1')),
+    connector.call('batch_actions', { mode: 'ax', app: 'Notes', steps: [{ action: 'wait', duration_ms: 5001 }] }, ctx('t-g1')),
     /duration_ms/,
   );
   strict.equal(actionCount, 0, 'invalid batches must never execute native input');
+  await connector.call('batch_actions', {
+    mode: 'ax', app: 'Notes', observe_after: false,
+    steps: [{ action: 'drag', from_x: 0, from_y: 0, to_x: 1, to_y: 1 }],
+  }, ctx('t-g1'));
+  strict.equal(actionCount, 1, 'a valid coordinate drag executes exactly once');
+  actionCount = 0;
 
   // 2. Risky key boundary (Enter followed by type_text) stops immediately after Enter.
   const riskyRes = await connector.call('batch_actions', {

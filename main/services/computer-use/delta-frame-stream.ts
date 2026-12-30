@@ -68,6 +68,8 @@ export class DeltaFrameStreamController {
   private readonly resourceId = `delta-stream:${randomUUID()}`;
   private sequence = 0;
   private activeStreamId: string | null = null;
+  private lifecycle = 0;
+  private ready = false;
   private paused = false;
   private lastSeq = 0;
   private receivedFrames = 0;
@@ -124,14 +126,14 @@ export class DeltaFrameStreamController {
 
   /** Returns the latest cached frame when fresh within `maxAgeMs` and not protected by Secure Input. */
   getFreshFrame(maxAgeMs = 1500): DeltaFrameEvent | null {
-    if (!this.latestFrame) return null;
+    if (!this.ready || this.paused || !this.latestFrame) return null;
     if (this.latestFrame.secureInputProtected || !this.latestFrame.imageBase64) return null;
-    if (Date.now() - this.latestFrame.atMs > maxAgeMs) return null;
+    if (Date.now() - this.latestFrame.capturedAtMs > maxAgeMs) return null;
     return this.latestFrame;
   }
 
   isActive(): boolean {
-    return this.activeStreamId !== null;
+    return this.ready;
   }
 
   isPaused(): boolean {
@@ -140,6 +142,10 @@ export class DeltaFrameStreamController {
 
   async start(options: StartDeltaFrameStreamOptions = {}, signal: AbortSignal = AbortSignal.timeout(8000)): Promise<DeltaFrameStreamStatus> {
     const streamId = options.streamId?.trim() || `delta-${randomUUID().slice(0, 8)}`;
+    const lifecycle = ++this.lifecycle;
+    // A keyframe may arrive before the start reply. Buffer it, but don't
+    // advertise a running capture until the helper acknowledges this start.
+    this.ready = false;
     this.activeStreamId = streamId;
     this.paused = false;
     this.lastSeq = 0;
@@ -147,6 +153,22 @@ export class DeltaFrameStreamController {
     this.duplicateSeqCount = 0;
     this.outOfOrderSeqCount = 0;
     this.latestFrame = null;
+    try {
+      const status = await this.startNative(streamId, options, signal);
+      if (lifecycle !== this.lifecycle) throw new Error('Delta frame stream start superseded');
+      if (!status.active || status.streamId !== streamId) throw new Error('Delta frame stream did not start');
+      this.ready = true;
+      return status;
+    } catch (error) {
+      if (lifecycle === this.lifecycle) {
+        this.activeStreamId = null;
+        this.latestFrame = null;
+      }
+      throw error;
+    }
+  }
+
+  private async startNative(streamId: string, options: StartDeltaFrameStreamOptions, signal: AbortSignal): Promise<DeltaFrameStreamStatus> {
     const raw = object(
       await this.backend.request(
         this.nextRequest('startDeltaFrameStream', {
@@ -203,13 +225,17 @@ export class DeltaFrameStreamController {
   }
 
   async stop(signal: AbortSignal = AbortSignal.timeout(5000)): Promise<{ stopped: boolean; seq: number; dropped: number; suppressedStatic: number; rssBytes?: number; physFootprintBytes?: number }> {
+    // Stop accepting frames immediately. A late stop reply must not erase a
+    // subsequent start, even when the same session ID is reused.
+    ++this.lifecycle;
+    this.ready = false;
+    this.activeStreamId = null;
+    this.paused = false;
+    this.latestFrame = null;
     const raw = object(
       await this.backend.request(this.nextRequest('stopDeltaFrameStream', {}), signal),
       'stopDeltaFrameStream result',
     );
-    this.activeStreamId = null;
-    this.paused = false;
-    this.latestFrame = null;
     return {
       stopped: raw.stopped === true,
       seq: typeof raw.seq === 'number' ? raw.seq : this.lastSeq,

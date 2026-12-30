@@ -63,7 +63,7 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { buildCompanionRealtimeInstructions, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import { buildCompanionRealtimeInstructions, companionClockContext, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
 import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
@@ -603,6 +603,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} (${weekdays[now.getDay()]}) ${pad(now.getHours())}:${pad(now.getMinutes())} (${tz})`;
   };
   const companionDslStreams = new Map<string, { turnKey: string; stream: CompanionTurnDslStream }>();
+  const drainingCompanionResponses = new Map<string, string>();
+  const cancelCompanionResponse = (sid: string): void => {
+    const response = companionDslStreams.get(sid);
+    const key = response?.turnKey ?? drainingCompanionResponses.get(sid);
+    response?.stream.cancel();
+    if (key) computerUse?.streamingDslExecutor.cancelResponse(key, 'turn_replaced');
+    companionDslStreams.delete(sid);
+    drainingCompanionResponses.delete(sid);
+    companionAssistantReplyBuffer.delete(sid);
+  };
   const ensureCompanionDslStream = (sid: string, turnId?: string): { turnKey: string; stream: CompanionTurnDslStream } => {
     const existing = companionDslStreams.get(sid);
     if (existing) return existing;
@@ -610,7 +620,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const stream = new CompanionTurnDslStream({
       onProseDelta: delta => {
         if (!delta) return;
-        companionLatencyTracker.markTtsFirstAudio(sid);
         const prev = companionAssistantReplyBuffer.get(sid) ?? '';
         const next = prev.length >= COMPANION_REPLY_BUFFER_MAX_CHARS
           ? prev
@@ -618,8 +627,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         companionAssistantReplyBuffer.set(sid, next);
         quickInputRef?.setNativeReplyText(next);
       },
-      onDslLine: (line, ts) => {
-        companionLatencyTracker.markFirstAction(sid, ts);
+      onDslLine: line => {
         computerUse?.handleRealtimeDslEvent(sid, {
           type: 'response.output_text.delta',
           responseId: turnKey,
@@ -643,6 +651,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return typeof sid === 'string' && Boolean(sessions?.isScreenCompanion(sid));
     };
     const nonCompanionEvents = events.filter(event => !isCompanionEvent(event));
+    const deferredTerminals = new Set<string>();
     for (const event of events) {
       recordArtifactPathsFromChatEvent(artifactPaths, event);
       if (!isCompanionEvent(event) || !quickInputRef) continue;
@@ -650,15 +659,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const sid = typeof value?.sessionId === 'string' ? value.sessionId : '';
       if (!sid) continue;
       const turnId = typeof value?.turnId === 'string' && value.turnId ? value.turnId : undefined;
-      if (value?.type === 'user_message' || value?.type === 'turn_started') {
-        const stale = companionDslStreams.get(sid);
-        if (stale) {
-          stale.stream.cancel();
-          companionDslStreams.delete(sid);
-        }
-        companionAssistantReplyBuffer.delete(sid);
+      const started = value?.type === 'turn_started' || (value?.type === 'session_runtime_status' && value.status === 'active');
+      if (value?.type === 'user_message' || started) {
+        if (!turnId || companionDslStreams.get(sid)?.turnKey !== turnId) cancelCompanionResponse(sid);
         quickInputRef.setNativeReplyText('');
-        if (value.type === 'turn_started') {
+        if (started) {
           ensureCompanionDslStream(sid, turnId);
         }
       } else if (value?.type === 'text_delta' && typeof value.text === 'string' && value.text.length > 0) {
@@ -684,26 +689,36 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else if (value?.type === 'done' || value?.type === 'interrupted') {
         const activeStream = companionDslStreams.get(sid);
-        if (activeStream) {
-          if (value.type === 'done') {
-            const summary = activeStream.stream.complete();
-            if (summary.dslLineCount > 0) {
-              companionLatencyTracker.markDslMetrics(sid, {
-                dslDispatchedBeforeCompletionCount: summary.dslDispatchedBeforeCompletionCount,
-                preemptionLeadMs: summary.preemptionLeadMs,
-                firstDslDispatchedAtMs: summary.firstDslDispatchedAtMs,
-              });
-            }
-          } else {
-            activeStream.stream.cancel();
-            computerUse?.preemptPendingActions(sid, activeStream.turnKey, { notifyEngine: false });
-          }
+        if (value.type === 'done') {
+          const summary = activeStream?.stream.complete();
           companionDslStreams.delete(sid);
+          if (computerUse && activeStream && summary?.dslLineCount) {
+            // Keep the owning session, Esc watcher and quota guard until the last
+            // confirmed native operation settles, even when the model ends first.
+            const key = activeStream.turnKey;
+            const pending = computerUse.streamingDslExecutor.waitForResponse(key);
+            drainingCompanionResponses.set(sid, key);
+            deferredTerminals.add(sid);
+            void companionLatencyTracker.modelCompleted(sid, pending);
+            void pending.then(metrics => {
+              if (drainingCompanionResponses.get(sid) !== key) return;
+              drainingCompanionResponses.delete(sid);
+              if (metrics.records.some(r => r.status === 'error' || r.status === 'denied')) {
+                quickInputRef?.setNativeReplyText((setting('language') || app.getLocale()).startsWith('zh')
+                  ? '操作未完成，请检查当前窗口或确认请求。' : 'Action not completed. Check the active window or confirmation request.');
+              }
+              computerUse?.observe([event]);
+            });
+          } else {
+            void companionLatencyTracker.modelCompleted(sid);
+          }
+        } else {
+          cancelCompanionResponse(sid);
+          companionLatencyTracker.finishTurn(sid, 'cancelled');
         }
         const finalText = stripCompanionActionDsl(companionAssistantReplyBuffer.get(sid) ?? '').trim();
         companionAssistantReplyBuffer.delete(sid);
         if (finalText) quickInputRef.setNativeReplyText(finalText);
-        companionLatencyTracker.finishTurn(sid, value.type === 'done' ? 'completed' : 'cancelled');
       }
     }
     for (const event of nonCompanionEvents) {
@@ -764,7 +779,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     });
     const nonCompanionProjected = projectedEvents.filter(event => !isCompanionEvent(event));
     if (mobile && nonCompanionProjected.length > 0) { const owner = mobileEngineOwner(sessions); if (owner) for (const event of nonCompanionProjected) mobile.publishEngineEvent(object(event) ?? {}, owner); }
-    computerUse?.observe(projectedEvents);
+    computerUse?.observe(projectedEvents.filter(event => {
+      const row = object(event);
+      return !(row?.type === 'done' && typeof row.sessionId === 'string' && deferredTerminals.has(row.sessionId));
+    }));
     try { if (nonCompanionProjected.length > 0) pip?.observe(nonCompanionProjected); } catch (error) { log.write('pip-events', String(error)); }
     return nonCompanionProjected;
   });
@@ -1360,6 +1378,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     beforeRemoveWorkspace: path => quiesceResources(path),
     onWorkspaceRemoved: path => forgetDirectory(path),
     onDeleted: async (id, options) => {
+      cancelCompanionResponse(id);
+      companionLatencyTracker.finishTurn(id, 'cancelled');
       workspaces.forgetAssistantCwds(id);
       await chatRealtime?.releaseSession(id);
       await petRealtime?.releaseSession(id);
@@ -1395,7 +1415,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       await browserMcp.releaseSession(id);
       await agentTasks?.remove(id);
     },
-    onClosed: async id => { await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); await novelStudio.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); mediaLifecycle.onSessionClosed(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
+    onClosed: async id => {
+      cancelCompanionResponse(id);
+      companionLatencyTracker.finishTurn(id, 'cancelled');
+      await prototype.releaseSession(id); await videoEditing.releaseSession(id); await ppt.releaseSession(id); await design.releaseSession(id); await photoEditing.releaseSession(id); await motionGraphics.releaseSession(id); await equityResearch.releaseSession(id); await novelStudio.releaseSession(id); dream?.forget(id); memorySnapshots?.forget(id); pip?.service.removeSession(id, false); await computerUse?.releaseSession(id); await connectors?.releaseSession(id); await mediaGeneration?.releaseSession(id); events.agentTasks.forget(id); files?.stopWatching(id); mediaLifecycle.onSessionClosed(id); digram.releaseSession(id); model3d.releaseSession(id); runPreview?.releaseSession(id); widgets.releaseSession(id); await browserMcp.releaseSession(id); },
     browserTurnStarted: (id, turnId) => browserMcp.chrome.turnStarted(id, turnId),
     browserTurnEnded: id => browserMcp.chrome.turnEnded(id),
     onClosing: async (id, engineId, generation) => { state.markModelChanged(id); await Promise.all([mcpRuntime?.retire(id, engineId, generation), computerUse?.releaseSession(id), connectors?.releaseSession(id), mediaGeneration?.releaseSession(id)]); },
@@ -4044,6 +4067,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     openCompanion: () => openScreenCompanion(),
     interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
+    onActionStarted: (sid, dsl) => companionLatencyTracker.actionStarted(sid, dsl),
     onCancelStreamingDsl: (_sessionId, reason) => companionRealtime?.cancelCompanionDsl(reason),
     onCompanionHotkeyTriggered: event => {
       log.write('hotkey-daemon', `handling companion hotkey=${event.hotkey} coldStart=${event.coldStart}`);
@@ -4219,7 +4243,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
   };
   const sendCompanionVoiceCommand = (command: {
-    action: 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
+    action: 'prewarm' | 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
     muted?: boolean;
     sessionId?: string;
     autoVoice?: boolean;
@@ -4311,10 +4335,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     submitCompanionBackground: async (value, signal) => {
       signal.throwIfAborted();
+      const submittedAtMs = Date.now();
       const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
       const { sessionId, created } = await ensureCompanionSession();
       signal.throwIfAborted();
-      companionLatencyTracker.beginTurn({ sessionId, turnId: value.submissionId, source: 'typed' });
+      companionLatencyTracker.beginTurn({ sessionId, turnId: value.submissionId, source: 'typed', speechEndAtMs: submittedAtMs });
       const wantPreFrame = shouldCaptureCompanionFirstFrame(value.text);
       const freshFg = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 5000
         ? Promise.resolve(cachedCompanionForeground.value)
@@ -4325,7 +4350,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           ? (computerUse?.captureFastCompanionFirstFrame(sessionId).catch(() => undefined) ?? Promise.resolve(undefined))
           : Promise.resolve(undefined),
       ]);
-      signal.throwIfAborted();
+      if (signal.aborted) {
+        companionLatencyTracker.finishTurn(sessionId, 'cancelled');
+        signal.throwIfAborted();
+      }
       if (preFrame) {
         companionLatencyTracker.markFirstFrame(sessionId, {
           usedDeltaStream: preFrame.usedDeltaStream === true,
@@ -4369,6 +4397,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           await sessions.send(sessionId, payload, undefined, undefined, { frame: true });
         }
       } catch (error) {
+        companionLatencyTracker.finishTurn(sessionId, signal.aborted ? 'cancelled' : 'error');
         if (created) {
           lastCompanionSessionId = undefined;
           void sessions.deleteSession(sessionId, false).catch(() => {});
@@ -4415,6 +4444,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
       // Fire-and-forget TCP/TLS keep-alive + token freshness prewarm; never opens microphone.
       fireRealtimePrewarmRef?.();
+      if (quickInput.isUsingNativePanel()) sendCompanionVoiceCommand({ action: 'prewarm' });
     },
     onHide: ownerId => {
       computerUse?.syncBannerVisibility();
@@ -5272,6 +5302,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     const sampleRate = typeof payload?.sampleRate === 'number' && Number.isFinite(payload.sampleRate) ? payload.sampleRate : 16000;
     const channels = typeof payload?.channels === 'number' && Number.isFinite(payload.channels) ? payload.channels : 1;
     const direction = payload?.direction === 'downlink' ? 'downlink' : 'uplink';
+    if (direction === 'downlink') companionLatencyTracker.markDownlink(targetSessionId, pcm16Base64);
+    else companionLatencyTracker.markUplink(targetSessionId, pcm16Base64);
     await computerUse?.appendReviewAudio(targetSessionId, pcm16Base64, { sampleRate, channels, direction }).catch(() => {});
     return { ok: true };
   }, 'screen-companion-realtime');
@@ -5377,6 +5409,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     },
     onAudioChunk: chunk => {
+      if (chunk.direction === 'downlink') companionLatencyTracker.markDownlink(chunk.sessionId, chunk.pcm16Base64);
+      else companionLatencyTracker.markUplink(chunk.sessionId, chunk.pcm16Base64);
       void computerUse?.appendReviewAudio(chunk.sessionId, chunk.pcm16Base64, {
         sampleRate: chunk.sampleRate,
         channels: chunk.channels,
@@ -5397,8 +5431,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
         // Warm resident first frame immediately on speech onset without waiting for keyword heuristics.
         primeRealtimePreFrame(event.sessionId);
-      } else if (event.kind === 'response.audio.delta' || event.kind === 'response.output_audio.delta') {
-        companionLatencyTracker.markTtsFirstAudio(event.sessionId);
+      } else if (event.kind === 'input_audio_buffer.speech_stopped') {
+        companionLatencyTracker.voiceEvent(event.sessionId, 'speechEnd');
+      } else if (['response.audio.delta', 'response.output_audio.delta', 'conversation.output_audio.delta', 'output_audio.delta'].includes(event.kind)) {
+        if (typeof event.payload?.delta === 'string' && event.payload.delta) companionLatencyTracker.markDownlink(event.sessionId, event.payload.delta);
         if (companionVoicePhase !== 'speaking') {
           companionVoicePhase = 'speaking';
           syncTrayStateRef?.();
@@ -5412,6 +5448,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         || event.kind === 'response.text.done'
         || event.kind === 'response.output_text.done'
       ) {
+        if (event.kind === 'response.done' || event.kind === 'response.audio.done' || event.kind === 'response.output_audio.done'
+          || event.kind === 'response.output_audio_transcript.done' || event.kind === 'response.audio_transcript.done') {
+          companionLatencyTracker.voiceCompleted(event.sessionId);
+        }
         const replyText = (event.text ?? '').trim();
         if (replyText) {
           quickInput.setNativeReplyText(replyText);
@@ -5421,6 +5461,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           syncTrayStateRef?.();
         }
       } else if (event.kind === 'conversation.item.input_audio_transcription.delta') {
+        // In frameless calls the first audible answer can precede the final
+        // transcript. Open the record now, without calling this the speech end.
+        if (event.payload?.delta) {
+          companionLatencyTracker.voiceEvent(event.sessionId, 'partial', undefined, undefined,
+            typeof event.payload.item_id === 'string' ? event.payload.item_id : undefined);
+        }
         if (companionVoicePhase === 'speaking') {
           companionVoicePhase = 'listening';
           syncTrayStateRef?.();
@@ -5431,10 +5477,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
-          companionLatencyTracker.beginTurn({ sessionId: event.sessionId, turnId: event.turnId ?? `voice-${Date.now()}`, source: 'voice' });
           const completedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
             ? event.payload.user_bidi_turn_id.trim() || undefined
             : undefined;
+          companionLatencyTracker.voiceEvent(event.sessionId, 'transcript', completedBidiTurnId, undefined,
+            typeof event.payload?.item_id === 'string' ? event.payload.item_id : undefined);
           // Only preempt pending local desktop actions when the completed transcription
           // belongs to a genuinely NEW voice turn — never interrupt the currently active
           // delegated turn when its own late turn.done transcription arrives (MC-06).
@@ -5444,19 +5491,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           ) {
             computerUse.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
           }
-          if (shouldCaptureCompanionFirstFrame(transcript) || transcript.length >= 2) {
+          if (shouldCaptureCompanionFirstFrame(transcript)) {
             primeRealtimePreFrame(event.sessionId);
           }
         }
       } else if (event.kind === 'companion.dsl.action' || event.kind === 'companion.dsl.completed' || event.kind === 'companion.dsl.cancelled') {
-        if (event.kind === 'companion.dsl.action') {
-          companionLatencyTracker.markFirstAction(event.sessionId);
-        }
         if (event.payload) {
           computerUse?.handleRealtimeDslEvent(event.sessionId, event.payload);
+          const key = event.payload.responseId;
+          if (event.kind === 'companion.dsl.completed' && Number(event.payload.totalActions) > 0 && typeof key === 'string' && computerUse) {
+            void companionLatencyTracker.modelCompleted(event.sessionId, computerUse.streamingDslExecutor.waitForResponse(key));
+          }
         }
       } else if (event.kind === 'task.queued') {
-        companionLatencyTracker.markDelegation(event.sessionId);
         lastCompanionSessionId = event.sessionId;
         const queuedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
           ? event.payload.user_bidi_turn_id.trim() || undefined
@@ -5465,6 +5512,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           ? event.payload.utterance.trim() || undefined
           : undefined;
         // Never inherit a previous delegated turn's bidiTurnId/utterance on a fresh task.queued (D1-FIX-09).
+        companionLatencyTracker.voiceEvent(event.sessionId, 'delegation', queuedBidiTurnId, event.turnId);
         activeDelegatedBidiTurnBySession.set(event.sessionId, {
           turnId: event.turnId,
           bidiTurnId: queuedBidiTurnId,
@@ -5482,6 +5530,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           : undefined;
         const prev = activeDelegatedBidiTurnBySession.get(event.sessionId);
         const sameTurn = Boolean(prev?.turnId && event.turnId && prev.turnId === event.turnId);
+        if (!sameTurn) companionLatencyTracker.voiceEvent(event.sessionId, 'delegation', queuedBidiTurnId, event.turnId);
         activeDelegatedBidiTurnBySession.set(event.sessionId, {
           turnId: event.turnId ?? (sameTurn ? prev?.turnId : undefined),
           bidiTurnId: queuedBidiTurnId ?? (sameTurn ? prev?.bidiTurnId : undefined),
@@ -5490,14 +5539,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         });
         computerUse?.registerCompanionSession(event.sessionId);
       } else if (event.kind === 'task.superseded') {
+        if (event.turnId && activeDelegatedBidiTurnBySession.get(event.sessionId)?.turnId !== event.turnId) return;
+        companionLatencyTracker.cancelVoice(event.sessionId);
         activeDelegatedBidiTurnBySession.delete(event.sessionId);
         computerUse?.preemptPendingActions(event.sessionId, event.turnId, { notifyEngine: false });
       } else if (event.kind === 'task.event') {
         const nested = object(event.payload?.event);
         if (nested && (nested.result !== undefined || nested.error !== undefined)) {
+          const active = activeDelegatedBidiTurnBySession.get(event.sessionId);
+          if (active?.turnId && event.turnId && active.turnId !== event.turnId) return;
           activeDelegatedBidiTurnBySession.delete(event.sessionId);
-          computerUse?.clearCompanionSession(event.sessionId, { keepDeltaStream: true });
-          companionLatencyTracker.finishTurn(event.sessionId, nested.error !== undefined ? 'error' : 'completed');
+          if (!drainingCompanionResponses.has(event.sessionId)) computerUse?.clearCompanionSession(event.sessionId, { keepDeltaStream: true });
+          companionLatencyTracker.voiceCompleted(event.sessionId, event.turnId, nested.error !== undefined);
         }
       }
     },
@@ -5510,6 +5563,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!live) {
         companionVoicePhase = 'idle';
         lastSyncedRealtimeContextDigest = '';
+        lastSyncedRealtimeClockMinute = '';
+        lastPreFramePrimedAtMs = 0;
+        pendingContextSync = undefined;
+        if (lastCompanionSessionId) companionLatencyTracker.cancelVoice(lastCompanionSessionId);
         activeDelegatedBidiTurnBySession.clear();
         computerUse?.clearCompanionSession(lastCompanionSessionId);
         void computerUse?.stopCompanionDeltaStream().catch(() => {});
@@ -5539,6 +5596,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             void computerUse.setForegroundWatch(true).catch(() => {});
           }
           if (!realtimeContextSyncTimer) {
+            syncCompanionRealtimeContext?.(undefined, { clockOnly: true });
             // Pure in-memory clock minute rollover sync (D1-FIX-16) — zero periodic Helper foreground polling (PF-05).
             realtimeContextSyncTimer = setInterval(() => {
               syncCompanionRealtimeContext?.(undefined, { clockOnly: true });
@@ -5561,13 +5619,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let realtimeContextSyncTimer: ReturnType<typeof setInterval> | undefined;
   let foregroundWatchUnsub: (() => void) | undefined;
   let realtimeContextSyncInFlight = false;
+  let pendingContextSync: (() => void) | undefined;
   let lastPreFramePrimedAtMs = 0;
   const primeRealtimePreFrame = (sessionId: string): void => {
     const nowMs = Date.now();
     if (nowMs - lastPreFramePrimedAtMs < 2500) return;
     lastPreFramePrimedAtMs = nowMs;
+    const generation = companionRealtime?.snapshot().generation;
     void computerUse?.captureFastCompanionFirstFrame(sessionId).then(frame => {
-      if (!frame || !companionRealtime?.reserved()) return;
+      if (!frame || !companionRealtime?.reserved() || generation !== companionRealtime.snapshot().generation) return;
       companionLatencyTracker.markFirstFrame(sessionId, {
         usedDeltaStream: frame.usedDeltaStream === true,
         zeroSyncDiskWrite: frame.zeroSyncDiskWrite === true,
@@ -5581,14 +5641,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   let lastSyncedRealtimeClockMinute = '';
   syncCompanionRealtimeContext = (pushedFg?: { appName: string; bundleId?: string; windowTitle?: string }, options?: { clockOnly?: boolean }): void => {
-    if (!companionRealtime?.reserved() || realtimeContextSyncInFlight || !computerUse) return;
+    if (!companionRealtime?.reserved() || !computerUse) return;
+    if (realtimeContextSyncInFlight) {
+      // Coalesce to the newest foreground, even if another append is awaiting
+      // the engine. A clock tick must not displace a pending window change.
+      if (!pendingContextSync || !options?.clockOnly) pendingContextSync = () => syncCompanionRealtimeContext?.(pushedFg, options);
+      return;
+    }
+    const generation = companionRealtime.snapshot().generation;
     realtimeContextSyncInFlight = true;
     void (async () => {
       try {
         const fg = options?.clockOnly
           ? undefined
           : (pushedFg ?? await computerUse!.captureForegroundContext().catch(() => undefined));
-        if (!companionRealtime?.reserved()) return;
+        if (!companionRealtime?.reserved() || generation !== companionRealtime.snapshot().generation) return;
         const notes = options?.clockOnly ? [] : computerUse!.taskNotes.list().slice(0, 4);
         const fgPart = fg ? `${fg.appName}|${fg.windowTitle ?? ''}` : '';
         const notesPart = notes.map(n => `${n.id}:${n.updatedAt}`).join(',');
@@ -5597,11 +5664,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const digest = `${fgPart}##${notesPart}`;
         const contextChanged = !options?.clockOnly && Boolean(digest && digest !== '##' && digest !== lastSyncedRealtimeContextDigest);
         if (!contextChanged && !clockChanged) return;
-        if (contextChanged) lastSyncedRealtimeContextDigest = digest;
-        if (clockChanged) lastSyncedRealtimeClockMinute = clockMinute;
         const lines: string[] = [];
         if (clockChanged) {
-          lines.push(`Updated local date and time: ${clockMinute}.`);
+          lines.push(companionClockContext());
         }
         if (contextChanged && fg) {
           lines.push(`Updated foreground window: ${fg.appName}${fg.windowTitle ? ` — ${fg.windowTitle.slice(0, 120)}` : ''}.`);
@@ -5609,11 +5674,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (contextChanged && notes.length > 0) {
           lines.push(`Shared task notes: ${notes.map(n => `${n.title}: ${n.content.slice(0, 120)}`).join(' | ')}`);
         }
-        if (lines.length > 0) {
-          await companionRealtime.appendContext(lines.join('\n'), { role: 'system' });
+        if (lines.length > 0 && await companionRealtime.appendContext(lines.join('\n'), { role: 'system' })
+          && generation === companionRealtime.snapshot().generation) {
+          if (contextChanged) lastSyncedRealtimeContextDigest = digest;
+          if (clockChanged) lastSyncedRealtimeClockMinute = clockMinute;
         }
       } finally {
         realtimeContextSyncInFlight = false;
+        const next = pendingContextSync;
+        pendingContextSync = undefined;
+        next?.();
       }
     })();
   };

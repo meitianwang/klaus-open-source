@@ -11,6 +11,7 @@ import {
   stripCompanionActionDsl,
 } from '../main/services/computer-use/companion-stream-dsl';
 import { CompanionTurnLatencyTracker } from '../main/services/computer-use/companion-turn-latency';
+import { DeltaFrameStreamController } from '../main/services/computer-use/delta-frame-stream';
 import {
   StreamingDslExecutor,
   type CompactDslDispatchEnvelope,
@@ -105,6 +106,7 @@ function makeFakeDesktopState() {
 }
 
 async function makeFakeConnector(opts?: {
+  onActionStarted?: (sessionId: string, dsl: boolean) => (() => void) | undefined;
   onRequest?: (req: NativeRequest) => unknown;
   onSaveScreenshot?: () => void;
 }) {
@@ -209,6 +211,7 @@ async function makeFakeConnector(opts?: {
   const connector = new ComputerUseConnector({
     policy,
     backend,
+    onActionStarted: opts?.onActionStarted,
     desktopAvailable: true,
     saveScreenshot: () => {
       saveCount += 1;
@@ -331,6 +334,92 @@ h.test('SP-01 & PR-06: production CompanionTurnDslStream -> StreamingDslExecutor
   await connector.close();
 });
 
+h.test('A failed capture cannot pin an active stream or erase a later retry on the same session', async () => {
+  let rejectFirst!: (error: Error) => void;
+  let releaseStop!: (value: { stopped: boolean }) => void;
+  let attempts = 0;
+  const stream = new DeltaFrameStreamController({
+    availability: () => ({ available: true }),
+    async request(request) {
+      if (request.method === 'stopDeltaFrameStream') return new Promise<{ stopped: boolean }>(resolve => { releaseStop = resolve; });
+      if (++attempts === 1) return new Promise<never>((_, reject) => { rejectFirst = reject; });
+      return { active: true, streamId: request.args.streamId };
+    },
+    async close() { return { complete: true }; },
+  });
+  const options = { streamId: 'same-session' };
+  const first = stream.start(options);
+  assertEqual(stream.isActive(), false, 'a pending RPC is not an active stream');
+  rejectFirst(new Error('Failed to start delta frame SCStream'));
+  const failure = await first.catch(error => String(error));
+  assert(String(failure).includes('Failed to start'), 'native start failure reaches the caller');
+  assertEqual(stream.isActive(), false, 'startup error permits a later retry');
+  await stream.start(options);
+  const stop = stream.stop();
+  assertEqual(stream.isActive(), false, 'stop invalidates the capture before awaiting the helper');
+  await stream.start(options);
+  releaseStop({ stopped: true });
+  await stop;
+  assertEqual(stream.isActive(), true, 'late stop does not invalidate the newer stream');
+});
+
+h.test('A failed foreground change stops both queued and late pointer commands', async () => {
+  const attempted: string[] = [];
+  const executor = new StreamingDslExecutor({
+    executeAction: async envelope => {
+      attempted.push(envelope.action.kind);
+      throw new Error('target application not found');
+    },
+  });
+  executor.pushTextDelta('failed-focus', 'focus_app Missing\nclick 90 90\n');
+  const result = await executor.waitForResponse('failed-focus');
+  assertEqual(result.records[0]?.status, 'error', 'preserve the original failure');
+  assertEqual(result.records[1]?.status, 'cancelled', 'do not execute the queued click');
+  assertEqual(executor.pushTextDelta('failed-focus', 'click 70 70\n'), 0, 'drop late input');
+  assertEqual(attempted.join(','), 'focus_app', 'failed focus must leave the previous app untouched');
+});
+
+h.test('A split prose line and an unterminated command never dispatch input', async () => {
+  const lines: string[] = [];
+  const stream = new CompanionTurnDslStream({ onDslLine: line => lines.push(line) });
+  stream.pushDelta('For example: ');
+  stream.pushDelta('<<<ACTION_DSL\nclick 90 90\n>>>\n');
+  stream.pushDelta('<<<ACTION_DSL\r');
+  stream.pushDelta('\nmove 40 50\r\nclick 90 90');
+  stream.complete();
+  assertEqual(lines.join(','), 'move 40 50', 'only a newline-terminated command in a standalone fence can run');
+});
+
+h.test('Pointer dispatch uses the observed display geometry and native field names, not raw pixels', async () => {
+  const sid = 'frame-coordinates';
+  const tracker = new CompanionTurnLatencyTracker(mkdtempSync(join(tmpdir(), 'd3-coordinates-')));
+  const { connector, policy, calls } = await makeFakeConnector({ onActionStarted: (id, dsl) => tracker.actionStarted(id, dsl) });
+  connector.attachSession(sid);
+  policy.markCompanionSession(sid);
+  const action = { kind: 'click', payload: { x: 320, y: 200, button: 'right', clickCount: 2 } };
+  const signal = new AbortController().signal;
+  tracker.beginTurn({ sessionId: sid, turnId: 't', source: 'typed' });
+  let blocked = false;
+  try { await connector.executeCompanionDslAction(sid, action, signal, 't'); } catch { blocked = true; }
+  assert(blocked, 'unobserved pointer target rejected');
+  connector.primeCompanionFrame(sid, { width: 640, height: 400, capturedAtMs: Date.now() },
+    { x: -1280, y: 60, width: 1280, height: 800 });
+  await connector.executeCompanionDslAction(sid, action, signal, 't');
+  const rows = calls.filter(row => row.method === 'batchExecute');
+  assertEqual(rows.length, 1, 'one validated native operation');
+  assertEqual((rows[0]!.args.app as { pid: number }).pid, 4242, 'native click is bound to the verified foreground app');
+  assertEqual(rows[0]!.args.pointerBackend, 'cgEvent', 'native identity check must run on the guarded backend');
+  const step = (rows[0]!.args.steps as Record<string, unknown>[])[0]!;
+  assertEqual(step.x, -640, 'secondary display origin applied');
+  assertEqual(step.y, 460, 'scaled vertical coordinate');
+  assertEqual(step.mouse_button, 'right', 'button preserved');
+  assertEqual(step.click_count, 2, 'count preserved');
+  await tracker.modelCompleted(sid);
+  assertEqual(tracker.recent()[0]!.dslDispatchedBeforeCompletionCount, 1, 'blocked input did not affect metrics');
+  await tracker.flush();
+  await connector.close();
+});
+
 h.test('SP-03: local clock queries skip first-frame capture and companion prompts enforce zero-delegation & DSL protocol', async () => {
   // Pure local date/time/day queries skip preframe
   assertEqual(shouldCaptureCompanionFirstFrame('今天几号？'), false, 'pure zh date skips preframe');
@@ -339,6 +428,7 @@ h.test('SP-03: local clock queries skip first-frame capture and companion prompt
   assertEqual(shouldCaptureCompanionFirstFrame('what time is it?'), false, 'pure en time skips preframe');
   assertEqual(shouldCaptureCompanionFirstFrame("what's today's date"), false, 'pure en date skips preframe');
   assertEqual(shouldCaptureCompanionFirstFrame('打开微信'), false, 'pure app launch skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('当前窗口是什么？'), false, 'foreground identity needs no screenshot');
 
   // Visual questions STILL capture preframe
   assertEqual(shouldCaptureCompanionFirstFrame('帮我看屏幕右上角的日期'), true, 'visual date question keeps preframe');
@@ -526,17 +616,18 @@ h.test('SP-07: CompanionTurnLatencyTracker writes 6-stage JSONL metrics with all
   fakeClock = 10_230;
   tracker.markFirstFrame('sess-lat', { atMs: fakeClock, usedDeltaStream: true, zeroSyncDiskWrite: true });
   fakeClock = 10_720;
-  tracker.markFirstAction('sess-lat', fakeClock);
+  const firstDone = tracker.actionStarted('sess-lat', true)!;
+  firstDone();
+  const secondDone = tracker.actionStarted('sess-lat', true)!;
   fakeClock = 11_150;
-  tracker.markDslMetrics('sess-lat', {
-    dslDispatchedBeforeCompletionCount: 2,
-    preemptionLeadMs: 430,
-    firstDslDispatchedAtMs: 10_720,
-  });
+  const executor = new StreamingDslExecutor({ executeAction: async () => {} });
+  const pending = tracker.modelCompleted('sess-lat', executor.waitForResponse('turn-lat-1'));
   fakeClock = 11_210;
   tracker.markTtsFirstAudio('sess-lat', fakeClock);
   fakeClock = 11_350;
-  const record = tracker.finishTurn('sess-lat', 'completed', { actionDoneAtMs: fakeClock });
+  secondDone();
+  await pending;
+  const record = tracker.recent()[0];
   await tracker.flush();
 
   assert(Boolean(record), 'finishTurn must return completed record');
@@ -558,6 +649,78 @@ h.test('SP-07: CompanionTurnLatencyTracker writes 6-stage JSONL metrics with all
   const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
   assertEqual(parsed.turnId, 'turn-lat-1', 'JSONL line must preserve turnId');
   assertEqual(parsed.preemptionLeadMs, 430, 'JSONL line must preserve preemptionLeadMs');
+});
+
+h.test('Late transcripts, denied actions, silent audio and replaced turns retain their own milestones', async () => {
+  let time = 100;
+  const tracker = new CompanionTurnLatencyTracker(mkdtempSync(join(tmpdir(), 'd3-order-')), { now: () => time });
+  const sid = 'session';
+  tracker.voiceEvent(sid, 'delegation', 'utterance', 'task');
+  time = 200;
+  tracker.voiceEvent(sid, 'transcript', 'utterance');
+  tracker.markDownlink(sid, Buffer.alloc(128).toString('base64'));
+  await tracker.modelCompleted(sid);
+  assertEqual(tracker.recent().length, 0, 'text and silence cannot be counted as audio');
+  time = 350;
+  tracker.markDownlink(sid, Buffer.from([0, 3]).toString('base64'));
+  const voice = tracker.recent()[0]!;
+  assertEqual(voice.delegationAtMs, 100, 'late transcript preserved original delegation');
+  assertEqual(voice.ttsFirstAudioAtMs, 350, 'first non-silent PCM chunk');
+  assertEqual(voice.actionDoneAtMs, null, 'no fabricated action');
+  tracker.beginTurn({ sessionId: sid, turnId: 'deny', source: 'typed' });
+  const executor = new StreamingDslExecutor({ executeAction: async () => { throw Error('unexpected action'); }, confirmAction: async () => false });
+  executor.pushTextDelta('deny', 'key cmd+q\n');
+  executor.markResponseCompleted('deny');
+  await tracker.modelCompleted(sid, executor.waitForResponse('deny'));
+  const denied = tracker.recent()[1]!;
+  assertEqual(denied.firstActionAtMs, null, 'a denied action is not dispatched');
+  assertEqual(denied.dslDispatchedBeforeCompletionCount, 0, 'no dispatch from parsed input');
+  assertEqual(denied.outcome, 'error', 'denial is not success');
+  tracker.beginTurn({ sessionId: sid, turnId: 'old', source: 'typed' });
+  const previous = tracker.modelCompleted(sid, executor.waitForResponse('old'));
+  tracker.beginTurn({ sessionId: sid, turnId: 'new', source: 'typed' });
+  await previous;
+  tracker.markTtsFirstAudio(sid);
+  const fresh = tracker.finishTurn(sid)!;
+  assertEqual(fresh.turnId, 'new', 'old drain cannot finish a new turn');
+  assertEqual(fresh.ttsFirstAudioAtMs, null, 'typed turn does not impersonate speech');
+  await tracker.flush();
+});
+
+h.test('Frameless PCM precedes the final transcript; absent audio and missing end markers stay unknown', async () => {
+  let time = 100;
+  const tracker = new CompanionTurnLatencyTracker(mkdtempSync(join(tmpdir(), 'd3-pcm-')), { now: () => time });
+  const sid = 'call';
+  const tone = Buffer.from([0, 4]).toString('base64');
+  tracker.markUplink(sid, tone);
+  time = 480;
+  tracker.voiceEvent(sid, 'partial', undefined, undefined, 'input-1');
+  tracker.markFirstFrame(sid);
+  time = 860;
+  tracker.markDownlink(sid, tone);
+  time = 950;
+  tracker.voiceEvent(sid, 'transcript', 'bidi-1', undefined, 'input-1');
+  tracker.voiceCompleted(sid);
+  const record = tracker.recent()[0]!;
+  assertEqual(record.speechEndSource, 'uplink_estimate', 'label the measured uplink estimate');
+  assertEqual(record.speechToTtsMs, 760, 'measure from uplink, not the later transcript');
+  assertEqual(record.firstFrameAtMs, 480, 'late final transcript retains the first frame');
+  tracker.voiceEvent(sid, 'partial', undefined, undefined, 'input-2');
+  tracker.voiceEvent(sid, 'transcript', 'bidi-2', undefined, 'input-2');
+  tracker.voiceCompleted(sid);
+  assertEqual(tracker.recent().length, 1, 'transcript completion is not audio playout');
+  time = 1000;
+  tracker.markDownlink(sid, tone);
+  assertEqual(tracker.recent()[1]!.speechToTtsMs, null, 'never invent a speech-end timestamp');
+  tracker.voiceEvent(sid, 'partial', undefined, undefined, 'input-3');
+  time = 1400;
+  tracker.voiceEvent(sid, 'speechEnd');
+  time = 1800;
+  tracker.markDownlink(sid, tone);
+  tracker.voiceCompleted(sid);
+  assertEqual(tracker.recent().length, 3, 'partial and speech stop share one turn');
+  assertEqual(tracker.recent()[2]!.speechToTtsMs, 400, 'explicit speech stop wins');
+  await tracker.flush();
 });
 
 h.test('Round-3 tail note: quick-input hide calls pass explicit quick-input target so active native capsule stays open', async () => {

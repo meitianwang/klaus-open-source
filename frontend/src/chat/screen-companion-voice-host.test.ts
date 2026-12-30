@@ -68,6 +68,7 @@ function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: bo
       realtimeHooks = opts;
       return {
         snapshot: () => realtimeState,
+        reservePeer: () => { realtimeCalls.push('reserve'); return true; },
         start: async sid => {
           realtimeCalls.push(`start:${sid ?? ''}`);
           if (options?.tier1FailStart) throw new Error('realtime connect failed');
@@ -128,6 +129,18 @@ function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: bo
 }
 
 describe('ScreenCompanionVoiceHost (D2-FIX-01)', () => {
+  test('prewarming only reserves a peer and hiding releases it even before a call', async () => {
+    const h = createHarness({ tier1Available: true });
+    await h.host.handleCommand({ action: 'prewarm' });
+    expect(h.realtimeCalls).toEqual(['reserve']);
+    expect(h.getCounts().createdDictationCount).toBe(0);
+    await h.host.handleCommand({ action: 'stop' });
+    expect(h.realtimeCalls).toEqual(['reserve', 'stop:true']);
+    await h.host.handleCommand({ action: 'start', sessionId: 'after-hide' });
+    expect(h.realtimeCalls).toContain('start:after-hide');
+    await h.host.dispose();
+  });
+
   test('lazily allocates zero voice resources while idle and wires real WebRTC start/mute/PTT/stop', async () => {
     const h = createHarness({ tier1Available: true });
     expect(h.getCounts().createdRealtimeCount).toBe(0);
