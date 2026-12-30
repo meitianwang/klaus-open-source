@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -47,6 +48,20 @@ const exists = async (path: string): Promise<boolean> => { try { await access(pa
   if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return false; throw error;
 } };
 const jsonStats = (stats: Stats): JsonObject => ({ ...stats });
+function canonicalPathForInvalidation(path: string): string {
+  const resolved = resolve(path);
+  let current = resolved;
+  const suffix: string[] = [];
+  for (;;) {
+    try { return suffix.length ? join(realpathSync(current), ...suffix) : realpathSync(current); }
+    catch {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      suffix.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
 const recordedSnapshotId = (turnId: string | null, file: LastTurnFileChange): string =>
   createHash('sha256').update(JSON.stringify([turnId, file.path, file.kind, file.entryId, file.added, file.removed, file.turnDiff])).digest('hex');
 
@@ -535,8 +550,15 @@ export class GitService {
   }>();
 
   invalidateSummary(sessionId: string, paths: string[] = []): void {
+    if (!this.summaries.size) return;
+    const targets: string[] = [];
+    for (const path of paths) {
+      targets.push(path);
+      const canonical = canonicalPathForInvalidation(path);
+      if (canonical !== path) targets.push(canonical);
+    }
     for (const [key, entry] of this.summaries) {
-      if ((sessionId && entry.sessions.has(sessionId)) || paths.some(path => pathInside(path, entry.gitRoot) || pathInside(entry.gitRoot, path))) {
+      if ((sessionId && entry.sessions.has(sessionId)) || targets.some(path => pathInside(path, entry.gitRoot) || pathInside(entry.gitRoot, path))) {
         this.summaries.delete(key);
       }
     }

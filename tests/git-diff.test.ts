@@ -1,5 +1,5 @@
 import { deepEqual, equal, ok, rejects } from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitDiffReader, parseGitDiffHunks, type GitDiffResolvedComparison, type GitDiffSource } from '../main/services/git-diff';
@@ -591,7 +591,8 @@ h.test('watched review summaries reuse snapshots only until a matching change', 
   const f = await fixture();
   try {
     let watching = true, commands = 0;
-    const service = new GitService({ process: f.process, watchesRoot: root => watching && root === f.dir,
+    const realDir = await realpath(f.dir);
+    const service = new GitService({ process: f.process, watchesRoot: root => watching && root === realDir,
       workspaces: { sessionDirectory: async () => f.dir, sessionRoots: () => [f.dir] } as any,
       openPath: async () => {}, revealPath: () => {}, sideQuestion: async () => ({ response: '' }), push: () => {} });
     const run = f.process.run.bind(f.process);
