@@ -5,6 +5,7 @@ import { autoUpdateFloating, ensureFloatingRoot, type FloatingAutoUpdateHandle }
 import { icon as klausIcon } from '../icons'
 import { buildMcpServerConfig, formatMcpCommandLine } from '../pages/mcp/server-form'
 import { extractLocalFilePath, hideGlobalDropOverlay } from './composer/file-drop'
+import { workspaceActionErrorText } from './friendly-errors'
 import mcpStyles from '../pages/mcp/mcp.module.css'
 
 export type ProjectEditorTarget =
@@ -337,7 +338,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
           if (existing?.kind === 'bare') {
             if (selected.length === 1 && deps.projectWorkdirComparisonKey(selected[0]!) === deps.projectWorkdirComparisonKey(existing.path)) {
               const res = await klausApi.projects.add(selected[0]!, effectiveName)
-              if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+              if (res?.error) { await window.klausDialog.alert(workspaceActionErrorText(res, tt)); return }
               await deps.refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
               close()
               await onSavedProject?.(selected[0]!)
@@ -348,7 +349,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
               roots: selected,
               replaceProjectPath: existing.path,
             })
-            if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+            if (res?.error) { await window.klausDialog.alert(workspaceActionErrorText(res, tt)); return }
             const savedId = typeof res?.id === 'string' ? res.id : null
             await Promise.all([
               deps.refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
@@ -367,7 +368,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
               name: effectiveName,
               roots: selected,
             })
-            if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+            if (res?.error) { await window.klausDialog.alert(workspaceActionErrorText(res, tt)); return }
             const savedId = typeof res?.id === 'string' ? res.id : existing.id
             await Promise.all([
               deps.refreshProjectWorkspaces({ render: false, refreshWorkdir: false }),
@@ -383,7 +384,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
           if (selected.length === 1) {
             const folder = selected[0]!
             const res = await klausApi.projects.add(folder, trimmedName || undefined)
-            if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+            if (res?.error) { await window.klausDialog.alert(workspaceActionErrorText(res, tt)); return }
             await deps.refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
             close()
             if (onSavedProject) {
@@ -398,7 +399,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
             name: effectiveName,
             roots: selected,
           })
-          if (res?.error) { await window.klausDialog.alert(String(res.error)); return }
+          if (res?.error) { await window.klausDialog.alert(workspaceActionErrorText(res, tt)); return }
           await deps.refreshProjectWorkspaces({ render: true, refreshWorkdir: false })
           const savedId = typeof res?.id === 'string' ? res.id : null
           close()
@@ -410,7 +411,7 @@ export function createProjectModalsController(deps: ProjectModalsDeps) {
             }
           }
         } catch (err) {
-          await window.klausDialog.alert((err as Error | null)?.message || String(err))
+          await window.klausDialog.alert(workspaceActionErrorText(err, tt))
         }
       })
 

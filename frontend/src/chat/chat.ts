@@ -28,6 +28,7 @@ import { resolveBotsRailClickTarget } from '../pages/bots/group-scroll'
 import { approvalReviewDenials } from './approval-review-state'
 import { ApprovalReturnTracker } from './approval-return'
 import { SessionNavigation } from './session-navigation'
+import { workspaceActionErrorText } from './friendly-errors'
 import { createAgentTaskSnapshotBuilder } from './agent-task-snapshot'
 import { createAgentTaskSaveGuard } from './agent-task-save-guard'
 import { createContentFind } from './content-find'
@@ -4959,16 +4960,17 @@ async function setPickedWorkdirForInitCommand(pickPath: string, sessionId: strin
   const workdir = normalizeProjectWorkdir(pickPath)
   if (!workdir) return false
   if (!sessionId) {
+    const added = await klausApi.projects?.add?.(workdir)
+    if (added?.error) throw new Error(workspaceActionErrorText(added, tt))
     pendingNewChatWorkdir = workdir
     pendingNewChatProjectRoot = projectIdentityForWorkdir(workdir)
     setActiveProjectWorkdir(workdir, { render: false, refreshWorkdir: false })
-    await klausApi.projects?.add?.(workdir).catch((err: unknown) => console.warn('[projects] add failed:', err))
     await refreshProjectWorkspaces({ render: true, refreshWorkdir: true })
     return true
   }
 
   const result = await klausApi.session.setWorkdir(sessionId, workdir)
-  if (result?.error) throw new Error(String(result.error))
+  if (result?.error) throw new Error(workspaceActionErrorText(result, tt))
   sessions = sessions.map((s) => s.id === sessionId ? { ...s, workdir } : s)
   setActiveProjectWorkdir(workdir, { render: false, refreshWorkdir: false })
   renderSessionList()
@@ -5023,7 +5025,7 @@ async function ensureProjectWorkdirForInitCommand(text: string) {
     return await setPickedWorkdirForInitCommand(pick.path, sessionId as string)
   } catch (err) {
     console.warn('[workdir] init command guard set failed:', err)
-    await window.klausDialog.alert((err as Error | null)?.message || String(err))
+    await window.klausDialog.alert(workspaceActionErrorText(err, tt))
     inputEl.focus()
     return false
   }
@@ -7600,7 +7602,7 @@ async function setProjectForCurrentNewConversation(workdir: string | null) {
     if (next) {
       if (current !== next || hadWorkspace) {
         const result = await klausApi.session.setWorkdir(window.currentSessionId, next)
-        if (result?.error) throw new Error(String(result.error))
+        if (result?.error) throw new Error(workspaceActionErrorText(result, tt))
       }
       sessions = sessions.map((s) => s.id === window.currentSessionId ? { ...s, workdir: next, workspaceId: null } : s)
     } else {
@@ -7680,7 +7682,7 @@ async function pickAndRegisterProjectWorkdir() {
   if (!next) return null
   const state = await klausApi.projects?.add?.(next)
   if (state?.error) {
-    await window.klausDialog.alert(String(state.error))
+    await window.klausDialog.alert(workspaceActionErrorText(state, tt))
     return null
   }
   projectRoots = Array.isArray(state?.roots)
@@ -7802,7 +7804,7 @@ async function connectSshFromProjectPicker() {
   }
   const state = await klausApi.projects?.add?.(picked.workdir, picked.label || undefined)
   if (state?.error) {
-    await window.klausDialog.alert(String(state.error))
+    await window.klausDialog.alert(workspaceActionErrorText(state, tt))
     return
   }
   projectRoots = Array.isArray(state?.roots)
@@ -20093,7 +20095,8 @@ function requestTurnContinue(sessionId: string) {
     // The generic wording is the LAST resort for a rejection with nothing to say,
     // not a blanket replacement — repeating "the turn did not complete" over a
     // turn that is already settled hides why the new one never started.
-    const detail = error instanceof Error && error.message.trim() ? error.message.trim() : ''
+    const rawDetail = error instanceof Error && error.message.trim() ? error.message.trim() : ''
+    const detail = rawDetail ? (providerErrorText(rawDetail, undefined, tt) || rawDetail) : ''
     window.showToast?.(detail ? `${tt('continue_failed_prefix')}${detail}` : tt('chat_error_generic'), { duration: 5000 })
   })
 }

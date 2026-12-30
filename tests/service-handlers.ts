@@ -1,6 +1,6 @@
 import { presetRuntimePolicy } from '../contracts/runtime-settings';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
@@ -16,6 +16,13 @@ import { inferenceInit, replaceInferenceInit } from '../main/sessions/inference'
 import { migrateProviderRolesToTiers } from '../main/services/model-tier-migration';
 import { isFailure, kvGet, kvSet, withSettingsDb } from '../main/services/settings';
 import { type EngineRequest, type JsonObject, object, string } from '../main/services/service-types';
+import {
+  INSTALLATION_DIRECTORY_ERROR_CODE,
+  isPathInsideInstallationDirectory,
+  resolveClientInstallationDirectory,
+  WorkspaceStore,
+} from '../main/services/workspaces';
+import { DeviceProjectService } from '../main/services/device-projects';
 import { assert, assertDeepEqual, assertEqual, assertRejects, Harness, waitFor } from './harness';
 const fastModeVectors = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/codex-fast-mode-vectors.json'), 'utf8')) as {
   cases: Array<{ name: string; source: string; modelValue: string; enabled: boolean; visible: boolean; effective: boolean }>;
@@ -1099,5 +1106,228 @@ export function registerServiceHandlerTests(h: Harness, freshRoot: () => string)
     const normalized = kvSet('auth_mode', 'klaus', root);
     assertEqual(normalized, true, 'a retired source normalizes in the public service');
     assertEqual(kvGet('auth_mode', root), 'custom', 'to the default source');
+  });
+
+  h.test('installation-directory guard blocks Windows and macOS install paths while allowing boundary siblings', () => {
+    const winCtx = {
+      packaged: true,
+      platform: 'win32' as const,
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\Klaus.exe',
+      realpath: (target: string) => {
+        if (target.toLowerCase() === 'd:\\link-to-klaus') {
+          return '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus';
+        }
+        const err = new Error('ENOENT') as NodeJS.ErrnoException;
+        err.code = 'ENOENT';
+        throw err;
+      },
+    };
+    assertEqual(
+      resolveClientInstallationDirectory(winCtx),
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus',
+      'Windows install root resolves to the executable parent directory',
+    );
+    for (const blocked of [
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\my-project',
+      'c:\\users\\alice\\appdata\\local\\programs\\klaus\\MyProject',
+      'C:/Users/Alice/AppData/Local/Programs/Klaus/nested/repo',
+      '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\long-path',
+      '\\\\?\\c:\\users\\alice\\appdata\\local\\programs\\klaus',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\a\\..\\b',
+      'D:\\link-to-klaus',
+      'D:\\link-to-klaus\\nonexistent-child',
+    ]) {
+      assertEqual(isPathInsideInstallationDirectory(blocked, winCtx), true, `Windows should block: ${blocked}`);
+    }
+    for (const allowed of [
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus2',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus2\\repo',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus-projects',
+      '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus2\\repo',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\..\\OtherRepo',
+      'D:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus',
+      'ssh://devbox/C:/Users/Alice/AppData/Local/Programs/Klaus',
+    ]) {
+      assertEqual(isPathInsideInstallationDirectory(allowed, winCtx), false, `Windows should allow: ${allowed}`);
+    }
+
+    const winUncCtx = {
+      packaged: true,
+      platform: 'win32' as const,
+      execPath: '\\\\fileserver\\apps\\Klaus\\Klaus.exe',
+    };
+    assertEqual(
+      isPathInsideInstallationDirectory('\\\\?\\UNC\\fileserver\\apps\\Klaus\\proj', winUncCtx),
+      true,
+      'Windows extended UNC path inside install root is blocked',
+    );
+    assertEqual(
+      isPathInsideInstallationDirectory('\\\\?\\UNC\\fileserver\\apps\\Klaus2\\proj', winUncCtx),
+      false,
+      'Windows extended UNC sibling prefix is allowed',
+    );
+
+    const winVersionedCtx = {
+      packaged: true,
+      platform: 'win32' as const,
+      execPath: 'C:\\Users\\Alice\\AppData\\Local\\Klaus\\app-0.8.17\\Klaus.exe',
+    };
+    assertEqual(
+      resolveClientInstallationDirectory(winVersionedCtx),
+      'C:\\Users\\Alice\\AppData\\Local\\Klaus',
+      'Versioned Windows install layout guards the enclosing installation root',
+    );
+    assertEqual(
+      isPathInsideInstallationDirectory('C:\\Users\\Alice\\AppData\\Local\\Klaus\\my-repo', winVersionedCtx),
+      true,
+      'Project inside versioned Windows install root is blocked',
+    );
+    assertEqual(
+      resolveClientInstallationDirectory({ packaged: true, platform: 'win32', execPath: 'C:\\Klaus.exe' }),
+      undefined,
+      'Bare drive root is never treated as the installation directory',
+    );
+
+    const macCtx = {
+      packaged: true,
+      platform: 'darwin' as const,
+      execPath: '/Applications/Klaus.app/Contents/MacOS/Klaus',
+    };
+    assertEqual(
+      resolveClientInstallationDirectory(macCtx),
+      '/Applications/Klaus.app',
+      'macOS install root resolves to the enclosing .app bundle',
+    );
+    for (const blocked of [
+      '/Applications/Klaus.app',
+      '/Applications/Klaus.app/',
+      '/Applications/Klaus.app/Contents',
+      '/Applications/Klaus.app/Contents/Resources/my-project',
+      '/applications/klaus.app/contents/resources/work',
+      '/Applications/KLAUS.APP/sub',
+      '/Applications/Klaus.app/Contents/../Resources/work',
+    ]) {
+      assertEqual(isPathInsideInstallationDirectory(blocked, macCtx), true, `macOS should block: ${blocked}`);
+    }
+    for (const allowed of [
+      '/Applications/Klaus.app2',
+      '/Applications/Klaus.app.bak',
+      '/Applications/Klaus2.app',
+      '/Applications/Klaus',
+      '/Applications',
+      '/Applications/Klaus.app/../OtherRepo',
+      'ssh://host/Applications/Klaus.app/work',
+    ]) {
+      assertEqual(isPathInsideInstallationDirectory(allowed, macCtx), false, `macOS should allow: ${allowed}`);
+    }
+
+    assertEqual(
+      isPathInsideInstallationDirectory('/Applications/Klaus.app/Contents/work', { ...macCtx, packaged: false }),
+      false,
+      'Unpackaged dev/test runs do not block paths by default',
+    );
+  });
+
+  h.test('workspace and device-project registration reject installation-directory paths including symlinks', async () => {
+    const root = freshRoot();
+    const fakeBundle = join(root, 'Apps', 'Klaus.app');
+    const fakeExec = join(fakeBundle, 'Contents', 'MacOS', 'Klaus');
+    const insideBundle = join(fakeBundle, 'Contents', 'Resources', 'embedded-proj');
+    const siblingBundle = join(root, 'Apps', 'Klaus.app2');
+    const normalProject = join(root, 'workspace-ok');
+    mkdirSync(join(fakeBundle, 'Contents', 'MacOS'), { recursive: true });
+    mkdirSync(insideBundle, { recursive: true });
+    mkdirSync(siblingBundle, { recursive: true });
+    mkdirSync(normalProject, { recursive: true });
+    writeFileSync(fakeExec, '');
+
+    const symlinkToBundle = join(root, 'link-to-app');
+    symlinkSync(fakeBundle, symlinkToBundle);
+
+    const store = new WorkspaceStore({
+      configRoot: join(root, 'config'),
+      onSessionWorkdirChanged: () => {},
+      push: () => {},
+      pickDirectory: async () => null,
+      installationDirectory: {
+        packaged: true,
+        platform: 'darwin',
+        execPath: fakeExec,
+      },
+    });
+
+    const addDirect = object(store.projectsAdd({ path: insideBundle }));
+    assertEqual(addDirect.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'projectsAdd blocks direct path inside .app bundle');
+
+    const addCase = object(store.projectsAdd({ path: insideBundle.toUpperCase() }));
+    assertEqual(addCase.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'projectsAdd blocks case-variant path on macOS');
+
+    const addSymlink = object(store.projectsAdd({ path: join(symlinkToBundle, 'new-child') }));
+    assertEqual(addSymlink.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'projectsAdd blocks symlinked path into .app bundle');
+
+    const saveBlocked = object(store.save({ name: 'Mixed', roots: [normalProject, insideBundle] }));
+    assertEqual(saveBlocked.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'workspaces:save rejects multi-folder workspace containing an install-dir root');
+    assertDeepEqual(object(store.list()).workspaces, [], 'failed workspaces:save writes no workspace');
+
+    const setWorkdirBlocked = object(await store.setWorkdir({ sessionId: 'sess-1', dir: insideBundle }));
+    assertEqual(setWorkdirBlocked.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'session:set-workdir rejects install-dir path');
+
+    const setActiveBlocked = object(store.projectsSetActive({ path: insideBundle }));
+    assertEqual(setActiveBlocked.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'projects:set-active rejects install-dir path');
+
+    let registerTargetError: unknown;
+    try {
+      store.registerDeviceTarget([insideBundle], [insideBundle]);
+    } catch (error) {
+      registerTargetError = error;
+    }
+    assert(registerTargetError instanceof IpcHandlerError, 'registerDeviceTarget throws IpcHandlerError');
+    assertEqual((registerTargetError as IpcHandlerError).code, 'INSTALLATION_DIRECTORY', 'registerDeviceTarget error code is INSTALLATION_DIRECTORY');
+
+    assertDeepEqual(object(store.projectsList()).roots, [], 'no blocked path was registered');
+
+    const addSibling = object(store.projectsAdd({ path: siblingBundle }));
+    assertEqual(addSibling.error, undefined, 'sibling prefix outside .app bundle is allowed');
+    assertEqual(
+      (addSibling.roots as Array<{ path?: string }>).some(entry => entry.path === siblingBundle),
+      true,
+      'allowed sibling project is registered',
+    );
+
+    const deviceProjects = new DeviceProjectService({ workspaces: store, home: root });
+    const createTarget = join(symlinkToBundle, 'should-not-be-created');
+    const addErr = await assertRejects(
+      () => deviceProjects.add({ path: createTarget, create: true }),
+      'deviceProjects.add blocks creating a folder through a symlink into the install directory',
+    ) as IpcHandlerError;
+    assertEqual(addErr.code, 'INSTALLATION_DIRECTORY', 'deviceProjects.add reports INSTALLATION_DIRECTORY');
+    assertEqual(existsSync(join(fakeBundle, 'should-not-be-created')), false, 'blocked deviceProjects.add does not create directories inside the bundle');
+
+    const cloneErr = await assertRejects(
+      () => deviceProjects.clone({ repositoryUrl: 'https://example.com/org/repo.git', parentDir: join(symlinkToBundle, 'clones') }),
+      'deviceProjects.clone blocks cloning into the install directory',
+    ) as IpcHandlerError;
+    assertEqual(cloneErr.code, 'INSTALLATION_DIRECTORY', 'deviceProjects.clone reports INSTALLATION_DIRECTORY');
+    assertEqual(existsSync(join(fakeBundle, 'clones')), false, 'blocked deviceProjects.clone does not create parent directories inside the bundle');
+
+    // Windows extended-length path test through WorkspaceStore.projectsAdd
+    const winStore = new WorkspaceStore({
+      configRoot: join(root, 'config-win'),
+      onSessionWorkdirChanged: () => {},
+      push: () => {},
+      pickDirectory: async () => null,
+      installationDirectory: {
+        packaged: true,
+        platform: 'win32',
+        execPath: 'C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\Klaus.exe',
+      },
+    });
+    const winBlocked = object(winStore.projectsAdd({ path: '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus\\my-app' }));
+    assertEqual(winBlocked.errorCode, INSTALLATION_DIRECTORY_ERROR_CODE, 'projectsAdd blocks Windows \\\\?\\ install-dir path');
+    const winAllowed = object(winStore.projectsAdd({ path: '\\\\?\\C:\\Users\\Alice\\AppData\\Local\\Programs\\Klaus2\\my-app' }));
+    assertEqual(winAllowed.error, undefined, 'projectsAdd allows Windows \\\\?\\ sibling Klaus2 path');
   });
 }

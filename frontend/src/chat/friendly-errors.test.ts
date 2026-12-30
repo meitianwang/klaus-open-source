@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import { I18N } from '../i18n/messages'
 import termination from '../../../contracts/vectors/turn-termination-vectors.json'
-import { friendlyErrorText, parseHostEnvelope, userFacingHostErrorText } from './friendly-errors'
+import { friendlyErrorText, parseHostEnvelope, userFacingHostErrorText, workspaceActionErrorText } from './friendly-errors'
 
 const ENVELOPE_AUTH =
   "channel 'session:new' failed: app-server rpc error -32000: OAuth token refresh failed"
@@ -68,6 +68,18 @@ for (const language of ['en', 'zh'] as const) {
     expect(friendlyErrorText('OAuth token refresh failed', translate)).toBeUndefined()
     expect(friendlyErrorText('some provider rejection', translate)).toBeUndefined()
   })
+  test(`enveloped model, quota, rate-limit, overload, and timeout failures map to actionable copy in ${language}`, () => {
+    expect(friendlyErrorText("channel 'chat:send' failed: app-server rpc error -32000: no active model", translate))
+      .toBe(translate('provider_no_model'))
+    expect(friendlyErrorText("channel 'chat:send' failed: app-server rpc error -32000: insufficient_quota", translate))
+      .toBe(translate('provider_quota'))
+    expect(friendlyErrorText("channel 'chat:send' failed: app-server rpc error -32000: HTTP 429 Too Many Requests", translate))
+      .toBe(translate('provider_rate_limited'))
+    expect(friendlyErrorText("channel 'chat:send' failed: app-server rpc error -32000: HTTP 503 service_unavailable", translate))
+      .toBe(translate('provider_overloaded_failed'))
+    expect(friendlyErrorText("channel 'chat:send' failed: app-server rpc error -32000: Request timed out", translate))
+      .toBe(translate('provider_timeout'))
+  })
 }
 
 ;(globalThis as any).window = { addEventListener: () => {} }
@@ -100,4 +112,17 @@ test('userFacingHostErrorText and providerErrorText strip transport envelopes fo
   expect(formatted).not.toContain('app-server rpc error')
   expect(formatted).not.toContain("channel '")
   expect(formatted).not.toContain('antigravity_model_unavailable')
+})
+
+test('workspaceActionErrorText localizes installation-directory guard rejections in en and zh', () => {
+  for (const language of ['en', 'zh'] as const) {
+    const translate = (key: string) => I18N[language][key]
+    expect(workspaceActionErrorText({
+      error: 'Cannot use a folder inside the Klaus installation directory because app updates may overwrite or delete files there. Choose another folder.',
+      errorCode: 'workspace_inside_installation_directory',
+    }, translate)).toBe(translate('workspace_installation_dir_blocked'))
+    expect(workspaceActionErrorText(new Error('INSTALLATION_DIRECTORY: blocked'), translate))
+      .toBe(translate('workspace_installation_dir_blocked'))
+    expect(workspaceActionErrorText({ error: 'invalid path' }, translate)).toBe('invalid path')
+  }
 })

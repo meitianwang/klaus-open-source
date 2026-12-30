@@ -4,7 +4,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { IpcHandlerError } from '../ipc/registry';
 import { GitProcess } from './git-process';
 import { object, string, type JsonObject } from './service-types';
-import { pathInside, WorkspaceStore } from './workspaces';
+import {
+  INSTALLATION_DIRECTORY_ERROR_MESSAGE,
+  isPathInsideInstallationDirectory,
+  pathInside,
+  WorkspaceStore,
+} from './workspaces';
 
 export const DEVICE_DIRECTORY_LIMIT = 256;
 export const DEVICE_DIRECTORY_SCAN_LIMIT = 4096;
@@ -531,6 +536,12 @@ export class DeviceProjectService {
     });
   }
 
+  private insideInstallationDirectory(target: string): boolean {
+    return typeof this.deps.workspaces.isInsideInstallationDirectory === 'function'
+      ? this.deps.workspaces.isInsideInstallationDirectory(target)
+      : isPathInsideInstallationDirectory(target);
+  }
+
   async add(payload: JsonObject, assertCurrent?: () => void): Promise<JsonObject> {
     const path = this.path(payload.path);
     const expected = this.expectation(payload.expected);
@@ -545,6 +556,9 @@ export class DeviceProjectService {
     if (this.generated(path)) {
       throw new IpcHandlerError('MANAGED_DIRECTORY', 'Choose a project folder outside generated session and worktree directories');
     }
+    if (this.insideInstallationDirectory(path)) {
+      throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
+    }
     return this.deps.workspaces.withDirectoryOperation(async () => [path], async () => {
       assertCurrent?.();
       if (payload.create === true) {
@@ -557,6 +571,9 @@ export class DeviceProjectService {
             const destination = resolve(await realpath(ancestor), relative(ancestor, path));
             if (this.generated(destination)) {
               throw new IpcHandlerError('MANAGED_DIRECTORY', 'Choose a project folder outside generated session and worktree directories');
+            }
+            if (this.insideInstallationDirectory(destination)) {
+              throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
             }
             break;
           } catch (error) {
@@ -572,6 +589,9 @@ export class DeviceProjectService {
       const canonical = await this.directory(path);
       if (this.generated(canonical)) {
         throw new IpcHandlerError('MANAGED_DIRECTORY', 'Choose a project folder outside generated session and worktree directories');
+      }
+      if (this.insideInstallationDirectory(canonical)) {
+        throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
       }
       const validated = await this.validated(canonical, expected, this.deadline());
       assertCurrent?.();
@@ -591,6 +611,9 @@ export class DeviceProjectService {
     const { url, defaultFolder } = validateSafeCloneUrl(payload.repositoryUrl);
     const parentInput = payload.parentDir ?? payload.parentPath;
     const parentRaw = parentInput ? this.path(parentInput) : join(resolve(this.home), 'workspace');
+    if (this.insideInstallationDirectory(parentRaw)) {
+      throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
+    }
     let parentDir: string;
     try {
       await mkdir(parentRaw, { recursive: true });
@@ -601,6 +624,9 @@ export class DeviceProjectService {
     if (this.generated(parentDir)) {
       throw new IpcHandlerError('MANAGED_DIRECTORY', 'Choose a parent folder outside generated session and worktree directories');
     }
+    if (this.insideInstallationDirectory(parentDir)) {
+      throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
+    }
     const requestedFolder = typeof payload.folderName === 'string' && payload.folderName.trim()
       ? payload.folderName.trim()
       : defaultFolder;
@@ -610,6 +636,9 @@ export class DeviceProjectService {
     const targetDir = join(parentDir, requestedFolder);
     if (!pathInside(targetDir, parentDir) || targetDir === parentDir || this.generated(targetDir)) {
       throw new IpcHandlerError('BAD_REQUEST', 'The target clone directory is invalid');
+    }
+    if (this.insideInstallationDirectory(targetDir)) {
+      throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
     }
     const relativeSubdir = typeof payload.relativePath === 'string' && payload.relativePath.trim()
       ? this.expectation({ repository: null, relativePath: payload.relativePath })!.relativePath

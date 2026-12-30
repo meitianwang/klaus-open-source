@@ -306,4 +306,60 @@ for (const language of ['en', 'zh'] as const) {
     expect(providerErrorText('Build failed: cybersecurity risk check exited with code 1', 'unknown', translate))
       .toBe('Build failed: cybersecurity risk check exited with code 1')
   })
+
+  test(`common failed-turn categories explain the cause and next step in ${language}`, () => {
+    const translate = (key: string) => I18N[language][key]
+    const nextStepPattern = language === 'zh'
+      ? /重试|继续|切换|重新登录|检查|设置|选择/
+      : /retry|try again|continue|switch|sign in|check|settings|choose|shorten|remove/i
+
+    // Every actionable provider failure key names both what went wrong and what to do next.
+    for (const key of [
+      'chat_error_generic',
+      'provider_no_model',
+      'provider_rate_limited',
+      'provider_overloaded_failed',
+      'provider_quota',
+      'provider_network',
+      'provider_auth',
+      'provider_timeout',
+      'provider_invalid',
+      'provider_request_too_large',
+      'provider_prompt_too_long',
+      'provider_max_output',
+    ]) {
+      expect(translate(key)).toMatch(nextStepPattern)
+    }
+
+    // No available model
+    expect(providerErrorText('model_unavailable', 'invalid_request', translate)).toBe(translate('provider_no_model'))
+    expect(providerErrorText('No active model provider configured', 'unknown', translate)).toBe(translate('provider_no_model'))
+    expect(providerErrorText('model unavailable', 'unknown', translate, { message: 'model unavailable', code: 'no_model' })).toBe(translate('provider_no_model'))
+
+    // Terminal rate limit and service overload (distinct from live auto-retry wording)
+    expect(providerErrorText('', 'rate_limit', translate)).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('HTTP 429 Too Many Requests', 'rate_limit', translate)).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('rate_limit_exceeded (request-id: req_429)', 'rate_limit', translate)).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 429 })).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('', 'overloaded', translate)).toBe(translate('provider_overloaded_failed'))
+    expect(providerErrorText('upstream unavailable', 'overloaded', translate)).toBe(translate('provider_overloaded_failed'))
+    expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 503 })).toBe(translate('provider_overloaded_failed'))
+    expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 401 })).toBe(translate('provider_auth'))
+    expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 504 })).toBe(translate('provider_timeout'))
+
+    // Synthetic empty-message fallbacks from the host projector
+    expect(providerErrorText('Engine error (internal)', 'unknown', translate)).toBe(translate('chat_error_generic'))
+    expect(providerErrorText('Engine error (provider_error)', 'unknown', translate)).toBe(translate('chat_error_generic'))
+    expect(providerErrorText('Engine error (rate_limit)', 'rate_limit', translate)).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('Engine error (timeout)', 'unknown', translate)).toBe(translate('provider_timeout'))
+
+    // Unenveloped unknown-kind failure prose
+    expect(providerErrorText('OAuth token refresh failed', 'unknown', translate)).toBe(translate('error_auth_expired'))
+    expect(providerErrorText('HTTP 401 invalid_api_key', 'unknown', translate)).toBe(translate('provider_auth'))
+    expect(providerErrorText('insufficient_quota', 'unknown', translate)).toBe(translate('provider_quota'))
+    expect(providerErrorText('HTTP 429 Too Many Requests', 'unknown', translate)).toBe(translate('provider_rate_limited'))
+    expect(providerErrorText('HTTP 503 service_unavailable', 'unknown', translate)).toBe(translate('provider_overloaded_failed'))
+    expect(providerErrorText('Request timed out', 'unknown', translate)).toBe(translate('provider_timeout'))
+    expect(providerErrorText('ECONNREFUSED', 'unknown', translate)).toBe(translate('provider_network'))
+  })
 }

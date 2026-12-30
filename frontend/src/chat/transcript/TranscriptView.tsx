@@ -1,7 +1,19 @@
 import { appendLocalMediaCacheKey, stampLocalMediaHtml } from '../../../bridge/media-url'
 import { deviceIdentity, parseDeviceIdentity } from '../../../bridge/remote-identity'
 import { localDeviceId } from '../device-names'
-import { friendlyErrorText, parseHostEnvelope, stripInternalErrorPrefixes } from '../friendly-errors'
+import {
+  friendlyErrorText,
+  isAuthFailureText,
+  isAuthStatusFailureText,
+  isNetworkConnectionFailureText,
+  isNoModelFailureText,
+  isOverloadedFailureText,
+  isQuotaFailureText,
+  isRateLimitFailureText,
+  isTimeoutFailureText,
+  parseHostEnvelope,
+  stripInternalErrorPrefixes,
+} from '../friendly-errors'
 import { noticeI18nKey } from '../notice-codes'
 import { pendingSubmissionRecovery } from '../composer/pending-submission'
 import { InlineUserEditor, openInlineUserEdit, useInlineUserEdit } from './inline-user-edit'
@@ -3256,6 +3268,101 @@ const PROVIDER_KIND_MESSAGE_KEYS: Record<string, string> = {
   withheld: 'provider_withheld',
   auth: 'provider_auth',
   timeout: 'provider_timeout',
+  overloaded: 'provider_overloaded_failed',
+}
+
+const NO_MODEL_ERROR_CODES = new Set([
+  'model_unavailable',
+  'no_model',
+  'no_model_configured',
+  'no_models_configured',
+  'model_source_unavailable',
+])
+
+const SYNTHETIC_ENGINE_ERROR = /^Engine error \(([^)]+)\)$/i
+
+function inferFailureKind(kind: string | undefined, details?: ProviderErrorDetails): string | undefined {
+  for (const candidate of [kind, details?.kind, details?.providerError?.kind]) {
+    const normalized = candidate?.trim().toLowerCase()
+    if (normalized && normalized !== 'unknown') return normalized
+  }
+  const status = details?.status ?? details?.providerError?.status
+  if (typeof status === 'number') {
+    if (status === 401 || status === 403) return 'auth'
+    if (status === 402) return 'quota'
+    if (status === 429) return 'rate_limit'
+    if (status === 408 || status === 504) return 'timeout'
+    if (status >= 500 && status <= 599) return 'overloaded'
+  }
+  const code = (details?.providerCode ?? details?.providerError?.code ?? details?.providerType ?? details?.code ?? '').trim().toLowerCase()
+  switch (code) {
+    case 'rate_limit':
+    case 'rate_limit_exceeded':
+    case 'too_many_requests':
+      return 'rate_limit'
+    case 'insufficient_quota':
+    case 'quota_exceeded':
+      return 'quota'
+    case 'overloaded':
+    case 'overloaded_error':
+    case 'service_unavailable':
+      return 'overloaded'
+    case 'timeout':
+    case 'request_timeout':
+    case 'deadline_exceeded':
+      return 'timeout'
+    case 'auth_failed':
+    case 'invalid_api_key':
+    case 'authentication_error':
+    case 'unauthorized':
+    case 'token_expired':
+      return 'auth'
+    case 'network_error':
+      return 'network'
+    case 'prompt_too_long':
+    case 'context_window_exceeded':
+    case 'context_length_exceeded':
+      return 'prompt_too_long'
+    case 'request_too_large':
+      return 'request_too_large'
+    default:
+      return undefined
+  }
+}
+
+function syntheticEngineErrorKey(code: string): string {
+  switch (code.trim().toLowerCase()) {
+    case 'auth':
+    case 'auth_failed':
+      return 'provider_auth'
+    case 'rate_limit':
+    case 'rate_limit_exceeded':
+      return 'provider_rate_limited'
+    case 'overloaded':
+    case 'service_unavailable':
+      return 'provider_overloaded_failed'
+    case 'quota':
+    case 'insufficient_quota':
+      return 'provider_quota'
+    case 'timeout':
+    case 'request_timeout':
+      return 'provider_timeout'
+    case 'network':
+    case 'network_error':
+      return 'provider_network'
+    case 'no_model':
+    case 'model_unavailable':
+      return 'provider_no_model'
+    default:
+      return 'chat_error_generic'
+  }
+}
+
+function isGenericRateLimitText(text: string): boolean {
+  if (!text) return true
+  if (SYNTHETIC_ENGINE_ERROR.test(text)) return true
+  if (/^(?:rate_limit(?:_exceeded)?|too_many_requests|429)$/i.test(text)) return true
+  return /^(?:[a-z0-9_-]+\s+)?(?:http[ :]+429\b|too many requests\b|rate[ _-]?limit(?:ed| exceeded)?\b)/i.test(text)
 }
 
 export function providerErrorText(raw: string, kind: string | undefined, t: (key: string) => string, details?: ProviderErrorDetails): string {
@@ -3315,21 +3422,45 @@ export function providerErrorText(raw: string, kind: string | undefined, t: (key
   ) {
     return t('provider_malformed_response')
   }
+  const env = parseHostEnvelope(raw)
+  const unwrapped = env.enveloped ? (stripInternalErrorPrefixes(env.inner) || raw.trim()) : raw.trim()
+  const cleaned = unwrapped.replace(/\s+\(request-id:[^)]*\)\s*$/i, '').trim()
+  const normalizedCodes = [code, details?.code].filter((value): value is string => typeof value === 'string').map(value => value.trim().toLowerCase())
+  if (normalizedCodes.some(value => NO_MODEL_ERROR_CODES.has(value)) || isNoModelFailureText(cleaned)) {
+    return t('provider_no_model')
+  }
+  const effectiveKind = inferFailureKind(kind, details)
   // A billing refusal does not establish that the account's credit pool is empty.
-  if (kind === 'quota' && ((details?.status ?? details?.providerError?.status) === 402
+  if (effectiveKind === 'quota' && ((details?.status ?? details?.providerError?.status) === 402
     || (details?.providerCode ?? details?.providerError?.code) === '402'
     || /\b(?:payment[ _]required|HTTP[ :]+402)\b/i.test(raw))) return t('provider_payment_required')
   const quotaReason = raw.replace(/\s+\(request-id:[^)]*\)\s*$/, '').trim()
-  if (kind === 'quota' && quotaReason && !/^[a-z_][a-z0-9_]*$/i.test(quotaReason)) {
+  if (effectiveKind === 'quota' && quotaReason && !/^[a-z_][a-z0-9_]*$/i.test(quotaReason) && !SYNTHETIC_ENGINE_ERROR.test(quotaReason)) {
     return `${t('provider_quota')} (${raw})`
   }
-  const detailedKey = kind === 'request_too_large' ? 'provider_request_too_large'
-    : kind === 'prompt_too_long' ? 'provider_prompt_too_long'
-      : kind === 'invalid_request' ? 'provider_invalid' : undefined
-  if (detailedKey) return raw ? `${t(detailedKey)} (${raw})` : t(detailedKey)
-  const key = kind ? PROVIDER_KIND_MESSAGE_KEYS[kind] : undefined
+  const detailedKey = effectiveKind === 'request_too_large' ? 'provider_request_too_large'
+    : effectiveKind === 'prompt_too_long' ? 'provider_prompt_too_long'
+      : effectiveKind === 'invalid_request' ? 'provider_invalid' : undefined
+  if (detailedKey) {
+    return raw && !SYNTHETIC_ENGINE_ERROR.test(cleaned) ? `${t(detailedKey)} (${raw})` : t(detailedKey)
+  }
+  if (effectiveKind === 'rate_limit') {
+    if (isGenericRateLimitText(cleaned) || kind !== 'rate_limit') return t('provider_rate_limited')
+    return raw
+  }
+  const key = effectiveKind ? PROVIDER_KIND_MESSAGE_KEYS[effectiveKind] : undefined
   if (key) return t(key)
-  const env = parseHostEnvelope(raw)
+  const syntheticMatch = SYNTHETIC_ENGINE_ERROR.exec(cleaned)
+  if (syntheticMatch) return t(syntheticEngineErrorKey(syntheticMatch[1]))
+  if (cleaned) {
+    if (isAuthFailureText(cleaned)) return t('error_auth_expired')
+    if (isAuthStatusFailureText(cleaned)) return t('provider_auth')
+    if (isQuotaFailureText(cleaned)) return t('provider_quota')
+    if (isRateLimitFailureText(cleaned)) return t('provider_rate_limited')
+    if (isOverloadedFailureText(cleaned)) return t('provider_overloaded_failed')
+    if (isTimeoutFailureText(cleaned)) return t('provider_timeout')
+    if (isNetworkConnectionFailureText(cleaned)) return t('provider_network')
+  }
   return env.enveloped ? (stripInternalErrorPrefixes(env.inner) || raw) : raw
 }
 

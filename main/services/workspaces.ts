@@ -12,6 +12,21 @@ import { DirectoryLeases } from './directory-leases';
 import { splitSshWorkdir, type SshWorkdir } from './ssh-files';
 import { isFriendScratchWorkdir } from './friend-directory';
 import { managedWorktreeRoot } from './worktree-storage-settings';
+import {
+  INSTALLATION_DIRECTORY_ERROR_CODE,
+  INSTALLATION_DIRECTORY_ERROR_MESSAGE,
+  isPathInsideInstallationDirectory,
+  stripWindowsExtendedPrefix,
+  type InstallationDirectoryContext,
+} from './installation-directory-guard';
+
+export {
+  INSTALLATION_DIRECTORY_ERROR_CODE,
+  INSTALLATION_DIRECTORY_ERROR_MESSAGE,
+  isPathInsideInstallationDirectory,
+  resolveClientInstallationDirectory,
+  type InstallationDirectoryContext,
+} from './installation-directory-guard';
 
 export const DRAFT_PROJECT_SCOPE_PREFIX = '__draft_project__:';
 export const DRAFT_WORKSPACE_SCOPE_PREFIX = '__draft_workspace__:';
@@ -32,6 +47,8 @@ export interface WorkspaceDeps {
   pickDirectory: () => Promise<string | null>;
   /** Multi-select variant of `pickDirectory`; an empty array means the user cancelled. Defaults to wrapping `pickDirectory`. */
   pickDirectories?: () => Promise<string[]>;
+  /** Optional installation-directory context override (used by tests to simulate packaged Windows/macOS layouts). */
+  installationDirectory?: InstallationDirectoryContext;
 }
 
 export function pathInside(path: string, root: string): boolean {
@@ -56,7 +73,7 @@ export function normalizeProjectPath(input: unknown): string | undefined {
     const remotePath = rest.slice(slash).replace(/\/+$/, '') || '/';
     return `ssh://${rest.slice(0, slash)}${remotePath}`;
   }
-  const stripped = raw.replace(/^\\\\\?\\(?=[a-zA-Z]:(?:[/\\]|$))/u, '');
+  const stripped = stripWindowsExtendedPrefix(raw);
   if (!isAbsolute(stripped) && !win32.isAbsolute(stripped)) return undefined;
   if (/^[a-zA-Z]:(?:[/\\]|$)/u.test(stripped) || stripped.startsWith('\\\\')) {
     const normalized = win32.normalize(stripped);
@@ -313,6 +330,13 @@ export class WorkspaceStore {
   private readonly directoryLeases = new DirectoryLeases();
   private readonly directoryReservations = new Map<symbol, string[]>();
   constructor(private readonly deps: WorkspaceDeps) { this.configRoot = deps.configRoot ?? configRootFrom(); }
+
+  isInsideInstallationDirectory(path: string): boolean {
+    return isPathInsideInstallationDirectory(path, this.deps.installationDirectory);
+  }
+  private installationDirectoryBlockedResult(): JsonObject {
+    return { error: INSTALLATION_DIRECTORY_ERROR_MESSAGE, errorCode: INSTALLATION_DIRECTORY_ERROR_CODE };
+  }
 
   isManagedWorktree(path: string): boolean {
     const roots = [join(this.configRoot, 'worktrees'), managedWorktreeRoot(this.configRoot)];
@@ -866,6 +890,7 @@ export class WorkspaceStore {
     const id = string(payload.sessionId), dir = normalizeProjectPath(payload.dir);
     if (!id) return { error: 'invalid sessionId' };
     if (!dir) return { error: 'invalid dir' };
+    if (this.isInsideInstallationDirectory(dir)) return this.installationDirectoryBlockedResult();
     return this.withDirectoryOperation(async () => [dir], async () => {
       assertCurrent?.();
       if (!dir.startsWith('ssh://')) {
@@ -916,6 +941,7 @@ export class WorkspaceStore {
     const paths = roots(payload.roots);
     const rawName = string(payload.name).trim();
     if (!paths.length && !rawName) return { error: 'a workspace needs at least one folder' };
+    if (paths.some(path => this.isInsideInstallationDirectory(path))) return this.installationDirectoryBlockedResult();
     const replaceRaw = payload.replaceProjectPath !== undefined ? normalizeProjectPath(payload.replaceProjectPath) : undefined;
     const invalidated = new Set<string>();
     const result = withSettingsTransaction(this.configRoot, db => {
@@ -1121,6 +1147,7 @@ export class WorkspaceStore {
   }
   projectsAdd(payload: JsonObject): Json {
     const path = normalizeProjectPath(payload.path); if (!path) return { error: 'invalid path' };
+    if (this.isInsideInstallationDirectory(path)) return this.installationDirectoryBlockedResult();
     const options = payload.keepOrder === true ? { promote: false } : { promote: true };
     withSettingsTransaction(this.configRoot, db => registerProject(db, path, string(payload.label), payload.clearLabel === true ? { ...options, clearLabel: true } : options));
     return this.projectsList();
@@ -1131,6 +1158,9 @@ export class WorkspaceStore {
     if (!normalized.length || [...normalized, ...normalizedProjects].some(path => !path || path.startsWith('ssh://'))
       || new Set(normalized).size !== normalized.length) {
       throw new IpcHandlerError('BAD_REQUEST', 'A device target needs distinct absolute folders');
+    }
+    if ([...normalized, ...normalizedProjects].some(path => path && this.isInsideInstallationDirectory(path))) {
+      throw new IpcHandlerError('INSTALLATION_DIRECTORY', INSTALLATION_DIRECTORY_ERROR_MESSAGE);
     }
     return withSettingsTransaction(this.configRoot, db => {
       assertCurrent?.(); migrateMembers(db);
@@ -1359,6 +1389,9 @@ export class WorkspaceStore {
     }
 
     const foldersToAdd = addMissingFolders ? plan.missingFolders : [];
+    if (foldersToAdd.some(path => this.isInsideInstallationDirectory(path))) {
+      return this.installationDirectoryBlockedResult();
+    }
     const finalRoots = [...plan.targetRoots, ...foldersToAdd];
     const localOperationRoots = finalRoots.filter(path => !path.startsWith('ssh://'));
 
@@ -1445,6 +1478,7 @@ export class WorkspaceStore {
   projectsSetActive(payload: JsonObject): Json {
     const raw = payload.path, path = raw == null || raw === '' ? '' : normalizeProjectPath(raw);
     if (path === undefined) return { error: 'invalid path' };
+    if (path && this.isInsideInstallationDirectory(path)) return this.installationDirectoryBlockedResult();
     withSettingsTransaction(this.configRoot, db => {
       migrateMembers(db); migrateWorktreeProjects(db, candidate => this.isManagedWorktree(candidate));
       migrateFriendHomeProjects(db, candidate => isFriendScratchWorkdir(this.configRoot, candidate));
