@@ -421,6 +421,7 @@ export interface BotsServiceDeps {
   emitGroupEvent?: (event: BotGroupPushEvent) => void;
   log?: (message: string) => void;
   now?: () => number;
+  localSessionsCacheTtlMs?: number;
   wakeupRetryBackoffMs?: readonly number[];
   remoteWorkers?: {
     setBackgroundWatchHosts?(hostIds: readonly string[]): void;
@@ -704,6 +705,9 @@ export class BotsService {
   private remoteReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly remoteReconcileInFlight = new Map<string, Promise<number>>();
   private readonly pendingPostDispatchReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private localSessionsCache: { fetchedAt: number; rows: Json[] } | null = null;
+  private localSessionsInFlight: Promise<Json[] | null> | null = null;
+  private localSessionsCacheGeneration = 0;
   private closed = false;
   readonly liveContext = new BotSessionLiveContextTracker();
   readonly workerLifecycle: BotWorkerLifecycleStore;
@@ -2264,11 +2268,59 @@ export class BotsService {
   }
 
   onSessionDeleted(sessionId: string): void {
+    this.invalidateLocalSessionsCache();
     this.handleLocalSessionLifecycleChange(sessionId, 'deleted');
   }
 
   onSessionArchived(sessionId: string): void {
+    this.invalidateLocalSessionsCache();
     this.handleLocalSessionLifecycleChange(sessionId, 'archived');
+  }
+
+  invalidateLocalSessionsCache(): void {
+    this.localSessionsCacheGeneration += 1;
+    this.localSessionsCache = null;
+    this.localSessionsInFlight = null;
+  }
+
+  private async listLocalActiveSessionRows(): Promise<Json[] | null> {
+    if (!this.deps.sessions.listSessions) return null;
+    const ttlMs = Math.max(0, this.deps.localSessionsCacheTtlMs ?? 5_000);
+    const now = (this.deps.now ?? Date.now)();
+    if (
+      ttlMs > 0
+      && this.localSessionsCache
+      && now >= this.localSessionsCache.fetchedAt
+      && now - this.localSessionsCache.fetchedAt < ttlMs
+    ) {
+      return this.localSessionsCache.rows;
+    }
+    if (this.localSessionsInFlight) {
+      return this.localSessionsInFlight;
+    }
+    const generation = this.localSessionsCacheGeneration;
+    const request = this.deps.sessions.listSessions({ includeArchived: false })
+      .then(rawSessions => {
+        if (!rawSessions) return null;
+        const rows = Array.isArray(object(rawSessions)?.sessions)
+          ? (object(rawSessions)!.sessions as Json[])
+          : (Array.isArray(rawSessions) ? rawSessions : []);
+        if (ttlMs > 0 && generation === this.localSessionsCacheGeneration) {
+          this.localSessionsCache = {
+            fetchedAt: (this.deps.now ?? Date.now)(),
+            rows,
+          };
+        }
+        return rows;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this.localSessionsInFlight === request) {
+          this.localSessionsInFlight = null;
+        }
+      });
+    this.localSessionsInFlight = request;
+    return request;
   }
 
   private handleLocalSessionLifecycleChange(sessionId: string, reason: 'deleted' | 'archived'): void {
@@ -2639,6 +2691,7 @@ export class BotsService {
           homeSessionId: null,
           updatedAt: (this.deps.now ?? Date.now)(),
         });
+        this.invalidateLocalSessionsCache();
         existing = this.get(botId) ?? { ...existing, homeSessionId: null };
       }
     }
@@ -3561,6 +3614,7 @@ export class BotsService {
   ): void {
     const bot = this.get(botId);
     if (!bot || !info.threadId || info.deliveredOk === false) return;
+    this.invalidateLocalSessionsCache();
     const ref = parseWorkerSessionKey(info.threadId, info.hostId);
     if (!ref.threadId || !ref.sessionKey) return;
     const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
@@ -4028,20 +4082,15 @@ export class BotsService {
     );
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const rawSessions = await Promise.race([
-      this.deps.sessions.listSessions({ includeArchived: false }).catch(() => null),
+    const rows = await Promise.race([
+      this.listLocalActiveSessionRows(),
       new Promise<null>(resolveTimeout => {
         timeoutHandle = setTimeout(() => resolveTimeout(null), 800);
         timeoutHandle.unref?.();
       }),
     ]);
     if (timeoutHandle) clearTimeout(timeoutHandle);
-    if (!rawSessions) return '';
-
-    const rows = Array.isArray(object(rawSessions)?.sessions)
-      ? (object(rawSessions)!.sessions as Json[])
-      : (Array.isArray(rawSessions) ? rawSessions : []);
-    if (rows.length === 0) return '';
+    if (!rows || rows.length === 0) return '';
 
     const RECENT_CHAT_WINDOW_MS = 24 * 60 * 60 * 1000;
     const GENERIC_BRANCHES = new Set(['main', 'master', 'head', 'develop', 'dev', 'trunk']);
@@ -6024,10 +6073,7 @@ export class BotsService {
     const liveLocalSessionIds = new Set<string>();
     let hasAuthoritativeLocalSessionList = false;
     if (this.deps.sessions.listSessions) {
-      const rawSessions = await this.deps.sessions.listSessions({ includeArchived: false }).catch(() => null);
-      const rows = Array.isArray(object(rawSessions)?.sessions)
-        ? (object(rawSessions)!.sessions as Json[])
-        : (Array.isArray(rawSessions) ? rawSessions : []);
+      const rows = (await this.listLocalActiveSessionRows()) ?? [];
       for (const rawRow of rows) {
         const row = object(rawRow);
         if (!row) continue;

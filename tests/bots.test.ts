@@ -7609,6 +7609,76 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
     await botsWithStale.close();
     await bots.close();
   });
+
+  test('activity coalesces concurrent listSessions calls, caches within TTL, and invalidates on lifecycle mutations', async () => {
+    const configRoot = mkdtempSync(join(tmpdir(), 'klaus-bots-activity-cache-'));
+    try {
+      let nowMs = 1_770_000_000_000;
+      let listCalls = 0;
+      let releaseFirstFetch!: () => void;
+      let firstFetchStarted!: () => void;
+      const firstFetchGate = new Promise<void>(resolve => { releaseFirstFetch = resolve; });
+      const firstFetchReady = new Promise<void>(resolve => { firstFetchStarted = resolve; });
+      const liveIds = new Set<string>();
+
+      const bots = new BotsService({
+        configRoot,
+        now: () => nowMs,
+        localSessionsCacheTtlMs: 5_000,
+        sessions: {
+          async newSession() {
+            liveIds.add('home-cache-1');
+            return { id: 'home-cache-1' };
+          },
+          async rename() { return null; },
+          async deliverDelegation() {
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+          async listSessions() {
+            listCalls += 1;
+            if (listCalls === 1) {
+              firstFetchStarted();
+              await firstFetchGate;
+            }
+            return [...liveIds].map(id => ({ id, title: id }));
+          },
+          isSessionWorking() { return false; },
+        },
+      });
+
+      const { bot } = await bots.create({ name: 'Cache Bot', role: 'Coordinator' });
+      await bots.ensureHomeSession(bot.id);
+
+      // 1. Concurrent activity() calls coalesce onto a single listSessions() RPC.
+      const p1 = bots.activity({ id: bot.id });
+      const p2 = bots.activity({ id: bot.id });
+      const p3 = bots.activity({ id: bot.id });
+      await firstFetchReady;
+      assert.equal(listCalls, 1);
+      releaseFirstFetch();
+      await Promise.all([p1, p2, p3]);
+      assert.equal(listCalls, 1);
+
+      // 2. Repeated activity() within TTL reuses cached session rows with zero extra RPCs.
+      nowMs += 2_000;
+      await bots.activity({ id: bot.id });
+      assert.equal(listCalls, 1);
+
+      // 3. Lifecycle invalidation forces a fresh fetch even before TTL expires.
+      bots.onSessionDeleted('unrelated-session');
+      await bots.activity({ id: bot.id });
+      assert.equal(listCalls, 2);
+
+      // 4. Advancing past TTL also refreshes automatically.
+      nowMs += 6_000;
+      await bots.activity({ id: bot.id });
+      assert.equal(listCalls, 3);
+
+      await bots.close();
+    } finally {
+      rmSync(configRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 

@@ -1341,6 +1341,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isSessionRetirementProtected: id => (chatVoiceRequestId !== undefined && chatVoiceTargetSessionId === id) || mobile?.hasSessionInterest(id) === true,
     onThreadRow: row => {
       notifications?.remember(row); petActivity?.remember(row);
+      bots?.invalidateLocalSessionsCache();
       const id = typeof row.id === 'string' ? row.id : '';
       if (id && row.archived === true && !storageArchived.has(id)) { storageArchived.add(id); setImmediate(scheduleWorktreeCleanup); }
       else if (id && row.archived === false) storageArchived.delete(id);
