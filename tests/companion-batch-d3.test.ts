@@ -1,4 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -526,11 +528,9 @@ h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in op
   assert(parsed !== null && parsed.appName === 'Finder' && parsed.windowId === 77, 'parseForegroundChangedLine must parse valid events');
 
   if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
-    const received: ForegroundChangedEvent[] = [];
     const native = new NativeComputerUse({
       command: { executable: HELPER_PATH, args: [] },
       autoUnlockEnabled: () => false,
-      onForegroundChanged: ev => { received.push(ev); },
     });
     try {
       await native.initialize();
@@ -543,7 +543,7 @@ h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in op
         args: { enabled: true },
       }, AbortSignal.timeout(4000)) as { enabled?: boolean; watching?: boolean; current?: ForegroundChangedEvent };
       assertEqual(startRes.watching, true, 'real macOS Helper setForegroundWatch(true) must report watching=true');
-      assert(typeof startRes.current?.pid === 'number' || received.length >= 0, 'Helper must return structured current foreground snapshot');
+      if (startRes.current) assert(startRes.current.pid > 0, 'a foreground snapshot must identify its application');
 
       const stopRes = await native.request({
         resourceId: 'd3-fg-watch',
@@ -559,6 +559,60 @@ h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in op
     }
   }
 });
+
+if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+  h.test('A cold launch delivers title and focused-window changes without re-enabling the foreground watch', async () => {
+    const bundleId = `test.local.companion.lab-${randomUUID().toLowerCase()}`;
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'companion-foreground-')));
+    const app = join(dir, 'WindowLab.app');
+    const contents = join(app, 'Contents');
+    mkdirSync(join(contents, 'MacOS'), { recursive: true });
+    writeFileSync(join(contents, 'Info.plist'), `<plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>${bundleId}</string>
+      <key>CFBundleExecutable</key><string>WindowLab</string>
+      <key>CFBundleName</key><string>WindowLab</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+      <key>NSQuitAlwaysKeepsWindows</key><false/>
+    </dict></plist>`);
+    execFileSync('xcrun', ['clang', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-framework', 'AppKit',
+      join(__dirname, '../../tests/fixtures/companion-foreground.m'), '-o', join(contents, 'MacOS/WindowLab')]);
+    const changes: ForegroundChangedEvent[] = [];
+    const native = new NativeComputerUse({
+      command: { executable: HELPER_PATH },
+      autoUnlockEnabled: () => false,
+      onForegroundChanged: event => { if (event.bundleId === bundleId) changes.push(event); },
+    });
+    let sequence = 0;
+    const request = (method: NativeRequest['method'], args: Record<string, unknown>) => native.request({
+      method, args, generation: 1, sequence: ++sequence, operationId: randomUUID(), resourceId: 'window-lab',
+    }, AbortSignal.timeout(8000));
+    try {
+      await native.initialize();
+      await request('setForegroundWatch', { enabled: true });
+      const identity = await request('resolve', { input: app }) as { path: string; bundleId: string; pid?: number };
+      assert(identity.path === app && identity.bundleId === bundleId && !identity.pid, 'only launch the fresh test app');
+      const opened = await request('activate', { app: identity, inputAction: false }) as { pid: number };
+      assert(opened.pid > 0, 'fixture launched');
+      const deadline = Date.now() + 4000;
+      let exited = false;
+      while (Date.now() < deadline) {
+        try { process.kill(opened.pid, 0); } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') { exited = true; break; }
+          throw err;
+        }
+        await sleep(40);
+      }
+      assert(exited, 'the test app must terminate itself');
+      const renamed = changes.find(e => e.pid === opened.pid && e.windowTitle === 'Renamed test window');
+      const switched = changes.find(e => e.pid === opened.pid && e.windowTitle === 'Second test window');
+      assert(renamed?.windowId, 'cold launch lost the title notification');
+      assert(switched?.windowId && switched.windowId !== renamed.windowId, 'cold launch lost the focused-window notification');
+    } finally {
+      await request('setForegroundWatch', { enabled: false }).catch(() => {});
+      await native.close(3000);
+    }
+  });
+}
 
 h.test('PF-06: zero-sync-disk-write inlineBase64 preframe passes buildMessageInput while preserving BAD_REQUEST guards', async () => {
   const { connector, getSaveCount } = await makeFakeConnector();

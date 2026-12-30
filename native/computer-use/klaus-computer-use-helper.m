@@ -1733,6 +1733,7 @@ static AXObserverRef gForegroundAxObserver = NULL;
 static pid_t gForegroundAxObservedPid = 0;
 static NSString *gForegroundLastSignature = nil;
 static uint64_t gForegroundDebounceGen = 0;
+static uint64_t gForegroundActivationGen = 0;
 
 static NSDictionary *CaptureForegroundSnapshotPayload(void) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -1790,17 +1791,23 @@ static NSDictionary *CaptureForegroundSnapshotPayload(void) {
 static void DetachForegroundAxObserverOnMain(void) {
     if (gForegroundAxObserver) {
         CFRunLoopSourceRef src = AXObserverGetRunLoopSource(gForegroundAxObserver);
-        if (src) CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+        if (src) CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
         CFRelease(gForegroundAxObserver);
         gForegroundAxObserver = NULL;
         gForegroundAxObservedPid = 0;
     }
 }
 
+static void BindForegroundWatchOnMain(pid_t pid, uint64_t generation, unsigned attempt);
+
 static void EmitForegroundWatchSnapshotOnMain(BOOL forceEmit) {
     if (!gForegroundWatchEnabled) return;
     NSDictionary *payload = CaptureForegroundSnapshotPayload();
     if (!payload) return;
+    // Activation can be posted before the foreground PID changes. Bind AX
+    // to the same settled application that we actually report to the host.
+    pid_t pid = [payload[@"pid"] intValue];
+    if (pid != gForegroundAxObservedPid) BindForegroundWatchOnMain(pid, ++gForegroundActivationGen, 0);
     NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
         payload[@"pid"] ?: @0,
         payload[@"bundleId"] ?: @"",
@@ -1828,34 +1835,65 @@ static void ScheduleForegroundWatchEmitOnMain(BOOL forceEmit) {
 }
 
 static void KlausForegroundAxCallback(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon) {
-    (void)observer; (void)element; (void)notification; (void)refcon;
-    if (!gForegroundWatchEnabled) return;
+    (void)element; (void)notification; (void)refcon;
+    if (!gForegroundWatchEnabled || observer != gForegroundAxObserver) return;
     ScheduleForegroundWatchEmitOnMain(NO);
 }
 
-static void AttachForegroundAxObserverForPidOnMain(pid_t pid) {
-    if (!gForegroundWatchEnabled || pid <= 0 || pid == getpid()) return;
+static BOOL AttachForegroundAxObserverForPidOnMain(pid_t pid, BOOL requireWindow) {
+    AXUIElementRef appAx = AXUIElementCreateApplication(pid);
+    if (!appAx) return NO;
+    AXUIElementSetMessagingTimeout(appAx, 0.2f);
+    // During a cold launch the application can be active before its AX
+    // endpoint is initialized. Subscriptions made then can stay silent.
+    if (requireWindow) {
+        CFTypeRef focused = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+        BOOL ready = focused && CFGetTypeID(focused) == AXUIElementGetTypeID();
+        if (focused) CFRelease(focused);
+        if (!ready) { CFRelease(appAx); return NO; }
+    }
+    AXObserverRef obs = NULL;
+    if (AXObserverCreate(pid, KlausForegroundAxCallback, &obs) != kAXErrorSuccess || !obs) {
+        CFRelease(appAx);
+        return NO;
+    }
+    AXError focus = AXObserverAddNotification(obs, appAx, kAXFocusedWindowChangedNotification, NULL);
+    AXError title = AXObserverAddNotification(obs, appAx, kAXTitleChangedNotification, NULL);
+    CFRelease(appAx);
+    CFRunLoopSourceRef src = AXObserverGetRunLoopSource(obs);
+    if (!src || (focus != kAXErrorSuccess && title != kAXErrorSuccess)
+        || (requireWindow && (focus == kAXErrorCannotComplete || title == kAXErrorCannotComplete))) {
+        CFRelease(obs);
+        return NO;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+    gForegroundAxObserver = obs;
+    gForegroundAxObservedPid = pid;
+    return YES;
+}
+
+static void BindForegroundWatchOnMain(pid_t pid, uint64_t generation, unsigned attempt) {
+    if (!gForegroundWatchEnabled || generation != gForegroundActivationGen) return;
+    if (pid <= 0 || pid == getpid() || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return;
     if (gForegroundAxObserver && gForegroundAxObservedPid == pid) return;
     DetachForegroundAxObserverOnMain();
     if (!AXIsProcessTrusted()) return;
-    AXObserverRef obs = NULL;
-    if (AXObserverCreate(pid, KlausForegroundAxCallback, &obs) != kAXErrorSuccess || !obs) return;
-    AXUIElementRef appAx = AXUIElementCreateApplication(pid);
-    if (appAx) {
-        AXObserverAddNotification(obs, appAx, kAXFocusedWindowChangedNotification, NULL);
-        AXObserverAddNotification(obs, appAx, kAXTitleChangedNotification, NULL);
-        CFRelease(appAx);
+    // Bounded launch recovery, not a periodic foreground scan. On the last
+    // attempt also support apps that start without a focused window.
+    if (AttachForegroundAxObserverForPidOnMain(pid, attempt < 3)) {
+        if (attempt) ScheduleForegroundWatchEmitOnMain(NO);
+    } else if (attempt < 3) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (80LL << attempt) * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            BindForegroundWatchOnMain(pid, generation, attempt + 1);
+        });
     }
-    CFRunLoopSourceRef src = AXObserverGetRunLoopSource(obs);
-    if (src) CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
-    gForegroundAxObserver = obs;
-    gForegroundAxObservedPid = pid;
 }
 
 static void StopForegroundWatchRpc(void) {
     void (^teardown)(void) = ^{
         gForegroundWatchEnabled = NO;
         gForegroundDebounceGen += 1;
+        gForegroundActivationGen += 1;
         gForegroundLastSignature = nil;
         if (gForegroundWorkspaceObserver) {
             [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gForegroundWorkspaceObserver];
@@ -1884,19 +1922,14 @@ static NSDictionary *SetForegroundWatchRpc(NSDictionary *args) {
                 queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
                     if (!gForegroundWatchEnabled) return;
-                    NSRunningApplication *activated = note.userInfo[NSWorkspaceApplicationKey];
-                    if (activated && activated.processIdentifier > 0 && activated.processIdentifier != getpid()) {
-                        AttachForegroundAxObserverForPidOnMain(activated.processIdentifier);
-                    }
+                    (void)note;
+                    ++gForegroundActivationGen;
                     ScheduleForegroundWatchEmitOnMain(NO);
                 }];
         }
-        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (front && front.processIdentifier > 0 && front.processIdentifier != getpid()) {
-            AttachForegroundAxObserverForPidOnMain(front.processIdentifier);
-        }
         initial = CaptureForegroundSnapshotPayload();
         if (initial) {
+            BindForegroundWatchOnMain([initial[@"pid"] intValue], ++gForegroundActivationGen, 0);
             gForegroundLastSignature = [NSString stringWithFormat:@"%@|%@|%@|%@",
                 initial[@"pid"] ?: @0,
                 initial[@"bundleId"] ?: @"",
