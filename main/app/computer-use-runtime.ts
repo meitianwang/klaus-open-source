@@ -1,4 +1,4 @@
-import { app, nativeImage, shell, type BrowserWindow } from 'electron';
+import { app, nativeImage, screen, shell, type BrowserWindow } from 'electron';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -99,6 +99,8 @@ export interface ComputerUseRuntimeDependencies {
   isSelfCompanionFocused?(): boolean;
   /** Returns true when the top-center Screen Companion island is visible and owns the single active-control status and stop affordance. */
   isCompanionIslandVisible?(): boolean;
+  /** Temporarily move the floating companion island aside when a click/drag targets a point underneath it. */
+  dodgeCompanionIsland?(point: { x: number; y: number }): void;
   /** Resolve the active session's model and vision capability for adaptive routing. */
   activeModelCapabilities?(sessionId: string): { source: string; modelId: string; supportsVision: boolean } | undefined;
   /** Read-only same-source model catalog lookup for visual fast-track routing. */
@@ -798,6 +800,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return true;
     },
     onPointerActivity: event => {
+      if (event.kind === 'click' || event.kind === 'drag') {
+        const logicalPoint = event.space === 'physical' && process.platform === 'win32'
+          ? screen.screenToDipPoint({ x: Math.round(event.point.x), y: Math.round(event.point.y) })
+          : event.point;
+        deps.dodgeCompanionIsland?.(logicalPoint);
+      }
       const pointerSpeed = policy.get().pointerSpeed;
       const turnKey = `${overlayOwner ?? activeCompanionSessionId ?? ''}:${overlayTurn ?? ''}`;
       if (turnKey !== ':' && cursorDepartedTurn !== turnKey) {

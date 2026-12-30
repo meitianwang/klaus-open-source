@@ -13,7 +13,8 @@ import {
   type CompactDslDispatchEnvelope,
 } from '../main/services/computer-use/streaming-dsl-executor';
 import { buildMessageInput } from '../main/services/attachments';
-import { ComputerUseConnector } from '../main/services/computer-use/connector';
+import { ComputerUseConnector, BATCH_WAIT_MAX_MS } from '../main/services/computer-use/connector';
+import { computeQuickInputDodgeBounds } from '../main/app/quick-input';
 import { ComputerUsePolicyService } from '../main/services/computer-use/policy';
 import {
   HotkeyDaemonSupervisor,
@@ -1458,6 +1459,176 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
           `Real Helper must reject malformed combo ${combo} with "Unsupported keyboard modifier", got: ${errorMessage || 'NO ERROR'}`,
         );
       }
+    } finally {
+      await native.close();
+    }
+  }
+});
+
+h.test('Z-order privacy redaction, quick-input auto-dodge, active_window view_mode, and extended batch wait cap', async () => {
+  // 1. Quick Input auto-dodge moves island off target click without affecting non-overlapping clicks
+  const workArea = { x: 0, y: 33, width: 1512, height: 949 };
+  const topCenterIsland = { x: 486, y: 45, width: 540, height: 152 };
+  const dodgedLeftClick = computeQuickInputDodgeBounds(workArea, topCenterIsland, { x: 680, y: 108 });
+  assert(dodgedLeftClick !== undefined, 'click underneath top-center island must trigger auto-dodge');
+  assert(
+    dodgedLeftClick!.x > 680 + 14 || dodgedLeftClick!.x + dodgedLeftClick!.width < 680 - 14
+      || dodgedLeftClick!.y > 108 + 14 || dodgedLeftClick!.y + dodgedLeftClick!.height < 108 - 14,
+    `dodged island bounds must clear target point (680, 108), got ${JSON.stringify(dodgedLeftClick)}`,
+  );
+  const noDodge = computeQuickInputDodgeBounds(workArea, topCenterIsland, { x: 200, y: 500 });
+  assertEqual(noDodge, undefined, 'click outside island must not move island');
+
+  // 2. Connector accepts view_mode: "active_window" (normalized to active_display) and batch wait up to 5000ms
+  assertEqual(BATCH_WAIT_MAX_MS, 5000, 'BATCH_WAIT_MAX_MS should allow up to 5000ms waits');
+  const isoRoot = mkdtempSync(join(tmpdir(), 'klaus-zorder-conn-'));
+  const seenDesktopViewModes: string[] = [];
+  const avail = { available: true, platform: 'darwin' as const, desktop: true };
+  const policy = new ComputerUsePolicyService({ configRoot: isoRoot, availability: () => avail, enabledChanged: async () => {} });
+  await policy.setEnabled({ enabled: true });
+  const tinyJpegB64 = '/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDABALChAYKDM9DAwOExo6PDcODRAYKDlFOA4RFh0zV1A+EhYlOERtZ00YIzdAUWhxXDFATldneXhlSFxfYnBkZ2P/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==';
+  const connector = new ComputerUseConnector({
+    policy,
+    desktopAvailable: true,
+    nativeBatchEnabled: true,
+    saveScreenshot: () => join(isoRoot, 'shot.jpg'),
+    backend: {
+      availability: () => avail,
+      request: async req => {
+        if (req.method === 'desktopState') {
+          if (typeof req.args?.viewMode === 'string') seenDesktopViewModes.push(req.args.viewMode);
+          return {
+            sourceWidth: 1512,
+            sourceHeight: 982,
+            virtualBounds: { x: 0, y: 0, width: 1512, height: 982 },
+            displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, width: 1512, height: 982, isPrimary: true }],
+            screenshot: { data: tinyJpegB64, mimeType: 'image/jpeg', width: 1, height: 1 },
+            app: { input: 'System Settings', name: 'System Settings', path: '/System/Applications/System Settings.app', bundleId: 'com.apple.systempreferences', pid: 400 },
+          };
+        }
+        if (req.method === 'batchExecute') {
+          const steps = Array.isArray(req.args?.steps) ? req.args.steps : [];
+          return {
+            executedCount: steps.length,
+            steps: steps.map((_: unknown, idx: number) => ({ index: idx, ok: true })),
+          };
+        }
+        return {};
+      },
+      close: async () => ({ complete: true }),
+    },
+  });
+  try {
+    connector.attachSession('sess-contract');
+    const ctx = {
+      sessionId: 'sess-contract',
+      turnId: 'turn-contract',
+      signal: AbortSignal.timeout(5000),
+      elicit: async () => ({ action: 'accept' as const, content: {} }),
+    };
+    await connector.call('get_desktop_screenshot', { view_mode: 'active_window' }, ctx);
+    assertEqual(seenDesktopViewModes[0], 'active_display', 'view_mode active_window must normalize to active_display');
+    await connector.call('batch_actions', {
+      mode: 'desktop',
+      steps: [{ action: 'wait', ms: 1300 }, { action: 'wait', duration_ms: 5000 }],
+      observe_after: false,
+    }, ctx);
+    let overCapThrew = false;
+    try {
+      await connector.call('batch_actions', {
+        mode: 'desktop',
+        steps: [{ action: 'wait', ms: 5001 }],
+        observe_after: false,
+      }, ctx);
+    } catch {
+      overCapThrew = true;
+    }
+    assertEqual(overCapThrew, true, 'batch wait above 5000ms must still be rejected');
+  } finally {
+    await connector.close();
+    rmSync(isoRoot, { recursive: true, force: true });
+  }
+
+  // 3. Real compiled macOS Helper z-order privacy redaction verification
+  if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+    const native = new NativeComputerUse({
+      command: { executable: HELPER_PATH, args: [] },
+      platform: 'darwin',
+    });
+    await native.initialize();
+    try {
+      type RedactResult = { protectedWindowCount: number; rects: Array<{ x: number; y: number; width: number; height: number }> };
+      // Case A: Buried iTerm2 completely behind System Settings + Maps -> 0 redaction rects
+      const buriedRes = await native.request({
+        resourceId: 'zorder-test',
+        operationId: 'zorder-buried',
+        generation: 1,
+        sequence: 1,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 0, alpha: 1, ownerPid: 501, bundleId: 'com.apple.systempreferences', bounds: { x: 0, y: 33, width: 740, height: 900 } },
+            { layer: 0, alpha: 1, ownerPid: 502, bundleId: 'com.apple.Maps', bounds: { x: 740, y: 33, width: 740, height: 900 } },
+            { layer: 0, alpha: 1, ownerPid: 503, bundleId: 'com.googlecode.iterm2', bounds: { x: 100, y: 55, width: 570, height: 410 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as RedactResult;
+      assertEqual(buriedRes.protectedWindowCount, 0, 'completely buried terminal behind System Settings must yield 0 protected windows');
+      assertEqual(buriedRes.rects.length, 0, 'completely buried terminal must produce 0 redaction rects');
+
+      // Case B: Partially peeking Terminal behind System Settings -> only peeking right strip redacted
+      const partialRes = await native.request({
+        resourceId: 'zorder-test',
+        operationId: 'zorder-partial',
+        generation: 1,
+        sequence: 2,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 0, alpha: 1, ownerPid: 501, bundleId: 'com.apple.systempreferences', bounds: { x: 0, y: 33, width: 500, height: 900 } },
+            { layer: 0, alpha: 1, ownerPid: 504, bundleId: 'com.apple.terminal', bounds: { x: 400, y: 100, width: 300, height: 400 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as RedactResult;
+      assertEqual(partialRes.protectedWindowCount, 1, 'partially peeking terminal must still be counted as 1 protected window');
+      assertEqual(partialRes.rects.length, 1, 'partially peeking terminal must yield 1 visible strip');
+      assertEqual(partialRes.rects[0]!.x, 500, 'peeking strip must start at right edge of frontmost System Settings (x=500)');
+      assertEqual(partialRes.rects[0]!.width, 200, 'peeking strip width must be 200');
+
+      // Case C: Transparent full-screen Dock (L=20) must NOT occlude L=0 Apple Passwords
+      const dockRes = await native.request({
+        resourceId: 'zorder-test',
+        operationId: 'zorder-dock-pass',
+        generation: 1,
+        sequence: 3,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 20, alpha: 1, ownerPid: 726, bundleId: 'com.apple.dock', bounds: { x: 0, y: 0, width: 1512, height: 982 } },
+            { layer: 0, alpha: 1, ownerPid: 601, bundleId: 'com.apple.passwords', bounds: { x: 120, y: 120, width: 400, height: 300 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as RedactResult;
+      assertEqual(dockRes.protectedWindowCount, 1, 'Dock overlay must never occlude protected password manager');
+      assertEqual(dockRes.rects.length, 1, 'Apple Passwords must stay fully redacted');
+      assertEqual(dockRes.rects[0]!.width, 400, 'Apple Passwords redaction width must remain full 400');
+
+      // Case D: Floating SecurityAgent (L=10) above System Settings stays fully redacted
+      const secRes = await native.request({
+        resourceId: 'zorder-test',
+        operationId: 'zorder-secagent',
+        generation: 1,
+        sequence: 4,
+        method: 'evaluatePrivacyRedaction',
+        args: {
+          windows: [
+            { layer: 0, alpha: 1, ownerPid: 501, bundleId: 'com.apple.systempreferences', bounds: { x: 0, y: 33, width: 900, height: 900 } },
+            { layer: 10, alpha: 1, ownerPid: 700, bundleId: 'com.apple.securityagent', bounds: { x: 200, y: 200, width: 320, height: 180 } },
+          ],
+        },
+      }, AbortSignal.timeout(3000)) as RedactResult;
+      assertEqual(secRes.protectedWindowCount, 1, 'floating SecurityAgent must remain protected');
+      assertEqual(secRes.rects.length, 1, 'floating SecurityAgent must keep its full redaction rect');
     } finally {
       await native.close();
     }

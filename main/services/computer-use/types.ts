@@ -96,6 +96,7 @@ export interface NativeRequest {
     | 'deltaFrameStreamStatus'
     | 'systemSettingsWindowBounds'
     | 'foregroundWindow'
+    | 'evaluatePrivacyRedaction'
     | 'overlayStatus'
     | 'overlayCompanionIsland'
     | 'overlayReceiptCard'

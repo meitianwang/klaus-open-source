@@ -491,8 +491,200 @@ static BOOL IsHostOverlayTitle(NSString *title) {
         || [title isEqualToString:@"Klaus Permission Veil"]
         || [title isEqualToString:@"Klaus Permission Arrow"]
         || [title isEqualToString:@"Klaus Screen Guide"]
+        || [title isEqualToString:@"Klaus Screen Companion"]
+        || [title isEqualToString:@"Klaus Quick Input"]
         || [title isEqualToString:@"Klaus Desktop Canvas"]
         || [title isEqualToString:@"Klaus Companion Notes"];
+}
+
+static BOOL IsSystemChromeBundleId(NSString *bundleId, NSString *ownerName) {
+    NSString *b = bundleId.lowercaseString ?: @"";
+    NSString *o = ownerName.lowercaseString ?: @"";
+    if ([o isEqualToString:@"window server"]) return YES;
+    static NSSet<NSString *> *chrome = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        chrome = [NSSet setWithArray:@[
+            @"com.apple.dock",
+            @"com.apple.windowmanager",
+            @"com.apple.controlcenter",
+            @"com.apple.notificationcenterui",
+            @"com.apple.spotlight",
+            @"com.apple.screencaptureui",
+        ]];
+    });
+    return [chrome containsObject:b];
+}
+
+static void SubtractRectFromRects(NSMutableArray<NSValue *> *pieces, CGRect occluder) {
+    if (CGRectIsEmpty(occluder) || pieces.count == 0) return;
+    NSMutableArray<NSValue *> *next = [NSMutableArray arrayWithCapacity:pieces.count + 4];
+    const CGFloat minPiece = 2.0;
+    for (NSValue *val in pieces) {
+        CGRect r = NSRectToCGRect(val.rectValue);
+        CGRect hit = CGRectIntersection(r, occluder);
+        if (CGRectIsEmpty(hit) || hit.size.width < 1.0 || hit.size.height < 1.0) {
+            [next addObject:val];
+            continue;
+        }
+        CGFloat rMinX = CGRectGetMinX(r), rMaxX = CGRectGetMaxX(r);
+        CGFloat rMinY = CGRectGetMinY(r), rMaxY = CGRectGetMaxY(r);
+        CGFloat hMinX = CGRectGetMinX(hit), hMaxX = CGRectGetMaxX(hit);
+        CGFloat hMinY = CGRectGetMinY(hit), hMaxY = CGRectGetMaxY(hit);
+        // Top strip
+        if (hMinY - rMinY >= minPiece) {
+            [next addObject:[NSValue valueWithRect:NSRectFromCGRect(CGRectMake(rMinX, rMinY, rMaxX - rMinX, hMinY - rMinY))]];
+        }
+        // Bottom strip
+        if (rMaxY - hMaxY >= minPiece) {
+            [next addObject:[NSValue valueWithRect:NSRectFromCGRect(CGRectMake(rMinX, hMaxY, rMaxX - rMinX, rMaxY - hMaxY))]];
+        }
+        // Middle left strip
+        if (hMinX - rMinX >= minPiece && (hMaxY - hMinY) >= minPiece) {
+            [next addObject:[NSValue valueWithRect:NSRectFromCGRect(CGRectMake(rMinX, hMinY, hMinX - rMinX, hMaxY - hMinY))]];
+        }
+        // Middle right strip
+        if (rMaxX - hMaxX >= minPiece && (hMaxY - hMinY) >= minPiece) {
+            [next addObject:[NSValue valueWithRect:NSRectFromCGRect(CGRectMake(hMaxX, hMinY, rMaxX - hMaxX, hMaxY - hMinY))]];
+        }
+    }
+    if (next.count > 64) {
+        CGRect merged = CGRectNull;
+        for (NSValue *val in next) {
+            CGRect r = NSRectToCGRect(val.rectValue);
+            merged = CGRectIsNull(merged) ? r : CGRectUnion(merged, r);
+        }
+        [pieces removeAllObjects];
+        if (!CGRectIsNull(merged) && !CGRectIsEmpty(merged)) {
+            [pieces addObject:[NSValue valueWithRect:NSRectFromCGRect(merged)]];
+        }
+        return;
+    }
+    [pieces setArray:next];
+}
+
+// Compute z-order-visible privacy redaction sub-rectangles from an ordered front-to-back window list.
+// Buried protected windows completely covered behind front normal app windows yield 0 rects so
+// foreground applications (such as System Settings or Maps) are never blacked out.
+static NSMutableArray<NSValue *> *EvaluatePrivacyRedactionWindowList(
+    NSArray<NSDictionary *> *orderedWindows,
+    pid_t excludePidA,
+    pid_t excludePidB,
+    NSUInteger *outProtectedWindowCount
+) {
+    NSMutableArray<NSValue *> *outRects = [NSMutableArray array];
+    NSMutableArray<NSValue *> *frontNormalOccluders = [NSMutableArray array];
+    NSUInteger visibleProtectedWindows = 0;
+    for (NSDictionary *row in orderedWindows) {
+        NSInteger layer = [row[@"layer"] integerValue];
+        if (layer < 0) continue;
+        double alpha = [row[@"alpha"] isKindOfClass:NSNumber.class] ? [row[@"alpha"] doubleValue] : 1.0;
+        if (alpha <= 0.01) continue;
+        CGRect frame = NSRectToCGRect([row[@"frame"] rectValue]);
+        if (CGRectIsEmpty(frame) || frame.size.width < 20.0 || frame.size.height < 20.0) continue;
+        pid_t ownerPid = (pid_t)[row[@"ownerPid"] intValue];
+        NSString *bundleId = [row[@"bundleId"] isKindOfClass:NSString.class] ? row[@"bundleId"] : @"";
+        NSString *ownerName = [row[@"ownerName"] isKindOfClass:NSString.class] ? row[@"ownerName"] : @"";
+        NSString *title = [row[@"title"] isKindOfClass:NSString.class] ? row[@"title"] : @"";
+
+        BOOL isHostOverlay = (ownerPid > 0 && (ownerPid == excludePidA || ownerPid == excludePidB) && IsHostOverlayTitle(title));
+        BOOL isProtected = !isHostOverlay
+            && (IsPrivacyProtectedBundleId(bundleId)
+                || IsPrivacyProtectedBundleId(ownerName)
+                || IsPrivateBrowsingTitleForBundle(title, bundleId));
+        if (isProtected) {
+            NSMutableArray<NSValue *> *visiblePieces = [NSMutableArray arrayWithObject:[NSValue valueWithRect:NSRectFromCGRect(frame)]];
+            if (layer == 0) {
+                for (NSValue *occVal in frontNormalOccluders) {
+                    SubtractRectFromRects(visiblePieces, NSRectToCGRect(occVal.rectValue));
+                    if (visiblePieces.count == 0) break;
+                }
+            }
+            if (visiblePieces.count > 0) {
+                [outRects addObjectsFromArray:visiblePieces];
+                visibleProtectedWindows += 1;
+            }
+        }
+        // Track opaque frontmost standard-layer app windows as occluders for lower z-order windows.
+        if (layer == 0 && alpha >= 0.99 && frame.size.width >= 40.0 && frame.size.height >= 40.0
+            && !isHostOverlay
+            && (ownerPid == 0 || (ownerPid != excludePidA && ownerPid != excludePidB))
+            && bundleId.length > 0
+            && !IsSystemChromeBundleId(bundleId, ownerName)) {
+            [frontNormalOccluders addObject:[NSValue valueWithRect:NSRectFromCGRect(frame)]];
+        }
+    }
+    if (outProtectedWindowCount) *outProtectedWindowCount = visibleProtectedWindows;
+    return outRects;
+}
+
+static NSMutableArray<NSValue *> *CollectVisiblePrivacyRedactionRectsFromInfos(
+    NSArray *liveWindowInfos,
+    NSDictionary<NSNumber *, NSString *> *bundleByPid,
+    pid_t excludePidA,
+    pid_t excludePidB,
+    NSUInteger *outProtectedWindowCount
+) {
+    NSMutableArray<NSDictionary *> *ordered = [NSMutableArray arrayWithCapacity:liveWindowInfos.count];
+    for (NSDictionary *info in liveWindowInfos) {
+        NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
+        if (layer < 0) continue;
+        CGRect frame = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+        if (CGRectIsEmpty(frame) || frame.size.width < 20.0 || frame.size.height < 20.0) continue;
+        pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        NSNumber *alphaNum = info[(__bridge NSString *)kCGWindowAlpha];
+        double alpha = [alphaNum isKindOfClass:NSNumber.class] ? alphaNum.doubleValue : 1.0;
+        NSString *bundleId = bundleByPid[@(ownerPid)] ?: @"";
+        NSString *ownerName = Text(info[(__bridge NSString *)kCGWindowOwnerName]);
+        NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
+        [ordered addObject:@{
+            @"layer": @(layer),
+            @"alpha": @(alpha),
+            @"ownerPid": @(ownerPid),
+            @"bundleId": bundleId,
+            @"ownerName": ownerName,
+            @"title": title,
+            @"frame": [NSValue valueWithRect:NSRectFromCGRect(frame)],
+        }];
+    }
+    return EvaluatePrivacyRedactionWindowList(ordered, excludePidA, excludePidB, outProtectedWindowCount);
+}
+
+static NSDictionary *EvaluatePrivacyRedactionRpc(NSDictionary *args) {
+    NSArray *rawWindows = [args[@"windows"] isKindOfClass:NSArray.class] ? args[@"windows"] : @[];
+    NSMutableArray<NSDictionary *> *ordered = [NSMutableArray arrayWithCapacity:rawWindows.count];
+    for (id item in rawWindows) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *d = (NSDictionary *)item;
+        NSDictionary *b = [d[@"bounds"] isKindOfClass:NSDictionary.class] ? d[@"bounds"] : d;
+        CGRect frame = CGRectMake(
+            [b[@"x"] isKindOfClass:NSNumber.class] ? [b[@"x"] doubleValue] : 0.0,
+            [b[@"y"] isKindOfClass:NSNumber.class] ? [b[@"y"] doubleValue] : 0.0,
+            [b[@"width"] isKindOfClass:NSNumber.class] ? [b[@"width"] doubleValue] : 0.0,
+            [b[@"height"] isKindOfClass:NSNumber.class] ? [b[@"height"] doubleValue] : 0.0
+        );
+        [ordered addObject:@{
+            @"layer": [d[@"layer"] isKindOfClass:NSNumber.class] ? d[@"layer"] : @0,
+            @"alpha": [d[@"alpha"] isKindOfClass:NSNumber.class] ? d[@"alpha"] : @1.0,
+            @"ownerPid": [d[@"ownerPid"] isKindOfClass:NSNumber.class] ? d[@"ownerPid"] : @0,
+            @"bundleId": [d[@"bundleId"] isKindOfClass:NSString.class] ? d[@"bundleId"] : @"",
+            @"ownerName": [d[@"ownerName"] isKindOfClass:NSString.class] ? d[@"ownerName"] : @"",
+            @"title": [d[@"title"] isKindOfClass:NSString.class] ? d[@"title"] : @"",
+            @"frame": [NSValue valueWithRect:NSRectFromCGRect(frame)],
+        }];
+    }
+    NSUInteger protectedCount = 0;
+    NSMutableArray<NSValue *> *rects = EvaluatePrivacyRedactionWindowList(ordered, getpid(), Parent, &protectedCount);
+    NSMutableArray<NSDictionary *> *outRects = [NSMutableArray arrayWithCapacity:rects.count];
+    for (NSValue *val in rects) {
+        CGRect r = NSRectToCGRect(val.rectValue);
+        [outRects addObject:@{@"x": @(r.origin.x), @"y": @(r.origin.y), @"width": @(r.size.width), @"height": @(r.size.height)}];
+    }
+    return @{
+        @"protectedWindowCount": @(protectedCount),
+        @"rects": outRects,
+    };
 }
 static NSData *ComputeLumaGridRawBGRA(const uint8_t *base, size_t width, size_t height, size_t bytesPerRow) {
     if (!base || width == 0 || height == 0 || bytesPerRow < width * 4) return nil;
@@ -1743,6 +1935,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
 @property(nonatomic) BOOL liveMode;
 @property(nonatomic) NSInteger targetFps;
 @property(nonatomic) BOOL active;
+@property(nonatomic, copy) NSSet<NSNumber *> *excludedWindowIds;
 @property(nonatomic) NSError *streamError;
 @end
 
@@ -1830,39 +2023,72 @@ static const double ShareableContentCacheTtlSec = 8.0;
     NSUInteger clampedW = (w < 64 ? 64 : (w > 3840 ? 3840 : w)) & ~(NSUInteger)1;
     NSUInteger clampedH = (h < 64 ? 64 : (h > 2160 ? 2160 : h)) & ~(NSUInteger)1;
     NSInteger clampedFps = captureFps >= 1 && captureFps <= 120 ? captureFps : (live ? 60 : 2);
+    NSMutableSet<NSNumber *> *nextExcludedIds = [NSMutableSet setWithCapacity:excluded.count];
+    for (SCWindow *ew in excluded) {
+        [nextExcludedIds addObject:@(ew.windowID)];
+    }
     SCStream *streamToUpdate = nil;
+    BOOL needFpsUpdate = NO;
+    BOOL needFilterUpdate = NO;
     @synchronized(self) {
         if (self.active && self.stream && !self.streamError
             && self.targetWidth == clampedW && self.targetHeight == clampedH
             && fabs(self.frame.size.width - display.frame.size.width) < 1.0
             && fabs(self.frame.size.height - display.frame.size.height) < 1.0) {
             self.lastUsedAt = CFAbsoluteTimeGetCurrent();
-            if (self.targetFps == clampedFps) {
+            NSSet<NSNumber *> *prevExcluded = self.excludedWindowIds ?: [NSSet set];
+            needFilterUpdate = ![prevExcluded isEqualToSet:nextExcludedIds];
+            needFpsUpdate = (self.targetFps != clampedFps);
+            if (!needFilterUpdate && !needFpsUpdate) {
                 return YES;
             }
-            // Dynamically adjust minimumFrameInterval in-place without tearing down SCStream or resetting frameSequence.
             streamToUpdate = self.stream;
-            self.targetFps = clampedFps;
-            self.liveMode = live;
+            if (needFpsUpdate) {
+                self.targetFps = clampedFps;
+                self.liveMode = live;
+            }
+            if (needFilterUpdate) {
+                self.excludedWindowIds = [nextExcludedIds copy];
+                // Drop stale ring buffer frame captured before the exclusion filter changed.
+                for (NSUInteger i = 0; i < 3; i++) {
+                    if (_ring[i]) { CVPixelBufferRelease(_ring[i]); _ring[i] = NULL; }
+                }
+                _ringHead = 0;
+                _ringCount = 0;
+            }
         }
     }
     if (streamToUpdate) {
-        SCStreamConfiguration *updated = [SCStreamConfiguration new];
-        updated.width = clampedW;
-        updated.height = clampedH;
-        updated.pixelFormat = kCVPixelFormatType_32BGRA;
-        updated.showsCursor = NO;
-        updated.queueDepth = 5;
-        updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
-        updated.capturesAudio = NO;
-        __block BOOL done = NO;
-        [streamToUpdate updateConfiguration:updated completionHandler:^(NSError *error) {
-            (void)error;
-            done = YES;
-        }];
-        double deadline = CFAbsoluteTimeGetCurrent() + 0.08;
-        while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
-            [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+        if (needFilterUpdate) {
+            SCContentFilter *nextFilter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded ?: @[]];
+            __block BOOL filterDone = NO;
+            [streamToUpdate updateContentFilter:nextFilter completionHandler:^(NSError *error) {
+                (void)error;
+                filterDone = YES;
+            }];
+            double filterDeadline = CFAbsoluteTimeGetCurrent() + 0.08;
+            while (!filterDone && CFAbsoluteTimeGetCurrent() < filterDeadline) {
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+            }
+        }
+        if (needFpsUpdate) {
+            SCStreamConfiguration *updated = [SCStreamConfiguration new];
+            updated.width = clampedW;
+            updated.height = clampedH;
+            updated.pixelFormat = kCVPixelFormatType_32BGRA;
+            updated.showsCursor = NO;
+            updated.queueDepth = 5;
+            updated.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+            updated.capturesAudio = NO;
+            __block BOOL done = NO;
+            [streamToUpdate updateConfiguration:updated completionHandler:^(NSError *error) {
+                (void)error;
+                done = YES;
+            }];
+            double deadline = CFAbsoluteTimeGetCurrent() + 0.08;
+            while (!done && CFAbsoluteTimeGetCurrent() < deadline) {
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+            }
         }
         return YES;
     }
@@ -1889,6 +2115,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
             self.targetHeight = clampedH;
             self.liveMode = live;
             self.targetFps = clampedFps;
+            self.excludedWindowIds = [nextExcludedIds copy];
             self.streamError = nil;
             self.frameSequence = 0;
             self.lastUsedAt = CFAbsoluteTimeGetCurrent();
@@ -4018,22 +4245,6 @@ static NSDictionary *DesktopState(NSDictionary *args) {
 
     pid_t selfPid = getpid();
     BOOL excludeHostUi = !([args[@"includeHostUi"] isKindOfClass:NSNumber.class] && [args[@"includeHostUi"] boolValue]);
-    NSMutableArray<SCWindow *> *excludedOverlays = [NSMutableArray array];
-    NSMutableArray<NSValue *> *redactionRects = [NSMutableArray array];
-    for (SCWindow *win in content.windows) {
-        pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
-        NSString *title = win.title ?: @"";
-        NSString *bundleId = win.owningApplication.bundleIdentifier ?: @"";
-        if (excludeHostUi && (ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
-            [excludedOverlays addObject:win];
-            continue;
-        }
-        if (win.windowLayer >= 0 && !CGRectIsEmpty(win.frame)
-            && win.frame.size.width >= 20 && win.frame.size.height >= 20
-            && (IsPrivacyProtectedBundleId(bundleId) || IsPrivateBrowsingTitleForBundle(title, bundleId))) {
-            [redactionRects addObject:[NSValue valueWithRect:NSRectFromCGRect(win.frame)]];
-        }
-    }
 
     // Cache pid -> bundleId map for 250 ms to avoid scanning 150+ NSRunningApplications per frame.
     static NSDictionary<NSNumber *, NSString *> *CachedBundleByPid = nil;
@@ -4047,23 +4258,44 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         CachedBundleByPid = freshMap;
         CachedBundleByPidAt = nowWall;
     }
-    // Use live CGWindowListCopyWindowInfo (~1 ms) for privacy redaction so cached
-    // SCShareableContent never misses a newly opened password manager or private window.
+    // Use live CGWindowListCopyWindowInfo (~1 ms) in authoritative front-to-back z-order for
+    // both live host-overlay cache invalidation and z-order-aware privacy redaction.
     NSArray *liveWindowInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    for (NSDictionary *info in liveWindowInfos) {
-        NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
-        if (layer < 0) continue;
-        pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-        NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
-        NSString *bundleId = CachedBundleByPid[@(ownerPid)] ?: @"";
-        if (IsPrivacyProtectedBundleId(bundleId) || IsPrivateBrowsingTitleForBundle(title, bundleId)) {
-            CGRect frame = CGRectZero;
-            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)
-                && !CGRectIsEmpty(frame) && frame.size.width >= 20 && frame.size.height >= 20) {
-                [redactionRects addObject:[NSValue valueWithRect:NSRectFromCGRect(frame)]];
+    if (excludeHostUi) {
+        NSMutableSet<NSNumber *> *cachedWinIds = [NSMutableSet setWithCapacity:content.windows.count];
+        for (SCWindow *win in content.windows) [cachedWinIds addObject:@(win.windowID)];
+        BOOL missingLiveHostOverlay = NO;
+        for (NSDictionary *info in liveWindowInfos) {
+            pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            if (ownerPid != selfPid && ownerPid != Parent) continue;
+            NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
+            if (!IsHostOverlayTitle(title)) continue;
+            CGWindowID wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            if (wid != kCGNullWindowID && ![cachedWinIds containsObject:@(wid)]) {
+                missingLiveHostOverlay = YES;
+                break;
             }
         }
+        if (missingLiveHostOverlay && DisplayPool) {
+            content = [DisplayPool shareableContentAllowingCache:NO];
+        }
     }
+    NSMutableArray<SCWindow *> *excludedOverlays = [NSMutableArray array];
+    for (SCWindow *win in content.windows) {
+        pid_t ownerPid = win.owningApplication ? win.owningApplication.processID : 0;
+        NSString *title = win.title ?: @"";
+        if (excludeHostUi && (ownerPid == selfPid || ownerPid == Parent) && IsHostOverlayTitle(title)) {
+            [excludedOverlays addObject:win];
+        }
+    }
+    NSUInteger visibleProtectedWindowCount = 0;
+    NSMutableArray<NSValue *> *redactionRects = CollectVisiblePrivacyRedactionRectsFromInfos(
+        liveWindowInfos,
+        CachedBundleByPid,
+        selfPid,
+        Parent,
+        &visibleProtectedWindowCount
+    );
 
     NSDictionary *secure = SecureInputStatusEx(NO);
     BOOL secureInputRedacted = [secure[@"active"] boolValue];
@@ -4162,6 +4394,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 CGImageRelease(dispImage);
             }
         }
+        BOOL paintedAnyRedaction = NO;
         for (NSValue *val in redactionRects) {
             CGRect r = NSRectToCGRect(val.rectValue);
             CGRect hit = CGRectIntersection(r, cropRect);
@@ -4172,7 +4405,10 @@ static NSDictionary *DesktopState(NSDictionary *args) {
             CGFloat ry = (CGFloat)dstH - (CGFloat)(((hit.origin.y + hit.size.height) - cropRect.origin.y) * scaleY);
             CGContextSetRGBFillColor(ctx, 0.07, 0.08, 0.10, 1.0);
             CGContextFillRect(ctx, CGRectMake(rx, ry, rw, rh));
-            redactedCount++;
+            paintedAnyRedaction = YES;
+        }
+        if (paintedAnyRedaction) {
+            redactedCount = visibleProtectedWindowCount > 0 ? visibleProtectedWindowCount : 1;
         }
         BOOL includeCursor = [args[@"includeCursor"] isKindOfClass:NSNumber.class]
             ? [args[@"includeCursor"] boolValue]
@@ -5023,6 +5259,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     if ([name isEqualToString:@"click"]) {
         GuardNoMouseHeld();
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        KlausOverlayDodgePoint(point.x, point.y);
         NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
         double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
         NSString *buttonName = Text(args[@"mouse_button"]);
@@ -5065,6 +5302,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         MoveGlobalPointerSmooth(point, pacing);
     } else if ([name isEqualToString:@"scroll"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        KlausOverlayDodgePoint(point.x, point.y);
         int32_t dx = args[@"delta_x"] ? -(int32_t)llround(Numeric(args[@"delta_x"], -12000, 12000)) : 0;
         int32_t dy = args[@"delta_y"] ? -(int32_t)llround(Numeric(args[@"delta_y"], -12000, 12000)) : 0;
         if (!dx && !dy) Fail(@"Desktop scroll requires a non-zero delta_x or delta_y");
@@ -5090,6 +5328,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         if (path.count < 2 || path.count > 16) Fail(@"Desktop drag path requires between 2 and 16 points");
         NSDictionary *first = Dict(path[0]);
         CGPoint start = DesktopValidatedPoint(first, virtualBounds);
+        KlausOverlayDodgePoint(start.x, start.y);
         MoveGlobalPointerSmooth(start, pacing);
         CGPoint current = start;
         PostGlobalMouseEvent(kCGEventLeftMouseDown, start, kCGMouseButtonLeft, 1);
@@ -5118,6 +5357,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     } else if ([name isEqualToString:@"mouse_down"]) {
         GuardNoMouseHeld();
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        KlausOverlayDodgePoint(point.x, point.y);
         MoveGlobalPointerSmooth(point, pacing);
         PostGlobalMouseEvent(kCGEventLeftMouseDown, point, kCGMouseButtonLeft, 1);
     } else if ([name isEqualToString:@"mouse_move"]) {
@@ -6647,12 +6887,11 @@ static NSMutableArray<NSValue *> *CollectLivePrivacyRedactionRects(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ CacheLock = [NSObject new]; });
     double nowWall = CFAbsoluteTimeGetCurrent();
-    NSMutableArray<NSValue *> *rects = [NSMutableArray array];
     NSArray *liveWindowInfos = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSMutableDictionary<NSNumber *, NSString *> *snapshotMap = [NSMutableDictionary dictionaryWithCapacity:liveWindowInfos.count];
     for (NSDictionary *info in liveWindowInfos) {
-        NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
-        if (layer < 0) continue;
         pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        if (ownerPid <= 0 || snapshotMap[@(ownerPid)]) continue;
         NSString *bundleId = nil;
         @synchronized(CacheLock) {
             if (!CachedMap || (nowWall - CachedAt) > 5.0) {
@@ -6666,17 +6905,9 @@ static NSMutableArray<NSValue *> *CollectLivePrivacyRedactionRects(void) {
                 CachedMap[@(ownerPid)] = bundleId;
             }
         }
-        NSString *title = Text(info[(__bridge NSString *)kCGWindowName]);
-        NSString *ownerName = Text(info[(__bridge NSString *)kCGWindowOwnerName]);
-        if (IsPrivacyProtectedBundleId(bundleId) || IsPrivacyProtectedBundleId(ownerName) || IsPrivateBrowsingTitleForBundle(title, bundleId)) {
-            CGRect frame = CGRectZero;
-            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)
-                && !CGRectIsEmpty(frame) && frame.size.width >= 20 && frame.size.height >= 20) {
-                [rects addObject:[NSValue valueWithRect:NSRectFromCGRect(frame)]];
-            }
-        }
+        snapshotMap[@(ownerPid)] = bundleId ?: @"";
     }
-    return rects;
+    return CollectVisiblePrivacyRedactionRectsFromInfos(liveWindowInfos, snapshotMap, getpid(), Parent, NULL);
 }
 
 static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
@@ -8226,6 +8457,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"deltaFrameStreamStatus"]) result = DeltaFrameStreamStatusRpc();
                         else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
                         else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
+                        else if ([method isEqualToString:@"evaluatePrivacyRedaction"]) result = EvaluatePrivacyRedactionRpc(args);
                         else Fail(@"Unknown Computer Use native method");
                         Check();
                         response[@"ok"] = @YES;

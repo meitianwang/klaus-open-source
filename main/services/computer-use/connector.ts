@@ -216,7 +216,7 @@ const desktopWrites = new Set(['desktop_click', 'desktop_drag', 'desktop_drag_ha
 const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
 const noteTools = new Set(['write_task_note', 'read_task_notes']);
 export const BATCH_ACTIONS_MAX_STEPS = 16;
-export const BATCH_WAIT_MAX_MS = 1000;
+export const BATCH_WAIT_MAX_MS = 5000;
 const BATCH_AX_ACTIONS = new Set(['click', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
 const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
 const BATCH_DESKTOP_COMPACT_ALIASES: Readonly<Record<string, string>> = {
@@ -1194,9 +1194,10 @@ export class ComputerUseConnector {
           const imageDetail = parseImageDetail(args.image_detail);
           const cropRegion = parseCropRegion(args.crop_region);
           const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0x7fffffff, true);
-          const viewMode = args.view_mode === undefined
+          const rawViewMode = args.view_mode === undefined
             ? undefined
-            : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays'], 'all_displays');
+            : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays', 'active_window'], 'all_displays');
+          const viewMode = rawViewMode === 'active_window' ? 'active_display' : rawViewMode;
           let cropFraction: { x: number; y: number; width: number; height: number } | undefined;
           if (cropRegion) {
             if (!owner.desktop) throw new Error('crop_region requires a previous desktop screenshot in this session');

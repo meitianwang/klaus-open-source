@@ -3021,6 +3021,27 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     }
 }
 
+- (void)dodgeTopLeftPoint:(CGPoint)pt {
+    if (!self.islandActive || !self.islandPanel || !self.islandPanel.visible) return;
+    NSScreen *scr = PrimaryGlobalScreen();
+    if (!scr) return;
+    NSRect appKitPtRect = ScreenRectFromTopLeft(NSMakeRect(pt.x, pt.y, 1.0, 1.0), nil);
+    NSRect hitBox = NSInsetRect(self.islandPanel.frame, -12.0, -12.0);
+    if (!NSPointInRect(appKitPtRect.origin, hitBox)) return;
+    NSRect wa = scr.visibleFrame;
+    CGFloat w = self.islandPanel.frame.size.width;
+    CGFloat h = self.islandPanel.frame.size.height;
+    CGFloat topY = NSMaxY(wa) - h - 12.0;
+    CGFloat rightX = MAX(NSMinX(wa) + 16.0, NSMaxX(wa) - w - 16.0);
+    CGFloat leftX = NSMinX(wa) + 16.0;
+    CGFloat targetX = (appKitPtRect.origin.x < NSMidX(wa)) ? rightX : leftX;
+    NSRect candidate = NSMakeRect(targetX, topY, w, h);
+    if (NSPointInRect(appKitPtRect.origin, NSInsetRect(candidate, -12.0, -12.0))) {
+        candidate.origin.y = NSMinY(wa) + 20.0;
+    }
+    [self.islandPanel setFrameOrigin:candidate.origin];
+}
+
 - (void)shutdownPanels {
     [self closeAll];
     if (self.confirmKeyMonitor) {
@@ -3099,6 +3120,14 @@ NSDictionary *KlausOverlayHandleRpc(NSString *method, NSDictionary *args) {
         dispatch_sync(dispatch_get_main_queue(), work);
     }
     return result ?: @{@"ok": @NO, @"error": @"Overlay dispatch failed"};
+}
+
+void KlausOverlayDodgePoint(double screenX, double screenY) {
+    void (^work)(void) = ^{
+        [[KlausOverlayManager shared] dodgeTopLeftPoint:CGPointMake(screenX, screenY)];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_sync(dispatch_get_main_queue(), work);
 }
 
 void KlausOverlayShutdown(void) {

@@ -397,25 +397,31 @@ function updateLiveWaveforms(): void {
     }
   }
   if (isRealtimeActive() && waveBars.length && waveformEl) {
-    waveformEl.hidden = false
-    waveformEl.dataset.voice = realtimeState.microphoneMuted
-      ? 'realtime-muted'
-      : realtimeState.activity === 'speaking'
-        ? 'realtime-speaking'
-        : 'realtime-listening'
-    const levels = waveBars.length === 12 && !realtimeState.speakerMuted && realtimeOutputLevel > 0.02
-      ? lastRealtimeBands12
-      : formatPillWaveformLevels(
-          realtimeState.microphoneMuted ? 0 : realtimeMicLevel,
-          realtimeState.speakerMuted ? 0 : realtimeOutputLevel,
-          realtimeOutputBands,
-          waveBars.length,
-        )
-    for (let i = 0; i < waveBars.length; i++) {
-      const pct = levels[i] ?? 0.22
-      waveBars[i]!.style.height = `${Math.max(4, Math.round(pct * 18))}px`
+    const micEnergy = realtimeState.microphoneMuted ? 0 : realtimeMicLevel
+    const speakerEnergy = realtimeState.speakerMuted ? 0 : realtimeOutputLevel
+    const hasAudioActivity = realtimeState.activity === 'speaking' || micEnergy >= 0.025 || speakerEnergy >= 0.02
+    waveformEl.hidden = !hasAudioActivity
+    if (hasAudioActivity) {
+      waveformEl.dataset.voice = realtimeState.microphoneMuted
+        ? 'realtime-muted'
+        : realtimeState.activity === 'speaking'
+          ? 'realtime-speaking'
+          : 'realtime-listening'
+      const levels = waveBars.length === 12 && !realtimeState.speakerMuted && realtimeOutputLevel > 0.02
+        ? lastRealtimeBands12
+        : formatPillWaveformLevels(
+            micEnergy,
+            speakerEnergy,
+            realtimeOutputBands,
+            waveBars.length,
+          )
+      for (let i = 0; i < waveBars.length; i++) {
+        const pct = levels[i] ?? 0.22
+        waveBars[i]!.style.height = `${Math.max(4, Math.round(pct * 18))}px`
+      }
     }
   } else if (waveformEl && state === 'recording') {
+    waveformEl.hidden = false
     waveformEl.dataset.voice = 'recording'
   }
 }
@@ -640,8 +646,43 @@ function renderCompanion() {
     pillMuteBtn.classList.toggle('is-muted', realtimeState.microphoneMuted)
     pillMuteBtn.setAttribute('aria-pressed', realtimeState.microphoneMuted ? 'true' : 'false')
   }
-  if (pillHangupBtn) pillHangupBtn.hidden = !continuousVoiceLive
-  if (btnHangup) btnHangup.hidden = !continuousVoiceLive
+  if (pillHangupBtn) {
+    pillHangupBtn.hidden = !continuousVoiceLive
+    const tip = lang === 'zh' ? '结束语音通话' : 'End voice call'
+    pillHangupBtn.title = tip
+    pillHangupBtn.setAttribute('aria-label', tip)
+  }
+  if (btnHangup) {
+    btnHangup.hidden = !continuousVoiceLive
+    const tip = lang === 'zh' ? '结束语音通话' : 'End voice call'
+    btnHangup.title = tip
+    btnHangup.setAttribute('aria-label', tip)
+  }
+  if (btnCollapse) {
+    const tip = lang === 'zh' ? '收起为顶部胶囊' : 'Collapse to top bar'
+    btnCollapse.title = tip
+    btnCollapse.setAttribute('aria-label', tip)
+  }
+  if (btnOrb) {
+    const tip = lang === 'zh' ? '最小化为悬浮球' : 'Minimize to floating orb'
+    btnOrb.title = tip
+    btnOrb.setAttribute('aria-label', tip)
+  }
+  if (pillOrbBtn) {
+    const tip = lang === 'zh' ? '最小化为悬浮球' : 'Minimize to floating orb'
+    pillOrbBtn.title = tip
+    pillOrbBtn.setAttribute('aria-label', tip)
+  }
+  if (btnClose) {
+    const tip = lang === 'zh' ? '关闭屏幕协作' : 'Close Screen Companion'
+    btnClose.title = tip
+    btnClose.setAttribute('aria-label', tip)
+  }
+  if (pillCloseBtn) {
+    const tip = lang === 'zh' ? '关闭屏幕协作' : 'Close Screen Companion'
+    pillCloseBtn.title = tip
+    pillCloseBtn.setAttribute('aria-label', tip)
+  }
   if (voiceStatusEl && voiceStatusTextEl) {
     voiceStatusEl.hidden = voiceHeaderState === 'idle'
     voiceStatusEl.dataset.state = voiceHeaderState

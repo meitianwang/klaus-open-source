@@ -166,6 +166,7 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'deltaFrameStreamStatus',
   'systemSettingsWindowBounds',
   'foregroundWindow',
+  'evaluatePrivacyRedaction',
   'overlayStatus',
   'overlayCompanionIsland',
   'overlayReceiptCard',

@@ -3647,6 +3647,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
     isCompanionIslandVisible: () => quickInputRef?.snapshot().visible === true,
+    dodgeCompanionIsland: point => { quickInputRef?.dodgePoint(point); },
     activeModelCapabilities: sessionId => {
       try {
         const pref = readSessionModel(sessionId, configRoot);

@@ -135,6 +135,37 @@ export function computeQuickInputBounds(
   };
 }
 
+export function computeQuickInputDodgeBounds(
+  area: Rectangle,
+  bounds: Rectangle,
+  point: { x: number; y: number },
+  margin = 14,
+): Rectangle | undefined {
+  const hit =
+    point.x >= bounds.x - margin &&
+    point.x <= bounds.x + bounds.width + margin &&
+    point.y >= bounds.y - margin &&
+    point.y <= bounds.y + bounds.height + margin;
+  if (!hit) return undefined;
+  const targetAnchor: QuickInputHorizontalAnchor =
+    point.x < area.x + area.width / 2 ? 'right' : 'left';
+  const candidate = computeQuickInputBounds(
+    area,
+    { width: bounds.width, height: bounds.height },
+    'control-companion',
+    { xRatio: targetAnchor === 'right' ? 1 : 0, yRatio: 0, anchor: targetAnchor },
+  );
+  const stillHits =
+    point.x >= candidate.x - margin &&
+    point.x <= candidate.x + candidate.width + margin &&
+    point.y >= candidate.y - margin &&
+    point.y <= candidate.y + candidate.height + margin;
+  if (stillHits) {
+    candidate.y = Math.round(area.y + Math.max(0, area.height - candidate.height - 16));
+  }
+  return candidate;
+}
+
 export function extractQuickInputOffset(area: Rectangle, bounds: Rectangle): QuickInputPositionOffset {
   const slackX = Math.max(1, area.width - bounds.width);
   const slackY = Math.max(1, area.height - bounds.height);
@@ -601,6 +632,30 @@ export class QuickInputRuntime {
     if (typeof payload.hasReceipt === 'boolean') this.hasReceipt = payload.hasReceipt;
     if (owner.window.isVisible()) this.applyCurrentBounds(owner);
     return { ok: true, form: this.currentForm };
+  }
+  /**
+   * Temporarily relocate the floating island away from a target pointer coordinate
+   * without overwriting the user's saved position preference so clicks underneath
+   * the island always reach the underlying app.
+   */
+  dodgePoint(point: { x: number; y: number }): boolean {
+    const owner = this.current;
+    if (this.closing || !owner || owner.destroyed || !owner.window.isVisible()) return false;
+    try {
+      const bounds = owner.window.getBounds();
+      const area = this.deps.workArea();
+      const next = computeQuickInputDodgeBounds(area, bounds, point);
+      if (!next) return false;
+      this.settingBounds = true;
+      try {
+        owner.window.setBounds(next, false);
+      } finally {
+        this.settingBounds = false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
   /** Push refreshed companion status to an already-visible Quick Input window without clearing the draft. */
   refreshCompanionState(): void {
