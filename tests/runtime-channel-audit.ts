@@ -13,6 +13,11 @@ import { pushEventName, pushPayload } from '../main/ipc/push';
 import { assertBrowserSettingsRuntime } from './browser-settings-runtime';
 import { assertBrowserDataRuntime, seedBrowserImportFixture } from './browser-data-runtime';
 
+process.on('uncaughtException', error => {
+  console.error(error);
+  app.exit(1);
+});
+
 const root = process.env.KLAUS_CHANNEL_AUDIT_PROFILE;
 if (!root) throw new Error('Use scripts/audit-runtime-channels.mjs');
 process.env.KLAUS_CONFIG_DIR = root;

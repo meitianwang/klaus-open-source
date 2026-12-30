@@ -126,6 +126,7 @@ export function createDisplayMetricsCoordinator<TWindow extends DisplayMetricsWi
     const existing = detachByWindow.get(win);
     if (existing) return existing;
 
+    const wc = win.webContents;
     const initial = readWindowDisplay(screen, win);
     lastScaleByWindow.set(win, initial?.scaleFactor ?? 1);
 
@@ -143,7 +144,7 @@ export function createDisplayMetricsCoordinator<TWindow extends DisplayMetricsWi
     };
 
     const onZoomChanged = (): void => {
-      if (disposed || win.isDestroyed()) return;
+      if (disposed || win.isDestroyed() || wc.isDestroyed()) return;
       const current = readWindowDisplay(screen, win);
       const scaleFactor = current?.scaleFactor ?? lastScaleByWindow.get(win) ?? 1;
       lastScaleByWindow.set(win, scaleFactor);
@@ -164,15 +165,17 @@ export function createDisplayMetricsCoordinator<TWindow extends DisplayMetricsWi
         win.removeListener('resized', checkWindowDisplay);
         win.removeListener('closed', detach);
       }
-      if (!win.webContents.isDestroyed()) {
-        win.webContents.removeListener?.('zoom-changed', onZoomChanged);
+      if (!wc.isDestroyed()) {
+        wc.removeListener?.('zoom-changed', onZoomChanged);
       }
     };
 
     win.on('moved', checkWindowDisplay);
     win.on('resized', checkWindowDisplay);
     win.on('closed', detach);
-    win.webContents.on?.('zoom-changed', onZoomChanged);
+    if (!wc.isDestroyed()) {
+      wc.on?.('zoom-changed', onZoomChanged);
+    }
     detachByWindow.set(win, detach);
     return detach;
   };

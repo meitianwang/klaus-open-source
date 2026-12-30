@@ -45,11 +45,10 @@ class MockWindow implements DisplayMetricsWindowLike {
   public bounds: Electron.Rectangle = { x: 0, y: 0, width: 1200, height: 800 };
   private readonly winListeners = new Map<string, Set<() => void>>();
   private readonly wcListeners = new Map<string, Set<(...args: unknown[]) => void>>();
-
-  public readonly webContents: DisplayMetricsWindowLike['webContents'];
+  private readonly rawWebContents: DisplayMetricsWindowLike['webContents'];
 
   constructor(public readonly id: number) {
-    this.webContents = {
+    this.rawWebContents = {
       id: this.id,
       isDestroyed: () => this.destroyed,
       on: (event: 'zoom-changed', listener: (...args: unknown[]) => void) => {
@@ -60,6 +59,13 @@ class MockWindow implements DisplayMetricsWindowLike {
         this.wcListeners.get(event)?.delete(listener);
       },
     };
+  }
+
+  get webContents(): DisplayMetricsWindowLike['webContents'] {
+    if (this.destroyed) {
+      throw new TypeError('Object has been destroyed');
+    }
+    return this.rawWebContents;
   }
 
   isDestroyed(): boolean {
@@ -89,6 +95,10 @@ class MockWindow implements DisplayMetricsWindowLike {
 
   listenerCount(event: string): number {
     return this.winListeners.get(event)?.size ?? 0;
+  }
+
+  wcListenerCount(event: string): number {
+    return this.wcListeners.get(event)?.size ?? 0;
   }
 }
 
@@ -183,6 +193,63 @@ void (async () => {
     screen.emit({ id: 1, scaleFactor: 2.0 }, ['scaleFactor']);
     assertEqual(events.length, 0);
     coordinator.dispose();
+    assertEqual(screen.listenerCount, 0);
+  });
+
+  await h.test('does not throw on closed after window destruction and allows subsequent closed listeners to run', () => {
+    const screen = new MockScreen();
+    const win = new MockWindow(5);
+    const events: DisplayMetricsPayload[] = [];
+    const coordinator = createDisplayMetricsCoordinator({
+      screen,
+      onDisplayMetricsChanged: (_w, payload) => events.push(payload),
+    });
+    const detach = coordinator.attachWindow(win);
+
+    let subsequentClosedRan = false;
+    win.on('closed', () => {
+      subsequentClosedRan = true;
+    });
+
+    // Simulate Electron BrowserWindow.destroy(): window is destroyed before 'closed' fires.
+    win.destroyed = true;
+    win.emit('closed');
+    assertEqual(subsequentClosedRan, true);
+
+    // Explicit detach and dispose after destruction remain idempotent and safe.
+    detach();
+    coordinator.dispose();
+    coordinator.dispose();
+    assertEqual(screen.listenerCount, 0);
+    assertEqual(events.length, 0);
+  });
+
+  await h.test('dispose is idempotent on already-destroyed windows and removes screen listener on normal exit', () => {
+    const screen = new MockScreen();
+    const destroyedWin = new MockWindow(6);
+    const liveWin = new MockWindow(7);
+    const coordinator = createDisplayMetricsCoordinator({
+      screen,
+      onDisplayMetricsChanged: () => {},
+    });
+    coordinator.attachWindow(destroyedWin);
+    coordinator.attachWindow(liveWin);
+    assertEqual(screen.listenerCount, 1);
+    assertEqual(liveWin.listenerCount('moved'), 1);
+    assertEqual(liveWin.listenerCount('resized'), 1);
+    assertEqual(liveWin.listenerCount('closed'), 1);
+    assertEqual(liveWin.wcListenerCount('zoom-changed'), 1);
+
+    destroyedWin.destroyed = true;
+
+    coordinator.dispose();
+    coordinator.dispose();
+
+    assertEqual(screen.listenerCount, 0);
+    assertEqual(liveWin.listenerCount('moved'), 0);
+    assertEqual(liveWin.listenerCount('resized'), 0);
+    assertEqual(liveWin.listenerCount('closed'), 0);
+    assertEqual(liveWin.wcListenerCount('zoom-changed'), 0);
   });
 
   process.exitCode = await h.finish(join(__dirname, 'display-metrics.result.json'), 'display-metrics');

@@ -5737,6 +5737,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       stopResponsivenessMonitor();
       invokeLease.close();
       app.removeListener('browser-window-focus', checkPluginUpdates);
+      displayMetrics.dispose();
       closeNotifications();
       shortcuts?.close();
       quickDelivery.close();
@@ -5799,6 +5800,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     try { await drainForQuit(); } catch (error) { if (!closing) { shutdownPromise = undefined; throw error; } errors.push(error); }
     const finalizers = [
         () => updater.dispose(),
+        () => displayMetrics.dispose(),
         () => delivery.close(), () => ipcMain.removeListener(HOST_CHANNELS.deliveryAck, acknowledge),
         () => subscriptions.close(), () => ipcMain.removeListener(HOST_CHANNELS.listenerState, listenerState),
         () => prototype.dispose(true), () => videoEditing.dispose(true), () => ppt.dispose(true), () => design.dispose(true), () => photoEditing.dispose(true), () => motionGraphics.dispose(true), () => equityResearch.dispose(true), () => novelStudio.dispose(true),
