@@ -216,7 +216,7 @@ export class RemoteDesktopClient {
   private readonly jobs = new Set<Promise<unknown>>();
   private readonly media = new Map<string, { hostId: string; remoteRoot: string; localRoot: string; initialPath: string; directory: boolean }>();
   private readonly backgroundWatchHosts = new Set<string>();
-  private readonly accountWatch: NodeJS.Timeout;
+  private accountWatch?: NodeJS.Timeout;
   private inFlightDiscovery?: { account: MobileAccount; server: string; promise: Promise<Host[]> };
   private discoveryCooldown?: { account: MobileAccount; server: string; until: number };
   private lastAccountId: string | null = null;
@@ -227,8 +227,6 @@ export class RemoteDesktopClient {
     this.lastServerURL = this.resolveServerURL();
     this.cache = deps.cache ?? new RemoteDeviceCacheStore(deps.configRoot, deps.scopeAccount);
     this.ownsCache = !deps.cache;
-    this.accountWatch = setInterval(() => this.refreshAccount(), 250);
-    this.accountWatch.unref();
   }
 
   private resolveServerURL(): string {
@@ -543,6 +541,11 @@ export class RemoteDesktopClient {
       terminals: new Set(),
     };
     this.connections.set(host.id, connection);
+    // Authentication changes are pushed. Check external changes only while connected.
+    if (!this.accountWatch) {
+      this.accountWatch = setInterval(() => this.refreshAccount(), 5000);
+      this.accountWatch.unref();
+    }
     const current = connection;
     current.task = this.supervise(current, host);
     void this.track(current.task);
@@ -2184,6 +2187,10 @@ export class RemoteDesktopClient {
     connection.controller.abort(error);
     connection.jobs.clear();
     this.connections.delete(connection.hostId);
+    if (!this.connections.size) {
+      clearInterval(this.accountWatch);
+      this.accountWatch = undefined;
+    }
     for (const [token, grant] of this.media) {
       if (grant.hostId === connection.hostId) this.media.delete(token);
     }
