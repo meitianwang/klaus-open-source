@@ -58,6 +58,8 @@ export interface DeltaFrameEvent {
 }
 export interface ForegroundChangedEvent {
   pid: number;
+  secureInputActive?: boolean;
+  path?: string;
   appName: string;
   bundleId: string;
   windowTitle: string;
@@ -74,6 +76,8 @@ export function parseForegroundChangedLine(line: string): ForegroundChangedEvent
     if (parsed.event !== 'foregroundChanged' || typeof parsed.pid !== 'number') return null;
     return {
       pid: parsed.pid,
+      ...(parsed.secureInputActive === true ? { secureInputActive: true } : {}),
+      ...(typeof parsed.path === 'string' ? { path: parsed.path } : {}),
       appName: typeof parsed.appName === 'string' ? parsed.appName : '',
       bundleId: typeof parsed.bundleId === 'string' ? parsed.bundleId : '',
       windowTitle: typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '',

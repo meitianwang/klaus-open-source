@@ -533,6 +533,17 @@ export class ComputerUsePolicyService {
     return this.companionSessions.has(sessionId);
   }
 
+  /** Foreground hints can arrive before a turn has a session owner. */
+  canShareForeground(app: ComputerUseApp): boolean {
+    if (this.closed || computerUseSafetyForbidden(app) || evaluatePrivacyProtection(app)) return false;
+    const managed = this.managed();
+    if (this.managedBlocksEverything(managed) ||
+        (managed.status === 'active' && computerUseAppMatches(app, managed.policy.blockedApps))) return false;
+    try {
+      return withSettingsDb(this.deps.configRoot, db => !computerUseAppMatches(app, readList(db, DENIED)));
+    } catch { return false; }
+  }
+
   private managed(): ManagedPolicySnapshot {
     try { return this.deps.managedPolicy?.() ?? { status: 'absent' }; }
     catch { return { status: 'unreadable', error: MANAGED_COMPUTER_USE_UNREADABLE }; }

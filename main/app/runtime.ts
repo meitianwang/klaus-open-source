@@ -5562,6 +5562,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
       if (!live) {
         companionVoicePhase = 'idle';
+        cachedCompanionForeground = undefined;
         lastSyncedRealtimeContextDigest = '';
         lastSyncedRealtimeClockMinute = '';
         lastPreFramePrimedAtMs = 0;
@@ -5591,6 +5592,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (!foregroundWatchUnsub && computerUse) {
             foregroundWatchUnsub = computerUse.onForegroundChanged(fg => {
               cachedCompanionForeground = { value: fg, capturedAtMs: Date.now() };
+              if (!fg) {
+                pendingContextSync = undefined;
+                lastSyncedRealtimeContextDigest = '';
+                return;
+              }
               syncCompanionRealtimeContext?.(fg);
             });
             void computerUse.setForegroundWatch(true).catch(() => {});

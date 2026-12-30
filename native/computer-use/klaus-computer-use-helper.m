@@ -1742,6 +1742,13 @@ static NSDictionary *CaptureForegroundSnapshotPayload(void) {
     if (frontPid == getpid()) return nil;
     NSString *appName = front.localizedName ?: @"";
     NSString *bundleId = front.bundleIdentifier ?: @"";
+    // Still signal a change so the host can retire the previous foreground.
+    // Keep only the local PID for AX subscription and never include selection.
+    BOOL secure = [SecureInputStatusEx(YES)[@"active"] boolValue];
+    NSDictionary *withheld = @{@"event": @"foregroundChanged", @"pid": @(frontPid),
+        @"appName": @"", @"bundleId": @"", @"windowTitle": @"", @"windowId": @0,
+        @"secureInputActive": @(secure), @"atMs": @(NowMs())};
+    if (secure || IsPrivacyProtectedBundleId(bundleId) || IsPrivacyProtectedBundleId(appName)) return withheld;
     NSString *windowTitle = @"";
     CGWindowID wid = kCGNullWindowID;
     NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
@@ -1777,11 +1784,13 @@ static NSDictionary *CaptureForegroundSnapshotPayload(void) {
         }
     }
     if ((frontPid == HostPid() || frontPid == getpid()) && IsHostOverlayTitle(windowTitle)) return nil;
+    if (IsPrivateBrowsingTitleForBundle(windowTitle, bundleId)) return withheld;
     return @{
         @"event": @"foregroundChanged",
         @"pid": @(frontPid),
         @"appName": appName,
         @"bundleId": bundleId,
+        @"path": front.bundleURL.path ?: @"",
         @"windowTitle": windowTitle ?: @"",
         @"windowId": @(wid),
         @"atMs": @(NowMs()),
@@ -9246,7 +9255,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"stopDeltaFrameStream"]) result = StopDeltaFrameStreamRpc();
                         else if ([method isEqualToString:@"deltaFrameStreamStatus"]) result = DeltaFrameStreamStatusRpc();
                         else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
-                        else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
+                        else if ([method isEqualToString:@"foregroundWindow"]) result = [args[@"contextOnly"] boolValue] ? CaptureForegroundSnapshotPayload() : ForegroundWindowInfo();
                         else if ([method isEqualToString:@"evaluatePrivacyRedaction"]) result = EvaluatePrivacyRedactionRpc(args);
                         else if ([method isEqualToString:@"setExcludedWindowIds"]) result = SetExcludedWindowIdsRpc(args);
                         else Fail(@"Unknown Computer Use native method");
@@ -9381,7 +9390,7 @@ int main(int argc, const char *argv[]) {
             else if ([method isEqualToString:@"appendReviewAudio"]) result = AppendReviewAudioRpc(args);
             else if ([method isEqualToString:@"stopReviewRecording"]) result = StopReviewRecordingRpc();
             else if ([method isEqualToString:@"systemSettingsWindowBounds"]) result = SystemSettingsWindowBoundsInfo();
-            else if ([method isEqualToString:@"foregroundWindow"]) result = ForegroundWindowInfo();
+            else if ([method isEqualToString:@"foregroundWindow"]) result = [args[@"contextOnly"] boolValue] ? CaptureForegroundSnapshotPayload() : ForegroundWindowInfo();
             else if ([method isEqualToString:@"recordAudio"]) result = RecordAudio(args, leftover);
             else if ([method isEqualToString:@"watchEscape"]) { WatchEscape(leftover); return 0; }
             else if ([method isEqualToString:@"watchLockedUse"]) { WatchLockedUse(leftover); return 0; }

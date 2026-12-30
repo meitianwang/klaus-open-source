@@ -905,6 +905,14 @@ function desktopActionValues(name: string, action: Row, cached: DesktopCache): R
   }
 }
 
+export interface CompanionForeground {
+  appName: string;
+  bundleId?: string;
+  windowTitle?: string;
+  pid?: number;
+}
+type ForegroundCandidate = CompanionForeground & { secureInputActive?: boolean; path?: string };
+
 /** The host authenticates calls; this object owns all session state and serializes desktop actions. */
 export class ComputerUseConnector {
   readonly tools = COMPUTER_USE_TOOLS;
@@ -914,7 +922,8 @@ export class ComputerUseConnector {
   private generation = 0;
   private closing = false;
   private lastCapturedForegroundSelector?: string;
-  private cachedForeground?: { appName: string; bundleId?: string; windowTitle?: string; atMs: number };
+  private foregroundRevision = 0;
+  private cachedForeground?: CompanionForeground & { atMs: number };
   constructor(private readonly deps: ComputerUseDependencies) {}
   private async dispatch(
     sessionId: string, request: NativeRequest, signal: AbortSignal, dsl = false,
@@ -939,14 +948,28 @@ export class ComputerUseConnector {
       done?.();
     }
   }
-  setCachedForegroundContext(fg?: { appName: string; bundleId?: string; windowTitle?: string }): void {
-    if (!fg || (!fg.appName && !fg.bundleId)) return;
-    if (fg.bundleId && computerUseSafetyForbidden({ input: fg.bundleId, bundleId: fg.bundleId })) return;
-    if (evaluatePrivacyProtection({ input: fg.bundleId ?? fg.appName, name: fg.appName || undefined, bundleId: fg.bundleId, windowTitle: fg.windowTitle })) {
-      return;
-    }
-    this.cachedForeground = { ...fg, atMs: Date.now() };
-    this.lastCapturedForegroundSelector = fg.bundleId ? `bundle:${fg.bundleId}` : fg.appName;
+  setCachedForegroundContext(fg?: ForegroundCandidate): CompanionForeground | undefined {
+    ++this.foregroundRevision;
+    return this.acceptForegroundContext(fg);
+  }
+  private acceptForegroundContext(fg?: ForegroundCandidate): CompanionForeground | undefined {
+    this.cachedForeground = undefined;
+    this.lastCapturedForegroundSelector = undefined;
+    if (!fg || fg.secureInputActive) return undefined;
+    const bundleId = fg.bundleId?.trim() || undefined;
+    const appName = fg.appName?.trim() || bundleId;
+    const windowTitle = fg.windowTitle?.trim();
+    // A private browsing marker can be at the very end of a long title.
+    if (!appName || !this.deps.policy.canShareForeground({ input: appName, name: appName, bundleId, path: fg.path, windowTitle })) return undefined;
+    const snapshot = {
+      appName,
+      ...(bundleId ? { bundleId } : {}),
+      ...(windowTitle ? { windowTitle: windowTitle.slice(0, 160) } : {}),
+      ...(fg.pid && fg.pid > 0 ? { pid: fg.pid } : {}),
+    };
+    this.cachedForeground = { ...snapshot, atMs: Date.now() };
+    this.lastCapturedForegroundSelector = bundleId ? `bundle:${bundleId}` : appName;
+    return snapshot;
   }
   private persistScreenshotIfNeeded(sessionId: string, data: string, mimeType: string): string {
     if (this.deps.policy.isCompanionSession(sessionId)) {
@@ -4071,8 +4094,9 @@ export class ComputerUseConnector {
    * summon context. Strictly returns undefined for privacy-protected apps,
    * private browsing windows, or active Secure Input.
    */
-  async captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string; pid?: number } | undefined> {
+  async captureForegroundContext(): Promise<CompanionForeground | undefined> {
     if (this.closing) return undefined;
+    const revision = this.foregroundRevision;
     try {
       const result = object(await this.deps.backend.request({
         resourceId: `cu-ctx-${randomUUID()}`,
@@ -4080,29 +4104,17 @@ export class ComputerUseConnector {
         generation: 1,
         sequence: 1,
         method: 'foregroundWindow',
-        args: {},
+        args: { contextOnly: true },
       }, AbortSignal.timeout(800)));
-      if (result.secureInputActive === true) return undefined;
-      const appName = typeof result.appName === 'string' ? result.appName.trim() : '';
-      const bundleId = typeof result.bundleId === 'string' && result.bundleId.trim() ? result.bundleId.trim() : undefined;
-      const windowTitle = typeof result.windowTitle === 'string' && result.windowTitle.trim() ? result.windowTitle.trim() : undefined;
-      if (!appName && !bundleId) return undefined;
-      if (bundleId && computerUseSafetyForbidden({ input: bundleId, bundleId })) return undefined;
-      if (evaluatePrivacyProtection({
-        input: bundleId ?? appName,
-        name: appName || undefined,
-        bundleId,
-        windowTitle,
-      })) return undefined;
-      this.lastCapturedForegroundSelector = bundleId ? `bundle:${bundleId}` : appName;
-      const snapshot = {
-        appName: appName || bundleId!,
-        ...(typeof result.pid === 'number' && result.pid > 0 ? { pid: result.pid } : {}),
-        ...(bundleId ? { bundleId } : {}),
-        ...(windowTitle ? { windowTitle: windowTitle.slice(0, 160) } : {}),
-      };
-      this.cachedForeground = { ...snapshot, atMs: Date.now() };
-      return snapshot;
+      if (this.closing || revision !== this.foregroundRevision) return undefined;
+      return this.acceptForegroundContext({
+        appName: typeof result.appName === 'string' ? result.appName : '',
+        bundleId: typeof result.bundleId === 'string' ? result.bundleId : undefined,
+        windowTitle: typeof result.windowTitle === 'string' ? result.windowTitle : undefined,
+        path: typeof result.path === 'string' ? result.path : undefined,
+        pid: typeof result.pid === 'number' ? result.pid : undefined,
+        secureInputActive: result.secureInputActive === true,
+      });
     } catch {
       return undefined;
     }

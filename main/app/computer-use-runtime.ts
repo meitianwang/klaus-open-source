@@ -17,7 +17,7 @@ import { ManagedComputerUsePolicyReader } from '../services/computer-use/managed
 import { ComputerUseTelemetry, COMPUTER_USE_TELEMETRY_EVENTS } from '../services/computer-use/telemetry';
 import type { ComputerUseTaskScope } from '../services/computer-use/policy';
 import type { ComputerUseBackend } from '../services/computer-use/types';
-import { ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
+import { type CompanionForeground, ComputerUseConnector, ESCAPE_STOP_MESSAGES, LOCK_PAUSE_MESSAGES } from '../services/computer-use/connector';
 import { COMPANION_CORE_TOOLS } from '../services/computer-use/tools';
 import { recoverStaleBorrowedShortcuts, setBorrowedShortcutLedgerDir, setNativeSymbolicHotKeyHandler } from './shortcuts';
 import { ComputerUseActionLedger, type ComputerUseUndoResult } from '../services/computer-use/action-ledger';
@@ -188,19 +188,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   let nativeOverlayRef: NativeOverlayBridge | undefined;
   let deltaFrameStreamRef: DeltaFrameStreamController | undefined;
   let connectorRef: ComputerUseConnector | undefined;
-  const foregroundListeners = new Set<(fg: { appName: string; bundleId?: string; windowTitle?: string; windowId?: number; pid?: number; atMs: number }) => void>();
+  type ForegroundListener = (fg: (CompanionForeground & { windowId?: number; atMs: number }) | undefined) => void;
+  const foregroundListeners = new Set<ForegroundListener>();
   let foregroundWatchActive = false;
+  let foregroundWatchRequested = false;
+  let foregroundWatchRevision = 0;
   const handleNativeForegroundChanged = (event: ForegroundChangedEvent): void => {
-    const normalized = {
-      appName: event.appName || event.bundleId,
-      ...(event.bundleId ? { bundleId: event.bundleId } : {}),
-      ...(event.windowTitle ? { windowTitle: event.windowTitle.slice(0, 160) } : {}),
+    if (!foregroundWatchActive) return;
+    const accepted = connectorRef?.setCachedForegroundContext(event);
+    const normalized = accepted && {
+      ...accepted,
       ...(event.windowId > 0 ? { windowId: event.windowId } : {}),
-      ...(event.pid > 0 ? { pid: event.pid } : {}),
       atMs: event.atMs,
     };
-    if (!normalized.appName) return;
-    connectorRef?.setCachedForegroundContext(normalized);
     for (const listener of foregroundListeners) {
       try { listener(normalized); } catch { /* ignore subscriber errors */ }
     }
@@ -2129,7 +2129,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string } | undefined> {
       return connector.captureForegroundContext();
     },
-    onForegroundChanged(listener: (fg: { appName: string; bundleId?: string; windowTitle?: string; windowId?: number; pid?: number; atMs: number }) => void): () => void {
+    onForegroundChanged(listener: ForegroundListener): () => void {
       foregroundListeners.add(listener);
       return () => { foregroundListeners.delete(listener); };
     },
@@ -2138,9 +2138,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         foregroundWatchActive = false;
         return { enabled: false, watching: false };
       }
-      if (foregroundWatchActive === enabled) {
-        return { enabled, watching: enabled };
-      }
+      if (enabled === foregroundWatchRequested) return { enabled, watching: foregroundWatchActive };
+      // A stop must reach the helper even if the start acknowledgement is still in flight.
+      const revision = ++foregroundWatchRevision;
+      foregroundWatchRequested = enabled;
+      foregroundWatchActive = false;
+      if (!enabled) connector.setCachedForegroundContext(undefined);
       try {
         const res = await native.request({
           resourceId: 'cu-fg-watch',
@@ -2150,14 +2153,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           method: 'setForegroundWatch',
           args: { enabled },
         }, AbortSignal.timeout(1500)) as { watching?: boolean; current?: ForegroundChangedEvent } | undefined;
-        foregroundWatchActive = Boolean(enabled && res?.watching !== false);
-        if (enabled && res?.current) {
+        if (closing || revision !== foregroundWatchRevision) return { enabled: false, watching: false };
+        foregroundWatchActive = enabled && res?.watching === true;
+        foregroundWatchRequested = foregroundWatchActive;
+        if (foregroundWatchActive && res?.current) {
           handleNativeForegroundChanged(res.current);
         }
         return { enabled, watching: foregroundWatchActive };
       } catch (err) {
+        if (revision === foregroundWatchRevision) foregroundWatchRequested = false;
         deps.log('foreground-watch', `setForegroundWatch(${String(enabled)}) failed: ${String(err)}`);
-        foregroundWatchActive = false;
         return { enabled: false, watching: false };
       }
     },

@@ -31,6 +31,8 @@ import {
   buildCompanionRealtimeInstructions,
 } from '../main/services/session-init';
 import { QuickInputRuntime } from '../main/app/quick-input';
+import { createComputerUseRuntime } from '../main/app/computer-use-runtime';
+import { ChannelRegistry } from '../main/ipc/registry';
 import { Harness, assert, assertEqual } from './harness';
 
 const h = new Harness();
@@ -496,6 +498,50 @@ h.test('SP-04 & CP-06: schema-validator-dispatch parity across COMPANION_CORE_TO
   await connector.close();
 });
 
+h.test('Private, denied and secure foreground changes invalidate older observations before any title is truncated', async () => {
+  const safe = { appName: 'Safari', bundleId: 'com.apple.Safari', windowTitle: 'Docs' };
+  let resolvePull!: (value: typeof safe) => void;
+  let first = true;
+  const { connector, policy, calls } = await makeFakeConnector({
+    onRequest: req => {
+      if (req.method !== 'foregroundWindow') return undefined;
+      if (!first) return { ...safe, secureInputActive: true };
+      first = false;
+      return new Promise<typeof safe>(resolve => { resolvePull = resolve; });
+    },
+  });
+  try {
+    connector.attachSession('foreground-test');
+    await policy.setAppPolicy({ blocked_apps: ['name:Restricted', 'path:/Applications/LocalOnly.app'] });
+    const late = connector.captureForegroundContext();
+    const event = parseForegroundChangedLine(JSON.stringify({
+      event: 'foregroundChanged', pid: 808, ...safe, secureInputActive: true,
+    }));
+    assert(event?.secureInputActive, 'the native parser must preserve secure input');
+    for (const candidate of [
+      event,
+      { ...safe, windowTitle: `${'x'.repeat(180)} — Private Browsing` },
+      { appName: 'Terminal', bundleId: 'com.apple.Terminal' },
+      { appName: 'Restricted' },
+      { appName: 'Other', path: '/Applications/LocalOnly.app' },
+      { appName: 'System', bundleId: 'com.apple.dock' },
+    ]) {
+      const accepted = connector.setCachedForegroundContext({ ...safe, path: '/Applications/Safari.app' });
+      assert(accepted?.windowTitle === 'Docs' && !('path' in accepted), 'local policy metadata must not be shared');
+      assertEqual(connector.setCachedForegroundContext(candidate), undefined, 'unsafe titles must never reach a subscriber');
+    }
+    resolvePull(safe);
+    assertEqual(await late, undefined, 'a delayed pull must not revive the previous title');
+    let refused = false;
+    try {
+      await connector.executeCompanionDslAction('foreground-test', { kind: 'window_frame', payload: { x: 95 } }, new AbortController().signal);
+    } catch (err) { refused = String(err).includes('No safe foreground window'); }
+    assert(refused && calls.every(c => c.method !== 'windowFrame'), 'no window move using the outdated foreground');
+    const reads = calls.filter(c => c.method === 'foregroundWindow');
+    assert(reads.length === 2 && reads.every(c => c.args.contextOnly === true), 'use the context-only snapshot after invalidation');
+  } finally { await connector.close(); }
+});
+
 h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in open_app and live helper supports setForegroundWatch + windowFrame capability', async () => {
   const { connector, calls } = await makeFakeConnector();
   const sid = 'sess-d3-fg';
@@ -561,6 +607,32 @@ h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in op
 });
 
 if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+  h.test('Secure input withholds both initial and requested foreground context in the live runtime', async () => {
+    const runtime = await createComputerUseRuntime(new ChannelRegistry(), {
+      configRoot: mkdtempSync(join(tmpdir(), 'companion-private-')),
+      command: { executable: HELPER_PATH, env: { ...process.env, KLAUS_TEST_SIMULATE_SECURE_INPUT: '1' } },
+      currentTurn: () => undefined, enabledChanged: async () => {}, pip: () => undefined,
+      createRecorderWindow: () => { throw new Error('unused'); },
+      registerRecorderOwner: () => {}, unregisterRecorderOwner: () => {},
+      recordingEnded: async () => {}, log: () => {},
+    });
+    const received: unknown[] = [];
+    const unsubscribe = runtime.onForegroundChanged(fg => { received.push(fg); });
+    try {
+      const starting = runtime.setForegroundWatch(true);
+      const stopped = runtime.setForegroundWatch(false);
+      await Promise.all([starting, stopped]);
+      assertEqual(received.length, 0, 'a pending start cannot publish after stop');
+      assert((await runtime.setForegroundWatch(true)).watching, 'foreground watch must be active');
+      assert(received.length > 0 && received.every(fg => fg === undefined), 'only invalidate previously published foreground hints');
+      assertEqual(await runtime.captureForegroundContext(), undefined, 'requesting context separately must not expose a protected window');
+    } finally {
+      unsubscribe();
+      await runtime.setForegroundWatch(false);
+      await runtime.shutdown();
+    }
+  });
+
   h.test('A cold launch delivers title and focused-window changes without re-enabling the foreground watch', async () => {
     const bundleId = `test.local.companion.lab-${randomUUID().toLowerCase()}`;
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'companion-foreground-')));
