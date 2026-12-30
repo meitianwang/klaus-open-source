@@ -16985,7 +16985,14 @@ async function reconcileAgentTasksFromEngine(sessionId: string) {
 const backgroundAgentPoller = createBackgroundAgentPoller(async (sessionId) => {
   const changed = await reconcileAgentTasksFromEngine(sessionId)
   if (changed && sessionId === window.currentSessionId) renderSubagentSection()
-})
+}, 1_500, undefined, id => id === window.currentSessionId && !document.hidden && document.hasFocus())
+
+function resumeVisibleAgents() {
+  if (window.currentSessionId) backgroundAgentPoller.resume(window.currentSessionId)
+}
+window.addEventListener('focus', resumeVisibleAgents)
+window.addEventListener('klaus:session-change', resumeVisibleAgents)
+document.addEventListener('visibilitychange', resumeVisibleAgents)
 
 // Coalesce `tasks_changed` bursts into a single engine-direct reconcile+render
 // (mirrors refreshContextStatsThrottled): each burst reschedules one delayed pull.

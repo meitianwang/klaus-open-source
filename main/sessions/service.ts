@@ -205,7 +205,7 @@ function describeRetirementFailure(error: unknown, depth = 0): string {
 }
 /** Bound live writer leases, provider sockets and per-session MCP children. */
 const LIVE_SESSION_LIMIT = 6;
-const LIVE_SESSION_IDLE_MS = 3 * 60 * 60_000;
+const LIVE_SESSION_IDLE_MS = 30 * 60_000;
 const RETIREMENT_RETRY_BASE_MS = 30_000;
 const RETIREMENT_RETRY_MAX_MS = 300_000;
 /** Quiet period before an unwatched, idle session's engine stream is released. */

@@ -34,6 +34,20 @@ function fakeTimers() {
 }
 
 describe('background agent polling', () => {
+  test('slows background refresh and consumes the queued poll once on focus', () => {
+    const timers = fakeTimers()
+    let focused = false, calls = 0
+    const poller = createBackgroundAgentPoller(() => { calls++ }, 1_500, timers.api, () => focused)
+    poller.update('chat', true)
+    expect(timers.delays).toEqual([10_000])
+    focused = true
+    poller.resume('chat')
+    poller.resume('chat')
+    expect(calls).toBe(1)
+    expect(timers.callbacks.size).toBe(0)
+    poller.update('chat', true)
+    expect(timers.delays.at(-1)).toBe(1_500)
+  })
   test('keeps independent polls alive for off-screen sessions', () => {
     const timers = fakeTimers()
     const polled: string[] = []

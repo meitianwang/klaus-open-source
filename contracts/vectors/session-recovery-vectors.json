@@ -10,8 +10,8 @@
   },
   "liveSessionLimit": 6,
   "idleRetirement": {
-    "_why": "Unviewed idle runtime handles expire independently of later requests. Mounted views have owner-scoped tokens, and all ongoing work and live mobile followers retain their handle. Reopening uses the existing cold recovery path.",
-    "idleMs": 10800000,
+    "_why": "Release idle runtime handles and their child processes after the inactive stream grace period. Mounted views have owner-scoped tokens, and all ongoing work and live mobile followers retain their handle. Reopening uses the existing cold recovery path.",
+    "idleMs": 1800000,
     "ownerScopedViewTokens": true,
     "releaseOnOwnerLoss": ["destroyed", "render-process-gone", "main-frame-navigation"],
     "protectedStates": ["mounted-view", "mobile-follow", "voice-reservation", "running-turn", "interrupt-window", "active-goal", "queued-input", "pending-interaction", "background-agent", "background-process", "pending-mutation"],

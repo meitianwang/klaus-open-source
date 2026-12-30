@@ -14,6 +14,7 @@ export function createBackgroundAgentPoller(
   poll: (sessionId: string) => void | Promise<void>,
   delayMs: number = 1_500,
   timers: TimerApi = defaultTimers,
+  foreground: (sessionId: string) => boolean = () => true,
 ) {
   const pending = new Map<string, TimerHandle>()
   const failures = new Map<string, number>()
@@ -31,7 +32,7 @@ export function createBackgroundAgentPoller(
     const handle = timers.set(() => {
       pending.delete(sessionId)
       void poll(sessionId)
-    }, delay)
+    }, foreground(sessionId) ? delay : Math.max(10_000, delay))
     pending.set(sessionId, handle)
   }
 
@@ -47,5 +48,11 @@ export function createBackgroundAgentPoller(
     schedule(sessionId, true, Math.min(delayMs * 2 ** count, 30_000))
   }
 
-  return { cancel, update, retry }
+  function resume(sessionId: string) {
+    if (!pending.has(sessionId) || !foreground(sessionId)) return
+    cancel(sessionId)
+    void poll(sessionId)
+  }
+
+  return { cancel, update, retry, resume }
 }
