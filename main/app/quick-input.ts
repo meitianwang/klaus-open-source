@@ -196,6 +196,19 @@ export type QuickInputSubmitResult = {
   feedback?: string;
 };
 
+export type QuickInputSurface = 'quick-input' | 'companion';
+
+export interface NativeCompanionVoiceTelemetry {
+  phase: 'inactive' | 'connecting' | 'active' | 'dictating' | 'error';
+  muted: boolean;
+  activity?: 'idle' | 'listening' | 'speaking';
+  audioLevel?: number;
+  bars?: number[];
+  transcript?: string;
+  dictationText?: string;
+  error?: string;
+}
+
 export interface NativeCompanionPanelAdapter {
   /** Whether the native non-activating AppKit glass panel is currently available. */
   readonly available: boolean;
@@ -207,6 +220,7 @@ export interface NativeCompanionPanelAdapter {
     label?: string;
     language?: 'zh' | 'en';
     audioLevel?: number;
+    bars?: number[];
     animate?: boolean;
     voiceActive?: boolean;
     muted?: boolean;
@@ -217,6 +231,7 @@ export interface NativeCompanionPanelAdapter {
     draftText?: string;
     replyText?: string;
     submitPulse?: boolean;
+    focusInput?: boolean;
     xRatio?: number;
     yRatio?: number;
     anchor?: QuickInputHorizontalAnchor;
@@ -449,8 +464,10 @@ export class QuickInputRuntime {
   private hasNotice = false;
   private hasReceipt = false;
   private nativeVisible = false;
+  private activeSurface: QuickInputSurface = 'quick-input';
   private nativeDraftText = '';
   private nativeReplyText = '';
+  private nativeVoiceTelemetry: NativeCompanionVoiceTelemetry | undefined;
   private nativeSubmitting = false;
   private nativeSubmitAbort: AbortController | undefined;
   private nativeRetry: { text: string; id: string } | undefined;
@@ -458,22 +475,34 @@ export class QuickInputRuntime {
 
   constructor(private readonly deps: QuickInputDependencies) { this.timeout = Math.max(1, Math.min(60_000, deps.deadlineMs ?? 10_000)); }
   /**
-   * True when the macOS native non-activating AppKit glass panel owns Screen Companion
-   * so no auxiliary Electron `quick-input` BrowserWindow/renderer process is spawned.
+   * True when the macOS native non-activating AppKit glass panel is available for
+   * Screen Companion mode without spawning an auxiliary Electron BrowserWindow.
    */
-  isUsingNativePanel(): boolean {
+  isNativePanelAvailable(): boolean {
     if ((this.deps.platform ?? process.platform) !== 'darwin') return false;
     if (!this.deps.nativePanel?.available) return false;
     const companion = this.deps.companionState?.();
     return companion?.companionEnabled !== false;
   }
+  /**
+   * True when the active surface (or requested surface) is routed to the macOS
+   * native glass Screen Companion panel. Ordinary Quick Input (`surface: 'quick-input'`)
+   * intentionally stays on the Electron Quick Input window so IME, dictation, and
+   * clipboard file workflows remain intact (D2-FIX-03).
+   */
+  isUsingNativePanel(surface?: QuickInputSurface): boolean {
+    return this.isNativePanelAvailable() && (surface ?? this.activeSurface) === 'companion';
+  }
   isNativeComposerExpanded(): boolean {
-    return this.isUsingNativePanel() && this.nativeVisible && this.currentForm === 'expanded';
+    return this.isNativePanelAvailable() && this.nativeVisible && this.currentForm === 'expanded';
   }
   private buildNativeSyncArgs(options?: {
     visible?: boolean;
     submitPulse?: boolean;
     clearDraft?: boolean;
+    focusInput?: boolean;
+    overrideLabel?: string;
+    overridePhase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
   }): Parameters<NativeCompanionPanelAdapter['sync']>[0] {
     const visible = options?.visible ?? this.nativeVisible;
     if (!visible) {
@@ -482,38 +511,61 @@ export class QuickInputRuntime {
     const lang = this.language();
     const companion = this.deps.companionState?.();
     const isControl = companion?.mode === 'control-companion';
-    const voiceActive = this.deps.isVoiceActive?.() === true;
-    const muted = this.deps.isVoiceMuted?.() === true;
-    const phase: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused' = companion?.status === 'paused'
-      ? 'paused'
-      : this.nativeSubmitting
-        ? 'thinking'
-        : isControl
-          ? 'controlling'
-          : voiceActive
-            ? 'listening'
-            : 'idle';
-    const label = companion?.activeStepLabel
+    const voiceTel = this.nativeVoiceTelemetry;
+    const voiceActive = Boolean(
+      voiceTel && (voiceTel.phase === 'active' || voiceTel.phase === 'connecting' || voiceTel.phase === 'dictating'),
+    ) || this.deps.isVoiceActive?.() === true;
+    const muted = voiceTel ? Boolean(voiceTel.muted) : (this.deps.isVoiceMuted?.() === true);
+    const voiceSpeaking = voiceTel?.activity === 'speaking';
+    const voiceListening = voiceActive && !muted && !voiceSpeaking;
+    const phase: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused' = options?.overridePhase
+      ?? (companion?.status === 'paused'
+        ? 'paused'
+        : this.nativeSubmitting
+          ? 'thinking'
+          : isControl
+            ? 'controlling'
+            : voiceSpeaking
+              ? 'thinking'
+              : voiceListening
+                ? 'listening'
+                : 'idle');
+    const label = options?.overrideLabel
+      || companion?.activeStepLabel
       || (phase === 'paused'
         ? (lang === 'zh' ? '已暂停' : 'Paused')
         : phase === 'thinking'
-          ? (lang === 'zh' ? '处理中…' : 'Working…')
+          ? (voiceSpeaking ? (lang === 'zh' ? '播报中' : 'Speaking') : (lang === 'zh' ? '处理中…' : 'Working…'))
           : phase === 'controlling'
             ? (companion?.appName ? (lang === 'zh' ? `执行中 · ${companion.appName}` : `Working · ${companion.appName}`) : (lang === 'zh' ? '执行中' : 'Working'))
             : phase === 'listening'
-              ? (lang === 'zh' ? '聆听中' : 'Listening')
-              : (lang === 'zh' ? '屏幕协作' : 'Screen Companion'));
+              ? (voiceTel?.phase === 'dictating'
+                ? (lang === 'zh' ? '听写中' : 'Dictating')
+                : (lang === 'zh' ? '聆听中' : 'Listening'))
+              : voiceActive && muted
+                ? (lang === 'zh' ? '已静音' : 'Muted')
+                : (lang === 'zh' ? '屏幕协作' : 'Screen Companion'));
     const receiptSummary = companion?.lastReceipt?.summaryText?.trim() || '';
-    const replyText = this.nativeReplyText || receiptSummary;
+    const liveTranscript = voiceActive && voiceTel?.transcript?.trim() ? voiceTel.transcript.trim() : '';
+    const replyText = this.nativeReplyText || liveTranscript || receiptSummary;
     const mode: 'new-conversation' | 'control-companion' = isControl ? 'control-companion' : 'new-conversation';
     const savedOffset = this.deps.readPositionOffset?.(mode);
+    const audioLevel = typeof voiceTel?.audioLevel === 'number' && Number.isFinite(voiceTel.audioLevel) && voiceActive
+      ? Math.max(0, Math.min(1, voiceTel.audioLevel))
+      : phase === 'listening'
+        ? 0.58
+        : phase === 'controlling' || phase === 'thinking'
+          ? 0.34
+          : 0.0;
+    const bars = Array.isArray(voiceTel?.bars) && voiceTel.bars.length > 0 && voiceActive ? voiceTel.bars : undefined;
     return {
       visible: true,
       form: this.currentForm,
       phase,
       label,
       language: lang,
-      audioLevel: phase === 'listening' ? 0.58 : phase === 'controlling' || phase === 'thinking' ? 0.34 : 0.0,
+      audioLevel,
+      ...(bars ? { bars } : {}),
       animate: phase === 'listening' || phase === 'thinking' || phase === 'controlling',
       voiceActive,
       muted,
@@ -524,6 +576,7 @@ export class QuickInputRuntime {
       ...(options?.clearDraft ? { draftText: '' } : (this.nativeDraftText ? { draftText: this.nativeDraftText } : {})),
       replyText,
       submitPulse: options?.submitPulse === true,
+      ...(options?.focusInput ? { focusInput: true } : {}),
       ...(savedOffset ? {
         xRatio: savedOffset.xRatio,
         yRatio: savedOffset.yRatio,
@@ -531,7 +584,14 @@ export class QuickInputRuntime {
       } : {}),
     };
   }
-  private pushNativeSync(options?: { visible?: boolean; submitPulse?: boolean; clearDraft?: boolean }): Promise<unknown> {
+  private pushNativeSync(options?: {
+    visible?: boolean;
+    submitPulse?: boolean;
+    clearDraft?: boolean;
+    focusInput?: boolean;
+    overrideLabel?: string;
+    overridePhase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
+  }): Promise<unknown> {
     if (!this.deps.nativePanel?.available) return Promise.resolve(null);
     return this.track(Promise.resolve(this.deps.nativePanel.sync(this.buildNativeSyncArgs(options))).catch(error => {
       this.deps.log(errorText(error));
@@ -539,9 +599,9 @@ export class QuickInputRuntime {
     }));
   }
   snapshot(): { visible: boolean; focused: boolean; preparing: boolean; submitting: boolean; closing: boolean } {
-    if (this.isUsingNativePanel()) {
+    if (this.nativeVisible && this.isNativePanelAvailable()) {
       return {
-        visible: this.nativeVisible,
+        visible: true,
         focused: false,
         preparing: Boolean(this.showing),
         submitting: this.nativeSubmitting || Boolean(this.submission),
@@ -721,19 +781,19 @@ export class QuickInputRuntime {
     } catch { /* ignore unsupported mocks or closing webContents */ }
   }
   isVisible(): boolean {
-    if (this.isUsingNativePanel()) return this.nativeVisible;
+    if (this.nativeVisible && this.isNativePanelAvailable()) return true;
     const owner = this.current;
     return Boolean(owner && !owner.destroyed && !owner.window.isDestroyed() && owner.window.isVisible());
   }
   /**
    * Idempotently pre-load the hidden Quick Input renderer in the background
    * without showing, focusing, or opening any microphone/voice session.
-   * When the macOS native glass panel is active, skips creating any Electron
-   * BrowserWindow/renderer process (0 auxiliary renderer processes).
+   * When the macOS native glass panel is available for Screen Companion, skips
+   * prewarming any idle auxiliary Electron BrowserWindow (0 extra renderers).
    */
   async prewarmWindow(): Promise<boolean> {
     if (this.closing) return false;
-    if (this.isUsingNativePanel()) return true;
+    if (this.isNativePanelAvailable()) return true;
     const existing = this.current;
     if (existing && !existing.destroyed && !existing.window.isDestroyed()) {
       if (!existing.loaded) {
@@ -749,18 +809,24 @@ export class QuickInputRuntime {
       return false;
     }
   }
-  show(options?: { inactive?: boolean }): Promise<{ ok: boolean; error?: string }> {
+  show(options?: { inactive?: boolean; surface?: QuickInputSurface; focusInput?: boolean }): Promise<{ ok: boolean; error?: string }> {
     if (this.closing) return Promise.resolve({ ok: false, error: 'quick-input-closed' });
-    if (this.isUsingNativePanel()) {
+    const surface: QuickInputSurface = options?.surface ?? 'quick-input';
+    if (surface === 'companion' && this.isNativePanelAvailable()) {
+      this.activeSurface = 'companion';
       const companion = this.deps.companionState?.();
       const isCompanion = companion?.mode === 'control-companion';
       this.lastMode = isCompanion ? 'control-companion' : 'new-conversation';
-      this.currentForm = options?.inactive === true && isCompanion ? 'collapsed' : 'expanded';
+      this.currentForm = options?.inactive === true ? 'collapsed' : 'expanded';
       this.nativeVisible = true;
       try { this.deps.onShow?.(); } catch { /* ignore best-effort prewarm */ }
       try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
-      return this.pushNativeSync({ visible: true }).then(() => ({ ok: true }));
+      return this.pushNativeSync({
+        visible: true,
+        focusInput: options?.focusInput === true,
+      }).then(() => ({ ok: true }));
     }
+    this.activeSurface = 'quick-input';
     if (this.showing) return this.showing.done;
     try { this.deps.onShow?.(); } catch { /* ignore best-effort prewarm */ }
     const abort = new AbortController();
@@ -804,7 +870,7 @@ export class QuickInputRuntime {
    * the island always reach the underlying app.
    */
   dodgePoint(point: { x: number; y: number }): boolean {
-    if (this.isUsingNativePanel()) {
+    if (this.nativeVisible && this.isNativePanelAvailable()) {
       this.deps.nativePanel?.dodgePoint?.(point);
       return true;
     }
@@ -828,8 +894,8 @@ export class QuickInputRuntime {
   }
   /** Push refreshed companion status to an already-visible Quick Input window without clearing the draft. */
   refreshCompanionState(): void {
-    if (this.isUsingNativePanel()) {
-      if (this.closing || !this.nativeVisible) return;
+    if (this.nativeVisible && this.isNativePanelAvailable()) {
+      if (this.closing) return;
       const companion = this.deps.companionState?.();
       if (companion) {
         this.lastMode = companion.mode === 'control-companion' ? 'control-companion' : 'new-conversation';
@@ -920,17 +986,21 @@ export class QuickInputRuntime {
       await this.detach(owner); throw error;
     }
   }
-  toggle(): Promise<{ ok: boolean; error?: string }> {
-    if (this.isUsingNativePanel()) {
-      return this.nativeVisible ? this.hide().then(() => ({ ok: true })) : this.show();
+  toggle(options?: { surface?: QuickInputSurface }): Promise<{ ok: boolean; error?: string }> {
+    const surface: QuickInputSurface = options?.surface ?? 'quick-input';
+    if (surface === 'companion' && this.isNativePanelAvailable()) {
+      return this.nativeVisible
+        ? this.hide().then(() => ({ ok: true }))
+        : this.show({ surface: 'companion' });
     }
     const owner = this.current;
-    return owner && !owner.destroyed && owner.window.isVisible() && owner.window.isFocused() ? this.hide().then(() => ({ ok: true })) : this.show();
+    return owner && !owner.destroyed && owner.window.isVisible() && owner.window.isFocused()
+      ? this.hide().then(() => ({ ok: true }))
+      : this.show({ surface: 'quick-input' });
   }
   async hide(ownerId?: number, activationId?: unknown): Promise<{ ok: true; complete: boolean }> {
-    if (this.isUsingNativePanel() && ownerId === undefined) {
+    if (ownerId === undefined && this.nativeVisible && this.isNativePanelAvailable()) {
       this.showing?.abort.abort();
-      if (!this.nativeVisible) return { ok: true, complete: true };
       const companion = this.deps.companionState?.();
       if (companion?.mode === 'control-companion' && companion.keepActiveOnHide === false && companion.sessionId && companion.status === 'controlling') {
         try { this.deps.onHidePauseRequested?.(companion.sessionId); } catch { /* ignore */ }
@@ -1023,13 +1093,64 @@ export class QuickInputRuntime {
     }));
     submission.done = done; return done;
   }
-  setNativeForm(form: QuickInputGlassForm): void {
-    if (!this.isUsingNativePanel() || this.closing) return;
+  setNativeForm(form: QuickInputGlassForm, options?: { focusInput?: boolean }): void {
+    if (!this.isNativePanelAvailable() || this.closing) return;
+    this.activeSurface = 'companion';
     this.currentForm = form;
     if (this.nativeVisible) {
       try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
+      void this.pushNativeSync({
+        visible: true,
+        focusInput: form === 'expanded' && options?.focusInput === true,
+      });
+    }
+  }
+  /**
+   * Single-source-of-truth synchronization invoked by computer-use control lifecycle
+   * so main-window-initiated control keeps QuickInputRuntime's native visibility and
+   * expanded form synchronized (D2-FIX-07).
+   */
+  syncFromCompanionControl(params: {
+    visible: boolean;
+    phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
+    label?: string;
+  }): void {
+    if (!this.isNativePanelAvailable() || this.closing) return;
+    if (!params.visible) {
+      if (this.nativeVisible && this.lastMode === 'control-companion') {
+        this.nativeVisible = false;
+        void this.pushNativeSync({ visible: false });
+        try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
+      }
+      return;
+    }
+    this.activeSurface = 'companion';
+    this.lastMode = 'control-companion';
+    const wasVisible = this.nativeVisible;
+    if (!wasVisible) {
+      this.currentForm = 'collapsed';
+    }
+    this.nativeVisible = true;
+    void this.pushNativeSync({
+      visible: true,
+      ...(params.phase ? { overridePhase: params.phase } : {}),
+      ...(params.label ? { overrideLabel: params.label } : {}),
+    });
+    if (!wasVisible) {
+      try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
+    }
+  }
+  setNativeVoiceTelemetry(telemetry: NativeCompanionVoiceTelemetry): void {
+    this.nativeVoiceTelemetry = telemetry;
+    if (telemetry.error && !this.nativeReplyText) {
+      this.nativeReplyText = telemetry.error.trim().slice(0, 260);
+    }
+    if (this.nativeVisible && this.isNativePanelAvailable() && !this.closing) {
       void this.pushNativeSync({ visible: true });
     }
+  }
+  nativeVoiceSnapshot(): NativeCompanionVoiceTelemetry | undefined {
+    return this.nativeVoiceTelemetry;
   }
   handleNativeMoved(offset: QuickInputPositionOffset): void {
     if (!Number.isFinite(offset.xRatio) || !Number.isFinite(offset.yRatio)) return;
@@ -1041,7 +1162,7 @@ export class QuickInputRuntime {
   }
   setNativeReplyText(text: string): void {
     this.nativeReplyText = text.trim().slice(0, 260);
-    if (this.isUsingNativePanel() && this.nativeVisible && !this.closing) {
+    if (this.isNativePanelAvailable() && this.nativeVisible && !this.closing) {
       void this.pushNativeSync({ visible: true });
     }
   }

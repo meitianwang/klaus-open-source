@@ -251,9 +251,10 @@ export class CompanionNotesWindow {
   }
 
   hide(): void {
-    if (this.window && !this.window.isDestroyed() && this.window.isVisible()) {
-      this.window.hide();
+    if (this.window && !this.window.isDestroyed()) {
+      try { this.window.destroy(); } catch { /* ignore */ }
     }
+    this.window = undefined;
   }
 
   destroy(): void {

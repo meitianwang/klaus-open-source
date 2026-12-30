@@ -152,6 +152,12 @@ export interface ComputerUseRuntimeDependencies {
   onCompanionGesture?(event: CompanionGestureEvent): void;
   /** Sends a streaming companion DSL cancellation signal back to the Rust engine (e.g. Esc / preempt). */
   onCancelStreamingDsl?(sessionId: string, reason: string): Promise<boolean> | boolean | void;
+  /** Single-source-of-truth native companion island sync delegated to QuickInputRuntime (D2-FIX-07). */
+  syncNativeCompanionIsland?(params: {
+    visible: boolean;
+    phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
+    label?: string;
+  }): void;
   /** Invoked when the standalone native hotkey daemon delivers a live or cold-start wakeup trigger. */
   onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void;
 }
@@ -646,8 +652,10 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       && !yieldBarOwner
       && Boolean(overlayOwner && policy.isCompanionSession(overlayOwner))
       && policy.get().companionFocusLock === true;
-    const nativeComposer = deps.isNativeCompanionComposerActive?.() === true;
-    const want = !closing && (controlFocusLock || nativeComposer);
+    // Inline typing in the native companion capsule now uses a real NSTextField with
+    // hybrid key focus and full CJK/IME support; never arm global VirtualInputRouter
+    // for expanded composer typing so other apps never have keystrokes swallowed (D2-FIX-02).
+    const want = !closing && controlFocusLock;
     setVirtualInputRoutingNative(want);
   };
   const syncWorkspaceSettings = (): void => {
@@ -989,7 +997,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return;
     }
     if (!active) {
-      void nativeOverlay.companionIsland({ visible: false });
+      if (deps.syncNativeCompanionIsland) {
+        deps.syncNativeCompanionIsland({ visible: false });
+      } else {
+        void nativeOverlay.companionIsland({ visible: false });
+      }
       if (state.lastReceipt) {
         const receiptKey = `${state.lastReceipt.completedAt}:${state.lastReceipt.stepCount}:${state.lastReceipt.summaryText}`;
         if (receiptKey !== lastShownReceiptKey) {
@@ -1013,15 +1025,22 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         : voicePhase === 'speaking'
           ? 'thinking'
           : 'controlling';
+    const label = state.activeStepLabel || state.appName || (resolvedLanguage() === 'zh' ? '屏幕协作中' : 'Screen Companion');
     void nativeOverlay.receiptCard({ visible: false });
-    void nativeOverlay.companionIsland({
-      visible: true,
-      form: 'collapsed',
-      phase,
-      label: state.activeStepLabel || state.appName || (resolvedLanguage() === 'zh' ? '屏幕协作中' : 'Screen Companion'),
-      audioLevel: voicePhase === 'listening' ? 0.65 : voicePhase === 'speaking' ? 0.52 : 0.28,
-      animate: phase === 'listening' || phase === 'thinking',
-    });
+    if (deps.syncNativeCompanionIsland) {
+      // Single source of truth through QuickInputRuntime so main-window-initiated control
+      // keeps nativeVisible & expanded composer state synchronized (D2-FIX-07).
+      deps.syncNativeCompanionIsland({ visible: true, phase, label });
+    } else {
+      void nativeOverlay.companionIsland({
+        visible: true,
+        form: 'collapsed',
+        phase,
+        label,
+        audioLevel: voicePhase === 'listening' ? 0.65 : voicePhase === 'speaking' ? 0.52 : 0.28,
+        animate: phase === 'listening' || phase === 'thinking',
+      });
+    }
   };
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;

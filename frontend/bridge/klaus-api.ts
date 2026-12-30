@@ -1457,6 +1457,42 @@ expose('klaus', {
         call('computer-use:open-companion'),
       companionRealtimeAvailability: () =>
         call('screen-companion:realtime-availability'),
+      companionVoice: {
+        realtimeState: () => call('screen-companion:realtime-state'),
+        negotiateRealtime: (payload: { requestId: string; offerSdp?: string; targetSessionId?: string; microphoneMuted: boolean; speakerMuted: boolean }) =>
+          call('screen-companion:negotiate-realtime', payload),
+        endRealtime: (payload: { requestId: string; generation?: number }) =>
+          call('screen-companion:end-realtime', payload),
+        realtimeControl: (payload: { requestId: string; generation: number; action: 'connected' | 'microphone' | 'speaker' | 'interrupt'; muted?: boolean }) =>
+          call('screen-companion:realtime-control', payload),
+        realtimeAudio: (payload: { requestId: string; generation: number; audio: string }) =>
+          call('screen-companion:realtime-audio', payload),
+        appendReviewAudio: (payload: { sessionId?: string; pcm16Base64: string; sampleRate: number; channels: number; direction?: 'uplink' | 'downlink' }) =>
+          call('screen-companion:append-review-audio', payload),
+        setUserBusy: (payload: { composing?: boolean; menuOpen?: boolean }) =>
+          call('screen-companion:set-user-busy', payload),
+        sendTelemetry: (payload: {
+          phase: 'inactive' | 'connecting' | 'active' | 'dictating' | 'error'
+          muted: boolean
+          activity?: 'idle' | 'listening' | 'speaking'
+          audioLevel?: number
+          bars?: number[]
+          transcript?: string
+          dictationText?: string
+          error?: string
+        }) => call('screen-companion:voice-telemetry', payload),
+        onRealtimeEvent: (cb: (event: unknown) => void): Unsubscribe =>
+          subscribe('screen-companion:realtime-event', cb),
+        onRealtimeSessionUpdate: (cb: (payload: { session: Record<string, unknown> }) => void): Unsubscribe =>
+          subscribe('screen-companion:realtime-session-update', cb),
+        onCommand: (cb: (command: {
+          action: 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt'
+          muted?: boolean
+          sessionId?: string
+          autoVoice?: boolean
+        }) => void): Unsubscribe =>
+          subscribe('screen-companion:voice-command', cb),
+      },
       // Saved app approvals are managed separately from the connector switch.
       addAllowedApp: (app: string) =>
         call('settings:computer-use:add-allowed-app', { app }),

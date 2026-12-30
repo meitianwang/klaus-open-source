@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreVideo/CoreVideo.h>
@@ -1369,14 +1370,404 @@ static CATextLayer *KlausMakeTextLayer(CGRect frame, CGFloat fontSize, BOOL bold
 }
 @end
 
-// Strictly non-activating floating NSPanel: never steals foreground app or menu bar focus.
+// Non-activating floating NSPanel by default: never steals foreground app or menu bar focus.
+// Temporarily permits key focus ONLY while the user is actively typing in the inline NSTextField
+// (enabling full CJK/Chinese IME composition, arrow keys, selection, and clipboard shortcuts),
+// and immediately restores focus to the previously active application on submit, Escape, or blur.
 @interface KlausCompanionPanel : NSPanel
+@property(nonatomic, assign) BOOL allowsKeyInput;
 @end
 
 @implementation KlausCompanionPanel
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return self.allowsKeyInput; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
+
+static CGFloat KlausMeasureCoreTextWidth(NSString *text, NSFont *font) {
+    if (!text.length || !font) return 0.0;
+    CTFontRef ctFont = (__bridge CTFontRef)font;
+    NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName: (__bridge id)ctFont};
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr);
+    if (!line) return 0.0;
+    double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    CFRelease(line);
+    return (CGFloat)fmax(0.0, w);
+}
+
+// Lightweight AppKit NSTextInputClient view delivering full native macOS CJK/Chinese/Japanese/Korean
+// IME composition (marked text underline, system candidate popup placement via firstRectForCharacterRange,
+// Enter-to-commit candidate, Cmd+V/C/X/A/Z, Backspace, cursor navigation) without pulling in
+// NSTextView/TextKit2/SpellChecker (+26 MB RSS).
+@interface KlausImeInputView : NSView <NSTextInputClient>
+@property(nonatomic, strong) NSMutableString *storage;
+@property(nonatomic, copy) NSString *markedText;
+@property(nonatomic, assign) NSRange markedSelectedRange;
+@property(nonatomic, assign) NSUInteger cursorIndex;
+@property(nonatomic, copy) NSString *placeholderString;
+@property(nonatomic, assign) BOOL darkTheme;
+@property(nonatomic, assign) BOOL inputFocused;
+@property(nonatomic, strong) CATextLayer *textLayer;
+@property(nonatomic, strong) CALayer *caretLayer;
+@property(nonatomic, strong) NSMutableArray<NSString *> *undoStack;
+@property(nonatomic, copy, nullable) void (^onRequestFocus)(void);
+@property(nonatomic, copy, nullable) void (^onTextChanged)(NSString *text);
+@property(nonatomic, copy, nullable) void (^onSubmit)(void);
+@property(nonatomic, copy, nullable) void (^onEscape)(void);
+- (NSString *)stringValue;
+- (void)setStringValue:(NSString *)value;
+- (void)refreshAppearance;
+@end
+
+@implementation KlausImeInputView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+    _storage = [NSMutableString string];
+    _markedText = @"";
+    _markedSelectedRange = NSMakeRange(0, 0);
+    _cursorIndex = 0;
+    _placeholderString = @"Speak or type...";
+    _undoStack = [NSMutableArray array];
+
+    CATextLayer *tl = KlausMakeTextLayer(CGRectMake(0, 1, MAX(40.0, frame.size.width), 20.0), 13.5, NO, NO);
+    [self.layer addSublayer:tl];
+    _textLayer = tl;
+
+    CALayer *caret = [CALayer layer];
+    caret.frame = CGRectMake(0, 2, 1.8, 18.0);
+    caret.cornerRadius = 0.9;
+    caret.hidden = YES;
+    [self.layer addSublayer:caret];
+    _caretLayer = caret;
+    return self;
+}
+
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+
+- (void)setFrame:(NSRect)frame {
+    [super setFrame:frame];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.textLayer.frame = CGRectMake(0, 1, MAX(40.0, frame.size.width), 20.0);
+    [CATransaction commit];
+    [self refreshAppearance];
+}
+
+- (NSString *)stringValue {
+    return [self.storage copy];
+}
+
+- (void)setStringValue:(NSString *)value {
+    NSString *next = value ?: @"";
+    [self.storage setString:next];
+    self.markedText = @"";
+    self.cursorIndex = self.storage.length;
+    [self refreshAppearance];
+}
+
+- (void)pushUndoSnapshot {
+    NSString *snap = [self.storage copy];
+    if (self.undoStack.count == 0 || ![self.undoStack.lastObject isEqualToString:snap]) {
+        [self.undoStack addObject:snap];
+        if (self.undoStack.count > 24) [self.undoStack removeObjectAtIndex:0];
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (self.onRequestFocus) self.onRequestFocus();
+}
+
+- (void)keyDown:(NSEvent *)event {
+    [self interpretKeyEvents:@[event]];
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (!self.inputFocused) return NO;
+    NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if ((flags & NSEventModifierFlagCommand) == 0) return NO;
+    NSString *chars = [event.charactersIgnoringModifiers lowercaseString];
+    if ([chars isEqualToString:@"v"]) {
+        NSString *pasted = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        if (pasted.length > 0) {
+            NSString *clean = [[pasted componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" "];
+            [self insertText:clean replacementRange:NSMakeRange(NSNotFound, 0)];
+        }
+        return YES;
+    }
+    if ([chars isEqualToString:@"c"]) {
+        if (self.storage.length > 0) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:[self.storage copy] forType:NSPasteboardTypeString];
+        }
+        return YES;
+    }
+    if ([chars isEqualToString:@"x"]) {
+        if (self.storage.length > 0) {
+            [self pushUndoSnapshot];
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:[self.storage copy] forType:NSPasteboardTypeString];
+            [self.storage setString:@""];
+            self.cursorIndex = 0;
+            self.markedText = @"";
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+        }
+        return YES;
+    }
+    if ([chars isEqualToString:@"a"]) {
+        self.cursorIndex = self.storage.length;
+        [self refreshAppearance];
+        return YES;
+    }
+    if ([chars isEqualToString:@"z"]) {
+        if (self.undoStack.count > 0) {
+            NSString *prev = self.undoStack.lastObject;
+            [self.undoStack removeLastObject];
+            [self.storage setString:prev ?: @""];
+            self.cursorIndex = self.storage.length;
+            self.markedText = @"";
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+        }
+        return YES;
+    }
+    if (event.keyCode == 51) {
+        if (self.storage.length > 0) {
+            [self pushUndoSnapshot];
+            [self.storage setString:@""];
+            self.cursorIndex = 0;
+            self.markedText = @"";
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+        }
+        return YES;
+    }
+    return NO;
+}
+
+// --- NSTextInputClient ---
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    NSString *plain = [string isKindOfClass:NSAttributedString.class]
+        ? [(NSAttributedString *)string string]
+        : ([string isKindOfClass:NSString.class] ? (NSString *)string : @"");
+    self.markedText = @"";
+    self.markedSelectedRange = NSMakeRange(0, 0);
+    if (plain.length > 0) {
+        [self pushUndoSnapshot];
+        NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+        if (replacementRange.location != NSNotFound && replacementRange.location <= self.storage.length) {
+            NSUInteger len = MIN(replacementRange.length, self.storage.length - replacementRange.location);
+            [self.storage replaceCharactersInRange:NSMakeRange(replacementRange.location, len) withString:plain];
+            idx = replacementRange.location + plain.length;
+        } else {
+            if (self.storage.length + plain.length <= 2000) {
+                [self.storage insertString:plain atIndex:idx];
+                idx += plain.length;
+            }
+        }
+        self.cursorIndex = MIN(idx, self.storage.length);
+    }
+    [self refreshAppearance];
+    if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString *plain = [string isKindOfClass:NSAttributedString.class]
+        ? [(NSAttributedString *)string string]
+        : ([string isKindOfClass:NSString.class] ? (NSString *)string : @"");
+    self.markedText = plain ?: @"";
+    self.markedSelectedRange = selectedRange;
+    [self refreshAppearance];
+}
+
+- (void)unmarkText {
+    if (self.markedText.length > 0) {
+        self.markedText = @"";
+        self.markedSelectedRange = NSMakeRange(0, 0);
+        [self refreshAppearance];
+    }
+}
+
+- (BOOL)hasMarkedText {
+    return self.markedText.length > 0;
+}
+
+- (NSRange)markedRange {
+    if (self.markedText.length == 0) return NSMakeRange(NSNotFound, 0);
+    return NSMakeRange(MIN(self.cursorIndex, self.storage.length), self.markedText.length);
+}
+
+- (NSRange)selectedRange {
+    return NSMakeRange(MIN(self.cursorIndex, self.storage.length), 0);
+}
+
+- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
+    if (range.location >= self.storage.length) return nil;
+    NSUInteger len = MIN(range.length, self.storage.length - range.location);
+    NSRange clamped = NSMakeRange(range.location, len);
+    if (actualRange) *actualRange = clamped;
+    return [[NSAttributedString alloc] initWithString:[self.storage substringWithRange:clamped]];
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
+    return @[NSUnderlineStyleAttributeName, NSForegroundColorAttributeName];
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(nullable NSRangePointer)actualRange {
+    (void)range;
+    if (actualRange) *actualRange = NSMakeRange(MIN(self.cursorIndex, self.storage.length), 0);
+    NSFont *font = [NSFont fontWithName:KlausBodyFont().fontName size:13.5] ?: KlausBodyFont();
+    NSString *prefix = [self.storage substringToIndex:MIN(self.cursorIndex, self.storage.length)];
+    CGFloat xOff = fmin(self.bounds.size.width - 8.0, KlausMeasureCoreTextWidth(prefix, font));
+    NSRect localRect = NSMakeRect(xOff, 2.0, 2.0, 18.0);
+    NSRect winRect = [self convertRect:localRect toView:nil];
+    return self.window ? [self.window convertRectToScreen:winRect] : winRect;
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    return MIN(self.cursorIndex, self.storage.length);
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    if (selector == @selector(insertNewline:) || selector == @selector(insertNewlineIgnoringFieldEditor:)) {
+        if ([self hasMarkedText]) {
+            [self insertText:self.markedText replacementRange:NSMakeRange(NSNotFound, 0)];
+            return;
+        }
+        if (self.onSubmit) self.onSubmit();
+        return;
+    }
+    if (selector == @selector(cancelOperation:)) {
+        if ([self hasMarkedText]) {
+            [self unmarkText];
+            return;
+        }
+        if (self.onEscape) self.onEscape();
+        return;
+    }
+    if (selector == @selector(deleteBackward:)) {
+        if ([self hasMarkedText]) {
+            [self unmarkText];
+            return;
+        }
+        if (self.cursorIndex > 0 && self.storage.length > 0) {
+            [self pushUndoSnapshot];
+            NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+            NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:idx - 1];
+            [self.storage deleteCharactersInRange:rng];
+            self.cursorIndex = rng.location;
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+        }
+        return;
+    }
+    if (selector == @selector(deleteForward:)) {
+        if (self.cursorIndex < self.storage.length) {
+            [self pushUndoSnapshot];
+            NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex];
+            [self.storage deleteCharactersInRange:rng];
+            [self refreshAppearance];
+            if (self.onTextChanged) self.onTextChanged([self.storage copy]);
+        }
+        return;
+    }
+    if (selector == @selector(moveLeft:)) {
+        if (self.cursorIndex > 0) {
+            NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex - 1];
+            self.cursorIndex = rng.location;
+            [self refreshAppearance];
+        }
+        return;
+    }
+    if (selector == @selector(moveRight:)) {
+        if (self.cursorIndex < self.storage.length) {
+            NSRange rng = [self.storage rangeOfComposedCharacterSequenceAtIndex:self.cursorIndex];
+            self.cursorIndex = NSMaxRange(rng);
+            [self refreshAppearance];
+        }
+        return;
+    }
+    if (selector == @selector(moveToBeginningOfLine:) || selector == @selector(moveToBeginningOfDocument:)) {
+        self.cursorIndex = 0;
+        [self refreshAppearance];
+        return;
+    }
+    if (selector == @selector(moveToEndOfLine:) || selector == @selector(moveToEndOfDocument:)) {
+        self.cursorIndex = self.storage.length;
+        [self refreshAppearance];
+        return;
+    }
+}
+
+- (void)refreshAppearance {
+    BOOL dark = self.darkTheme;
+    BOOL hasContent = (self.storage.length > 0 || self.markedText.length > 0);
+    NSFont *font = [NSFont fontWithName:KlausBodyFont().fontName size:13.5] ?: KlausBodyFont();
+    NSColor *textColor = dark ? [NSColor colorWithWhite:0.97 alpha:1.0] : [NSColor colorWithWhite:0.08 alpha:1.0];
+    NSColor *phColor = dark ? [NSColor colorWithWhite:0.74 alpha:0.86] : [NSColor colorWithWhite:0.34 alpha:0.88];
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!hasContent) {
+        self.textLayer.string = self.placeholderString ?: @"Speak or type...";
+        self.textLayer.foregroundColor = phColor.CGColor;
+    } else if (self.markedText.length > 0) {
+        NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+        NSString *before = [self.storage substringToIndex:idx];
+        NSString *after = [self.storage substringFromIndex:idx];
+        NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] init];
+        NSDictionary *baseAttrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: textColor};
+        NSDictionary *markedAttrs = @{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: textColor,
+            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+        };
+        if (before.length > 0) [attr appendAttributedString:[[NSAttributedString alloc] initWithString:before attributes:baseAttrs]];
+        [attr appendAttributedString:[[NSAttributedString alloc] initWithString:self.markedText attributes:markedAttrs]];
+        if (after.length > 0) [attr appendAttributedString:[[NSAttributedString alloc] initWithString:after attributes:baseAttrs]];
+        self.textLayer.string = attr;
+    } else {
+        self.textLayer.string = [self.storage copy];
+        self.textLayer.foregroundColor = textColor.CGColor;
+    }
+
+    self.caretLayer.hidden = !self.inputFocused;
+    if (self.inputFocused) {
+        self.caretLayer.backgroundColor = (dark
+            ? [NSColor colorWithRed:0.36 green:0.76 blue:1.0 alpha:0.95]
+            : [NSColor colorWithRed:0.08 green:0.48 blue:0.96 alpha:0.95]).CGColor;
+        NSUInteger idx = MIN(self.cursorIndex, self.storage.length);
+        NSString *prefix = [[self.storage substringToIndex:idx] stringByAppendingString:(self.markedText ?: @"")];
+        CGFloat textW = KlausMeasureCoreTextWidth(prefix, font);
+        CGFloat maxX = MAX(0.0, self.bounds.size.width - 3.0);
+        self.caretLayer.frame = CGRectMake(fmin(maxX, ceil(textW) + 1.0), 2.0, 1.8, 18.0);
+    }
+    [CATransaction commit];
+}
+@end
+
+static NSImage *KlausRoundedMaskImage(NSSize size, CGFloat radius) {
+    CGFloat w = fmax(2.0, ceil(size.width));
+    CGFloat h = fmax(2.0, ceil(size.height));
+    CGFloat r = fmin(radius, fmin(w, h) * 0.5);
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(w, h) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSColor blackColor] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:dstRect xRadius:r yRadius:r] fill];
+        return YES;
+    }];
+    img.template = YES;
+    return img;
+}
 
 typedef NS_ENUM(NSInteger, KlausIconKind) {
     KlausIconMic = 0,
@@ -1703,7 +2094,7 @@ typedef NS_ENUM(NSInteger, KlausIconKind) {
 // Unified Native AppKit + Metal Overlay Manager (demand-driven CVDisplayLink)
 // ---------------------------------------------------------------------------
 
-@interface KlausOverlayManager : NSObject {
+@interface KlausOverlayManager : NSObject <NSWindowDelegate> {
     dispatch_source_t _frameTimer;
 }
 @property(nonatomic, assign) BOOL displayLinkRunning;
@@ -1721,6 +2112,8 @@ typedef NS_ENUM(NSInteger, KlausIconKind) {
 @property(nonatomic, strong, nullable) CALayer *islandShadowLayer;
 @property(nonatomic, strong, nullable) CALayer *islandClipLayer;
 @property(nonatomic, strong, nullable) CALayer *islandBackdropLayer;
+@property(nonatomic, strong, nullable) NSView *islandPublicGlassView;
+@property(nonatomic, copy) NSString *islandBlurEngine;
 @property(nonatomic, strong, nullable) CALayer *islandTintLayer;
 @property(nonatomic, strong, nullable) NSView *islandContainer;
 @property(nonatomic, strong, nullable) KlausHaloView *islandHaloView;
@@ -1731,8 +2124,9 @@ typedef NS_ENUM(NSInteger, KlausIconKind) {
 @property(nonatomic, strong, nullable) KlausIconButton *islandExpandBtn;
 @property(nonatomic, strong, nullable) KlausIconButton *islandCloseBtn;
 @property(nonatomic, strong, nullable) NSView *islandComposerBox;
-@property(nonatomic, strong, nullable) CATextLayer *islandInputTextLayer;
-@property(nonatomic, strong, nullable) CALayer *islandCaretLayer;
+@property(nonatomic, strong, nullable) KlausImeInputView *islandTextField;
+@property(nonatomic, assign) BOOL islandInputFocused;
+@property(nonatomic, strong, nullable) NSRunningApplication *previousFocusedApp;
 @property(nonatomic, strong, nullable) KlausIconButton *islandSendBtn;
 @property(nonatomic, strong, nullable) NSView *islandReplyBox;
 @property(nonatomic, strong, nullable) CALayer *islandReplyDivider;
@@ -1878,10 +2272,15 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.islandForm = @"collapsed";
     self.islandPhase = @"idle";
     self.islandLang = @"en";
+    self.islandBlurEngine = @"CABackdropLayer";
     self.islandPlaceholder = @"Speak or type...";
     self.islandDraftText = [NSMutableString string];
     self.islandReplyText = @"";
     self.guidePlatterViews = [NSMutableArray array];
+    [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
+                                                         selector:@selector(onWorkspaceAppActivated:)
+                                                             name:NSWorkspaceDidActivateApplicationNotification
+                                                           object:nil];
     return self;
 }
 
@@ -2028,10 +2427,14 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
 - (void)onIslandSendClicked:(id)sender {
     (void)sender;
+    if (self.islandTextField) {
+        [self.islandDraftText setString:(self.islandTextField.stringValue ?: @"")];
+    }
     NSString *trimmed = [self.islandDraftText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!trimmed.length) return;
     [self.islandDraftText setString:@""];
     [self refreshIslandDraftDisplay];
+    [self resignIslandTextFieldRestoreFocus:YES];
     if (!self.reducedMotion && self.islandHaloView) {
         self.islandHaloView.submitPulse = 0.04f;
         [self.islandHaloView drawNow];
@@ -2051,30 +2454,102 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": @"dismissReply"});
 }
 
-- (void)refreshIslandDraftDisplay {
-    if (!self.islandInputTextLayer) return;
-    BOOL hasDraft = self.islandDraftText.length > 0;
-    BOOL dark = self.islandDarkTheme;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    self.islandInputTextLayer.string = hasDraft ? [self.islandDraftText copy] : (self.islandPlaceholder ?: @"Speak or type...");
-    self.islandInputTextLayer.foregroundColor = (hasDraft
-        ? (dark ? [NSColor colorWithWhite:0.97 alpha:1.0] : [NSColor colorWithWhite:0.08 alpha:1.0])
-        : (dark ? [NSColor colorWithWhite:0.74 alpha:0.86] : [NSColor colorWithWhite:0.34 alpha:0.88])).CGColor;
-    if (self.islandCaretLayer) {
-        self.islandCaretLayer.hidden = !hasDraft;
-        self.islandCaretLayer.backgroundColor = (dark
-            ? [NSColor colorWithRed:0.36 green:0.76 blue:1.0 alpha:0.95]
-            : [NSColor colorWithRed:0.08 green:0.48 blue:0.96 alpha:0.95]).CGColor;
-        if (hasDraft) {
-            NSFont *measureFont = [NSFont fontWithName:KlausBodyFont().fontName size:13.5] ?: KlausBodyFont();
-            CGFloat textW = [self.islandDraftText sizeWithAttributes:@{NSFontAttributeName: measureFont}].width;
-            CGFloat maxX = CGRectGetMaxX(self.islandInputTextLayer.frame) - 2.0;
-            CGFloat caretX = fmin(maxX, CGRectGetMinX(self.islandInputTextLayer.frame) + ceil(textW) + 2.0);
-            self.islandCaretLayer.frame = CGRectMake(caretX, 8.0, 2.0, 19.0);
+- (void)ensureIslandTextField {
+    if (self.islandTextField || !self.islandComposerBox) return;
+    CGFloat compW = self.islandComposerBox.bounds.size.width;
+    KlausImeInputView *tf = [[KlausImeInputView alloc] initWithFrame:NSMakeRect(12.0, 7.0, MAX(80.0, compW - 52.0), 22.0)];
+    __weak KlausOverlayManager *weakSelf = self;
+    tf.onRequestFocus = ^{
+        [weakSelf focusIslandTextField];
+    };
+    tf.onTextChanged = ^(NSString *text) {
+        [weakSelf.islandDraftText setString:(text ?: @"")];
+    };
+    tf.onSubmit = ^{
+        [weakSelf onIslandSendClicked:weakSelf.islandSendBtn];
+    };
+    tf.onEscape = ^{
+        [weakSelf resignIslandTextFieldRestoreFocus:YES];
+        CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+        BOOL doubleEsc = (weakSelf.islandLastEscAt > 0.0 && (now - weakSelf.islandLastEscAt) <= 0.45);
+        weakSelf.islandLastEscAt = now;
+        EmitOverlayEvent(@{
+            @"event": @"overlayAction",
+            @"surface": @"companionIsland",
+            @"action": doubleEsc ? @"doubleEscape" : @"escape",
+        });
+    };
+    [self.islandComposerBox addSubview:tf];
+    self.islandTextField = tf;
+}
+
+- (void)focusIslandTextField {
+    if (!self.islandActive || ![self.islandForm isEqualToString:@"expanded"] || !self.islandPanel) return;
+    [self ensureIslandTextField];
+    if (!self.islandTextField) return;
+    if (!self.islandInputFocused) {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front && front.processIdentifier != getpid()) {
+            self.previousFocusedApp = front;
         }
     }
-    [CATransaction commit];
+    if ([self.islandPanel isKindOfClass:KlausCompanionPanel.class]) {
+        ((KlausCompanionPanel *)self.islandPanel).allowsKeyInput = YES;
+    }
+    self.islandInputFocused = YES;
+    self.islandTextField.inputFocused = YES;
+    [self.islandPanel makeKeyAndOrderFront:nil];
+    [self.islandPanel makeFirstResponder:self.islandTextField];
+    [self.islandTextField refreshAppearance];
+}
+
+- (void)resignIslandTextFieldRestoreFocus:(BOOL)restore {
+    BOOL wasFocused = self.islandInputFocused;
+    NSRunningApplication *prevApp = self.previousFocusedApp;
+    self.islandInputFocused = NO;
+    self.previousFocusedApp = nil;
+    if (self.islandTextField) {
+        [self.islandTextField unmarkText];
+        self.islandTextField.inputFocused = NO;
+        [self.islandTextField refreshAppearance];
+    }
+    if (self.islandPanel) {
+        if (self.islandPanel.firstResponder != nil) {
+            [self.islandPanel makeFirstResponder:nil];
+        }
+        if ([self.islandPanel isKindOfClass:KlausCompanionPanel.class]) {
+            ((KlausCompanionPanel *)self.islandPanel).allowsKeyInput = NO;
+        }
+    }
+    if (restore && wasFocused && prevApp && !prevApp.terminated && prevApp.processIdentifier != getpid()) {
+        [prevApp activateWithOptions:0];
+    }
+}
+
+- (void)onWorkspaceAppActivated:(NSNotification *)note {
+    NSRunningApplication *activated = note.userInfo[NSWorkspaceApplicationKey];
+    if (activated && activated.processIdentifier == getpid()) return;
+    if (self.islandInputFocused) {
+        [self resignIslandTextFieldRestoreFocus:NO];
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (note.object == self.islandPanel && self.islandInputFocused) {
+        [self resignIslandTextFieldRestoreFocus:NO];
+    }
+}
+
+- (void)refreshIslandDraftDisplay {
+    if (!self.islandTextField) return;
+    self.islandTextField.darkTheme = self.islandDarkTheme;
+    self.islandTextField.placeholderString = self.islandPlaceholder ?: @"Speak or type...";
+    NSString *draft = [self.islandDraftText copy];
+    if (![self.islandTextField.stringValue isEqualToString:draft]) {
+        [self.islandTextField setStringValue:draft];
+    } else {
+        [self.islandTextField refreshAppearance];
+    }
 }
 
 - (void)applyIslandDragSnapForVisibleRect:(NSRect)visRect screen:(NSScreen * _Nullable)scr {
@@ -2220,23 +2695,15 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         [box addSubview:expandBtn];
         [box addSubview:closeBtn];
 
-        // Expanded inline composer well (CATextLayer-based: 0 Cocoa text-system RSS bloat, 0 focus stealing).
+        // Expanded inline composer well hosting a lazily allocated real NSTextField for full CJK/IME support.
         NSView *composerBox = [[NSView alloc] initWithFrame:NSMakeRect(14, 10, initW - 28, 36)];
         composerBox.wantsLayer = YES;
+        composerBox.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         composerBox.layer.cornerRadius = 12.0;
         composerBox.layer.cornerCurve = kCACornerCurveContinuous;
         composerBox.layer.borderWidth = 1.0;
         composerBox.hidden = YES;
         [box addSubview:composerBox];
-
-        CATextLayer *inputLbl = KlausMakeTextLayer(CGRectMake(12, 7, initW - 76, 22), 13.5, NO, NO);
-        [composerBox.layer addSublayer:inputLbl];
-
-        CALayer *caret = [CALayer layer];
-        caret.frame = CGRectMake(12, 9, 1.5, 18);
-        caret.cornerRadius = 0.75;
-        caret.hidden = YES;
-        [composerBox.layer addSublayer:caret];
 
         KlausIconButton *sendBtn = [[KlausIconButton alloc] initWithIcon:KlausIconSend target:self action:@selector(onIslandSendClicked:)];
         sendBtn.accent = YES;
@@ -2246,6 +2713,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         // Expanded reply / receipt section (14pt comfortable typography, high contrast >= 7:1).
         NSView *replyBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, initW, 76)];
         replyBox.wantsLayer = YES;
+        replyBox.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         replyBox.layer.backgroundColor = [NSColor clearColor].CGColor;
         replyBox.hidden = YES;
         [box addSubview:replyBox];
@@ -2264,6 +2732,7 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         KlausIconButton *dismissReplyBtn = [[KlausIconButton alloc] initWithIcon:KlausIconClose target:self action:@selector(onIslandDismissReplyClicked:)];
         [replyBox addSubview:dismissReplyBtn];
 
+        p.delegate = self;
         self.islandPanel = p;
         self.islandRootView = root;
         self.islandShadowLayer = shadowLayer;
@@ -2279,8 +2748,6 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         self.islandExpandBtn = expandBtn;
         self.islandCloseBtn = closeBtn;
         self.islandComposerBox = composerBox;
-        self.islandInputTextLayer = inputLbl;
-        self.islandCaretLayer = caret;
         self.islandSendBtn = sendBtn;
         self.islandReplyBox = replyBox;
         self.islandReplyDivider = replyDiv;
@@ -2321,6 +2788,95 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         NSString *front = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
         return @{@"ok": @YES, @"consumed": consumed ? @YES : @NO, @"draftText": [self.islandDraftText copy], @"frontmostBundleId": front};
     }
+    if ([args[@"dodgePoint"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dp = args[@"dodgePoint"];
+        double dx = [dp[@"x"] doubleValue];
+        double dy = [dp[@"y"] doubleValue];
+        [self dodgeTopLeftPoint:CGPointMake(dx, dy)];
+        NSDictionary *bounds = [self islandVisibleBoundsTopLeft] ?: @{};
+        return @{@"ok": @YES, @"dodged": @YES, @"bounds": bounds};
+    }
+    if ([args[@"testBeginPassthrough"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *pt = args[@"testBeginPassthrough"];
+        KlausPointerPassthroughState st = [self beginPointerPassthroughAtX:[pt[@"x"] doubleValue] y:[pt[@"y"] doubleValue]];
+        return @{
+            @"ok": @YES,
+            @"active": st.active ? @YES : @NO,
+            @"wasDimmed": st.wasDimmed ? @YES : @NO,
+            @"ignoresMouseEvents": self.islandPanel.ignoresMouseEvents ? @YES : @NO,
+            @"alphaValue": @(self.islandPanel.alphaValue),
+            @"depth": @(self.pointerPassthroughDepth),
+        };
+    }
+    if ([args[@"testEndPassthrough"] boolValue]) {
+        KlausPointerPassthroughState st = { YES, YES, NO, 1.0, self.passthroughDimmed };
+        [self endPointerPassthrough:st];
+        return @{
+            @"ok": @YES,
+            @"ignoresMouseEvents": self.islandPanel.ignoresMouseEvents ? @YES : @NO,
+            @"alphaValue": @(self.islandPanel.alphaValue),
+            @"depth": @(self.pointerPassthroughDepth),
+        };
+    }
+    if ([args[@"testFocusInput"] boolValue]) {
+        [self focusIslandTextField];
+        return @{
+            @"ok": @YES,
+            @"hasTextField": self.islandTextField ? @YES : @NO,
+            @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+            @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+            @"previousAppBundleId": self.previousFocusedApp.bundleIdentifier ?: @"",
+        };
+    }
+    if ([args[@"testResignInput"] boolValue]) {
+        BOOL restore = args[@"restoreFocus"] ? [args[@"restoreFocus"] boolValue] : YES;
+        [self resignIslandTextFieldRestoreFocus:restore];
+        return @{
+            @"ok": @YES,
+            @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+            @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+        };
+    }
+    if ([args[@"testSimulateExternalAppActivated"] boolValue]) {
+        if (self.islandInputFocused) {
+            [self resignIslandTextFieldRestoreFocus:NO];
+        }
+        return @{
+            @"ok": @YES,
+            @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+            @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+        };
+    }
+    if ([args[@"testImeCommit"] isKindOfClass:NSString.class]) {
+        NSString *committed = args[@"testImeCommit"];
+        NSString *marked = [args[@"testImeMarked"] isKindOfClass:NSString.class] ? args[@"testImeMarked"] : nil;
+        [self focusIslandTextField];
+        BOOL hadMarkedBeforeCommit = NO;
+        if (self.islandTextField) {
+            // Exercise real AppKit NSTextInputClient protocol (marked Pinyin preedit -> committed CJK text).
+            if (marked.length > 0) {
+                [self.islandTextField setMarkedText:marked
+                                      selectedRange:NSMakeRange(marked.length, 0)
+                                   replacementRange:NSMakeRange(NSNotFound, 0)];
+                hadMarkedBeforeCommit = [self.islandTextField hasMarkedText];
+            }
+            [self.islandTextField insertText:committed replacementRange:NSMakeRange(NSNotFound, 0)];
+        }
+        BOOL submit = [args[@"submit"] boolValue];
+        if (submit) {
+            [self.islandTextField doCommandBySelector:@selector(insertNewline:)];
+        }
+        return @{
+            @"ok": @YES,
+            @"hasTextField": self.islandTextField ? @YES : @NO,
+            @"conformsToTextInputClient": (self.islandTextField && [self.islandTextField conformsToProtocol:@protocol(NSTextInputClient)]) ? @YES : @NO,
+            @"hadMarkedBeforeCommit": hadMarkedBeforeCommit ? @YES : @NO,
+            @"hasMarkedAfterCommit": (self.islandTextField && [self.islandTextField hasMarkedText]) ? @YES : @NO,
+            @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+            @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+            @"draftText": [self.islandDraftText copy],
+        };
+    }
     if ([args[@"testDragTo"] isKindOfClass:NSDictionary.class] && self.islandPanel && self.islandActive) {
         NSDictionary *dt = args[@"testDragTo"];
         double tx = [dt[@"x"] doubleValue];
@@ -2335,15 +2891,24 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
 
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible) {
+        [self resignIslandTextFieldRestoreFocus:YES];
         if (self.islandActive) {
             KlausHideOverlayPanel(self.islandPanel);
         }
         KlausSetBackdropActive(self.islandBackdropLayer, NO, 0.0);
+        if (self.islandPublicGlassView) {
+            self.islandPublicGlassView.hidden = YES;
+            if ([self.islandPublicGlassView isKindOfClass:NSVisualEffectView.class]) {
+                ((NSVisualEffectView *)self.islandPublicGlassView).maskImage = nil;
+            }
+        }
+        [self.islandHaloView releaseDrawableBacking];
         self.islandContainer.hidden = YES;
         self.islandActive = NO;
         self.islandAnimating = NO;
         atomic_store(&gIslandVisibleAtomic, NO);
         [self updateDisplayLinkState];
+        malloc_zone_pressure_relief(NULL, 0);
         return @{@"ok": @YES, @"visible": @NO, @"sharingNone": @YES};
     }
     NSString *theme = [args[@"theme"] isKindOfClass:NSString.class] ? args[@"theme"] : self.themePref;
@@ -2458,10 +3023,83 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         }
     }
 
-    // Configure true WindowServer CABackdropLayer frosted glass + zero-artifact rounded CALayer shadow.
+    // Configure tiered frosted-glass stack:
+    //   1. Lightweight WindowServer CABackdropLayer when dynamically available and not overridden.
+    //   2. Public macOS 26+ NSGlassEffectView (NSClassFromString) when CABackdropLayer is unavailable
+    //      or explicitly requested via forceGlassFallback="public"/"glassEffect".
+    //   3. Public macOS 13-25 NSVisualEffectView (HUDWindow + continuous rounded maskImage) whenever
+    //      NSGlassEffectView is absent or forceGlassFallback="visualEffect".
+    // Never degrades to an opaque solid block on any supported macOS release.
     CGRect innerRect = CGRectMake(pad, pad, w, h);
-    BOOL blurApplied = KlausSetBackdropActive(self.islandBackdropLayer, YES, 24.0);
+    NSRect innerNsRect = NSMakeRect(pad, pad, w, h);
+    NSString *forceGlass = [args[@"forceGlassFallback"] isKindOfClass:NSString.class] ? args[@"forceGlassFallback"] : nil;
+    BOOL usePublicFallback = (forceGlass.length > 0 && ![forceGlass isEqualToString:@"backdrop"]);
+    BOOL blurApplied = NO;
+    NSString *blurEngine = @"NSVisualEffectView";
+
+    if (!usePublicFallback && self.islandBackdropLayer && KlausSetBackdropActive(self.islandBackdropLayer, YES, 24.0)) {
+        blurApplied = YES;
+        blurEngine = @"CABackdropLayer";
+        if (self.islandPublicGlassView) {
+            if ([self.islandPublicGlassView isKindOfClass:NSVisualEffectView.class]) {
+                ((NSVisualEffectView *)self.islandPublicGlassView).maskImage = nil;
+            }
+            [self.islandPublicGlassView removeFromSuperview];
+            self.islandPublicGlassView = nil;
+        }
+    } else {
+        KlausSetBackdropActive(self.islandBackdropLayer, NO, 0.0);
+        Class glassCls = [forceGlass isEqualToString:@"visualEffect"] ? Nil : NSClassFromString(@"NSGlassEffectView");
+        if (glassCls) {
+            if (!self.islandPublicGlassView || ![self.islandPublicGlassView isKindOfClass:glassCls]) {
+                [self.islandPublicGlassView removeFromSuperview];
+                NSView *gv = [[glassCls alloc] initWithFrame:innerNsRect];
+                gv.wantsLayer = YES;
+                [self.islandRootView addSubview:gv positioned:NSWindowBelow relativeTo:self.islandHaloView];
+                self.islandPublicGlassView = gv;
+            }
+            self.islandPublicGlassView.frame = innerNsRect;
+            self.islandPublicGlassView.hidden = NO;
+            self.islandPublicGlassView.appearance = [NSAppearance appearanceNamed:(dark ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight)];
+            @try {
+                if ([self.islandPublicGlassView respondsToSelector:@selector(setCornerRadius:)]) {
+                    [self.islandPublicGlassView setValue:@(cornerR) forKey:@"cornerRadius"];
+                }
+                if ([self.islandPublicGlassView respondsToSelector:@selector(setTintColor:)]) {
+                    NSColor *tc = dark
+                        ? [NSColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.62]
+                        : [NSColor colorWithRed:0.97 green:0.98 blue:0.995 alpha:0.66];
+                    [self.islandPublicGlassView setValue:tc forKey:@"tintColor"];
+                }
+            } @catch (NSException *ex) { (void)ex; }
+            blurApplied = YES;
+            blurEngine = @"NSGlassEffectView";
+        } else {
+            if (!self.islandPublicGlassView || ![self.islandPublicGlassView isKindOfClass:NSVisualEffectView.class]) {
+                [self.islandPublicGlassView removeFromSuperview];
+                NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:innerNsRect];
+                vev.material = NSVisualEffectMaterialHUDWindow;
+                vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+                vev.state = NSVisualEffectStateActive;
+                vev.wantsLayer = YES;
+                [self.islandRootView addSubview:vev positioned:NSWindowBelow relativeTo:self.islandHaloView];
+                self.islandPublicGlassView = vev;
+            }
+            NSVisualEffectView *vev = (NSVisualEffectView *)self.islandPublicGlassView;
+            vev.frame = innerNsRect;
+            vev.hidden = NO;
+            vev.material = NSVisualEffectMaterialHUDWindow;
+            vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            vev.state = NSVisualEffectStateActive;
+            vev.appearance = [NSAppearance appearanceNamed:(dark ? NSAppearanceNameVibrantDark : NSAppearanceNameVibrantLight)];
+            vev.maskImage = KlausRoundedMaskImage(NSMakeSize(w, h), cornerR);
+            blurApplied = YES;
+            blurEngine = @"NSVisualEffectView";
+        }
+    }
     self.islandGlassApplied = blurApplied;
+    self.islandBlurEngine = blurEngine;
+    BOOL usingBackdropLayer = [blurEngine isEqualToString:@"CABackdropLayer"];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.islandShadowLayer.hidden = NO;
@@ -2485,15 +3123,15 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     self.islandTintLayer.frame = CGRectMake(0, 0, w, h);
     self.islandTintLayer.cornerRadius = cornerR;
     self.islandTintLayer.cornerCurve = kCACornerCurveContinuous;
+    CGFloat tintAlpha = usingBackdropLayer ? (dark ? 0.80 : 0.82) : (dark ? 0.34 : 0.40);
     self.islandTintLayer.backgroundColor = (dark
-        ? [NSColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:(blurApplied ? 0.80 : 0.94)]
-        : [NSColor colorWithRed:0.97 green:0.98 blue:0.995 alpha:(blurApplied ? 0.82 : 0.95)]).CGColor;
+        ? [NSColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:tintAlpha]
+        : [NSColor colorWithRed:0.97 green:0.98 blue:0.995 alpha:tintAlpha]).CGColor;
     self.islandTintLayer.borderColor = (dark
         ? [NSColor colorWithWhite:1.0 alpha:0.16]
         : [NSColor colorWithWhite:1.0 alpha:0.78]).CGColor;
     [CATransaction commit];
 
-    NSRect innerNsRect = NSMakeRect(pad, pad, w, h);
     if (!NSEqualRects(self.islandContainer.frame, innerNsRect)) {
         self.islandContainer.frame = innerNsRect;
     }
@@ -2596,12 +3234,13 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     CGFloat lblX = 114.0;
     self.islandLabel.frame = NSMakeRect(lblX, headerBottomY + (headerH - 20.0) * 0.5, MAX(60.0, rightEdge - lblX), 20.0);
 
-    // Layout expanded inline composer well.
+    // Layout expanded inline composer well with real NSTextField (lazy-allocated on expand).
     self.islandComposerBox.hidden = !isExpanded;
     if (isExpanded) {
         CGFloat compY = replyH + 10.0;
         CGFloat compW = w - 28.0;
         self.islandComposerBox.frame = NSMakeRect(14.0, compY, compW, 36.0);
+        [self ensureIslandTextField];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         self.islandComposerBox.layer.backgroundColor = (dark
@@ -2610,13 +3249,15 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         self.islandComposerBox.layer.borderColor = (dark
             ? [NSColor colorWithWhite:1.0 alpha:0.14]
             : [NSColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.11]).CGColor;
-        self.islandInputTextLayer.frame = CGRectMake(12.0, 7.0, MAX(80.0, compW - 52.0), 22.0);
         [CATransaction commit];
+        self.islandTextField.frame = NSMakeRect(12.0, 6.0, MAX(80.0, compW - 52.0), 22.0);
         self.islandSendBtn.frame = NSMakeRect(compW - 32.0, 4.0, 28.0, 28.0);
         self.islandSendBtn.toolTip = zh ? @"发送指令" : @"Send";
         [self.islandSendBtn setAccessibilityLabel:self.islandSendBtn.toolTip];
         [self.islandSendBtn applyThemeDark:dark];
         [self refreshIslandDraftDisplay];
+    } else if (self.islandInputFocused) {
+        [self resignIslandTextFieldRestoreFocus:YES];
     }
 
     // Layout expanded reply / receipt section.
@@ -2651,12 +3292,24 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         }
     }
 
-    KlausShowOverlayPanel(self.islandPanel, NO);
+    if (self.pointerPassthroughDepth > 0) {
+        // Preserve active atomic pointer passthrough (ignoresMouseEvents=YES, alphaValue=0.15)
+        // when a concurrent status refresh arrives mid-click or mid-drag (D2-FIX-05).
+        self.passthroughSavedIgnoresMouse = NO;
+        self.passthroughSavedAlpha = 1.0;
+        [self.islandPanel orderFrontRegardless];
+    } else {
+        KlausShowOverlayPanel(self.islandPanel, NO);
+    }
     self.islandActive = YES;
     atomic_store(&gIslandVisibleAtomic, YES);
     self.islandAnimating = [args[@"animate"] isKindOfClass:NSNumber.class] ? [args[@"animate"] boolValue] : NO;
     [self.islandHaloView drawNow];
     [self updateDisplayLinkState];
+
+    if (isExpanded && [args[@"focusInput"] boolValue]) {
+        [self focusIslandTextField];
+    }
 
     NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
     NSDictionary *boundsDict = [self islandVisibleBoundsTopLeft] ?: @{};
@@ -2667,11 +3320,16 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
         @"sharingNone": (self.islandPanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
         @"nonActivating": ((self.islandPanel.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0) ? @YES : @NO,
         @"canBecomeKeyWindow": self.islandPanel.canBecomeKeyWindow ? @YES : @NO,
+        @"hasTextField": self.islandTextField ? @YES : @NO,
+        @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+        @"ignoresMouseEvents": self.islandPanel.ignoresMouseEvents ? @YES : @NO,
+        @"alphaValue": @(self.islandPanel.alphaValue),
         @"darkTheme": dark ? @YES : @NO,
         @"reducedMotion": reduced ? @YES : @NO,
         @"form": form,
         @"glassBackdropApplied": blurApplied ? @YES : @NO,
-        @"backgroundBlurEngine": self.islandBackdropLayer ? @"CABackdropLayer" : @"translucent",
+        @"backgroundBlurEngine": self.islandBlurEngine ?: @"CABackdropLayer",
+        @"publicGlassFallbackAvailable": @YES,
         @"roundedShadow": @YES,
         @"windowShadow": self.islandPanel.hasShadow ? @YES : @NO,
         @"bounds": boundsDict,
@@ -2714,7 +3372,11 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     // Reuse the single top-bar NSPanel and its single CAMetalLayer between the mutually
     // exclusive Companion Island and 3D Receipt Card.
     [self ensureIslandPanelWithCaptureVisible:captureVisible];
+    [self resignIslandTextFieldRestoreFocus:NO];
     KlausSetBackdropActive(self.islandBackdropLayer, NO, 0.0);
+    if (self.islandPublicGlassView) {
+        self.islandPublicGlassView.hidden = YES;
+    }
     self.islandShadowLayer.hidden = YES;
     self.islandClipLayer.hidden = YES;
     self.islandContainer.hidden = YES;
@@ -3926,6 +4588,9 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         @"pointerPassthroughActive": (self.pointerPassthroughDepth > 0) ? @YES : @NO,
         @"frontmostBundleId": (NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @""),
         @"draftText": [self.islandDraftText copy],
+        @"backgroundBlurEngine": self.islandBlurEngine ?: @"CABackdropLayer",
+        @"isInputFocused": self.islandInputFocused ? @YES : @NO,
+        @"canBecomeKeyWindow": (self.islandPanel && self.islandPanel.canBecomeKeyWindow) ? @YES : @NO,
         @"surfaces": @{
             @"companionIsland": self.islandActive ? @YES : @NO,
             @"receiptCard": self.receiptActive ? @YES : @NO,
@@ -3997,9 +4662,12 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
 }
 
 - (BOOL)handleVirtualKeyCode:(int64_t)keyCode text:(NSString *)text cmd:(BOOL)hasCmd shift:(BOOL)hasShift alt:(BOOL)hasAlt ctrl:(BOOL)hasCtrl isRepeat:(BOOL)isRepeat {
-    (void)hasShift; (void)hasAlt; (void)hasCtrl;
+    (void)text; (void)hasCmd; (void)hasShift; (void)hasAlt; (void)hasCtrl;
     if (!self.islandActive) return NO;
     if (keyCode == 53 && !isRepeat) {
+        if (self.islandInputFocused) {
+            [self resignIslandTextFieldRestoreFocus:YES];
+        }
         CFTimeInterval now = CFAbsoluteTimeGetCurrent();
         BOOL doubleEsc = (self.islandLastEscAt > 0.0 && (now - self.islandLastEscAt) <= 0.45);
         self.islandLastEscAt = now;
@@ -4010,40 +4678,8 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         });
         return NO;
     }
-    if (![self.islandForm isEqualToString:@"expanded"]) return NO;
-    if (keyCode == 36 || keyCode == 76) {
-        if (!isRepeat) [self onIslandSendClicked:self.islandSendBtn];
-        return YES;
-    }
-    if (keyCode == 51) {
-        if (hasCmd) {
-            [self.islandDraftText setString:@""];
-        } else if (self.islandDraftText.length > 0) {
-            NSRange rng = [self.islandDraftText rangeOfComposedCharacterSequenceAtIndex:self.islandDraftText.length - 1];
-            [self.islandDraftText deleteCharactersInRange:rng];
-        }
-        [self refreshIslandDraftDisplay];
-        return YES;
-    }
-    if (hasCmd && keyCode == 9 && !isRepeat) {
-        NSString *pasted = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
-        if (pasted.length > 0) {
-            NSString *clean = [[pasted componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]] componentsJoinedByString:@" "];
-            if (self.islandDraftText.length + clean.length <= 2000) {
-                [self.islandDraftText appendString:clean];
-                [self refreshIslandDraftDisplay];
-            }
-        }
-        return YES;
-    }
-    if (!hasCmd && !hasCtrl && text.length > 0) {
-        unichar first = [text characterAtIndex:0];
-        if (first >= 0x20 && first != 0x7F && self.islandDraftText.length + text.length <= 2000) {
-            [self.islandDraftText appendString:text];
-            [self refreshIslandDraftDisplay];
-        }
-        return YES;
-    }
+    // Inline text entry uses native NSTextField (supporting full CJK/IME composition) when focused.
+    // Never swallow keys globally across other applications via CGEventTap (D2-FIX-02).
     return NO;
 }
 
@@ -4051,8 +4687,15 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     @autoreleasepool {
         // Keep persistent NSPanel and WindowServer surfaces alive across task cycles to prevent
         // AppKit/WindowServer per-cycle RSS accumulation; hide via alpha=0 + ignoresMouseEvents.
+        [self resignIslandTextFieldRestoreFocus:YES];
         self.receiptDismissGen += 1;
         KlausSetBackdropActive(self.islandBackdropLayer, NO, 0.0);
+        if (self.islandPublicGlassView) {
+            self.islandPublicGlassView.hidden = YES;
+            if ([self.islandPublicGlassView isKindOfClass:NSVisualEffectView.class]) {
+                ((NSVisualEffectView *)self.islandPublicGlassView).maskImage = nil;
+            }
+        }
         self.islandContainer.hidden = YES;
         self.receiptOverlayView.hidden = YES;
         [self.islandHaloView releaseDrawableBacking];
@@ -4124,6 +4767,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
 }
 
 - (void)shutdownPanels {
+    [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
     [self closeAll];
     if (self.confirmKeyMonitor) {
         [NSEvent removeMonitor:self.confirmKeyMonitor];
@@ -4134,7 +4778,8 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     [self.guideInkView destroyDrawableBacking];
     [self.islandPanel close];
     self.islandPanel = nil; self.islandRootView = nil; self.islandShadowLayer = nil; self.islandClipLayer = nil;
-    self.islandBackdropLayer = nil; self.islandTintLayer = nil; self.islandContainer = nil; self.islandHaloView = nil;
+    self.islandBackdropLayer = nil; self.islandPublicGlassView = nil; self.islandTintLayer = nil; self.islandContainer = nil; self.islandHaloView = nil;
+    self.islandTextField = nil; self.previousFocusedApp = nil;
     self.receiptOverlayView = nil;
     [self.pointerPanel close]; self.pointerPanel = nil; self.pointerView = nil;
     [self.guidePanel close]; self.guidePanel = nil; self.guideInkView = nil;

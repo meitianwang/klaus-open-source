@@ -591,31 +591,54 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
       assertEqual(afterExpFront, initialFront, 'opening expanded native panel causes 0 foreground app switches');
     }
 
-    // 3. Virtual keystroke typing + Backspace + Return submit (zero focus steal, zero NSTextField).
-    await native.request(req('overlayCompanionIsland', {
-      visible: true,
-      testVirtualKey: { keyCode: 0, text: 'open map' },
-    }, seq++), AbortSignal.timeout(5000));
-    await native.request(req('overlayCompanionIsland', {
-      visible: true,
-      testVirtualKey: { keyCode: 51, text: '' }, // Backspace -> 'open ma'
-    }, seq++), AbortSignal.timeout(5000));
-    const typedRes = await native.request(req('overlayCompanionIsland', {
-      visible: true,
-      testVirtualKey: { keyCode: 0, text: 'ps' }, // -> 'open maps'
-    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(typedRes.draftText, 'open maps', 'virtual key router edits inline CATextLayer draft accurately');
+    // 3. D2-FIX-02 (pre-focus): Real NSTextInputClient mounted, non-activating by default, zero cross-app key capture.
+    assertEqual(expRes.hasTextField, true, 'expanded native companion hosts lightweight AppKit NSTextInputClient view');
+    assertEqual(expRes.isInputFocused, false, 'expanded panel stays non-activating until user explicitly focuses input');
 
-    const submitRes = await native.request(req('overlayCompanionIsland', {
+    // Global virtual key router MUST NOT swallow regular keys from other apps while expanded!
+    const vkeyRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
-      testVirtualKey: { keyCode: 36, text: '\r' }, // Return -> submit + pulse
+      testVirtualKey: { keyCode: 0, text: 'a' },
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(submitRes.draftText, '', 'Return submit clears inline draft');
-    await new Promise(resolve => setTimeout(resolve, 120));
-    const submitAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'submit');
-    assert(submitAction && submitAction.text === 'open maps', `submit overlayAction delivers exact text (got ${JSON.stringify(submitAction)})`);
+    assertEqual(vkeyRes.consumed, false, 'D2-FIX-02: non-Esc virtual key is never swallowed across other apps');
 
-    // 4. Native icon button action dispatch (pause / toggleMute / undo / toggleExpand -> setForm).
+    // 4. D2-FIX-05: Concurrent status refresh during atomic pointer passthrough must NOT reset ignoresMouseEvents or alphaValue.
+    const stBeforePt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const islandRect = stBeforePt.islandBounds as { x: number; y: number; width: number; height: number };
+    const ptX = islandRect.x + islandRect.width * 0.5;
+    const ptY = islandRect.y + islandRect.height * 0.5;
+    const ptBegin = await native.request(req('overlayCompanionIsland', {
+      testBeginPassthrough: { x: ptX, y: ptY },
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(ptBegin.active, true, 'D2-FIX-05: beginPointerPassthrough activates inside island bounds');
+    assertEqual(ptBegin.ignoresMouseEvents, true, 'D2-FIX-05: passthrough enables ignoresMouseEvents=true');
+
+    const ptRefresh = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'expanded',
+      phase: 'controlling',
+      label: 'Mid-Click Refresh',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(ptRefresh.ignoresMouseEvents, true, 'D2-FIX-05: concurrent refresh preserves ignoresMouseEvents=true during passthrough');
+    assert(Number(ptRefresh.alphaValue) <= 0.25, `D2-FIX-05: concurrent refresh preserves dimmed alpha during passthrough (got ${String(ptRefresh.alphaValue)})`);
+
+    const ptEnd = await native.request(req('overlayCompanionIsland', {
+      testEndPassthrough: true,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(ptEnd.ignoresMouseEvents, false, 'D2-FIX-05: endPointerPassthrough restores ignoresMouseEvents=false');
+    assert(Number(ptEnd.alphaValue) >= 0.95, `D2-FIX-05: endPointerPassthrough restores full alpha (got ${String(ptEnd.alphaValue)})`);
+
+    // D2-FIX-05: Explicit dodgePoint relocates island away from target coordinate.
+    const dodgeRes = await native.request(req('overlayCompanionIsland', {
+      dodgePoint: { x: ptX, y: ptY },
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(dodgeRes.dodged, true, 'D2-FIX-05: dodgePoint RPC succeeds');
+    const dodgedRect = dodgeRes.bounds as { x: number; y: number; width: number; height: number };
+    const stillCovering = ptX >= dodgedRect.x && ptX <= dodgedRect.x + dodgedRect.width && ptY >= dodgedRect.y && ptY <= dodgedRect.y + dodgedRect.height;
+    assertEqual(stillCovering, false, 'D2-FIX-05: dodgePoint moves island clear of target coordinate');
+
+    // 5. Native icon button action dispatch (pause / toggleMute / undo / toggleExpand -> setForm).
     for (const btn of ['pause', 'toggleMute', 'undo', 'toggleExpand']) {
       await native.request(req('overlayCompanionIsland', {
         visible: true,
@@ -627,7 +650,7 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
       assert(actions.some(a => a.surface === 'companionIsland' && a.action === expectedAction), `native icon button emits action=${expectedAction}`);
     }
 
-    // 5. Drag + top-edge 3-anchor magnetic snap emits persisted xRatio/yRatio/anchor.
+    // 6. Drag + top-edge 3-anchor magnetic snap emits persisted xRatio/yRatio/anchor.
     const dragRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       testDragTo: { x: 24, y: 40 },
@@ -639,10 +662,76 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     const movedAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'moved');
     assert(movedAction && movedAction.anchor === 'left' && typeof movedAction.xRatio === 'number', `drag emits moved action with anchor=left and xRatio (got ${JSON.stringify(movedAction)})`);
 
-    // 6. RSS stays strictly <= 45 MB even with glass backdrop + expanded composer + reply active.
-    const finalSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    const rss = Number(finalSt.rssBytes ?? 0);
-    assert(rss > 0 && rss <= RSS_LIMIT_BYTES, `Batch D2 active native companion glass panel RSS <= 45 MB (got ${(rss / 1048576).toFixed(2)} MB)`);
+    // 7. D2-FIX-06: Active steady-state native glass companion RSS strictly <= 43.5 MB (>= 1.5 MB headroom under 45 MB ceiling).
+    const steadySt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const steadyRss = Number(steadySt.rssBytes ?? 0);
+    assert(steadyRss > 0 && steadyRss <= 43.5 * 1024 * 1024, `D2-FIX-06 active native glass panel RSS <= 43.5 MB (got ${(steadyRss / 1048576).toFixed(2)} MB)`);
+
+    // 8. D2-FIX-02 (IME focus): Hybrid key focus -> CJK marked Pinyin preedit -> commit -> submit -> immediate resign & external app resign.
+    const focusRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testFocusInput: true,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(focusRes.isInputFocused, true, 'explicit input focus activates hybrid NSTextInputClient focus');
+    assertEqual(focusRes.canBecomeKeyWindow, true, 'canBecomeKeyWindow temporarily enabled during IME input');
+
+    const imeRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testImeMarked: 'nihao',
+      testImeCommit: '你好屏幕协作',
+      submit: true,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(imeRes.conformsToTextInputClient, true, 'inline input view conforms to real AppKit NSTextInputClient');
+    assertEqual(imeRes.hadMarkedBeforeCommit, true, 'marked Pinyin preedit state activates before commit');
+    assertEqual(imeRes.hasMarkedAfterCommit, false, 'marked state clears cleanly after commit');
+    assertEqual(imeRes.draftText, '', 'Chinese IME submit clears inline input draft');
+    assertEqual(imeRes.isInputFocused, false, 'submit immediately resigns input focus');
+    assertEqual(imeRes.canBecomeKeyWindow, false, 'submit immediately restores canBecomeKeyWindow=false');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const submitAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'submit');
+    assert(submitAction && submitAction.text === '你好屏幕协作', `Chinese IME submit delivers exact UTF-8 text (got ${JSON.stringify(submitAction)})`);
+
+    // Switching to another app immediately resigns key input focus (zero cross-app key capture).
+    await native.request(req('overlayCompanionIsland', { visible: true, testFocusInput: true }, seq++), AbortSignal.timeout(5000));
+    const externalRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      testSimulateExternalAppActivated: true,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(externalRes.isInputFocused, false, 'activating another app immediately resigns input focus');
+    assertEqual(externalRes.canBecomeKeyWindow, false, 'activating another app immediately restores canBecomeKeyWindow=false');
+
+    // 9. D2-FIX-04: Tiered public glass fallback (NSGlassEffectView on macOS 26+, NSVisualEffectView on macOS 13-25).
+    const pubGlassRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      phase: 'controlling',
+      label: 'Public Glass Test',
+      theme: 'dark',
+      forceGlassFallback: 'public',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(pubGlassRes.glassBackdropApplied, true, 'D2-FIX-04: public glass fallback preserves true system blur');
+    assert(
+      pubGlassRes.backgroundBlurEngine === 'NSGlassEffectView' || pubGlassRes.backgroundBlurEngine === 'NSVisualEffectView',
+      `D2-FIX-04: public fallback selects NSGlassEffectView or NSVisualEffectView (got ${String(pubGlassRes.backgroundBlurEngine)})`,
+    );
+
+    const vevGlassRes = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      phase: 'controlling',
+      label: 'VisualEffect Fallback Test',
+      theme: 'light',
+      forceGlassFallback: 'visualEffect',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(vevGlassRes.glassBackdropApplied, true, 'D2-FIX-04: NSVisualEffectView fallback preserves true system blur');
+    assertEqual(vevGlassRes.backgroundBlurEngine, 'NSVisualEffectView', 'D2-FIX-04: NSVisualEffectView engine active when forced');
+
+    // Even after loading macOS IMK + both public glass views in the same process, RSS stays tightly bounded <= 68 MB (vs ~79 MB with NSTextField).
+    const postFallbackSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const postFallbackRss = Number(postFallbackSt.rssBytes ?? 0);
+    assert(postFallbackRss > 0 && postFallbackRss <= 68 * 1024 * 1024, `Post-IME + dual public-glass fallback RSS bounded <= 68 MB (got ${(postFallbackRss / 1048576).toFixed(2)} MB)`);
     await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
   } finally {
     await native.close();
@@ -657,6 +746,21 @@ h.test('Batch D2 hardening memos: retarget filter signature rollback on failure 
   const failIdx = retargetBlock.indexOf('if (filterTimedOut) Fail(');
   const commitIdx = retargetBlock.indexOf('self.lastExcludedSignature = candidateSig;');
   assert(failIdx > 0 && commitIdx > failIdx, 'updateWithArgs commits lastExcludedSignature only after updateContentFilter succeeds');
+
+  // D2-FIX-01 / D2-FIX-05 / D2-FIX-06 / D2-FIX-07 host runtime invariants:
+  const appRuntimeSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'runtime.ts'), 'utf8');
+  assert(!appRuntimeSrc.includes('nativeCompanionVoiceMuted'), 'D2-FIX-01: fake nativeCompanionVoiceMuted boolean is completely removed');
+  assert(appRuntimeSrc.includes("'screen-companion:voice-command'"), 'D2-FIX-01: main-renderer screen-companion:voice-command channel is wired');
+  assert(appRuntimeSrc.includes("'screen-companion:voice-telemetry'"), 'D2-FIX-01: main-renderer screen-companion:voice-telemetry handler is registered');
+  assert(appRuntimeSrc.includes('mainWindows.has(id)'), 'D2-FIX-01: companionRealtime.owns accepts main window webContents when native panel is active');
+  assert(appRuntimeSrc.includes('dodgePoint: point =>'), 'D2-FIX-05: nativePanel adapter wires dodgePoint');
+  assert(appRuntimeSrc.includes('syncNativeCompanionIsland:'), 'D2-FIX-07: single-source syncNativeCompanionIsland wired to QuickInputRuntime');
+  assert(appRuntimeSrc.includes('companionAssistantReplyBuffer'), 'D2-FIX-07: normal agent text replies flow to quickInputRef.setNativeReplyText');
+
+  const notesSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'companion-notes-window.ts'), 'utf8');
+  const hudSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'computer-use-diagnostics-hud.ts'), 'utf8');
+  assert(notesSrc.includes('hide(): void {\n    if (this.window && !this.window.isDestroyed()) {\n      try { this.window.destroy(); }'), 'D2-FIX-06: CompanionNotesWindow destroys its BrowserWindow on hide (zero resident window)');
+  assert(hudSrc.includes('hide(): void {\n    this.stopHoverPoller();\n    if (this.window && !this.window.isDestroyed()) {\n      try { this.window.destroy(); }'), 'D2-FIX-06: ComputerUseDiagnosticsHud destroys its BrowserWindow on hide (zero resident window)');
 
   const runtimeSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'computer-use-runtime.ts'), 'utf8');
   assert(runtimeSrc.includes("app.on('browser-window-created', onBrowserWindowCreated)"), 'computer-use-runtime registers browser-window-created listener');

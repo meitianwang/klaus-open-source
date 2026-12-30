@@ -93,7 +93,7 @@ export class NativeOverlayBridge {
   }
 
   companionIsland(args: {
-    visible: boolean;
+    visible?: boolean;
     form?: 'orb' | 'collapsed' | 'expanded';
     phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
     label?: string;
@@ -118,8 +118,19 @@ export class NativeOverlayBridge {
     yRatio?: number;
     anchor?: 'left' | 'center' | 'right';
     captureVisible?: boolean;
+    focusInput?: boolean;
+    forceGlassFallback?: 'backdrop' | 'public' | 'glassEffect' | 'visualEffect';
+    dodgePoint?: { x: number; y: number };
     testButtonAction?: string;
     testDragTo?: { x: number; y: number };
+    testBeginPassthrough?: { x: number; y: number };
+    testEndPassthrough?: boolean;
+    testFocusInput?: boolean;
+    testResignInput?: boolean;
+    restoreFocus?: boolean;
+    testSimulateExternalAppActivated?: boolean;
+    testImeCommit?: string;
+    submit?: boolean;
     testVirtualKey?: {
       keyCode: number;
       text?: string;

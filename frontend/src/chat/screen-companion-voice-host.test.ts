@@ -1,0 +1,197 @@
+import { describe, expect, test } from 'bun:test';
+import type { PetLiveVoiceState, PetVoiceEvent } from '../../../contracts/desktop-pet-voice';
+import {
+  ScreenCompanionVoiceHost,
+  type CompanionVoiceCommand,
+  type CompanionVoiceTelemetry,
+  type ScreenCompanionVoiceBridge,
+} from './screen-companion-voice-host';
+
+function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: boolean }) {
+  let realtimeEventCb: ((event: PetVoiceEvent) => void) | undefined;
+  let sessionUpdateCb: ((payload: Record<string, unknown>) => void) | undefined;
+  let commandCb: ((cmd: CompanionVoiceCommand) => void) | undefined;
+  const telemetry: CompanionVoiceTelemetry[] = [];
+  const realtimeCalls: string[] = [];
+  const dictationCalls: string[] = [];
+  let realtimeState: PetLiveVoiceState = {
+    generation: 1,
+    available: options?.tier1Available ?? true,
+    phase: 'inactive',
+    activity: 'inactive',
+    microphoneMuted: false,
+    speakerMuted: false,
+    transcript: [],
+  };
+  let realtimeHooks: {
+    state: (s: PetLiveVoiceState) => void;
+    level?: (v: number) => void;
+    inputBins?: (b: Uint8Array) => void;
+    error: (e: Error) => void;
+  } | undefined;
+  let dictationHooks: {
+    partial?: (t: string) => void;
+    final: (r: { text: string }) => void;
+    empty?: () => void;
+    error?: (c: string) => void;
+  } | undefined;
+  let createdRealtimeCount = 0;
+  let createdDictationCount = 0;
+  let trackStopped = 0;
+
+  const bridge: ScreenCompanionVoiceBridge = {
+    realtimeAvailability: async () => ({ available: options?.tier1Available ?? true }),
+    realtimeState: async () => realtimeState,
+    negotiateRealtime: async () => ({ generation: 1, requestId: 'r1', sessionId: 'sess-1', transport: 'webrtc', answerSdp: 'v=0' }),
+    endRealtime: async () => realtimeState,
+    realtimeControl: async () => realtimeState,
+    sendTelemetry: async payload => { telemetry.push(payload); },
+    onRealtimeEvent: cb => { realtimeEventCb = cb; return () => { realtimeEventCb = undefined; }; },
+    onRealtimeSessionUpdate: cb => { sessionUpdateCb = cb as (p: Record<string, unknown>) => void; return () => { sessionUpdateCb = undefined; }; },
+    onCommand: cb => { commandCb = cb; return () => { commandCb = undefined; }; },
+  };
+
+  const host = new ScreenCompanionVoiceHost({
+    bridge,
+    telemetryIntervalMs: 0,
+    dictation: {
+      config: async () => ({ source: 'system', enabled: true }),
+      micPermission: async () => ({ granted: true, status: 'granted' }),
+      transcribe: async () => ({ ok: true, text: 'fallback text' }),
+      cancel: async () => { dictationCalls.push('cancel'); },
+    },
+    requestMediaStream: async () => ({
+      getTracks: () => [{ stop: () => { trackStopped += 1; } }],
+    }) as unknown as MediaStream,
+    createRealtimeClient: opts => {
+      createdRealtimeCount += 1;
+      realtimeHooks = opts;
+      return {
+        snapshot: () => realtimeState,
+        start: async sid => {
+          realtimeCalls.push(`start:${sid ?? ''}`);
+          if (options?.tier1FailStart) throw new Error('realtime connect failed');
+          realtimeState = { ...realtimeState, phase: 'active', activity: 'listening', microphoneMuted: false };
+          opts.state(realtimeState);
+          return realtimeState;
+        },
+        stop: async terminate => {
+          realtimeCalls.push(`stop:${Boolean(terminate)}`);
+          realtimeState = { ...realtimeState, phase: 'inactive', activity: 'inactive', microphoneMuted: false };
+          opts.state(realtimeState);
+          return realtimeState;
+        },
+        microphone: async muted => {
+          realtimeCalls.push(`microphone:${muted}`);
+          realtimeState = {
+            ...realtimeState,
+            microphoneMuted: muted,
+            activity: muted ? 'muted' : 'listening',
+          };
+          opts.state(realtimeState);
+          return realtimeState;
+        },
+        interrupt: async () => { realtimeCalls.push('interrupt'); },
+        dispose: async () => { realtimeCalls.push('dispose'); },
+        applyState: next => { realtimeCalls.push('applyState'); realtimeState = next; opts.state(next); },
+        audio: () => { realtimeCalls.push('audio'); },
+        speechStarted: () => { realtimeCalls.push('speechStarted'); },
+        sendSessionUpdate: () => { realtimeCalls.push('sendSessionUpdate'); return true; },
+      };
+    },
+    createDictationPipeline: opts => {
+      createdDictationCount += 1;
+      dictationHooks = opts.hooks as unknown as typeof dictationHooks;
+      return {
+        start: async () => { dictationCalls.push('start'); },
+        stop: async () => {
+          dictationCalls.push('stop');
+          dictationHooks?.final({ text: '打开系统设置' });
+        },
+        cancel: async () => { dictationCalls.push('cancel'); },
+      };
+    },
+  });
+
+  return {
+    host,
+    telemetry,
+    realtimeCalls,
+    dictationCalls,
+    emitCommand: (cmd: CompanionVoiceCommand) => commandCb?.(cmd),
+    emitRealtimeEvent: (ev: PetVoiceEvent) => realtimeEventCb?.(ev),
+    emitSessionUpdate: (patch: Record<string, unknown>) => sessionUpdateCb?.(patch),
+    getRealtimeHooks: () => realtimeHooks,
+    getDictationHooks: () => dictationHooks,
+    getCounts: () => ({ createdRealtimeCount, createdDictationCount, trackStopped }),
+  };
+}
+
+describe('ScreenCompanionVoiceHost (D2-FIX-01)', () => {
+  test('lazily allocates zero voice resources while idle and wires real WebRTC start/mute/PTT/stop', async () => {
+    const h = createHarness({ tier1Available: true });
+    expect(h.getCounts().createdRealtimeCount).toBe(0);
+    expect(h.getCounts().createdDictationCount).toBe(0);
+
+    await h.host.handleCommand({ action: 'start', sessionId: 'sess-1' });
+    expect(h.getCounts().createdRealtimeCount).toBe(1);
+    expect(h.realtimeCalls).toContain('start:sess-1');
+    expect(h.host.snapshot().phase).toBe('active');
+    expect(h.host.snapshot().muted).toBe(false);
+
+    // Real toggleMute calls PetRealtimeClient.microphone(true) -> false (no fake boolean flip).
+    await h.host.handleCommand({ action: 'toggleMute' });
+    expect(h.realtimeCalls).toContain('microphone:true');
+    expect(h.host.snapshot().muted).toBe(true);
+    expect(h.telemetry[h.telemetry.length - 1]?.muted).toBe(true);
+
+    // PTT hold unmutes active muted realtime session and PTT release re-mutes it.
+    await h.host.handleCommand({ action: 'pttStart' });
+    expect(h.host.snapshot().muted).toBe(false);
+    await h.host.handleCommand({ action: 'pttEnd' });
+    expect(h.host.snapshot().muted).toBe(true);
+
+    // Audio levels and 12-band spectrum telemetry flow to main process.
+    h.getRealtimeHooks()?.level?.(0.64);
+    const bins = new Uint8Array(64);
+    bins.fill(140);
+    h.getRealtimeHooks()?.inputBins?.(bins);
+    const lastTel = h.telemetry[h.telemetry.length - 1]!;
+    expect(lastTel.audioLevel).toBeGreaterThan(0.5);
+    expect(lastTel.bars?.length).toBe(12);
+
+    // Session update and realtime events route cleanly to PetRealtimeClient.
+    h.emitSessionUpdate({ session: { speed: 1.2 } });
+    h.emitRealtimeEvent({ type: 'speech_started', generation: 1 });
+    expect(h.realtimeCalls).toContain('sendSessionUpdate');
+    expect(h.realtimeCalls).toContain('speechStarted');
+
+    // Stop tears down realtime cleanly and resets audio levels.
+    await h.host.handleCommand({ action: 'stop' });
+    expect(h.realtimeCalls).toContain('stop:true');
+    expect(h.host.snapshot().phase).toBe('inactive');
+
+    await h.host.dispose();
+    expect(h.realtimeCalls).toContain('dispose');
+  });
+
+  test('falls back to Tier-2 DictationPipeline when realtime is unavailable and releases mic tracks on pttEnd', async () => {
+    const h = createHarness({ tier1Available: false });
+    await h.host.handleCommand({ action: 'pttStart', sessionId: 'sess-dict' });
+    expect(h.getCounts().createdRealtimeCount).toBe(0);
+    expect(h.getCounts().createdDictationCount).toBe(1);
+    expect(h.host.snapshot().phase).toBe('dictating');
+    expect(h.host.snapshot().muted).toBe(false);
+
+    h.getDictationHooks()?.partial?.('打开系统');
+    expect(h.telemetry.some(t => t.transcript === '打开系统')).toBe(true);
+
+    await h.host.handleCommand({ action: 'pttEnd' });
+    expect(h.dictationCalls).toContain('stop');
+    expect(h.getCounts().trackStopped).toBe(1);
+    expect(h.host.snapshot().phase).toBe('inactive');
+    expect(h.telemetry.some(t => t.dictationText === '打开系统设置')).toBe(true);
+
+    await h.host.dispose();
+  });
+});

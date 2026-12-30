@@ -22794,7 +22794,30 @@ klausApi.voice.chat.onToggle(({ action }: { action: 'start' | 'stop' }) => {
   newChat()
   void voiceChatUi?.controller.start()
 })
-window.addEventListener('pagehide', () => { for (const runtime of sidePaneRuntimes.values()) runtime.dispose?.(); voiceChatUi?.dispose() }, { once: true })
+let screenCompanionVoiceHost: { handleCommand(cmd: unknown): Promise<void>; dispose(): Promise<void> } | undefined
+let screenCompanionVoiceHostPromise: Promise<typeof screenCompanionVoiceHost> | undefined
+const screenCompanionVoiceCommandUnsub = klausApi.computerUse?.companionVoice?.onCommand?.((command: unknown) => {
+  if (screenCompanionVoiceHost) {
+    // Already mounted and subscribed directly to onCommand.
+    return
+  }
+  if (!screenCompanionVoiceHostPromise) {
+    screenCompanionVoiceHostPromise = import('./screen-companion-voice-host')
+      .then(mod => {
+        const host = mod.mountScreenCompanionVoiceHost()
+        screenCompanionVoiceHost = host
+        return host
+      })
+      .catch(() => undefined)
+  }
+  void screenCompanionVoiceHostPromise.then(host => host?.handleCommand(command)).catch(() => {})
+})
+window.addEventListener('pagehide', () => {
+  for (const runtime of sidePaneRuntimes.values()) runtime.dispose?.()
+  voiceChatUi?.dispose()
+  try { screenCompanionVoiceCommandUnsub?.() } catch {}
+  void screenCompanionVoiceHost?.dispose().catch(() => {})
+}, { once: true })
 
 configureQuestionReplySender(async ({ sessionId, requestId, index, question, answer, attachments, clientMessageId }) => {
   if (!await ensureComposerModelConfigured(sessionId)) return tt('question_send_failed')

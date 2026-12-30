@@ -195,8 +195,9 @@ export class ComputerUseDiagnosticsHud {
   hide(): void {
     this.stopHoverPoller();
     if (this.window && !this.window.isDestroyed()) {
-      this.window.hide();
+      try { this.window.destroy(); } catch { /* ignore */ }
     }
+    this.window = undefined;
   }
 
   destroy(): void {

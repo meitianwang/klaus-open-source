@@ -3954,6 +3954,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "screen-companion:end-realtime": "owner Screen Companion realtime voice session teardown",
   "screen-companion:set-user-busy": "owner Screen Companion soft-yield user composing/menu busy state update",
   "screen-companion:append-review-audio": "owner Screen Companion live WebRTC audio tap into local review recording",
+  "screen-companion:voice-telemetry": "owner Screen Companion main-renderer voice host telemetry, audio levels, and dictation forwarding",
   "settings:computer-history:get": "owner settings tab reads the local observation timeline status",
   "settings:computer-history:set-enabled": "owner settings tab toggles local environment observation",
   "settings:computer-history:pause": "owner settings tab pauses local observation",

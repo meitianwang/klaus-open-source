@@ -1,7 +1,7 @@
 {
   "summary": {
-    "invokeDeclared": 933,
-    "pushDeclared": 108
+    "invokeDeclared": 934,
+    "pushDeclared": 109
   },
   "rows": [
     {
@@ -2449,6 +2449,10 @@
       "kind": "invoke"
     },
     {
+      "channel": "screen-companion:voice-telemetry",
+      "kind": "invoke"
+    },
+    {
       "channel": "session:archive",
       "kind": "invoke"
     },
@@ -4082,6 +4086,10 @@
     },
     {
       "channel": "screen-companion:realtime-session-update",
+      "kind": "push"
+    },
+    {
+      "channel": "screen-companion:voice-command",
       "kind": "push"
     },
     {

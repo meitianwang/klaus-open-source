@@ -516,11 +516,32 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   const savedOffsets: Array<{ mode: string; offset: { xRatio: number; yRatio: number; anchor?: string } }> = [];
   const submittedBg: string[] = [];
 
+  const dodgedPoints: Array<{ x: number; y: number }> = [];
+  class DarwinQuickInputFakeWindow extends EventEmitter {
+    webContents = Object.assign(new EventEmitter(), { id: 902 });
+    destroyed = false;
+    visible = false;
+    focused = false;
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setBounds() {}
+    getBounds() { return { x: 0, y: 0, width: 452, height: 56 }; }
+    show() { this.visible = true; }
+    showInactive() { this.visible = true; }
+    hide() { this.visible = false; this.focused = false; }
+    focus() { this.focused = true; this.emit('focus'); }
+    moveTop() {}
+    destroy() { this.destroyed = true; this.emit('closed'); }
+    async loadURL() { queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
+  }
   const darwinRuntime = new QuickInputRuntime({
     platform: 'darwin',
     createWindow: () => {
       electronWindowsCreated += 1;
-      throw new Error('Electron quick-input BrowserWindow must never be created when nativePanel is active');
+      return new DarwinQuickInputFakeWindow() as unknown as BrowserWindow;
     },
     pageUrl: 'http://127.0.0.1/quick-input.html',
     workArea: () => area,
@@ -542,21 +563,44 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
     nativePanel: {
       available: true,
       sync: async args => { nativeSyncCalls.push(args as Record<string, unknown>); },
+      dodgePoint: pt => { dodgedPoints.push(pt); },
     },
     log: () => {},
   });
 
-  assertEqual(darwinRuntime.isUsingNativePanel(), true, 'darwin with available nativePanel activates native path');
+  // D2-FIX-03: Screen Companion (`surface: 'companion'`) routes to native glass panel with 0 Electron windows,
+  // while ordinary Quick Input (`surface: 'quick-input'`) retains the full Electron quick-input window.
+  assertEqual(darwinRuntime.isNativePanelAvailable(), true, 'darwin with available nativePanel reports isNativePanelAvailable=true');
   assertEqual(await darwinRuntime.prewarmWindow(), true, 'prewarmWindow succeeds without spawning Electron renderer');
   assertEqual(electronWindowsCreated, 0, 'prewarmWindow creates 0 Electron BrowserWindows');
 
-  const shown = await darwinRuntime.show();
-  assertEqual(shown.ok, true, 'show() opens native glass panel');
-  assertEqual(electronWindowsCreated, 0, 'show() creates 0 Electron BrowserWindows');
+  const shown = await darwinRuntime.show({ surface: 'companion' });
+  assertEqual(shown.ok, true, 'show({ surface: "companion" }) opens native glass panel');
+  assertEqual(darwinRuntime.isUsingNativePanel(), true, 'companion surface activates native panel');
+  assertEqual(electronWindowsCreated, 0, 'companion show() creates 0 Electron BrowserWindows');
   assertEqual(darwinRuntime.isVisible(), true, 'isVisible() reflects native panel visibility');
   assertEqual(darwinRuntime.snapshot().focused, false, 'native panel never reports focused=true (non-activating)');
-  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'show() expands inline composer for virtual typing');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'show({ surface: "companion" }) opens expanded inline composer');
   assertEqual(nativeSyncCalls.some(c => c.visible === true && c.form === 'expanded'), true, 'nativePanel.sync received visible expanded payload');
+
+  // D2-FIX-01: Real voice telemetry drives native panel voiceActive, muted, audioLevel, and 12-band bars.
+  darwinRuntime.setNativeVoiceTelemetry({
+    phase: 'active',
+    muted: false,
+    activity: 'listening',
+    audioLevel: 0.72,
+    bars: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1],
+    transcript: '打开系统设置',
+  });
+  const voiceSync = nativeSyncCalls[nativeSyncCalls.length - 1]!;
+  assertEqual(voiceSync.voiceActive, true, 'real voice telemetry sets voiceActive=true');
+  assertEqual(voiceSync.muted, false, 'real voice telemetry forwards muted=false');
+  assertEqual(voiceSync.audioLevel, 0.72, 'real voice telemetry forwards live audioLevel');
+  assertEqual(Array.isArray(voiceSync.bars) && (voiceSync.bars as number[]).length === 12, true, 'real voice telemetry forwards 12-band bars');
+
+  // D2-FIX-05: dodgePoint routes cleanly to nativePanel.dodgePoint.
+  assertEqual(darwinRuntime.dodgePoint({ x: 640, y: 40 }), true, 'dodgePoint returns true on native panel');
+  assertEqual(dodgedPoints.length, 1, 'dodgePoint forwards coordinates to nativePanel adapter');
 
   const submitRes = await darwinRuntime.submitNativeText('帮我查看日历');
   assertEqual(submitRes.ok, true, 'submitNativeText dispatches cleanly');
@@ -568,11 +612,28 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   assertEqual(savedOffsets[0]!.offset.anchor, 'center', 'persisted anchor matches top-center snap');
 
   darwinRuntime.setNativeForm('collapsed');
-  assertEqual(darwinRuntime.isNativeComposerExpanded(), false, 'collapsing disarms virtual composer');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), false, 'collapsing disarms expanded composer state');
 
   await darwinRuntime.hide();
   assertEqual(darwinRuntime.isVisible(), false, 'hide() hides native panel');
-  assertEqual(electronWindowsCreated, 0, 'entire darwin native lifecycle creates 0 Electron BrowserWindows');
+  assertEqual(electronWindowsCreated, 0, 'entire darwin companion lifecycle creates 0 Electron BrowserWindows');
+
+  // D2-FIX-07: Single source of truth — main-window control calls syncFromCompanionControl(),
+  // keeping nativeVisible=true so expanding the capsule and streaming normal agent replies work.
+  darwinRuntime.syncFromCompanionControl({ visible: true, phase: 'controlling', label: '执行中 · Safari' });
+  assertEqual(darwinRuntime.isVisible(), true, 'syncFromCompanionControl marks nativeVisible=true');
+  darwinRuntime.setNativeForm('expanded', { focusInput: true });
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'expanding after control-initiated show succeeds');
+  assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.focusInput, true, 'expanding from click forwards focusInput=true for NSTextField IME');
+  darwinRuntime.setNativeReplyText('已打开 Safari 并定位到目标页面。');
+  assertEqual(nativeSyncCalls[nativeSyncCalls.length - 1]?.replyText, '已打开 Safari 并定位到目标页面。', 'normal agent text reply reaches nativePanel.sync');
+  await darwinRuntime.hide();
+
+  // D2-FIX-03: Ordinary Quick Input (`surface: 'quick-input'`) opens the full Electron Quick Input window.
+  const quickRes = await darwinRuntime.show({ surface: 'quick-input' });
+  assertEqual(quickRes.ok, true, 'ordinary Quick Input opens Electron window on macOS without being hijacked');
+  assertEqual(electronWindowsCreated, 1, 'ordinary Quick Input created its Electron BrowserWindow');
+  assertEqual(darwinRuntime.isUsingNativePanel(), false, 'ordinary Quick Input does not report companion native panel active');
   await darwinRuntime.shutdown();
 
   // Verify non-darwin preserves Electron fallback cleanly.

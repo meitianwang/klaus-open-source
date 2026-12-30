@@ -96,11 +96,6 @@ const ROLE_EXCLUSIVE_INVOKE_OWNERS: ReadonlyArray<readonly [channel: string, own
   ['quick-input:hide', 'quick-input'],
   ['quick-input:language', 'quick-input'],
   ['quick-input:set-form', 'quick-input'],
-  ['screen-companion:end-realtime', 'quick-input'],
-  ['screen-companion:negotiate-realtime', 'quick-input'],
-  ['screen-companion:realtime-audio', 'quick-input'],
-  ['screen-companion:realtime-control', 'quick-input'],
-  ['screen-companion:realtime-state', 'quick-input'],
   ['video-editing:runtime-action', 'video-editing'],
   ['voice:overlay:control', 'voice-chat'],
   ['voice:overlay:drag', 'voice-chat'],
@@ -112,6 +107,15 @@ const ROLE_EXCLUSIVE_INVOKE_OWNERS: ReadonlyArray<readonly [channel: string, own
 const SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS: readonly string[] = [
   'computer-use:set-pointer-speed',
   'quick-input:set-form',
+  'quick-input:hide',
+  'quick-input:language',
+];
+
+// The main renderer hosts native panel voice, while quick input owns the fallback.
+const SHARED_VOICE_INVOKE_CHANNELS = [
+  'screen-companion:realtime-availability',
+  'screen-companion:append-review-audio',
+  'screen-companion:set-user-busy',
   'screen-companion:end-realtime',
   'screen-companion:negotiate-realtime',
   'screen-companion:realtime-audio',
@@ -121,7 +125,9 @@ const SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS: readonly string[] = [
 
 const SCREEN_COLLABORATION_EXCLUSIVE_PUSH_CHANNELS: readonly string[] = [
   'quick-input:state',
-  'screen-companion:realtime-event',
+  'quick-input:companion-gesture',
+  'quick-input:virtual-key',
+  'quick-input:focus',
 ];
 
 h.test('the derived contract describes every window role', async () => {
@@ -136,23 +142,25 @@ h.test('the derived contract describes every window role', async () => {
   // The registry is the whole point of the contract: main is the only role with the
   // full surface, and the others are measured from their own bridge sources.
   const byRole = new Map(contract.roles.map((r) => [r.role, r]));
-  assertEqual(ROLE_EXCLUSIVE_INVOKE_OWNERS.length, 26, 'twenty-six role-exclusive invoke channels are tracked');
+  assertEqual(ROLE_EXCLUSIVE_INVOKE_OWNERS.length, 21, 'twenty-one role-exclusive invoke channels are tracked');
   assertEqual(byRole.get('main')?.invoke.length, contract.summary.registeredInvoke - ROLE_EXCLUSIVE_INVOKE_OWNERS.length,
-    'main covers all but the twenty-six role-exclusive channels');
+    'main covers all but the twenty-one role-exclusive channels');
   assertEqual(byRole.get('canvas')?.invoke.length, 6, 'canvas keeps its six-channel surface');
   assertDeepEqual(byRole.get('quick-input')?.invoke, [
     'computer-use:control-state', 'computer-use:fast-command', 'computer-use:resume-turn',
     'computer-use:set-pointer-speed', 'computer-use:stop-turn',
     'quick-input:hide', 'quick-input:language', 'quick-input:set-form', 'quick-input:submit',
-    'screen-companion:end-realtime', 'screen-companion:negotiate-realtime',
-    'screen-companion:realtime-audio', 'screen-companion:realtime-availability',
-    'screen-companion:realtime-control', 'screen-companion:realtime-state',
+    'screen-companion:append-review-audio', 'screen-companion:end-realtime',
+    'screen-companion:negotiate-realtime', 'screen-companion:realtime-audio',
+    'screen-companion:realtime-availability', 'screen-companion:realtime-control',
+    'screen-companion:realtime-state', 'screen-companion:set-user-busy',
     'voice:config:get', 'voice:mic-permission', 'voice:session:audio',
     'voice:session:cancel', 'voice:session:start', 'voice:session:stop', 'voice:transcribe',
-  ], 'quick input exposes only text submission, screen companion controls, and owned voice operations');
+  ], 'quick input exposes text submission, companion control, and owned voice operations');
   assertDeepEqual(byRole.get('quick-input')?.push, [
-    'quick-input:focus', 'quick-input:state', 'screen-companion:realtime-event', 'voice:session:event',
-  ], 'quick input receives focus, companion state, realtime events, and owned voice results');
+    'quick-input:companion-gesture', 'quick-input:focus', 'quick-input:state', 'quick-input:virtual-key',
+    'screen-companion:realtime-event', 'screen-companion:realtime-session-update', 'voice:session:event',
+  ], 'quick input receives focus, companion state/realtime, and owned voice results');
   assertEqual(byRole.get('overlay')?.invoke.length, 0, 'the overlay invokes nothing');
 });
 
@@ -244,8 +252,7 @@ h.test('a permitted channel outside a role is refused as FORBIDDEN, not NOT_MIGR
 
 h.test('screen-collaboration exclusive channels are isolated from main', async () => {
   const roles = RoleTable.load();
-  const sharedAvailability = 'screen-companion:realtime-availability';
-  const registry = registryWith([...SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS, sharedAvailability]);
+  const registry = registryWith([...SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS, ...SHARED_VOICE_INVOKE_CHANNELS, 'screen-companion:voice-telemetry']);
   const router = new IpcRouter({ registry, roles });
 
   for (const channel of SCREEN_COLLABORATION_EXCLUSIVE_INVOKE_CHANNELS) {
@@ -260,13 +267,19 @@ h.test('screen-collaboration exclusive channels are isolated from main', async (
     assertEqual(allowed.ok, true, `quick-input may route ${channel}`);
   }
 
-  // Availability is shared with settings in main, but stays closed to unrelated surfaces.
-  assertEqual((await router.route(caller('main'), sharedAvailability, [])).ok, true, 'main may check realtime availability');
-  assertEqual((await router.route(caller('quick-input'), sharedAvailability, [])).ok, true, 'quick-input may check realtime availability');
-  const canvasRefused = await router.route(caller('canvas'), sharedAvailability, []);
-  assertEqual(canvasRefused.ok, false, 'canvas may NOT check realtime availability');
-  if (!canvasRefused.ok) {
-    assertEqual(canvasRefused.error.error.code, FORBIDDEN_CHANNEL_CODE, 'unrelated role is refused as FORBIDDEN_CHANNEL');
+  for (const channel of SHARED_VOICE_INVOKE_CHANNELS) {
+    for (const role of roles.roles()) {
+      const result = await router.route(caller(role), channel, []);
+      assertEqual(result.ok, role === 'main' || role === 'quick-input', role + ' access to ' + channel);
+      if (!result.ok) assertEqual(result.error.code, FORBIDDEN_CHANNEL_CODE, 'unrelated role is refused');
+    }
+  }
+  for (const role of roles.roles()) {
+    assertEqual(roles.mayInvoke(role, 'screen-companion:voice-telemetry'), role === 'main', role + ' voice telemetry');
+    assertEqual(roles.mayListen(role, 'screen-companion:voice-command'), role === 'main', role + ' voice commands');
+    for (const channel of ['screen-companion:realtime-event', 'screen-companion:realtime-session-update']) {
+      assertEqual(roles.mayListen(role, channel), role === 'main' || role === 'quick-input', role + ' access to ' + channel);
+    }
   }
 
   // Exclusive screen-collaboration pushes stay confined to quick-input and never reach main.
