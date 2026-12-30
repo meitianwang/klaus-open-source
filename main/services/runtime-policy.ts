@@ -1,4 +1,4 @@
-import { decodeRuntimePolicy, isLegacyPermissionPreset, resolveRuntimePolicy, resolveWebSearchAccess, runtimePolicyConfig, type RuntimePolicy, type LegacyPermissionPreset } from '../../contracts/runtime-settings';
+import { decodeRuntimePolicy, isLegacyPermissionPreset, resolveRuntimePolicy, resolveWebSearchAccess, runtimePolicyConfig, type RuntimePolicy, type LegacyPermissionPreset, type WebSearchAccess } from '../../contracts/runtime-settings';
 import type { Json } from '../ipc/contract';
 import { sessionRuntimePolicy } from './session-store';
 import { isFailure, kvGet, withSettingsTransaction } from './settings';
@@ -37,13 +37,17 @@ function decodeSavedPolicy(saved: Record<string, Json>): { policy: RuntimePolicy
   return { policy };
 }
 
-export function applyRuntimeSettings(init: Record<string, Json>, values: Record<string, Json>, sessionId: string, configRoot: string, override?: RuntimePolicy): { policy: RuntimePolicy } {
+export function applyRuntimeSettings(init: Record<string, Json>, values: Record<string, Json>, sessionId: string, configRoot: string, override?: RuntimePolicy, webSearchAccessOverride?: WebSearchAccess): { policy: RuntimePolicy } {
   const { policy } = runtimePolicyForSession(sessionId, values, configRoot, override), config = object(init.config);
   Object.assign(config, runtimePolicyConfig(policy, values.sandbox_workspace_write));
   config.modelVerbosity = ['low', 'medium', 'high'].includes(String(values.modelVerbosity)) ? values.modelVerbosity! : null;
   config.reasoningSummary = ['auto', 'concise', 'detailed', 'none'].includes(String(values.reasoningSummary)) ? values.reasoningSummary! : 'auto';
   const search = object(values.webSearch);
-  config.webSearch = { ...search, access: resolveWebSearchAccess(values, policy.sandboxMode) };
+  const resolvedAccess = resolveWebSearchAccess(values, policy.sandboxMode);
+  const effectiveAccess = webSearchAccessOverride && resolvedAccess !== 'disabled'
+    ? webSearchAccessOverride
+    : resolvedAccess;
+  config.webSearch = { ...search, access: effectiveAccess };
   config.shellEnvCapture = typeof values.shellEnvCapture === 'boolean' ? values.shellEnvCapture : true;
   init.config = config;
   init.networkAllowed = policy.sandboxNetworkAllowed;

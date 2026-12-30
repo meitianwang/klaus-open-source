@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 934,
+    "invokeDeclared": 938,
     "pushDeclared": 109
   },
   "rows": [
@@ -330,6 +330,22 @@
     },
     {
       "channel": "bots:look-stop",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:proactive-watch-mute",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:proactive-watch-run-now",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:proactive-watch-stop",
+      "kind": "invoke"
+    },
+    {
+      "channel": "bots:proactive-watch-suggest-topics",
       "kind": "invoke"
     },
     {

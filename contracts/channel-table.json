@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 934,
+    "registeredInvoke": 938,
     "registeredPush": 109,
     "roles": 16
   },
@@ -229,6 +229,10 @@
         "bots:list",
         "bots:look-now",
         "bots:look-stop",
+        "bots:proactive-watch-mute",
+        "bots:proactive-watch-run-now",
+        "bots:proactive-watch-stop",
+        "bots:proactive-watch-suggest-topics",
         "bots:read-memory",
         "bots:reorder",
         "bots:set-connector",

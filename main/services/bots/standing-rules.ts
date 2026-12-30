@@ -27,6 +27,7 @@ const DEFAULT_APPROVAL_TTL_MS = 2 * 60 * 60 * 1000;
 export const WORKER_STANDING_GUARD_MATCHER = [
   '^bash$', '^Bash$', '^exec_command$', '^ExecCommand$',
   '^write$', '^Write$', '^edit$', '^Edit$', '^multi_edit$', '^MultiEdit$', '^apply_patch$', '^ApplyPatch$',
+  '^notebook_edit$', '^NotebookEdit$', '^save_memory$', '^SaveMemory$',
   '^mcp__.+$',
 ].join('|');
 
@@ -1503,6 +1504,7 @@ process.stdin.on('end', () => {
     const botJsonPath = process.env.KLAUS_BOT_JSON_PATH || '';
     const approvalsPath = process.env.KLAUS_BOT_APPROVALS_PATH || '';
     const unattended = process.env.KLAUS_BOT_UNATTENDED === '1';
+    const readOnlyWatch = process.env.KLAUS_BOT_READ_ONLY_WATCH === '1';
     const sessionId = String(input.session_id || input.sessionId || '').trim();
     const baseCwd = typeof input.cwd === 'string' && input.cwd.trim() ? path.resolve(input.cwd.trim()) : process.cwd();
     const rawArgs = input.tool_input || input.toolInput;
@@ -1536,7 +1538,10 @@ process.stdin.on('end', () => {
       }
     };
 
-    if (rawTool === 'write' || rawTool === 'edit' || rawTool === 'multi_edit' || rawTool === 'multiedit') {
+    if (rawTool === 'write' || rawTool === 'edit' || rawTool === 'multi_edit' || rawTool === 'multiedit' || rawTool === 'notebook_edit' || rawTool === 'notebookedit' || rawTool === 'save_memory' || rawTool === 'savememory') {
+      if (readOnlyWatch) {
+        emitBlock('Proactive watch read-only guard blocked (' + rawTool + '): Proactive Watch runs are strictly read-only and cannot write files, edit repositories, or modify MEMORY.md.');
+      }
       const rawTarget = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : (typeof args.file_path === 'string' && args.file_path.trim() ? args.file_path.trim() : '');
       if (rawTarget && isProtectedFile(resolveAgainstCwd(rawTarget, baseCwd), botsRoot)) {
         emitBlock('Safety floor blocked: Bot configuration and standing-rule control files can only be modified by the user in Bot Settings.');
@@ -1546,6 +1551,9 @@ process.stdin.on('end', () => {
     }
 
     if (rawTool === 'apply_patch' || rawTool === 'applypatch') {
+      if (readOnlyWatch) {
+        emitBlock('Proactive watch read-only guard blocked (apply_patch): Proactive Watch runs are strictly read-only and cannot modify repositories or files.');
+      }
       const patchText = typeof args.patch === 'string' ? args.patch : '';
       for (const line of patchText.split(/\\r?\\n/)) {
         const m = /^\\*\\*\\*\\s+(?:(?:Add|Update|Delete)\\s+File|Move\\s+to):\\s*(.+)$/.exec(line.trim());
@@ -1564,6 +1572,16 @@ process.stdin.on('end', () => {
         emitBlock('Safety floor blocked: Bot configuration and standing-rule control files can only be modified by the user in Bot Settings.');
       }
       const hit = classifyCommand(cmd, 0);
+      if (readOnlyWatch) {
+        if (hit) {
+          emitBlock('Proactive watch read-only guard blocked (' + hit.summary + '): Proactive Watch runs are strictly read-only and cannot mutate repositories, push code, delete files, or send outbound messages.');
+        }
+        const readOnlyShellMutation = /(?:^|[\\s;&|])(?:rm|rmdir|mv|cp|mkdir|touch|chmod|chown|truncate|tee|dd|install|ln|sendmail|mail|mailx)(?:\\s|$)|(?:^|[\\s;&|])(?:sed|perl)\\s+-[a-zA-Z]*i|(?:^|[^0-9&])>>?\\s*[^&\\s]|\\bMEMORY\\.md\\b.*(?:>|tee|sed|perl|write|append)|\\bcurl\\b[^\\n]*(?:-X\\s*(?:POST|PUT|PATCH|DELETE)|--request\\s+(?:POST|PUT|PATCH|DELETE)|(?:^|\\s)(?:-d|--data|--data-raw|--data-binary|-F|--form)(?:\\s|=))|\\bgh\\s+(?:api\\s+[^\\n]*(?:-X\\s*(?:POST|PUT|PATCH|DELETE)|--method\\s+(?:POST|PUT|PATCH|DELETE)|-f\\s|-F\\s|--input)|issue\\s+(?:create|comment|close|edit|reopen)|pr\\s+(?:create|comment|review|merge|close|edit|ready))/i;
+        if (readOnlyShellMutation.test(cmd)) {
+          emitBlock('Proactive watch read-only guard blocked shell mutation: Proactive Watch runs may only execute read-only inspection commands.');
+        }
+        process.exit(0);
+      }
       if (!hit) process.exit(0);
       if (unattended && (hit.category === 'publish_and_push' || hit.category === 'external_delivery')) {
         emitBlock('Safety floor blocked (' + hit.summary + '): Unattended scheduled Bot runs cannot execute external publishing, git push, or outbound delivery commands even when standing rules allow direct execution. Leave local findings or drafts for an attended conversation.');
@@ -1575,6 +1593,15 @@ process.stdin.on('end', () => {
     if (rawTool.startsWith('mcp__')) {
       const originalTool = String(input.tool_name || input.toolName || '').trim();
       const hit = classifyMcpTool(originalTool);
+      if (readOnlyWatch) {
+        const parts = originalTool.split('__');
+        const action = (parts[parts.length - 1] || '').toLowerCase();
+        const mutatingMcp = /^(?:[a-z0-9]+_)?(?:send|reply|forward|post|publish|comment|create|update|edit|write|append|insert|overwrite|set|put|patch|merge|close|reopen|assign|label|draft|save|delete|remove|trash|purge|expunge|archive|move|cancel|complete)(?:_|$)/.test(action);
+        if (hit || mutatingMcp) {
+          emitBlock('Proactive watch read-only guard blocked (' + originalTool + '): Proactive Watch runs are strictly read-only and cannot trigger outbound or mutating connector tools.');
+        }
+        process.exit(0);
+      }
       if (!hit) process.exit(0);
       if (unattended && (hit.category === 'publish_and_push' || hit.category === 'external_delivery')) {
         emitBlock('Safety floor blocked (' + hit.summary + '): Unattended scheduled Bot runs cannot execute external publishing, git push, or outbound delivery tools even when standing rules allow direct execution. Save a draft or leave findings for an attended conversation.');
@@ -1614,6 +1641,7 @@ export function buildWorkerStandingPreToolCommandHook(args: {
   approvalsFilePath: string;
   autonomy: BotStandingRuleAutonomy;
   unattended?: boolean;
+  readOnlyWatch?: boolean;
   execPath?: string;
 }): JsonObject {
   const execBinary = args.execPath ?? process.execPath;
@@ -1626,6 +1654,7 @@ export function buildWorkerStandingPreToolCommandHook(args: {
     `KLAUS_BOT_APPROVALS_PATH=${posixSingleQuote(args.approvalsFilePath)}`,
     `KLAUS_BOT_AUTONOMY=${posixSingleQuote(args.autonomy)}`,
     `KLAUS_BOT_UNATTENDED=${args.unattended ? '1' : '0'}`,
+    ...(args.readOnlyWatch ? ['KLAUS_BOT_READ_ONLY_WATCH=1'] : []),
     posixSingleQuote(execBinary),
     posixSingleQuote(args.guardScriptPath),
   ].join(' ');

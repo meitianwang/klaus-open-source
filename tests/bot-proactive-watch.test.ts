@@ -1,0 +1,846 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import {
+  BOT_PROACTIVE_WATCH_LIMITS,
+  DEFAULT_BOT_PROACTIVE_WATCH,
+  buildProactiveWatchDedupeKeys,
+  computeDueProactiveWatchSlot,
+  extractCandidateWatchTopics,
+  extractGitHubRepoRef,
+  isBotProactiveWatchActive,
+  isConnectorAuthorizedForProactiveWatch,
+  matchesTopicFingerprints,
+  normalizeBotProactiveWatch,
+  normalizeWatchUrl,
+  patchBotProactiveWatch,
+  type BotProactiveWatchTopic,
+} from '../shared/bot-proactive-watch';
+import {
+  BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC,
+  BotProactiveWatchService,
+  formatProactiveWatchFindingsMarkdown,
+  type ProactiveWatchProbeCandidate,
+} from '../main/services/bots/proactive-watch';
+import {
+  BOT_TOOL_SPECS,
+  BotsService,
+  withBotToolsGate,
+} from '../main/services/bots';
+import {
+  ensureWorkerStandingGuardScript,
+} from '../main/services/bots/standing-rules';
+import { isBotInternalSessionRow } from '../main/services/mobile/projection';
+import type { BotDetail } from '../shared/bots';
+import type { Json } from '../main/ipc/contract';
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeBotDetail(botDir: string, overrides?: Partial<BotDetail>): BotDetail {
+  mkdirSync(botDir, { recursive: true });
+  return {
+    id: 'bot-alpha',
+    name: 'Release Assistant',
+    glyph: 'radar',
+    tone: 'cobalt',
+    description: 'Tracks open-source desktop releases and community feedback.',
+    skills: [],
+    autonomy: 'ask',
+    notificationPolicy: 'urgent_only',
+    paused: false,
+    boundChannels: [],
+    disabledConnectors: [],
+    lookAround: { on: false, every: 'mornings', weekdaysOnly: true, focus: '' },
+    tidyUp: { on: false, every: 'night' },
+    proactiveWatch: normalizeBotProactiveWatch(DEFAULT_BOT_PROACTIVE_WATCH),
+    homeSessionId: 'home-alpha',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    soulMarkdown: '# Role\nWatch desktop releases and issues.',
+    botDir,
+    memoryPath: join(botDir, 'MEMORY.md'),
+    ...overrides,
+  };
+}
+
+function sampleGitHubTopic(): BotProactiveWatchTopic {
+  return {
+    id: 'topic-gh',
+    title: 'acme/desktop open issues',
+    kind: 'github_repo',
+    query: 'acme/desktop open issues',
+    fingerprints: {
+      repos: ['acme/desktop'],
+      domains: [],
+      keywords: ['acme/desktop'],
+    },
+    enabled: true,
+  };
+}
+
+function sampleMentionTopic(): BotProactiveWatchTopic {
+  return {
+    id: 'topic-mention',
+    title: 'NovaApp coverage',
+    kind: 'product_mention',
+    query: '"NovaApp" novaapp.dev',
+    fingerprints: {
+      repos: ['acme/novaapp'],
+      domains: ['novaapp.dev'],
+      keywords: ['desktop agent', 'novaapp.dev'],
+      excludeKeywords: ['novaapp cosmetics'],
+    },
+    enabled: true,
+  };
+}
+
+function runReadOnlyGuard(args: {
+  guardScriptPath: string;
+  botsRoot: string;
+  botJsonPath: string;
+  approvalsPath: string;
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  cwd: string;
+}): { blocked: boolean; reason: string } {
+  const payload = JSON.stringify({
+    tool_name: args.toolName,
+    tool_input: args.toolInput,
+    cwd: args.cwd,
+    session_id: 'pw-session-1',
+  });
+  const stdout = execFileSync(process.execPath, [args.guardScriptPath], {
+    input: payload,
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      KLAUS_BOT_ID: 'bot-alpha',
+      KLAUS_BOT_NAME: 'Release Assistant',
+      KLAUS_BOTS_ROOT: args.botsRoot,
+      KLAUS_BOT_JSON_PATH: args.botJsonPath,
+      KLAUS_BOT_APPROVALS_PATH: args.approvalsPath,
+      KLAUS_BOT_AUTONOMY: 'auto',
+      KLAUS_BOT_UNATTENDED: '1',
+      KLAUS_BOT_READ_ONLY_WATCH: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    encoding: 'utf8',
+  }).trim();
+  if (!stdout) return { blocked: false, reason: '' };
+  const parsed = JSON.parse(stdout) as { decision?: string; reason?: string };
+  return {
+    blocked: parsed.decision === 'block',
+    reason: String(parsed.reason ?? ''),
+  };
+}
+
+test('Guardrail #1: defaults OFF, requires explicit confirmation, and extracts 3-5 grounded topics with fingerprints', () => {
+  const normalized = normalizeBotProactiveWatch(undefined);
+  assert.equal(normalized.on, false);
+  assert.equal(normalized.cadence, 'daily');
+  assert.equal(normalized.confirmedAt, null);
+  assert.equal(normalized.sources.emailReadOnly, false);
+  assert.deepEqual(normalized.sources.privateConnectors, []);
+  assert.equal(isBotProactiveWatchActive(normalized), false);
+
+  const topics = extractCandidateWatchTopics({
+    botName: 'Dev Coordinator',
+    memoryMarkdown: [
+      'Maintaining https://github.com/acme/nova-desktop and https://github.com/acme/nova-engine.',
+      'Official portal: https://nova-desktop.io — latest release v1.4.2.',
+    ].join('\n'),
+    projects: [
+      { name: 'nova-desktop', path: '/tmp/nova-desktop', remoteUrl: 'git@github.com:acme/nova-desktop.git' },
+    ],
+    activeItemTitles: ['Fix macOS tray startup delay'],
+    isChinese: true,
+  });
+
+  assert.ok(topics.length >= BOT_PROACTIVE_WATCH_LIMITS.minSuggestedTopics, `expected >= 3 topics, got ${topics.length}`);
+  assert.ok(topics.length <= BOT_PROACTIVE_WATCH_LIMITS.maxSuggestedTopics, `expected <= 5 topics, got ${topics.length}`);
+  const ghTopic = topics.find(t => t.kind === 'github_repo');
+  assert.ok(ghTopic);
+  assert.ok(ghTopic.fingerprints.repos.includes('acme/nova-desktop'));
+  const mentionTopic = topics.find(t => t.kind === 'product_mention');
+  assert.ok(mentionTopic);
+  assert.ok(mentionTopic.fingerprints.domains.includes('nova-desktop.io'));
+
+  // Turning on WITHOUT confirmation must NOT activate scheduled scans.
+  const unconfirmed = patchBotProactiveWatch(normalized, { on: true, topics, confirmedAt: null }, 1_700_000_000_000);
+  assert.equal(isBotProactiveWatchActive(unconfirmed), false);
+  assert.equal(computeDueProactiveWatchSlot(unconfirmed, new Date(2026, 11, 31, 10, 0, 0).getTime()), null);
+
+  // Confirming activates scheduled scans.
+  const confirmedAt = new Date(2026, 11, 30, 8, 0, 0).getTime();
+  const confirmed = patchBotProactiveWatch(unconfirmed, { on: true, confirmedAt }, confirmedAt);
+  assert.equal(isBotProactiveWatchActive(confirmed), true);
+  assert.ok(computeDueProactiveWatchSlot(confirmed, new Date(2026, 11, 31, 10, 0, 0).getTime()) !== null);
+});
+
+test('Anti-false-positive fingerprinting rejects unrelated namesake collisions and respects excludeKeywords', () => {
+  const ghTopic = sampleGitHubTopic();
+  assert.equal(
+    matchesTopicFingerprints({
+      title: 'Crash on Windows launch',
+      url: 'https://github.com/acme/desktop/issues/91',
+      repoRef: 'acme/desktop#91',
+    }, ghTopic),
+    true,
+  );
+  // Different repo with similar issue title must be rejected.
+  assert.equal(
+    matchesTopicFingerprints({
+      title: 'Crash on Windows launch',
+      url: 'https://github.com/otherorg/desktop/issues/91',
+      repoRef: 'otherorg/desktop#91',
+    }, ghTopic),
+    false,
+  );
+
+  const mentionTopic = sampleMentionTopic();
+  assert.equal(
+    matchesTopicFingerprints({
+      title: 'Review of NovaApp desktop agent',
+      snippet: 'Tested NovaApp from novaapp.dev on macOS.',
+      url: 'https://news.example.org/review-nova',
+    }, mentionTopic),
+    true,
+  );
+  // Namesake collision without repo/domain/context keyword must be rejected.
+  assert.equal(
+    matchesTopicFingerprints({
+      title: 'NovaApp restaurant opens downtown',
+      snippet: 'A new bistro called NovaApp opened.',
+      url: 'https://foodblog.example.org/nova',
+    }, mentionTopic),
+    false,
+  );
+  // Excluded keyword must disqualify even if other terms appear.
+  assert.equal(
+    matchesTopicFingerprints({
+      title: 'NovaApp Cosmetics launches desktop agent promo',
+      snippet: 'novaapp.dev lookalike',
+      url: 'https://shop.example.org/promo',
+    }, mentionTopic),
+    false,
+  );
+});
+
+test('Authorization isolation: email and private connectors are blocked by default and require explicit opt-in', async () => {
+  assert.equal(isConnectorAuthorizedForProactiveWatch('github', undefined), true);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('email', undefined), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-gmail', undefined), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('macos-mail', undefined), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-calendar', undefined), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('dingtalk-docs', undefined), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('macos-notes', undefined), false);
+
+  // Separate explicit opt-in enables ONLY the opted-in sources.
+  const emailOnlySources = {
+    publicWeb: true,
+    githubReadOnly: true,
+    emailReadOnly: true,
+    privateConnectors: [],
+  };
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-gmail', emailOnlySources), true);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('email', emailOnlySources), true);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-calendar', emailOnlySources), false);
+
+  const calendarOptIn = {
+    publicWeb: true,
+    githubReadOnly: false,
+    emailReadOnly: false,
+    privateConnectors: ['google-calendar'],
+  };
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-calendar', calendarOptIn), true);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('dingtalk-docs', calendarOptIn), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('google-gmail', calendarOptIn), false);
+  assert.equal(isConnectorAuthorizedForProactiveWatch('github', calendarOptIn), false);
+
+  // End-to-end check via BotsService.isConnectorAllowedForSession during an active watch session.
+  const configRoot = makeTempDir('klaus-pw-conn-');
+  try {
+    let sessionCounter = 0;
+    let observedSessionId: string | null = null;
+    let releaseTurn: (() => void) | undefined;
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        newSession: async opts => {
+          const isWatch = opts.hostMetadata?.botRole === 'proactive-watch';
+          const id = isWatch ? `pw-sess-conn-${++sessionCounter}` : `home-sess-${++sessionCounter}`;
+          opts.beforeInit?.(id);
+          if (isWatch) observedSessionId = id;
+          return { id };
+        },
+        rename: async () => null,
+        deliverDelegation: async () => ({ ok: true, route: 'turn', archived: false, overridesApplied: false }),
+        send: async () => {
+          await new Promise<void>(resolve => {
+            releaseTurn = resolve;
+          });
+          return {};
+        },
+      },
+      proactiveWatch: {
+        cheapProbe: async () => ({
+          candidates: [
+            {
+              topicId: 'topic-gh',
+              title: 'Unanswered issue #5',
+              url: 'https://github.com/acme/desktop/issues/5',
+              repoRef: 'acme/desktop#5',
+              sourceKind: 'github',
+            },
+          ],
+        }),
+      },
+    });
+    const created = await bots.create({
+      name: 'Conn Bot',
+      proactiveWatch: {
+        on: true,
+        confirmedAt: Date.now() - 10_000,
+        topics: [sampleGitHubTopic()],
+        sources: {
+          publicWeb: true,
+          githubReadOnly: true,
+          emailReadOnly: false,
+          privateConnectors: ['google-calendar'],
+        },
+      },
+    });
+
+    const runPromise = bots.runProactiveWatchNow({ botId: created.bot.id });
+    for (let i = 0; i < 40 && !observedSessionId; i++) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    assert.ok(observedSessionId);
+    assert.equal(bots.isProactiveWatchSession(observedSessionId), true);
+    assert.equal(bots.isCatalogHiddenSession(observedSessionId), true);
+    assert.equal(bots.isConnectorAllowedForSession(observedSessionId, 'github'), true);
+    assert.equal(bots.isConnectorAllowedForSession(observedSessionId, 'google-calendar'), true);
+    assert.equal(bots.isConnectorAllowedForSession(observedSessionId, 'google-gmail'), false);
+    assert.equal(bots.isConnectorAllowedForSession(observedSessionId, 'dingtalk-docs'), false);
+
+    // Finish session cleanly.
+    bots.observeChatEvents([{ type: 'done', sessionId: observedSessionId }]);
+    (releaseTurn as (() => void) | undefined)?.();
+    await runPromise;
+    await bots.close();
+  } finally {
+    rmSync(configRoot, { recursive: true, force: true });
+  }
+});
+
+test('Guardrail #2: max 2 runs/day, sleep/wake catches up ONLY 1 most recent slot, timeout, concurrency=1, and 3-failure auto-disable', async () => {
+  const confirmedAt = new Date(2026, 11, 25, 8, 0, 0).getTime();
+  const dailyConfig = patchBotProactiveWatch(
+    DEFAULT_BOT_PROACTIVE_WATCH,
+    { on: true, cadence: 'daily', confirmedAt, topics: [sampleGitHubTopic()] },
+    confirmedAt,
+  );
+
+  // Simulate waking up on Dec 31 at 14:00 after missing Dec 26..30 (5 days of sleep).
+  const wakeTime = new Date(2026, 11, 31, 14, 0, 0).getTime();
+  const expectedSingleSlot = new Date(2026, 11, 31, 9, 30, 0).getTime();
+  assert.equal(computeDueProactiveWatchSlot(dailyConfig, wakeTime), expectedSingleSlot);
+  // Once that 1 slot ran at wakeTime, NO older missed slots are replayed.
+  assert.equal(
+    computeDueProactiveWatchSlot(dailyConfig, wakeTime + 60_000, {
+      lastRunAt: wakeTime,
+      runsToday: 1,
+      todayKey: '2026-12-31',
+    }),
+    null,
+  );
+
+  // Twice-daily enforces hard maxRunsPerDay = 2.
+  const twiceConfig = patchBotProactiveWatch(
+    DEFAULT_BOT_PROACTIVE_WATCH,
+    { on: true, cadence: 'twice-daily', confirmedAt, topics: [sampleGitHubTopic()] },
+    confirmedAt,
+  );
+  assert.equal(
+    computeDueProactiveWatchSlot(twiceConfig, new Date(2026, 11, 31, 20, 0, 0).getTime(), {
+      lastRunAt: new Date(2026, 11, 31, 10, 0, 0).getTime(),
+      runsToday: 2,
+      todayKey: '2026-12-31',
+    }),
+    null,
+  );
+
+  // Live service verification: wake settle + single slot catchup + 3-failure circuit breaker + timeout + concurrency=1.
+  const root = makeTempDir('klaus-pw-guard2-');
+  try {
+    let clock = wakeTime;
+    const botA = makeBotDetail(join(root, 'bot-a'), {
+      id: 'bot-a',
+      proactiveWatch: dailyConfig,
+    });
+    const botB = makeBotDetail(join(root, 'bot-b'), {
+      id: 'bot-b',
+      proactiveWatch: dailyConfig,
+    });
+    const botsMap = new Map<string, BotDetail>([
+      [botA.id, botA],
+      [botB.id, botB],
+    ]);
+
+    let probeRuns = 0;
+    let disabledCount = 0;
+    let autoDisabledAlerts = 0;
+    let interruptCount = 0;
+    let shouldFailProbe = false;
+    let hangSession = false;
+
+    const service = new BotProactiveWatchService({
+      listBots: () => [...botsMap.values()],
+      getBot: id => botsMap.get(id) ?? null,
+      readBotMemory: () => '',
+      disableProactiveWatch: botId => {
+        disabledCount++;
+        const b = botsMap.get(botId);
+        if (b && b.proactiveWatch) {
+          b.proactiveWatch = { ...b.proactiveWatch, on: false };
+        }
+      },
+      notifyAutoDisabled: () => {
+        autoDisabledAlerts++;
+      },
+      deliverFindingsToHome: async () => {},
+      sessions: {
+        newSession: async () => ({ id: `sess-${Date.now()}` }),
+        sendAndWait: async () => {
+          if (hangSession) {
+            await new Promise(r => setTimeout(r, 300));
+            return { ok: false, error: 'timed out' };
+          }
+          return { ok: true };
+        },
+        interrupt: async () => {
+          interruptCount++;
+        },
+      },
+      cheapProbe: async () => {
+        probeRuns++;
+        if (shouldFailProbe) throw new Error('network unreachable');
+        if (hangSession) {
+          return {
+            candidates: [
+              {
+                topicId: 'topic-gh',
+                title: 'Hang test issue #999',
+                url: 'https://github.com/acme/desktop/issues/999',
+                repoRef: 'acme/desktop#999',
+                sourceKind: 'github',
+              },
+            ],
+          };
+        }
+        return { candidates: [] };
+      },
+      now: () => clock,
+      wakeSettleMs: 50,
+      runTimeoutMs: 60,
+    });
+
+    // Simulate system resume: during wake settle window, tickNow skips; right after settle, catches up ONLY 1 slot.
+    service.onSystemResume();
+    assert.equal(await service.tickNow(), false);
+    clock += 60;
+    assert.equal(await service.tickNow(), true); // bot-a runs once
+    assert.equal(await service.tickNow(), true); // bot-b runs once
+    assert.equal(await service.tickNow(), false); // NO extra missed slots replayed!
+    assert.equal(probeRuns, 2);
+
+    // Timeout & global concurrency=1 test: start a slow run on bot-a, attempt concurrent run on bot-b.
+    hangSession = true;
+    const slowRun = service.runNow(botA.id);
+    await new Promise(r => setTimeout(r, 15));
+    const concurrentResult = await service.runNow(botB.id);
+    assert.equal(concurrentResult.ok, false);
+    assert.equal(concurrentResult.reason, 'global_concurrency_busy');
+    await slowRun;
+    assert.ok(interruptCount >= 1, 'expected timeout to interrupt slow session');
+    assert.equal(service.snapshotForBot(botA.id).consecutiveFailures, 1);
+
+    // Trigger 2 more consecutive failures -> reaches 3 -> auto-disables bot-a and notifies owner once.
+    hangSession = false;
+    shouldFailProbe = true;
+    await service.runNow(botA.id);
+    assert.equal(service.snapshotForBot(botA.id).consecutiveFailures, 2);
+    assert.equal(disabledCount, 0);
+
+    await service.runNow(botA.id);
+    assert.equal(service.snapshotForBot(botA.id).consecutiveFailures, 3);
+    assert.equal(disabledCount, 1);
+    assert.equal(autoDisabledAlerts, 1);
+    assert.equal(botA.proactiveWatch?.on, false);
+    assert.ok(service.snapshotForBot(botA.id).autoDisabledReason);
+
+    service.stop();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Guardrail #3: cheap probe with 0 new items triggers 0 LLM analysis sessions and 0 main-Bot wakeups', async () => {
+  const root = makeTempDir('klaus-pw-guard3-');
+  try {
+    const bot = makeBotDetail(join(root, 'bot-quiet'), {
+      proactiveWatch: patchBotProactiveWatch(
+        DEFAULT_BOT_PROACTIVE_WATCH,
+        {
+          on: true,
+          confirmedAt: Date.now() - 10_000,
+          topics: [sampleGitHubTopic(), sampleMentionTopic()],
+        },
+        Date.now() - 10_000,
+      ),
+    });
+
+    let llmSessionsCreated = 0;
+    let homeWakeups = 0;
+    let probeCandidates: ProactiveWatchProbeCandidate[] = [
+      // Unrelated namesake collision -> filtered out by fingerprint check!
+      {
+        topicId: 'topic-gh',
+        title: 'Wrong repo issue',
+        url: 'https://github.com/unrelated/desktop/issues/1',
+        repoRef: 'unrelated/desktop#1',
+        sourceKind: 'github',
+      },
+    ];
+
+    const service = new BotProactiveWatchService({
+      listBots: () => [bot],
+      getBot: id => (id === bot.id ? bot : null),
+      readBotMemory: () => '',
+      disableProactiveWatch: () => {},
+      notifyAutoDisabled: () => {},
+      deliverFindingsToHome: async () => {
+        homeWakeups++;
+      },
+      sessions: {
+        newSession: async () => {
+          llmSessionsCreated++;
+          return { id: `pw-llm-${llmSessionsCreated}` };
+        },
+        sendAndWait: async () => {
+          // Analysis session reports empty findings (below threshold)
+          service.handleReportTool(`pw-llm-${llmSessionsCreated}`, {
+            findings: [
+              {
+                topicId: 'topic-gh',
+                category: 'fyi_good_news',
+                title: 'Minor chore',
+                summary: 'Low score noise',
+                url: 'https://github.com/acme/desktop/issues/77',
+                score: 3,
+              },
+            ],
+          });
+          return { ok: true };
+        },
+      },
+      cheapProbe: async () => ({ candidates: probeCandidates, requiresSessionSearch: false }),
+    });
+
+    // Run 1: only namesake mismatch -> 0 LLM sessions, 0 main-Bot wakeups!
+    await service.runNow(bot.id);
+    assert.equal(llmSessionsCreated, 0);
+    assert.equal(homeWakeups, 0);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'quiet_no_new_signals');
+
+    // Run 2: novel candidate passes probe, but analysis scores < 6 -> 1 analysis session, STILL 0 main-Bot wakeups!
+    probeCandidates = [
+      {
+        topicId: 'topic-gh',
+        title: 'Minor typo in README',
+        url: 'https://github.com/acme/desktop/issues/77',
+        repoRef: 'acme/desktop#77',
+        sourceKind: 'github',
+      },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(llmSessionsCreated, 1);
+    assert.equal(homeWakeups, 0);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'quiet_below_threshold');
+
+    // Run 3: same issue #77 appears again in cheap probe -> already in 90-day ledger -> 0 LLM sessions, 0 wakeups!
+    await service.runNow(bot.id);
+    assert.equal(llmSessionsCreated, 1);
+    assert.equal(homeWakeups, 0);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'quiet_no_new_signals');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Guardrail #4 & #5: 90-day URL/repo#num dedupe ledger, 30-day mute cooldown, and daily push caps (1 good news + 2 needs_action)', async () => {
+  // Verify canonical URL & repo#num normalization
+  assert.equal(
+    normalizeWatchUrl('https://www.Example.com/post/42/?utm_source=twitter&fbclid=123&tab=1#comments'),
+    normalizeWatchUrl('http://example.com/post/42?tab=1'),
+  );
+  assert.equal(extractGitHubRepoRef('https://github.com/Acme/Desktop/issues/42'), 'acme/desktop#42');
+  assert.equal(extractGitHubRepoRef('Acme/Desktop#42'), 'acme/desktop#42');
+  const keys = buildProactiveWatchDedupeKeys({
+    url: 'https://github.com/Acme/Desktop/issues/42?utm_medium=social',
+    title: 'Startup crash on ARM64',
+  });
+  assert.ok(keys.includes('repo:acme/desktop#42'));
+
+  const root = makeTempDir('klaus-pw-guard45-');
+  try {
+    let clock = new Date(2026, 11, 31, 10, 0, 0).getTime();
+    const bot = makeBotDetail(join(root, 'bot-caps'), {
+      proactiveWatch: patchBotProactiveWatch(
+        DEFAULT_BOT_PROACTIVE_WATCH,
+        {
+          on: true,
+          confirmedAt: clock - 86_400_000,
+          topics: [sampleGitHubTopic(), sampleMentionTopic()],
+        },
+        clock - 86_400_000,
+      ),
+    });
+
+    const deliveries: Array<{ urgency: 'urgent' | 'routine'; needsActionCount: number; goodNewsCount: number; markdown: string }> = [];
+    let reportedBatch: Json[] = [];
+    let candidatesBatch: ProactiveWatchProbeCandidate[] = [];
+
+    const service = new BotProactiveWatchService({
+      listBots: () => [bot],
+      getBot: id => (id === bot.id ? bot : null),
+      readBotMemory: () => '',
+      isChineseLocale: () => true,
+      disableProactiveWatch: () => {},
+      notifyAutoDisabled: () => {},
+      deliverFindingsToHome: async payload => {
+        deliveries.push({
+          urgency: payload.urgency,
+          needsActionCount: payload.needsActionCount,
+          goodNewsCount: payload.goodNewsCount,
+          markdown: payload.formattedMarkdown,
+        });
+      },
+      sessions: {
+        newSession: async () => ({ id: 'pw-cap-sess' }),
+        sendAndWait: async sessionId => {
+          service.handleReportTool(sessionId, { findings: reportedBatch });
+          return { ok: true };
+        },
+      },
+      cheapProbe: async () => ({ candidates: candidatesBatch }),
+      now: () => clock,
+    });
+
+    // Submit 4 needs_action + 3 fyi_good_news -> daily cap MUST trim to 2 needs_action + 1 fyi_good_news!
+    candidatesBatch = [
+      { topicId: 'topic-gh', title: 'Issue 101', url: 'https://github.com/acme/desktop/issues/101', repoRef: 'acme/desktop#101', sourceKind: 'github' },
+    ];
+    reportedBatch = [
+      { topicId: 'topic-gh', category: 'needs_action', title: 'Crash A', summary: 'User hit crash A', url: 'https://github.com/acme/desktop/issues/101', score: 9.5, draftReply: 'Thanks for reporting A, could you share logs?' },
+      { topicId: 'topic-gh', category: 'needs_action', title: 'Crash B', summary: 'User hit crash B', url: 'https://github.com/acme/desktop/issues/102', score: 9.0, draftReply: 'Thanks for reporting B.' },
+      { topicId: 'topic-gh', category: 'needs_action', title: 'Crash C', summary: 'User hit crash C', url: 'https://github.com/acme/desktop/issues/103', score: 8.5, draftReply: 'Thanks for reporting C.' },
+      { topicId: 'topic-gh', category: 'needs_action', title: 'Crash D', summary: 'User hit crash D', url: 'https://github.com/acme/desktop/issues/104', score: 8.0 },
+      { topicId: 'topic-mention', category: 'fyi_good_news', title: 'Positive review 1', summary: 'Great review of NovaApp desktop agent', url: 'https://novaapp.dev/press/1', score: 9.0 },
+      { topicId: 'topic-mention', category: 'fyi_good_news', title: 'Positive review 2', summary: 'Another review of NovaApp desktop agent', url: 'https://novaapp.dev/press/2', score: 8.0 },
+      { topicId: 'topic-mention', category: 'fyi_good_news', title: 'Positive review 3', summary: 'Third review of NovaApp desktop agent', url: 'https://novaapp.dev/press/3', score: 7.0 },
+    ];
+
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]!.urgency, 'urgent');
+    assert.equal(deliveries[0]!.needsActionCount, 2);
+    assert.equal(deliveries[0]!.goodNewsCount, 1);
+    assert.ok(deliveries[0]!.markdown.includes('> Thanks for reporting A'), 'expected blockquote copyable reply draft');
+    assert.ok(deliveries[0]!.markdown.includes('未发送'), 'expected explicit non-sent notice on draft');
+
+    // Second run same day -> daily cap exhausted -> skipped_budget, 0 extra deliveries!
+    candidatesBatch = [
+      { topicId: 'topic-gh', title: 'Issue 105', url: 'https://github.com/acme/desktop/issues/105', repoRef: 'acme/desktop#105', sourceKind: 'github' },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 1);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'skipped_budget');
+
+    // Advance 1 day -> budget resets, but issue #101 is STILL deduplicated by 90-day ledger!
+    clock += 24 * 60 * 60 * 1000;
+    candidatesBatch = [
+      { topicId: 'topic-gh', title: 'Issue 101 duplicate', url: 'https://github.com/acme/desktop/issues/101?utm_source=digest', sourceKind: 'github' },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 1);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'quiet_no_new_signals');
+
+    // Good news ONLY -> urgency MUST be 'routine' (quiet in home chat, no mobile push under urgent_only)!
+    candidatesBatch = [
+      { topicId: 'topic-mention', title: 'NovaApp featured on blog', url: 'https://novaapp.dev/press/4', snippet: 'NovaApp desktop agent', sourceKind: 'public_web' },
+    ];
+    reportedBatch = [
+      { topicId: 'topic-mention', category: 'fyi_good_news', title: 'NovaApp featured', summary: 'Featured on novaapp.dev blog', url: 'https://novaapp.dev/press/4', score: 8.5 },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[1]!.urgency, 'routine');
+    assert.equal(deliveries[1]!.needsActionCount, 0);
+    assert.equal(deliveries[1]!.goodNewsCount, 1);
+
+    // 30-day mute cooldown: mute domain `novaapp.dev` -> suppresses findings from that domain for 30 days.
+    service.muteForBot(bot.id, { kind: 'domain', value: 'novaapp.dev' });
+    clock += 24 * 60 * 60 * 1000;
+    candidatesBatch = [
+      { topicId: 'topic-mention', title: 'NovaApp muted story', url: 'https://blog.novaapp.dev/post/9', snippet: 'NovaApp desktop agent', sourceKind: 'public_web' },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 2);
+    assert.equal(service.snapshotForBot(bot.id).lastOutcome, 'quiet_no_new_signals');
+
+    // After 31 days -> mute expires -> domain signals pass again; and after 91 days -> issue #101 ledger expires!
+    clock += 91 * 24 * 60 * 60 * 1000;
+    candidatesBatch = [
+      { topicId: 'topic-gh', title: 'Issue 101 revived after 90d', url: 'https://github.com/acme/desktop/issues/101', repoRef: 'acme/desktop#101', sourceKind: 'github' },
+    ];
+    reportedBatch = [
+      { topicId: 'topic-gh', category: 'needs_action', title: 'Issue 101 revived', summary: 'Still open after 90d', url: 'https://github.com/acme/desktop/issues/101', score: 8.0 },
+    ];
+    await service.runNow(bot.id);
+    assert.equal(deliveries.length, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Guardrail #6: physical read-only sandbox guard blocks writes, MEMORY.md edits, git push, gh comments, and outbound MCP', () => {
+  const root = makeTempDir('klaus-pw-sandbox-');
+  try {
+    const botsRoot = join(root, 'bots');
+    const botDir = join(botsRoot, 'bot-alpha');
+    const scratchDir = join(botDir, '.proactive-watch');
+    mkdirSync(scratchDir, { recursive: true });
+    const botJsonPath = join(botDir, 'bot.json');
+    writeFileSync(botJsonPath, JSON.stringify({ id: 'bot-alpha', autonomy: 'auto' }), 'utf8');
+    const approvalsPath = join(botsRoot, '.standing-approvals.json');
+    const guardScriptPath = ensureWorkerStandingGuardScript(botsRoot);
+
+    // 1. All file & memory mutation tools MUST be physically blocked.
+    for (const toolName of ['write', 'edit', 'multi_edit', 'apply_patch', 'notebook_edit', 'save_memory']) {
+      const res = runReadOnlyGuard({
+        guardScriptPath,
+        botsRoot,
+        botJsonPath,
+        approvalsPath,
+        toolName,
+        toolInput: { path: join(botDir, 'MEMORY.md'), content: 'injected' },
+        cwd: scratchDir,
+      });
+      assert.equal(res.blocked, true, `expected ${toolName} to be blocked in read-only watch mode`);
+      assert.match(res.reason, /Proactive watch read-only guard blocked/i);
+    }
+
+    // 2. Mutating / outbound shell commands MUST be physically blocked.
+    const blockedCommands = [
+      'git push origin main',
+      'git commit -m "auto"',
+      'gh issue comment 42 --body "hello"',
+      'gh pr merge 12 --squash',
+      'echo "poison" >> ../MEMORY.md',
+      'rm -rf /tmp/some-dir',
+      'curl -X POST https://api.example.com/webhook -d "hi"',
+      'sed -i "" "s/a/b/" README.md',
+    ];
+    for (const command of blockedCommands) {
+      const res = runReadOnlyGuard({
+        guardScriptPath,
+        botsRoot,
+        botJsonPath,
+        approvalsPath,
+        toolName: 'bash',
+        toolInput: { command },
+        cwd: scratchDir,
+      });
+      assert.equal(res.blocked, true, `expected shell command to be blocked: ${command}`);
+    }
+
+    // 3. Read-only inspection shell commands MUST be allowed.
+    const allowedCommands = [
+      'gh issue list --repo acme/desktop --state open --json number,title,url',
+      'gh pr list --repo acme/desktop --state open --limit 5',
+      'curl -s https://api.github.com/repos/acme/desktop/releases/latest',
+    ];
+    for (const command of allowedCommands) {
+      const res = runReadOnlyGuard({
+        guardScriptPath,
+        botsRoot,
+        botJsonPath,
+        approvalsPath,
+        toolName: 'bash',
+        toolInput: { command },
+        cwd: scratchDir,
+      });
+      assert.equal(res.blocked, false, `expected read-only shell command to be allowed: ${command} (reason: ${res.reason})`);
+    }
+
+    // 4. Outbound / mutating MCP tools MUST be physically blocked, while read-only MCP tools are allowed.
+    for (const mcpTool of ['mcp__github__create_issue_comment', 'mcp__google-gmail__send_email', 'mcp__dingtalk-docs__update_doc']) {
+      const res = runReadOnlyGuard({
+        guardScriptPath,
+        botsRoot,
+        botJsonPath,
+        approvalsPath,
+        toolName: mcpTool,
+        toolInput: {},
+        cwd: scratchDir,
+      });
+      assert.equal(res.blocked, true, `expected mutating MCP tool to be blocked: ${mcpTool}`);
+    }
+    const readOnlyMcp = runReadOnlyGuard({
+      guardScriptPath,
+      botsRoot,
+      botJsonPath,
+      approvalsPath,
+      toolName: 'mcp__github__list_issues',
+      toolInput: { owner: 'acme', repo: 'desktop' },
+      cwd: scratchDir,
+    });
+    assert.equal(readOnlyMcp.blocked, false, `expected read-only MCP tool to pass (reason: ${readOnlyMcp.reason})`);
+
+    // 5. Tool catalog gating exposes ONLY bot_report_proactive_watch in watch sessions.
+    const gated = withBotToolsGate(BOT_TOOL_SPECS as unknown as Json[], true, false, false, true, false, true);
+    const names = gated.map(spec => String((spec as Record<string, unknown>).name));
+    assert.deepEqual(names, [String(BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC.name)]);
+
+    // 6. Ephemeral proactive-watch sessions are hidden from mobile projection.
+    assert.equal(isBotInternalSessionRow({ id: 'pw-1', botRole: 'proactive-watch' }), true);
+
+    // 7. Formatted Markdown always renders blockquote draft with non-sent notice for EN & ZH.
+    const enMd = formatProactiveWatchFindingsMarkdown([
+      {
+        id: 'f1',
+        topicId: 'topic-gh',
+        category: 'needs_action',
+        title: 'Crash on macOS 15',
+        summary: 'Reported by user on GitHub.',
+        url: 'https://github.com/acme/desktop/issues/55',
+        repoRef: 'acme/desktop#55',
+        score: 9,
+        draftReply: 'Thanks! Could you share your crash log?',
+        sourceKind: 'github',
+        discoveredAt: Date.now(),
+      },
+    ], false);
+    assert.match(enMd, /not sent/i);
+    assert.match(enMd, /^> Thanks! Could you share your crash log\?$/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

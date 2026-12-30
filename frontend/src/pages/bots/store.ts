@@ -24,6 +24,8 @@ import type {
   BotItemUpsertInput,
   BotListSnapshot,
   BotMemorySnapshot,
+  BotProactiveWatchSnapshot,
+  BotProactiveWatchSuggestTopicsResult,
   BotTemplateId,
   BotTidyUpState,
   BotTone,
@@ -823,6 +825,62 @@ export async function cancelBotFollowupCheck(
   return res?.followupChecks ?? null
 }
 
+function applyProactiveWatchForBot(botId: string, snapshot: BotProactiveWatchSnapshot | undefined): void {
+  const existing = state.activityByBotId[botId]
+  if (!existing || !snapshot) return
+  state = {
+    ...state,
+    activityByBotId: {
+      ...state.activityByBotId,
+      [botId]: {
+        ...existing,
+        proactiveWatch: snapshot,
+      },
+    },
+  }
+  emit()
+}
+
+export async function suggestBotProactiveWatchTopics(
+  botId: string,
+): Promise<BotProactiveWatchSuggestTopicsResult> {
+  if (!win()?.klaus?.bots?.suggestProactiveWatchTopics) {
+    return { botId, topics: [] }
+  }
+  return win().klaus.bots.suggestProactiveWatchTopics({ botId })
+}
+
+export async function runBotProactiveWatchNow(
+  botId: string,
+): Promise<BotProactiveWatchSnapshot | null> {
+  if (!win()?.klaus?.bots?.runProactiveWatchNow) return null
+  const res = await win().klaus.bots.runProactiveWatchNow({ botId })
+  applyProactiveWatchForBot(botId, res?.proactiveWatch)
+  return res?.proactiveWatch ?? null
+}
+
+export async function stopBotProactiveWatch(
+  botId: string,
+): Promise<BotProactiveWatchSnapshot | null> {
+  if (!win()?.klaus?.bots?.stopProactiveWatch) return null
+  const res = await win().klaus.bots.stopProactiveWatch({ botId })
+  applyProactiveWatchForBot(botId, res?.proactiveWatch)
+  return res?.proactiveWatch ?? null
+}
+
+export async function muteBotProactiveWatch(args: {
+  botId: string
+  kind: 'topic' | 'domain'
+  value: string
+  label?: string
+  unmute?: boolean
+}): Promise<BotProactiveWatchSnapshot | null> {
+  if (!win()?.klaus?.bots?.muteProactiveWatch) return null
+  const res = await win().klaus.bots.muteProactiveWatch(args)
+  applyProactiveWatchForBot(args.botId, res?.proactiveWatch)
+  return res?.proactiveWatch ?? null
+}
+
 function nextClientMessageUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -1484,7 +1542,7 @@ export function isInternalBotMemberOrLookSession(
 ): boolean {
   if (!sessionId) return false
   const role = session?.botRole ?? session?.hostMetadata?.botRole
-  if (role === 'group-member' || role === 'look-around' || role === 'tidy-up' || role === 'followup-check') return true
+  if (role === 'group-member' || role === 'look-around' || role === 'tidy-up' || role === 'followup-check' || role === 'proactive-watch') return true
   return s.groups.some(g => g.members.some(m => m.sessionId === sessionId))
 }
 

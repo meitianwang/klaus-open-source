@@ -161,6 +161,7 @@ import { registerFriendsHandlers } from '../ipc/handlers/friends';
 import { BOT_MANAGE_ITEM_TOOL_SPEC, BotsService, SEND_MESSAGE_TO_BOT_TOOL_SPEC, withBotToolsGate } from '../services/bots';
 import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC } from '../services/bot-look-around';
 import { BOT_FOLLOWUP_CHECK_TOOL_SPEC, BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC } from '../services/bots/followup-checks';
+import { BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC } from '../services/bots/proactive-watch';
 import { registerBotsHandlers } from '../ipc/handlers/bots';
 import { registerSessionHandlers } from '../ipc/handlers/sessions';
 import { registerSessionQueryHandlers } from '../ipc/handlers/session-queries';
@@ -858,7 +859,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     void registration?.dispose().catch(error => log.write('skill-watch-release', String(error)));
   } });
   const isReportTurn = (id: string) => state.runningSubmissionId(id)?.startsWith('delegation-report-') === true;
-  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true || bots?.isFollowupCheckSession(id) === true;
+  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true || bots?.isFollowupCheckSession(id) === true || bots?.isProactiveWatchSession(id) === true;
   // Scheduled reports recover from their run receipts. A generic continuation
   // would restart the Bot chat without its per-turn tool restriction.
   const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id) && !state.inInterruptWindow(id));
@@ -1227,8 +1228,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const isBotLookAround = Boolean(rendererId && bots?.isLookAroundSession(rendererId));
       const isBotTidyUp = Boolean(rendererId && bots?.isTidyUpSession(rendererId));
       const isBotFollowupCheck = Boolean(rendererId && bots?.isFollowupCheckSession(rendererId));
+      const isBotProactiveWatch = Boolean(rendererId && bots?.isProactiveWatchSession(rendererId));
       if (isBotTidyUp) return [];
-      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator || isBotAutomation) && !isBotLookAround && !isBotFollowupCheck);
+      const filtered = withThreadToolsGate(definitions, (threadToolsEnabled(configRoot) || isBotCoordinator || isBotAutomation) && !isBotLookAround && !isBotFollowupCheck && !isBotProactiveWatch);
       // The summary text has exactly one consumer: the pet surface on screen.
       // While that surface is hidden the tool stays out of the session, so no
       // call can be produced for a display nobody sees. Read per session init,
@@ -1259,6 +1261,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         isBotLookAround,
         hasPeerBots,
         isBotFollowupCheck,
+        isBotProactiveWatch,
       );
       return dynamicTools
         ? dynamicTools.packDefinitions(gatedCatalog, { directNamespaces: isBotCoordinator ? ['threads'] : [] })
@@ -1537,6 +1540,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     context.assertCurrent();
     if (!bots) throw new Error('Bots service is unavailable.');
     return bots.executeReportFollowupCheckTool(args, context.sessionId, () => context.assertCurrent());
+  });
+  dynamicTools.register(BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeReportProactiveWatchTool(args, context.sessionId, () => context.assertCurrent());
   });
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;

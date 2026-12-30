@@ -336,7 +336,9 @@ void (async () => {
       // `computer-use:reset-onboarding-tcc`, `computer-use:shortcuts:borrow`, and
       // `computer-use:shortcuts:restore` in CONTROL_EXCLUSIONS.
       // 934 adds the main renderer's screen-companion:voice-telemetry transport.
-      assert.equal(channels.size, 934);
+      // 938 adds the four owner Bot Proactive Watch transports (`bots:proactive-watch-suggest-topics`,
+      // `bots:proactive-watch-run-now`, `bots:proactive-watch-stop`, and `bots:proactive-watch-mute`) in CONTROL_EXCLUSIONS.
+      assert.equal(channels.size, 938);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {

@@ -18,7 +18,7 @@ import { formatSymbolicHotkeysPromptLine } from './computer-use/keys';
 import { object, string } from './service-types';
 import { dynamicToolFunctionNames } from '../sessions/dynamic-tools';
 import { resolveAdvisorTarget, resolveOrchestratorTarget, resolveOrchestratorFallbackToMain, resolveFeatureTargets, resolveSessionProvider, type ProviderResolution, type SessionProviderDeps } from './session-provider';
-import { resolveRuntimePolicy, runtimePolicyConfig, type RuntimePolicy } from '../../contracts/runtime-settings';
+import { resolveRuntimePolicy, runtimePolicyConfig, type RuntimePolicy, type WebSearchAccess } from '../../contracts/runtime-settings';
 
 /** The settings keys the composer preferences live under (`composer.rs:18-20`). */
 const GLOBAL_MAIN_MODEL_KEY = 'composer.main_model';
@@ -497,6 +497,7 @@ export interface SessionInitOptions {
   threadId?: string | null;
   hasProject?: boolean;
   runtimePolicyOverride?: RuntimePolicy;
+  webSearchAccessOverride?: WebSearchAccess;
   collaborationMode?: 'plan' | 'default';
   /** Lock a coordinator/internal Bot session to default work, plan, and goal modes. */
   forceDefaultWorkMode?: boolean;

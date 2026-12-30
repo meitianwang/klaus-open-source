@@ -51,6 +51,7 @@ import {
 } from './BotWorkerModelPicker'
 import { FieldInfoButton } from './FieldInfoButton'
 import { BotFollowupChecksSection } from './BotFollowupChecksSection'
+import { BotProactiveWatchSection } from './BotProactiveWatchSection'
 import { BotStandingRulesEditor } from './BotStandingRulesEditor'
 import {
   changeNeedsYouCustomInput,
@@ -382,6 +383,22 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
         : {}),
       ...(patch.tidyUp
         ? { tidyUp: { ...pendingPatchRef.current.tidyUp, ...patch.tidyUp } }
+        : {}),
+      ...(patch.proactiveWatch
+        ? {
+          proactiveWatch: {
+            ...pendingPatchRef.current.proactiveWatch,
+            ...patch.proactiveWatch,
+            ...(patch.proactiveWatch.sources
+              ? {
+                sources: {
+                  ...pendingPatchRef.current.proactiveWatch?.sources,
+                  ...patch.proactiveWatch.sources,
+                },
+              }
+              : {}),
+          },
+        }
         : {}),
     }
     if (mode === 'hold') return
@@ -1178,6 +1195,16 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               ) : null}
             </div>
           </div>
+
+          <BotProactiveWatchSection
+            bot={bot}
+            snapshot={snap.activityByBotId[botId]?.proactiveWatch}
+            connectors={snap.activityByBotId[botId]?.connectors ?? []}
+            onPatchConfig={watchPatch => {
+              markDirty('proactiveWatch')
+              queueBotPatch({ proactiveWatch: watchPatch }, 'immediate')
+            }}
+          />
         </section>
 
         <div className={styles.panelFooterActions}>

@@ -196,4 +196,32 @@ export function registerBotsHandlers(registry: ChannelRegistry, service: BotsSer
     context.assertCurrent?.();
     return result as unknown as Json;
   }, 'bots');
+
+  registry.register('bots:proactive-watch-suggest-topics', async context => {
+    assertMainWindow(context);
+    const result = service.suggestProactiveWatchTopics(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
+  }, 'bots');
+
+  registry.register('bots:proactive-watch-run-now', async context => {
+    assertMainWindow(context);
+    const result = await service.runProactiveWatchNow(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
+  }, 'bots');
+
+  registry.register('bots:proactive-watch-stop', async context => {
+    assertMainWindow(context);
+    const result = await service.stopProactiveWatch(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
+  }, 'bots');
+
+  registry.register('bots:proactive-watch-mute', async context => {
+    assertMainWindow(context);
+    const result = service.muteProactiveWatch(payload(context));
+    context.assertCurrent?.();
+    return result as unknown as Json;
+  }, 'bots');
 }

@@ -253,7 +253,7 @@ export function createMobileRuntime(deps: {
       const filtered = page.rows.map(object).filter(row => {
         const id = string(row.id);
         const role = string(row.botRole);
-        if (role === 'look-around' || role === 'tidy-up' || role === 'group-member' || role === 'followup-check') return false;
+        if (role === 'look-around' || role === 'tidy-up' || role === 'group-member' || role === 'followup-check' || role === 'proactive-watch') return false;
         if (id && deps.bots?.isCatalogHiddenSession(id)) return false;
         return true;
       });
@@ -264,7 +264,7 @@ export function createMobileRuntime(deps: {
       const row = await deps.sessions.catalogRow(id, { signal: context.signal, priority });
       if (!row) return null;
       const role = string(object(row).botRole);
-      if (role === 'look-around' || role === 'tidy-up' || role === 'group-member' || role === 'followup-check') return null;
+      if (role === 'look-around' || role === 'tidy-up' || role === 'group-member' || role === 'followup-check' || role === 'proactive-watch') return null;
       return row;
     }),
     catalogVisible: id => deps.sessions.isCatalogVisible(id) && !deps.bots?.isCatalogHiddenSession(id),

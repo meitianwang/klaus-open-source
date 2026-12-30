@@ -222,7 +222,7 @@ interface NewSessionOptions {
    *  any later cwd rebind. */
   projectRoot?: string | null;
   friendScope?: FriendSessionScope;
-  runtimePolicyOverride?: import('../../contracts/runtime-settings').RuntimePolicy; collaborationMode?: 'plan' | 'default'; hostMetadata?: Record<string, Json>;
+  runtimePolicyOverride?: import('../../contracts/runtime-settings').RuntimePolicy; webSearchAccessOverride?: import('../../contracts/runtime-settings').WebSearchAccess; collaborationMode?: 'plan' | 'default'; hostMetadata?: Record<string, Json>;
   friendConversationGroup?: FriendConversationGroup;
   modelOverride?: string;
   /** Copy model, source, thinking level and Fast-mode preferences from an existing local conversation without copying runtime policies or work modes. */
@@ -2155,7 +2155,7 @@ export class SessionService {
       const resolved = profile?.resolved ? runtimeConfigValues(profile) : undefined;
       if (!resolved) throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine returned no effective session configuration');
       const config = object(built.init.config) ?? {};
-      const requested = applyRuntimeSettings(built.init, resolved, options.rendererId, this.configRoot, scoped ? friendPolicyOverride : options.runtimePolicyOverride);
+      const requested = applyRuntimeSettings(built.init, resolved, options.rendererId, this.configRoot, scoped ? friendPolicyOverride : options.runtimePolicyOverride, options.webSearchAccessOverride);
       if (!isScreenCompanion && this.deps.runtimePolicyProjection?.applies(options.rendererId)) {
         const effective = await this.deps.runtimePolicyProjection.project(options.rendererId, requested.policy);
         applyEffectiveRuntimePolicy(built.init, effective, resolved);
@@ -3662,6 +3662,7 @@ export class SessionService {
       threadId: rendererId,
       hasProject: requested !== null || workspaceId !== undefined,
       runtimePolicyOverride: options.runtimePolicyOverride,
+      ...(options.webSearchAccessOverride ? { webSearchAccessOverride: options.webSearchAccessOverride } : {}),
       collaborationMode: isBotCoordinator ? 'default' : options.collaborationMode,
       ...(isBotCoordinator ? { forceDefaultWorkMode: true } : {}),
       ...(isScreenCompanion ? { screenCompanion: true } : {}),

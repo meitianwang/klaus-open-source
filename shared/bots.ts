@@ -11,8 +11,14 @@
 
 import { deviceIdentity, parseDeviceIdentity } from '../contracts/desktop-remote';
 import type { BotStandingRulesConfig } from './bot-standing-rules';
+import type {
+  BotProactiveWatchConfig,
+  BotProactiveWatchPatch,
+  BotProactiveWatchSnapshot,
+} from './bot-proactive-watch';
 
 export * from './bot-standing-rules';
+export * from './bot-proactive-watch';
 
 export const LOCAL_WORKER_HOST_ID = 'local';
 
@@ -285,6 +291,7 @@ export interface BotRecord {
   disabledConnectors: string[];
   lookAround: BotLookAroundConfig;
   tidyUp?: BotTidyUpConfig;
+  proactiveWatch?: BotProactiveWatchConfig;
   homeSessionId: string | null;
   createdAt: number;
   updatedAt: number;
@@ -323,6 +330,7 @@ export interface BotCreateInput {
   disabledConnectors?: string[];
   lookAround?: BotLookAroundPatch;
   tidyUp?: BotTidyUpPatch;
+  proactiveWatch?: BotProactiveWatchPatch;
   templateId?: BotTemplateId;
 }
 
@@ -347,6 +355,7 @@ export interface BotUpdateInput {
   disabledConnectors?: string[];
   lookAround?: BotLookAroundPatch;
   tidyUp?: BotTidyUpPatch;
+  proactiveWatch?: BotProactiveWatchPatch;
 }
 
 export interface BotMemorySnapshot {
@@ -451,6 +460,7 @@ export interface BotActivitySnapshot {
   upNext?: BotUpNextSnapshot;
   tidyUp?: BotTidyUpState;
   followupChecks?: import('./bot-followup-checks').BotFollowupChecksSnapshot;
+  proactiveWatch?: BotProactiveWatchSnapshot;
 }
 
 export * from './bot-followup-checks';
