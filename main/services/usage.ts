@@ -55,6 +55,35 @@ export interface UsageDeps {
   /** Clock injection keeps cache and cooldown checks deterministic. */
   now?: () => number;
 }
+function transportFailureLabel(error: unknown, cleaned: string): string | undefined {
+  const codes: string[] = [];
+  const messages: string[] = cleaned ? [cleaned] : [];
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 5 && cursor && typeof cursor === 'object'; depth++) {
+    const rec = cursor as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && rec.code) codes.push(rec.code.toUpperCase());
+    if (typeof rec.message === 'string' && rec.message) messages.push(rec.message);
+    cursor = rec.cause;
+  }
+  for (const code of codes) {
+    if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return 'timeout';
+    if (code === 'ECONNRESET' || code === 'ECONNABORTED' || code === 'EPIPE' || code === 'UND_ERR_SOCKET') return 'connection reset';
+    if (code === 'ECONNREFUSED') return 'connection refused';
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'DNS error';
+    if (code === 'ENETUNREACH' || code === 'EHOSTUNREACH') return 'network unreachable';
+    if (code.startsWith('ERR_TLS_') || code.startsWith('CERT_') || code === 'DEPTH_ZERO_SELF_SIGNED_CERT' || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE') return 'TLS error';
+  }
+  for (const text of messages) {
+    if (/timed?\s*out|\btimeout\b/iu.test(text)) return 'timeout';
+    if (/connection reset|reset by peer|forcibly closed|connection aborted|broken pipe|socket hang up|connection closed before message completed|incomplete message|unexpected eof|early eof/iu.test(text)) return 'connection reset';
+    if (/connection refused|actively refused/iu.test(text)) return 'connection refused';
+    if (/network(?: is)? unreachable|host(?: is)? unreachable|no route to host/iu.test(text)) return 'network unreachable';
+    if (/dns error|failed to lookup address|no such host|name or service not known|nodename nor servname/iu.test(text)) return 'DNS error';
+    if (/\btls\b|\bssl\b|certificate|handshake/iu.test(text)) return 'TLS error';
+  }
+  return undefined;
+}
+
 const finite = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 function extraCreditUsage(value: unknown): JsonObject | undefined {
   const row = object(value);
@@ -1187,7 +1216,7 @@ export class UsageService {
     const qwenworkStatus = /^QwenWork (?:account-context|quota usage) request failed \(HTTP (\d{3})\)$/u.exec(cleaned);
     if (qwenworkStatus) return `Usage request failed (HTTP ${qwenworkStatus[1]})`;
     if (/^cursor_[a-z_]+$/u.test(cleaned)) return cleaned;
-    if (/^(?:Usage request failed \(HTTP \d+\)|Invalid usage (?:response|endpoint))$/u.test(cleaned)) return cleaned;
+    if (/^(?:Usage request failed \((?:HTTP \d+|connection reset|connection refused|DNS error|TLS error|network unreachable)\)|Invalid usage (?:response|endpoint))$/u.test(cleaned)) return cleaned;
     if (cleaned === 'Usage request failed (timeout)') return 'Usage request timed out; check your network or proxy';
     if (cleaned === 'Claude login needs renewal; sign in again') return cleaned;
     if (/DPAPI-encrypted credential/iu.test(cleaned)) return 'windows_dpapi_credentials_not_migrated';
@@ -1199,6 +1228,9 @@ export class UsageService {
     if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError' && !this.abort.signal.aborted)) return 'Usage request timed out; check your network or proxy';
     const antigravity = /\b(antigravity_[a-z0-9_]+|model_context_window_exceeded)\b/u.exec(message)?.[1];
     if (antigravity) return antigravity;
+    const transport = transportFailureLabel(error, cleaned);
+    if (transport === 'timeout') return 'Usage request timed out; check your network or proxy';
+    if (transport) return `Usage request failed (${transport})`;
     return 'Usage request failed; check your network connection and retry';
   }
   private async claude(): Promise<JsonObject> {

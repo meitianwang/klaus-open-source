@@ -870,7 +870,10 @@ export function registerUsageCacheTests(h: Harness): void {
     }
   });
 
-  h.test('UsageService preserves proxy guard, DPAPI/credential, HTTP status, and timeout failures', async () => {
+  h.test('UsageService preserves proxy guard, DPAPI/credential, HTTP status, transport category, and timeout failures', async () => {
+    const econnresetCause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    const fetchReset = new TypeError('fetch failed');
+    (fetchReset as { cause?: unknown }).cause = econnresetCause;
     const cases: Array<{ thrown: unknown; expected: string }> = [
       { thrown: new Error('proxy_guard_blocked'), expected: 'proxy_guard_blocked' },
       { thrown: new Error('app-server rpc error -32603: Proxy protection blocked the request because the configured proxy is disconnected'), expected: 'proxy_guard_blocked' },
@@ -879,7 +882,14 @@ export function registerUsageCacheTests(h: Harness): void {
       { thrown: new Error('windows_credentials_key_conflict'), expected: 'windows_credentials_key_conflict' },
       { thrown: new Error('windows_credential_encryption_unavailable'), expected: 'windows_credential_encryption_unavailable' },
       { thrown: new Error('app-server rpc error -32603: Usage request failed (HTTP 403)'), expected: 'Usage request failed (HTTP 403)' },
+      { thrown: new Error('app-server rpc error -32603: Usage request failed (HTTP 503)'), expected: 'Usage request failed (HTTP 503)' },
+      { thrown: new Error('Usage request failed (connection reset)'), expected: 'Usage request failed (connection reset)' },
+      { thrown: new Error('Usage request failed (connection refused)'), expected: 'Usage request failed (connection refused)' },
+      { thrown: new Error('Usage request failed (DNS error)'), expected: 'Usage request failed (DNS error)' },
+      { thrown: new Error('Usage request failed (TLS error)'), expected: 'Usage request failed (TLS error)' },
+      { thrown: fetchReset, expected: 'Usage request failed (connection reset)' },
       { thrown: new Error('Usage request failed (timeout)'), expected: 'Usage request timed out; check your network or proxy' },
+      { thrown: new Error('generic network failure'), expected: 'Usage request failed; check your network connection and retry' },
     ];
     for (const item of cases) {
       const usage = service({ request: async () => { throw item.thrown; } });
@@ -887,6 +897,31 @@ export function registerUsageCacheTests(h: Harness): void {
         const result = await usage.query('chat-err', { force: true });
         assertEqual(provider(result).state, 'error', `state is error for ${item.expected}`);
         assertEqual(provider(result).error, item.expected, `preserves error "${item.expected}"`);
+      } finally {
+        usage.close();
+      }
+    }
+
+    // Per-account Claude usage errors from the engine must preserve transport and HTTP categories verbatim.
+    for (const accountError of [
+      'Usage request failed (HTTP 403)',
+      'Usage request failed (HTTP 503)',
+      'Usage request failed (connection reset)',
+      'Usage request failed (connection refused)',
+      'Usage request failed (timeout)',
+    ]) {
+      const usage = service({
+        request: async () => ({
+          signedIn: true,
+          accounts: [{ id: 'a', label: 'a', state: 'error', error: accountError }],
+        }),
+      });
+      try {
+        const result = await usage.query('chat-acct-err', { force: true });
+        const expected = accountError === 'Usage request failed (timeout)'
+          ? 'Usage request timed out; check your network or proxy'
+          : accountError;
+        assertEqual(provider(result).error, expected, `per-account preserves "${expected}"`);
       } finally {
         usage.close();
       }

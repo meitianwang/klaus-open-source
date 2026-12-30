@@ -310,11 +310,31 @@ export function renderUsageExtra(extraUsage: ExtraCreditUsage | undefined, env?:
     + `<div class="usage-meta">${esc(translate('usage_extra_billing'))}</div></div>`
 }
 
+export function commonUsageErrorText(error: string, translate: (key: string) => string): string | undefined {
+  if (error === 'Usage request failed (HTTP 403)') return translate('usage_error_forbidden')
+  const httpMatch = /^Usage request failed \(HTTP (\d{3})\)$/u.exec(error)
+  if (httpMatch) {
+    const status = Number(httpMatch[1])
+    const key = status >= 500 && status <= 599 ? 'usage_error_server' : 'usage_error_http'
+    return translate(key).replace(/\{status\}/g, httpMatch[1]!)
+  }
+  if (error === 'Usage request timed out; check your network or proxy' || error === 'Usage request failed (timeout)') {
+    return translate('usage_error_timeout')
+  }
+  if (error === 'Usage request failed (connection reset)') return translate('usage_error_connection_reset')
+  if (error === 'Usage request failed (connection refused)') return translate('usage_error_connection_refused')
+  if (error === 'Usage request failed (DNS error)') return translate('usage_error_dns')
+  if (error === 'Usage request failed (TLS error)') return translate('usage_error_tls')
+  if (error === 'Usage request failed (network unreachable)') return translate('usage_error_network_unreachable')
+  if (error === 'Usage request failed; check your network connection and retry') return translate('usage_error_network')
+  return undefined
+}
+
 export function claudeUsageErrorText(error: string, env?: UsageRenderEnv) {
   const translate = env?.tt ?? defaultTt
   if (error === 'Claude login needs renewal; sign in again' || error === 'Usage request failed (HTTP 401)') return translate('usage_claude_login_required')
   if (error === 'Usage request failed (HTTP 429)') return translate('usage_claude_rate_limited')
-  return knownModelSourceErrorText(error, translate, 'subscription') || error
+  return commonUsageErrorText(error, translate) || knownModelSourceErrorText(error, translate, 'subscription') || error
 }
 
 export function renderUsageProvider(
@@ -406,8 +426,13 @@ export function renderUsageSnapshot(snapshot: UsageSnapshotPayload, env?: UsageR
     if (key) data = { ...data, error: translate(key) }
   }
   if (data.error) {
-    const known = knownModelSourceErrorText(data.error, translate, mode)
-    if (known) data = { ...data, error: known }
+    const common = commonUsageErrorText(data.error, translate)
+    if (common) {
+      data = { ...data, error: common }
+    } else {
+      const known = knownModelSourceErrorText(data.error, translate, mode)
+      if (known) data = { ...data, error: known }
+    }
   }
   const nameKey = (USAGE_MODE_PROVIDER_KEYS as Record<string, string>)[mode]
   const name = nameKey ? translate(nameKey) : ((USAGE_PRESET_MODE_NAMES as Record<string, string>)[mode] || mode)

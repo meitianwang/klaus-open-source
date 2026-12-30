@@ -25,13 +25,25 @@ const renderer = usageRenderer()
 test('subscription renewal and usage throttling stay distinct and localized per account', () => {
   for (const language of ['en', 'zh'] as const) {
     const localized = usageRenderer(key => I18N[language][key] || key, language)
-    for (const [error, key] of [
+    for (const [error, key, expectedText] of [
       ['Claude login needs renewal; sign in again', 'usage_claude_login_required'],
       ['Usage request failed (HTTP 401)', 'usage_claude_login_required'],
       ['Usage request failed (HTTP 429)', 'usage_claude_rate_limited'],
+      ['Usage request failed (HTTP 403)', 'usage_error_forbidden'],
+      ['Usage request failed (HTTP 503)', 'usage_error_server', I18N[language].usage_error_server.replace('{status}', '503')],
+      ['Usage request failed (HTTP 502)', 'usage_error_server', I18N[language].usage_error_server.replace('{status}', '502')],
+      ['Usage request timed out; check your network or proxy', 'usage_error_timeout'],
+      ['Usage request failed (timeout)', 'usage_error_timeout'],
+      ['Usage request failed (connection reset)', 'usage_error_connection_reset'],
+      ['Usage request failed (connection refused)', 'usage_error_connection_refused'],
+      ['Usage request failed (DNS error)', 'usage_error_dns'],
+      ['Usage request failed (TLS error)', 'usage_error_tls'],
+      ['Usage request failed (network unreachable)', 'usage_error_network_unreachable'],
+      ['Usage request failed; check your network connection and retry', 'usage_error_network'],
       ['proxy_guard_blocked', 'proxy_guard_blocked'],
       ['windows_dpapi_credentials_not_migrated', 'auth_err_windows_dpapi_not_migrated'],
-    ]) {
+    ] as Array<[string, string, string?]>) {
+      const expected = expectedText ?? I18N[language][key]
       const snapshot = { mode: 'subscription', provider: {
         state: 'error', error, accounts: [
           { id: 'a', state: 'error', error },
@@ -39,12 +51,12 @@ test('subscription renewal and usage throttling stay distinct and localized per 
         ],
       } }
       const html = localized.renderUsageSnapshot(snapshot)
-      expect(html).toContain(I18N[language][key])
+      expect(html).toContain(expected)
       expect(html).not.toContain(error)
       expect(html).toContain('82%')
       expect(snapshot.provider.error).toBe(error)
       const single = localized.renderUsageSnapshot({ mode: 'subscription', provider: { state: 'error', error } })
-      expect(single).toContain(I18N[language][key])
+      expect(single).toContain(expected)
     }
   }
 })
