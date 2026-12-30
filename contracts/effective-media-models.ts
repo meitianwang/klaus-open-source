@@ -14,6 +14,11 @@ export type GoogleMediaSource = typeof GOOGLE_MEDIA_SOURCES[number];
 export function isGoogleMediaSource(source: unknown): source is GoogleMediaSource {
   return source === 'gemini' || source === 'vertex';
 }
+/** Virtual credentialId that binds Gemini media generation to the standalone Gemini API Key model source. */
+export const GEMINI_SOURCE_MEDIA_CREDENTIAL_ID = 'source:gemini';
+export function isGeminiSourceMediaCredential(source: GoogleMediaSource, credentialId: unknown): boolean {
+  return source === 'gemini' && credentialId === GEMINI_SOURCE_MEDIA_CREDENTIAL_ID;
+}
 export const VERTEX_VEO_MODEL = 'veo-3.1-generate-001';
 export const GOOGLE_MEDIA_MODELS = {
   image: { gemini: ['gemini-nano-banana-3'], vertex: ['gemini-nano-banana-3'] },

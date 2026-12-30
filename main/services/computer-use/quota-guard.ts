@@ -229,6 +229,7 @@ function defaultModelForSource(source: string, provider: Record<string, unknown>
     subscription: 'claude-sonnet-4-5',
     codex: 'gpt-5',
     antigravity: 'gemini-2.5-flash',
+    gemini: 'gemini-2.5-flash',
     kimi: 'kimi-k2.5',
     zhipu: 'glm-4.5v',
     minimax: 'MiniMax-M1',

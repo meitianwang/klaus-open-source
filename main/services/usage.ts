@@ -1188,6 +1188,11 @@ export class UsageService {
         case 'minimax': provider = minimaxUsage(await this.deps.request('minimax/usage', {}, this.abort.signal)); break;
         case 'zhipu': provider = zhipuUsage(await this.deps.request('zhipu/usage', {}, this.abort.signal)); break;
         case 'ark': provider = arkUsage(await this.deps.request('ark/usage', {}, this.abort.signal)); break;
+        case 'gemini': {
+          const status = object(await this.deps.request('gemini/status', {}, this.abort.signal));
+          provider = status.loggedIn === true ? { state: 'ok' } : { state: 'signed_out' };
+          break;
+        }
         case 'custom': {
           const rows = await this.deps.models(this.abort.signal); this.abort.signal.throwIfAborted();
           const models = rows.map(object).filter(row =>

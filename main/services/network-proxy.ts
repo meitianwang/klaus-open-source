@@ -60,6 +60,7 @@ const SOURCE_PROBE_URLS: Record<string, string> = {
   subscription: 'https://api.anthropic.com/v1/messages',
   codex: 'https://chatgpt.com/backend-api/codex/models',
   antigravity: 'https://cloudcode-pa.googleapis.com/',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/models',
   cursor: 'https://api2.cursor.sh/',
   trae: 'https://api.trae.cn/',
   kiro: 'https://codewhisperer.us-east-1.amazonaws.com/',
@@ -490,6 +491,12 @@ export class NetworkProxyService {
       effectiveUseProxyForSource(config, 'codex', this.cachedInternationalSources);
     await this.applyToSession(this.getOrCreatePartition('subscription'), config.mode, subProxied, endpoint, bypass).catch(() => {});
     await this.applyToSession(this.getOrCreatePartition('channel'), config.mode, config.channels, endpoint, bypass).catch(() => {});
+  }
+
+  /** Whether the effective network policy routes a model source through the proxy. */
+  useProxyForSource(source: string): boolean {
+    this.ensureLoaded();
+    return effectiveUseProxyForSource(this.cachedConfig, source, this.cachedInternationalSources);
   }
 
   /** Custom models have their own route; never inherit a subscription or browser toggle. */

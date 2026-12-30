@@ -42,6 +42,38 @@ export function registerFeatureSettingsTests(h: Harness, freshRoot: () => string
     models = [];
     assertEqual(object(object(await invoke(registry, 'settings:music-selection:get')).availability).vertex, false, 'deleted entry disconnects');
   });
+  h.test('Google Gemini media can bind source:gemini when standalone Gemini API Key is configured and tracks sign-out', async () => {
+    const registry = new ChannelRegistry();
+    const root = freshRoot();
+    let geminiState: JsonObject = { loggedIn: false };
+    registerModelFeatureHandlers(registry, {
+      configRoot: root,
+      models: async () => [],
+      sourceStatus: async source => (source === 'gemini' ? geminiState : { loggedIn: false }),
+      onSettingsChanged: () => {},
+    });
+
+    // Reject binding source:gemini while signed out or using a non-official Base URL.
+    assertEqual(object(await invoke(registry, 'settings:image-gen:set', { source: 'gemini', credentialId: 'source:gemini' })).ok, false, 'reject source:gemini when signed out');
+    geminiState = { loggedIn: true, apiBase: 'https://proxy.example.invalid' };
+    assertEqual(object(await invoke(registry, 'settings:image-gen:set', { source: 'gemini', credentialId: 'source:gemini' })).ok, false, 'reject source:gemini with custom base URL');
+
+    // Vertex never accepts source:gemini.
+    geminiState = { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com' };
+    assertEqual(object(await invoke(registry, 'settings:image-gen:set', { source: 'vertex', credentialId: 'source:gemini', projectId: 'demo-project' })).ok, false, 'vertex rejects source:gemini');
+
+    // Official Gemini API Key binds cleanly across all four kinds and exposes readiness without leaking secrets.
+    for (const kind of ['image', 'video', 'audio', 'music']) {
+      assertEqual(object(await invoke(registry, `settings:${kind}-gen:set`, { source: 'gemini', credentialId: 'source:gemini' })).ok, true, `bind source:gemini for ${kind}`);
+      const ready = object(await invoke(registry, `settings:${kind}-selection:get`));
+      assertEqual(object(ready.availability).gemini, true, `${kind} ready with source:gemini`);
+      assert(!/source:gemini|generativelanguage\.googleapis\.com/.test(JSON.stringify(ready)), 'no binding metadata in catalog');
+    }
+
+    // Signing out immediately marks gemini media unavailable.
+    geminiState = { loggedIn: false };
+    assertEqual(object(object(await invoke(registry, 'settings:music-selection:get')).availability).gemini, false, 'sign-out disconnects source:gemini');
+  });
   h.test('speech excludes custom endpoints and retires saved custom selections without a default model', async () => {
     const root = freshRoot(), registry = new ChannelRegistry();
     registerSettingsHandlers(registry, { configRoot: root, request: async () => ({}), onSettingsChanged: () => {}, sourceStatus: async () => ({ loggedIn: false }) });

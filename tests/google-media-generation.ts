@@ -138,4 +138,61 @@ export function registerGoogleMediaTests(h: Harness) {
       equal(submits, 2); equal(f.generated.length, 0);
     } finally { await f.close(); }
   });
+  h.test('source:gemini reuses the standalone Gemini API Key and proxy toggle across all four media kinds', async () => {
+    for (const kind of ['image', 'video', 'music', 'audio'] as const) {
+      const file = { image: png, music: mp3, video: mp4, audio: wav }[kind];
+      const useProxy = kind !== 'audio';
+      let modelReads = 0, credReads = 0;
+      const calls: { url: string; viaProxy: boolean; key: string | null }[] = [];
+      const f = await mediaFixture({ deps: { google: {
+        models: async () => { modelReads++; return []; },
+        credential: async () => { credReads++; return 'never-used'; },
+        geminiSource: async () => ({ configured: true, apiKey: 'standalone-gemini-key', baseUrl: 'https://generativelanguage.googleapis.com', useProxy }),
+        fetch: async (url, init, viaProxy) => {
+          calls.push({ url, viaProxy, key: new Headers(init.headers).get('x-goog-api-key') });
+          return Response.json(kind === 'music' || kind === 'video' ? interaction(kind === 'music' ? 'audio' : 'video', file) : inline(file));
+        },
+      } } });
+      try {
+        ({ image: f.select, video: f.selectVideo, music: f.selectMusic, audio: f.selectAudio })[kind]('gemini');
+        equal(object(f.features.setMedia(kind, { source: 'gemini', credentialId: 'source:gemini' })).ok, true);
+        const result = await f.service.execute(`generate_${kind}`, kind === 'music' ? { prompt: 'piano' }
+          : kind === 'audio' ? { text: 'Hello' }
+          : { prompt: 'Waves' }, f.context());
+        equal(object(result).success, true, resultText(result));
+        deepEqual(await readFile(f.generated[0]!.paths[0]!), file);
+        equal(modelReads, 0); equal(credReads, 0);
+        equal(calls.length, 1);
+        equal(calls[0]!.key, 'standalone-gemini-key');
+        equal(calls[0]!.viaProxy, useProxy);
+        ok(!JSON.stringify(result).includes('standalone-gemini-key'));
+      } finally { await f.close(); }
+    }
+  });
+  h.test('source:gemini surfaces clear errors when signed out or using a custom Base URL, and never binds Vertex', async () => {
+    let configured = false;
+    let baseUrl: string | undefined;
+    let calls = 0;
+    const f = await mediaFixture({ deps: { google: {
+      models: async () => [],
+      credential: async () => '',
+      geminiSource: async () => ({ configured, ...(configured ? { apiKey: 'standalone-gemini-key' } : {}), ...(baseUrl ? { baseUrl } : {}), useProxy: true }),
+      fetch: async () => { calls++; return Response.json(inline(wav)); },
+    } } });
+    try {
+      f.selectAudio('gemini');
+      f.features.setMedia('audio', { source: 'gemini', credentialId: 'source:gemini' });
+      match(resultText(await f.service.execute('generate_audio', { text: 'Hi' }, f.context())), /not configured or has been signed out/i);
+      configured = true;
+      baseUrl = 'https://proxy.example.invalid';
+      match(resultText(await f.service.execute('generate_audio', { text: 'Hi' }, f.context())), /official service endpoint/i);
+      equal(calls, 0);
+
+      // Vertex must never accept the standalone Gemini API Key virtual ID.
+      f.selectAudio('vertex');
+      f.features.setMedia('audio', { source: 'vertex', credentialId: 'source:gemini', projectId: 'demo-project' });
+      match(resultText(await f.service.execute('generate_audio', { text: 'Hi' }, f.context())), /missing or has changed provider/i);
+      equal(calls, 0);
+    } finally { await f.close(); }
+  });
 }

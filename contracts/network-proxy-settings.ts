@@ -28,6 +28,7 @@ export const OVERSEAS_MODEL_SOURCES = [
   'subscription',
   'codex',
   'antigravity',
+  'gemini',
   'cursor',
   'kiro',
 ] as const;

@@ -655,7 +655,7 @@ export async function callOnDeviceRead(hostId: string | null, channel: string, a
   }
 }
 
-const AUTH_CHANNEL_PREFIX = /^(?:auth:|codex-auth:|cursor-auth:|qoder-auth:|trae-auth:|kiro-auth:|antigravity-auth:|qwenwork-auth:|workbuddy-auth:|kimi-auth:|bailian-auth:|minimax-auth:|zhipu-auth:|ark-auth:)/
+const AUTH_CHANNEL_PREFIX = /^(?:auth:|codex-auth:|cursor-auth:|qoder-auth:|trae-auth:|kiro-auth:|antigravity-auth:|gemini-auth:|qwenwork-auth:|workbuddy-auth:|kimi-auth:|bailian-auth:|minimax-auth:|zhipu-auth:|ark-auth:)/
 const LOCAL_ONLY_CHANNEL_PREFIX = /^(?:settings:|klausAuth:|keymap:|klaus:hooks:|permission:rules:|computer-use:|computer-use-pip:|storage:|profile:|featureGates:|onboardingGuide:|friends:|collaboration:|app:|updater:|system:|voice:|site-references:|end-resources:|power:)/
 
 // A session switch changes currentDevice before the window detaches its old

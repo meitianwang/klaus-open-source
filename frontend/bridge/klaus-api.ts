@@ -2069,6 +2069,16 @@ expose('klaus', {
     consoleLogout: () => call('ark-auth:console-logout'),
   },
 
+  // Official Gemini API Key source. Verifies against /v1beta/models and stores
+  // the key in OS credential storage (Keychain / DPAPI) when available.
+  geminiAuth: {
+    status: () => call('gemini-auth:status'),
+    setApiKey: (apiKey: string, baseUrl?: string) =>
+      call('gemini-auth:set-api-key', baseUrl ? { apiKey, baseUrl } : { apiKey }),
+    logout: () => call('gemini-auth:logout'),
+    models: () => call('gemini-auth:models'),
+  },
+
   // The quota popover follows the active conversation or the new-chat default.
   usage: {
     subscriptions: (sessionId?: string | null, options?: { force?: boolean }) => {

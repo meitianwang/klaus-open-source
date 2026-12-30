@@ -11,6 +11,14 @@ import { readAntigravityCredential } from './antigravity-credential';
 import { readTraeCredential, readTraeLoginDevice } from './trae-credential';
 import { readKiroCredential } from './kiro-credential';
 import { readCursorClientVersion } from './cursor-client-version';
+import {
+  clearEncryptedGeminiApiKey,
+  electronGeminiSecretCipher,
+  hasEncryptedGeminiApiKey,
+  readEncryptedGeminiApiKey,
+  writeEncryptedGeminiApiKey,
+  type GeminiSecretCipher,
+} from './gemini-api-key-store';
 import type { CursorCredentialSnapshot, LocalCursorCredential } from '../native/credentials';
 import { type EngineRequest, type JsonObject, object, string, errorMessage, SerialMutations } from './service-types';
 
@@ -41,6 +49,7 @@ export interface SubscriptionAuthDeps extends OAuthWindowHooks {
   codexAuthUrl?: string;
   appVersion?: string;
   cursorClientVersion?: () => Promise<string | undefined>;
+  geminiSecretCipher?: GeminiSecretCipher;
   log?: (kind: string, detail: string) => void;
 }
 const CLAUDE_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
@@ -209,6 +218,7 @@ export class SubscriptionAuthService {
   private cursorSnapshotHash?: string;
   private cursorReadoption?: Promise<boolean>;
   private cursorLoginFlow?: { flowId: string; epoch: number };
+  private geminiHydrateInflight?: Promise<boolean>;
   private closed = false;
   private closing?: Promise<void>;
   constructor(readonly deps: SubscriptionAuthDeps) {
@@ -1589,6 +1599,118 @@ export class SubscriptionAuthService {
       const result = object(await this.deps.request('ark/logout', {}));
       await this.deps.onAuthChanged({ signedOut: true }); return result;
     });
+  }
+
+  private geminiCipher(): GeminiSecretCipher {
+    return this.deps.geminiSecretCipher ?? electronGeminiSecretCipher;
+  }
+
+  /**
+   * Decrypt the OS-secured Gemini API key (`gemini-api-key.bin`) and hydrate it
+   * into the running engine's in-memory credential store without a network round-trip.
+   */
+  async hydrateGeminiApiKey(): Promise<boolean> {
+    if (this.geminiHydrateInflight) return this.geminiHydrateInflight;
+    const task = (async (): Promise<boolean> => {
+      const stored = readEncryptedGeminiApiKey(this.configRoot, this.geminiCipher());
+      if (!stored) return false;
+      const params: JsonObject = {
+        apiKey: stored.apiKey,
+        persistSecret: false,
+        hydrate: true,
+      };
+      if (stored.apiBase) params.baseUrl = stored.apiBase;
+      const result = object(await this.deps.request('gemini/setApiKey', params));
+      return result.loggedIn === true;
+    })();
+    this.geminiHydrateInflight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.geminiHydrateInflight === task) this.geminiHydrateInflight = undefined;
+    }
+  }
+
+  async geminiStatus(): Promise<Json> {
+    let status = object(await this.deps.request('gemini/status', {}));
+    if (status.loggedIn !== true && hasEncryptedGeminiApiKey(this.configRoot)) {
+      const hydrated = await this.hydrateGeminiApiKey().catch(() => false);
+      if (hydrated) {
+        status = object(await this.deps.request('gemini/status', {}));
+      }
+    }
+    const hasSecure = hasEncryptedGeminiApiKey(this.configRoot);
+    return {
+      ...status,
+      ...(hasSecure ? { storage: 'secure' } : {}),
+    };
+  }
+
+  /**
+   * Verify and store an official Gemini API key.
+   *
+   * When OS credential encryption (macOS Keychain / Windows DPAPI / Linux Secret
+   * Service) is available, the key is stored encrypted in `gemini-api-key.bin`
+   * and kept only in engine memory (`persistSecret: false`), so the engine's
+   * `gemini-api-key.json` contains only non-secret metadata.
+   */
+  async geminiSetApiKey(apiKey: string, baseUrl?: string): Promise<Json> {
+    return this.writes.run(async (): Promise<Json> => {
+      const cipher = this.geminiCipher();
+      const useSecureStore = cipher.isAvailable();
+      const params: JsonObject = {
+        apiKey,
+        persistSecret: !useSecureStore,
+      };
+      const trimmedBase = baseUrl?.trim();
+      if (trimmedBase) params.baseUrl = trimmedBase;
+      const result = object(await this.deps.request('gemini/setApiKey', params));
+      if (useSecureStore) {
+        try {
+          const savedBase = string(result.apiBase) || trimmedBase || undefined;
+          writeEncryptedGeminiApiKey(
+            this.configRoot,
+            savedBase ? { apiKey, apiBase: savedBase } : { apiKey },
+            cipher,
+          );
+        } catch (error) {
+          await this.deps.request('gemini/logout', {}).catch(() => undefined);
+          throw error;
+        }
+      } else {
+        clearEncryptedGeminiApiKey(this.configRoot);
+      }
+      await this.deps.onAuthChanged({ source: 'gemini' });
+      return {
+        ...result,
+        storage: useSecureStore ? 'secure' : 'file',
+        secureStorageAvailable: useSecureStore,
+      };
+    });
+  }
+
+  async geminiLogout(): Promise<Json> {
+    return this.writes.run(async (): Promise<Json> => {
+      clearEncryptedGeminiApiKey(this.configRoot);
+      const result = object(await this.deps.request('gemini/logout', {}));
+      await this.deps.onAuthChanged({ signedOut: true, source: 'gemini' });
+      return result;
+    });
+  }
+
+  async geminiModels(): Promise<Json> {
+    if (hasEncryptedGeminiApiKey(this.configRoot)) {
+      await this.hydrateGeminiApiKey().catch(() => false);
+    }
+    const project = (result: JsonObject) => (Array.isArray(result.models) ? result.models : []).map(value => {
+      const row = object(value), key = string(row.key), label = string(row.display_name) || key;
+      return { ...row, id: key, name: label, description: string(row.description) || label };
+    });
+    try {
+      return { ok: true, models: project(object(await this.deps.request('gemini/models', { read: 'warm' }))) };
+    } catch (error) {
+      return { ok: false, error: errorMessage(error), models: [] };
+    }
   }
 }
 

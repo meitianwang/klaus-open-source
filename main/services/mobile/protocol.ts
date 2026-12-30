@@ -42,7 +42,7 @@ export interface MobileAccount { token: string; userId: string }
 const MOBILE_CHANNEL_PREFIX = /^channel '[^']+' failed:\s*/u;
 const MOBILE_RPC_PREFIX = /^app-server rpc error -?\d+:\s*/u;
 const MOBILE_INTERNAL_STAGE_PREFIX = /^administrator approval requirements failed:\s*/i;
-const MOBILE_PROVIDER_CODE_PATTERN = /\b((?:antigravity|cursor|kiro|trae|workbuddy|kimi|bailian|minimax|zhipu|ark|qoder|qwenwork|claude_cli|codex_cli|local_claude|text_completion)_[a-z0-9_]+|model_context_window_exceeded|proxy_guard_blocked|credential_[a-z0-9_]+)\b/iu;
+const MOBILE_PROVIDER_CODE_PATTERN = /\b((?:antigravity|gemini|cursor|kiro|trae|workbuddy|kimi|bailian|minimax|zhipu|ark|qoder|qwenwork|claude_cli|codex_cli|local_claude|text_completion)_[a-z0-9_]+|model_context_window_exceeded|proxy_guard_blocked|credential_[a-z0-9_]+)\b/iu;
 const MOBILE_AUTH_PROSE_PATTERN = /OAuth token refresh failed|OAuth refresh failed|refresh_token_invalidated|login_expired|Your session has ended|credential (?:is )?(?:missing|invalid|no longer stored)|requires (?:re-?)?login|not (?:logged in|signed in|authenticated)|holds no signed-in account/i;
 const MOBILE_NETWORK_PROSE_PATTERN = /timed? ?out|\btimeout\b|connection (?:refused|reset|closed|failed)|network (?:is )?unreachable|ECONN[A-Z]+|ENOTFOUND|EAI_AGAIN|dns (?:lookup )?(?:failed|error)/i;
 
@@ -71,6 +71,7 @@ export function extractMobileProviderCode(raw: string): string | undefined {
 
 function mobileProviderDisplayName(code: string): string | undefined {
   if (code.startsWith('antigravity_')) return 'Antigravity';
+  if (code.startsWith('gemini_')) return 'Gemini API Key';
   if (code.startsWith('cursor_')) return 'Cursor';
   if (code.startsWith('kiro_')) return 'Kiro';
   if (code.startsWith('trae_')) return 'TRAE';
@@ -112,8 +113,14 @@ export function friendlyMobileErrorMessage(raw: string, explicitProviderCode?: s
     if (code === 'antigravity_proxy_blocked' || code === 'proxy_guard_blocked') {
       return 'Network proxy protection blocked this request. Check your proxy settings on desktop.';
     }
-    if (code === 'antigravity_region_unsupported' || code === 'trae_local_region_unsupported') {
+    if (code === 'antigravity_region_unsupported' || code === 'gemini_region_unsupported' || code === 'trae_local_region_unsupported') {
       return 'This model service is not available in the current region. Check your proxy settings or switch models.';
+    }
+    if (code === 'gemini_key_rejected') {
+      return 'Gemini API Key was rejected. Check or replace your API key on desktop.';
+    }
+    if (code === 'gemini_base_url_invalid') {
+      return 'The custom Gemini API base URL is invalid. Check your settings on desktop.';
     }
     if (code === 'workbuddy_ip_limited') {
       return 'WorkBuddy blocked the current IP address. Check your network or proxy settings on desktop.';

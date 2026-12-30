@@ -1,4 +1,4 @@
-import { GOOGLE_MEDIA_MODELS, GOOGLE_MEDIA_SOURCES, isGoogleMediaSource, supportsGoogleMediaEndpoint, validVertexProject, configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_MEDIA_MODELS, type EffectiveMediaModelCatalog, type EffectiveMediaModelOption, type MediaModelKind } from '../../contracts/effective-media-models';
+import { GOOGLE_MEDIA_MODELS, GOOGLE_MEDIA_SOURCES, isGeminiSourceMediaCredential, isGoogleMediaSource, supportsGoogleMediaEndpoint, validVertexProject, configuredMediaModel, mediaPreferenceFields, SUBSCRIPTION_MEDIA_MODELS, type EffectiveMediaModelCatalog, type EffectiveMediaModelOption, type MediaModelKind } from '../../contracts/effective-media-models';
 import { providerCapabilities, type ProviderCapabilities } from '../../contracts/provider-capabilities';
 import { ModelFeatureSettings, IMAGE_SELECTION_SOURCES, VIDEO_SELECTION_SOURCES, AUDIO_SELECTION_SOURCES, MUSIC_SELECTION_SOURCES } from './model-features';
 import { object, string, type JsonObject } from './service-types';
@@ -6,6 +6,7 @@ import { object, string, type JsonObject } from './service-types';
 /** Project only public model identities; account keys and endpoints never enter catalog rows. */
 export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFeatureSettings, deps: {
   models?: () => Promise<unknown[]>;
+  sourceStatus?: (source: string) => Promise<unknown>;
   signedIn(source: string): Promise<boolean>;
   capabilities(source: string): Promise<ProviderCapabilities>;
 }): Promise<EffectiveMediaModelCatalog & { availability: Record<string, boolean>; config?: unknown }> {
@@ -17,13 +18,32 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
   const currentBySource: Record<string, EffectiveMediaModelCatalog['current']> = {};
   const appendGoogle = async () => {
     let entries: unknown[] | undefined;
+    let geminiState: JsonObject | undefined;
     for (const source of GOOGLE_MEDIA_SOURCES) {
       const config = object(features.getMedia(kind, { source }));
       const modelId = configuredMediaModel(kind, source, config);
-      if (config.credentialId && !entries) entries = await deps.models?.().catch(() => []) ?? [];
-      const connected = (id: string) => Boolean(config.credentialId && (source !== 'vertex' || validVertexProject(string(config.projectId)))
-        && entries?.some(row => object(row).provider === source && object(row).id === config.credentialId
-          && supportsGoogleMediaEndpoint(source, id, object(row).baseUrl)));
+      const usesStandaloneGemini = isGeminiSourceMediaCredential(source, config.credentialId);
+      if (usesStandaloneGemini) {
+        if (!geminiState) {
+          if (deps.sourceStatus) {
+            geminiState = object(await deps.sourceStatus('gemini').catch(() => ({})));
+          } else {
+            geminiState = { loggedIn: await deps.signedIn('gemini').catch(() => false) };
+          }
+        }
+      } else if (config.credentialId && !entries) {
+        entries = await deps.models?.().catch(() => []) ?? [];
+      }
+      const connected = (id: string) => {
+        if (usesStandaloneGemini) {
+          const loggedIn = geminiState?.needsLogin !== true && geminiState?.needsReimport !== true
+            && (geminiState?.loggedIn === true || geminiState?.logged_in === true || geminiState?.authenticated === true);
+          return Boolean(loggedIn && supportsGoogleMediaEndpoint(source, id, geminiState?.apiBase));
+        }
+        return Boolean(config.credentialId && (source !== 'vertex' || validVertexProject(string(config.projectId)))
+          && entries?.some(row => object(row).provider === source && object(row).id === config.credentialId
+            && supportsGoogleMediaEndpoint(source, id, object(row).baseUrl)));
+      };
       const models: readonly string[] = GOOGLE_MEDIA_MODELS[kind][source];
       availability[source] = models.includes(modelId) && connected(modelId);
       currentBySource[source] = { source, modelId };

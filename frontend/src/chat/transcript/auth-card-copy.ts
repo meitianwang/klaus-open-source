@@ -123,6 +123,15 @@ export function authCardCopy(mode?: string, reason?: string): AuthCardCopy {
         action: 'open-settings',
         switchTo: 'subscription',
       }
+    case 'gemini':
+      return {
+        titleKey: 'auth_card_gemini_title',
+        hintKey: 'auth_card_gemini_hint',
+        primaryKey: 'auth_primary_gemini',
+        secondaryKey: 'auth_secondary_custom',
+        action: 'open-settings',
+        switchTo: 'subscription',
+      }
     default:
       return {
         titleKey: 'auth_card_custom_title',

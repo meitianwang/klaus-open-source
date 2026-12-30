@@ -328,7 +328,9 @@ void (async () => {
       // 922 adds the six owner Screen Companion realtime voice transports in CONTROL_EXCLUSIONS.
       // 923 adds `session:search-index-status`, the read-only search index progress
       // indicator displayed inside the command palette.
-      assert.equal(channels.size, 923);
+      // 927 adds `gemini-auth:status`, `gemini-auth:set-api-key`, `gemini-auth:logout`,
+      // and `gemini-auth:models` on the `geminiAuth` control surface.
+      assert.equal(channels.size, 927);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {
@@ -378,7 +380,8 @@ void (async () => {
       // Outbound proxy routing and diagnostics add `networkProxy` (73).
       // Resident Bot summary reads and scoped `notificationPolicy` updates add `bot` (74)
       // through `@bot.*` special handlers while keeping full `bots:*` IPC channels excluded.
-      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 74);
+      // Direct official Gemini API Key sign-in adds `geminiAuth` (75).
+      assert.equal(new Set(CONTROL_SURFACES.map(surface => surface.key)).size, 75);
     });
     await h.test('model control cannot grant itself preview access or acquire the owner activity projection', async () => {
       const preview = JSON.parse(await readFile(join(root, 'contracts/vectors/artifact-preview-access-vectors.json'), 'utf8')).controlAccess;

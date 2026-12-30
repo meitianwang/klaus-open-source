@@ -63,6 +63,7 @@ export const DESKTOP_REMOTE_CHANNELS = [
   'bailian-auth:status', 'bailian-auth:models',
   'codex-auth:status', 'codex-auth:models',
   'cursor-auth:status', 'cursor-auth:models',
+  'gemini-auth:status', 'gemini-auth:models',
   'kimi-auth:status', 'kimi-auth:models',
   'kiro-auth:status', 'kiro-auth:models',
   'minimax-auth:status', 'minimax-auth:models',

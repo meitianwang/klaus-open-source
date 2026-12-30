@@ -183,6 +183,7 @@ import { ComposerPredictions, COMPOSER_PREDICTIONS_ENABLED_KEY } from '../servic
 import { registerDraftPolishHandlers } from '../ipc/handlers/draft-polish';
 import { DraftPolishService } from '../services/draft-polish';
 import { registerAuthHandlers } from '../ipc/handlers/auth';
+import { readStoredGeminiApiKey } from '../services/gemini-api-key-store';
 import { SessionConfiguration } from '../sessions/configuration';
 import { AcknowledgedPush } from '../ipc/delivery';
 import { RendererSubscriptions } from '../ipc/subscriptions';
@@ -851,7 +852,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     log: (kind, detail) => log.write(kind, detail),
   });
   const modelSourceStatus = async (source: string) => source === 'subscription' ? account.subscriptions.claudeStatus()
-    : source === 'codex' ? account.codexStatus() : request(`${source}/status`, {});
+    : source === 'codex' ? account.codexStatus()
+      : source === 'gemini' ? account.subscriptions.geminiStatus()
+        : request(`${source}/status`, {});
   networkProxy = new NetworkProxyService({
     configRoot,
     request: (method, params) => sessions.request(method, object(params) ?? {}),
@@ -1173,6 +1176,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       setImmediate(() => {
         if (!closing && accountReady) {
           void networkProxy?.syncToEngine().catch(error => log.write('network-proxy', String(error)));
+          void account.subscriptions.hydrateGeminiApiKey().catch(error => log.write('gemini-auth', String(error)));
         }
       });
       if (!pluginRestartRequired) return;
@@ -2823,7 +2827,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const catalogRefreshInflight = new Map<string, Promise<void>>();
   const catalogRefreshLastAt = new Map<string, number>();
   const FORCE_CATALOG_REFRESH_SOURCES = new Set(['codex', 'cursor', 'antigravity']);
-  const WARM_CATALOG_REFRESH_SOURCES = new Set(['qoder', 'qwenwork', 'workbuddy', 'kimi', 'bailian', 'minimax', 'zhipu', 'ark', 'kiro', 'trae']);
+  const WARM_CATALOG_REFRESH_SOURCES = new Set(['qoder', 'qwenwork', 'workbuddy', 'kimi', 'bailian', 'minimax', 'zhipu', 'ark', 'gemini', 'kiro', 'trae']);
   const refreshSourceModelCatalogInBackground = (
     rawSource: string,
     refreshOptions?: { force?: boolean; signedOut?: boolean },
@@ -2925,6 +2929,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(() => networkProxy.close());
   networkProxy.startSystemWatcher();
   void networkProxy.syncToEngine().catch(error => log.write('network-proxy', String(error)));
+  void account.subscriptions.hydrateGeminiApiKey().catch(error => log.write('gemini-auth', String(error)));
   composerPredictions = new ComposerPredictions({
     // Only a covered subscription reads remote configuration; every other account
     // runs the prompt this app ships, so neither dependency gates the feature.
@@ -3028,6 +3033,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const value = object(await client.requestWithTimeout('model/credential/read', { id }, 15_000));
         if (client.isClosed() || sessions.engine()?.client !== client || value?.error) throw new Error('Credential unavailable');
         return typeof value?.apiKey === 'string' ? value.apiKey.trim() : '';
+      },
+      geminiSource: async signal => {
+        signal.throwIfAborted();
+        const useProxy = networkProxy!.useProxyForSource('gemini');
+        const stored = readStoredGeminiApiKey(configRoot);
+        if (!stored?.apiKey) return { configured: false, useProxy };
+        return { configured: true, apiKey: stored.apiKey, ...(stored.apiBase ? { baseUrl: stored.apiBase } : {}), useProxy };
       },
       fetch: (url, init, useProxy) => networkProxy!.customModelFetch(url, init, useProxy),
     },

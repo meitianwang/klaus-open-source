@@ -1,4 +1,4 @@
-import { configuredMediaModel, isGoogleMediaModel, VERTEX_VEO_MODEL, supportsGoogleMediaEndpoint, validVertexProject, type GoogleMediaSource } from '../../../contracts/effective-media-models';
+import { configuredMediaModel, isGeminiSourceMediaCredential, isGoogleMediaModel, VERTEX_VEO_MODEL, supportsGoogleMediaEndpoint, validVertexProject, type GoogleMediaSource } from '../../../contracts/effective-media-models';
 import { defaultUseProxyForCustomEndpoint } from '../../../contracts/network-proxy-settings';
 import { object, string, type JsonObject } from '../service-types';
 import { LIMITS, type GeneratedFile, type GenerationInput, type MediaKind } from './contract';
@@ -6,9 +6,17 @@ import { MediaGenerationError, MediaGenerationTimeout } from './errors';
 import { base64Bytes, jsonPost, MediaHttp, mediaHttpFailure, wait } from './http';
 import { audioFile, imageFile, videoFile, type ProviderOptions } from './providers';
 
+export interface GoogleMediaSourceCredential {
+  configured: boolean;
+  apiKey?: string;
+  baseUrl?: string;
+  useProxy: boolean;
+}
+
 export interface GoogleMediaAccess {
   models(): Promise<unknown[]>;
   credential(id: string, signal: AbortSignal): Promise<string>;
+  geminiSource?(signal: AbortSignal): Promise<GoogleMediaSourceCredential>;
   fetch(url: string, init: RequestInit, useProxy: boolean): Promise<Response>;
 }
 
@@ -25,6 +33,25 @@ export async function googleMediaConnection(access: GoogleMediaAccess, source: G
   const model = configuredMediaModel(kind, source, config);
   if (!isGoogleMediaModel(kind, source, model)) invalid('Choose a supported generation model in Settings → Multimodal Models.');
   if (!id || source === 'vertex' && !validVertexProject(project)) invalid('Select a saved API key and enter the required cloud project in Settings → Multimodal Models.');
+  if (isGeminiSourceMediaCredential(source, id)) {
+    const resolved = access.geminiSource
+      ? await access.geminiSource(signal).catch(() => invalid('Could not read the Gemini API Key model source. Check Model Sources → Gemini API Key and system credential storage.'))
+      : undefined;
+    current();
+    if (!resolved?.configured || !resolved.apiKey) {
+      return invalid('Gemini API Key is not configured or has been signed out. Add your key in Settings → Model Sources → Gemini API Key, or select another key in Settings → Multimodal Models.');
+    }
+    if (!supportsGoogleMediaEndpoint(source, model, resolved.baseUrl)) {
+      return invalid('This generation route requires the official service endpoint. Clear any custom Base URL in Settings → Model Sources → Gemini API Key, or select another key in Settings → Multimodal Models.');
+    }
+    const key = resolved.apiKey;
+    const useProxy = resolved.useProxy;
+    const http = new MediaHttp(async (url, init) => {
+      current();
+      return access.fetch(String(url), { ...init, headers: { ...init?.headers, 'x-goog-api-key': key } }, useProxy);
+    }, requestMs ?? (kind !== 'video' ? LIMITS.audioMs : model === VERTEX_VEO_MODEL ? LIMITS.requestMs : LIMITS.videoMs));
+    return { source, model, project, http };
+  }
   const rows = await access.models(); current();
   const row = rows.map(object).find(entry => entry.id === id && entry.provider === source);
   if (!row) return invalid('The selected API key entry is missing or has changed provider. Select it again in Settings → Multimodal Models.');

@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 923,
+    "registeredInvoke": 927,
     "registeredPush": 107,
     "roles": 16
   },
@@ -532,6 +532,10 @@
         "friends:set-receiver",
         "friends:set-remark",
         "friends:share-qr-card",
+        "gemini-auth:logout",
+        "gemini-auth:models",
+        "gemini-auth:set-api-key",
+        "gemini-auth:status",
         "git:branches",
         "git:checkout",
         "git:commit-paths",

@@ -404,7 +404,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setMainModel",
         "channel": "session:set-main-model",
-        "args": "{ mode: string (an id from mainModelOptions, or 'auto'), source?: 'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', sessionId?: string, updateDefaults?: boolean } — changes the model and source of one conversation atomically (pass updateDefaults:false to leave the default for future conversations unchanged); omit sessionId to change only that default",
+        "args": "{ mode: string (an id from mainModelOptions, or 'auto'), source?: 'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'gemini'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', sessionId?: string, updateDefaults?: boolean } — changes the model and source of one conversation atomically (pass updateDefaults:false to leave the default for future conversations unchanged); omit sessionId to change only that default",
         "confirm": false,
         "currentSession": true
       },
@@ -2634,7 +2634,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "usage",
         "channel": "usage:subscriptions",
-        "args": "{ sessionId?: string, source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', force?: boolean } — defaults to this conversation's active model source; pass source:'all' or a specific source name for a strictly read-only inspection of sign-in health and remaining quota across configured sources without switching models or opening renewal tabs",
+        "args": "{ sessionId?: string, source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'gemini'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', force?: boolean } — defaults to this conversation's active model source; pass source:'all' or a specific source name for a strictly read-only inspection of sign-in health and remaining quota across configured sources without switching models or opening renewal tabs",
         "confirm": false,
         "currentSession": true
       }
@@ -3229,6 +3229,47 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "logout",
         "channel": "minimax-auth:logout",
+        "args": "",
+        "confirm": true,
+        "currentSession": false
+      }
+    ],
+    "manualHeading": "模型来源",
+    "panel": [
+      "settings",
+      "models"
+    ]
+  },
+  {
+    "key": "geminiAuth",
+    "about": "Official Gemini API Key sign-in: verifies a Google AI Studio / Gemini Developer API key against /v1beta/models, stores it in OS credential storage (Keychain / DPAPI) when available, and routes through the built-in overseas proxy by default.",
+    "reads": [
+      {
+        "action": "status",
+        "channel": "gemini-auth:status",
+        "args": "",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "models",
+        "channel": "gemini-auth:models",
+        "args": "",
+        "confirm": false,
+        "currentSession": false
+      }
+    ],
+    "writes": [
+      {
+        "action": "setApiKey",
+        "channel": "gemini-auth:set-api-key",
+        "args": "{ apiKey: string (an official Gemini API key), baseUrl?: string (optional custom API base URL; defaults to https://generativelanguage.googleapis.com) }",
+        "confirm": true,
+        "currentSession": false
+      },
+      {
+        "action": "logout",
+        "channel": "gemini-auth:logout",
         "args": "",
         "confirm": true,
         "currentSession": false

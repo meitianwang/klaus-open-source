@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 923,
+    "invokeDeclared": 927,
     "pushDeclared": 107
   },
   "rows": [
@@ -1578,6 +1578,22 @@
     },
     {
       "channel": "friends:share-qr-card",
+      "kind": "invoke"
+    },
+    {
+      "channel": "gemini-auth:logout",
+      "kind": "invoke"
+    },
+    {
+      "channel": "gemini-auth:models",
+      "kind": "invoke"
+    },
+    {
+      "channel": "gemini-auth:set-api-key",
+      "kind": "invoke"
+    },
+    {
+      "channel": "gemini-auth:status",
       "kind": "invoke"
     },
     {

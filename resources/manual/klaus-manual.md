@@ -690,8 +690,8 @@ Claude 多账号分别保留身份和请求签名；Antigravity 支持 Gemini 4 
 
 ### 使用 Google API
 
-1. 在「设置 → 模型来源 → 自定义 API Key」添加对应服务商的模型，或使用已有条目。端点留空或用官方服务根地址，不支持转发网关。沿用条目的网络设置，默认走代理，受全局开关控制。
-2. 在「设置 → 多模态模型」为每种能力选择 Google Gemini 或 Google Vertex，再按名称选择对应条目，点击「保存」。只保存引用，不复制密钥。删除条目后需要重新选择，不会自动改用其他账号。
+1. **Google Gemini** 可直接复用「设置 → 模型来源 → Gemini API Key」里已保存的密钥（自动沿用它的网络代理设置，填一次即可同时用于聊天与多模态），也可以选用「模型来源 → 自定义 API Key」中的 Google Gemini 条目；**Google Vertex** 则在「自定义 API Key」添加对应条目。端点均须留空或使用官方服务根地址，不支持转发网关。
+2. 在「设置 → 多模态模型」为每种能力选择 Gemini API Key 或 Google Vertex，再选择要绑定的密钥来源（或条目），点击「保存」。只保存引用，不复制密钥。退出独立源或删除条目后需要重新配置，不会自动改用其他账号。
 3. Vertex 还要填写 Google Cloud 项目 ID 或项目编号，启用结算和 Vertex AI API，使用绑定服务账号且有相应权限的授权密钥。此入口不读取本机 ADC，也不支持无项目的 Express 密钥。除 Veo 外，Vertex 使用 global 端点。
 
 | 能力 | Google Gemini | Google Vertex |

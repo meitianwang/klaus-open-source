@@ -40,6 +40,7 @@ const KNOWN_SOURCE_PREFIXES = new Set([
   'qwenwork',
   'workbuddy',
   'antigravity',
+  'gemini',
   'trae',
   'kiro',
   'kimi',
@@ -53,7 +54,7 @@ const KNOWN_SOURCE_PREFIXES = new Set([
 const BRAND_VISUALS: Record<ModelBrand, BrandVisual> = {
   claude: { logo: 'import-claude-logo.png', shades: ['#d97757', '#e5987d', '#b85b3d'] },
   openai: { logo: 'codex-logo.png', shades: ['#10a37f', '#34bd9a', '#0c7c60'] },
-  gemini: { shades: ['#3b82f6', '#60a5fa', '#2563eb'] },
+  gemini: { logo: 'gemini-logo.svg', shades: ['#3b82f6', '#60a5fa', '#2563eb'] },
   qwen: { logo: 'qwen-logo.png', shades: ['#6366f1', '#818cf8', '#4f46e5'] },
   deepseek: { logo: 'deepseek-logo.png', shades: ['#0ea5e9', '#38bdf8', '#0284c7'] },
   kimi: { logo: 'kimi-icon-rounded-corner.png', shades: ['#f59e0b', '#fbbf24', '#d97706'] },
@@ -167,6 +168,7 @@ function sourceToBrand(source: string): ModelBrand {
     case 'qoder': return 'qoder'
     case 'qwenwork': return 'qwen'
     case 'antigravity': return 'antigravity'
+    case 'gemini': return 'gemini'
     case 'trae': return 'trae'
     case 'kiro': return 'kiro'
     case 'kimi': return 'kimi'

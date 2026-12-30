@@ -26,6 +26,7 @@ export const AUTH_CHANNELS = [
   'zhipu-auth:status', 'zhipu-auth:set-api-key', 'zhipu-auth:logout', 'zhipu-auth:models',
   'ark-auth:status', 'ark-auth:set-api-key', 'ark-auth:logout', 'ark-auth:models',
   'ark-auth:console-login', 'ark-auth:console-status', 'ark-auth:console-logout',
+  'gemini-auth:status', 'gemini-auth:set-api-key', 'gemini-auth:logout', 'gemini-auth:models',
   'auth:status', 'auth:login', 'auth:logout', 'auth:switch-account', 'auth:import-local',
   'codex-auth:start', 'codex-auth:poll', 'codex-auth:logout', 'codex-auth:import-local', 'qoder-auth:import-local',
 ] as const;
@@ -446,6 +447,15 @@ export function registerAuthHandlers(registry: ChannelRegistry, deps: AccountDep
   }, 'auth');
   registry.register('ark-auth:console-status', async () => object(await deps.request('ark/consoleStatus', {})), 'auth');
   registry.register('ark-auth:console-logout', async () => object(await deps.request('ark/consoleLogout', {})), 'auth');
+  registry.register('gemini-auth:status', () => service.subscriptions.geminiStatus(), 'auth');
+  registry.register('gemini-auth:set-api-key', async ctx => {
+    const payload = object(ctx.args[0]);
+    const apiKey = requiredString(payload.apiKey, 'apiKey');
+    const baseUrl = typeof payload.baseUrl === 'string' && payload.baseUrl.trim() ? payload.baseUrl.trim() : undefined;
+    return service.subscriptions.geminiSetApiKey(apiKey, baseUrl);
+  }, 'auth');
+  registry.register('gemini-auth:logout', () => service.subscriptions.geminiLogout(), 'auth');
+  registry.register('gemini-auth:models', () => service.subscriptions.geminiModels(), 'auth');
   if (deps.loginWindow) {
     registry.register('klausAuth:loginWindow', async ctx => {
       const active = object(ctx.args[0]).active;

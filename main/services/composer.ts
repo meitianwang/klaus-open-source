@@ -907,7 +907,9 @@ export class ComposerService {
                       ? 'zhipu/models'
                       : source === 'ark'
                         ? 'ark/models'
-                        : 'qoder/models';
+                        : source === 'gemini'
+                          ? 'gemini/models'
+                          : 'qoder/models';
     // The tier settings page passes 'cached': a stale-while-revalidate read so
     // the pane paints from whatever catalog is at hand instead of waiting on a
     // live fetch. Pickers keep the default warm read.

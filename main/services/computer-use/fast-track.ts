@@ -31,6 +31,7 @@ export const SAME_SOURCE_VISION_FAST_CANDIDATES: Readonly<Record<string, readonl
   codex: ['gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-luna'],
   subscription: ['haiku'],
   antigravity: ['gemini-flash', 'flash'],
+  gemini: ['gemini-2.5-flash', 'gemini-flash', 'flash'],
   cursor: ['flash', 'haiku', 'mini', 'terra'],
   qoder: ['fast', 'efficient', 'qfmodel'],
   qwenwork: ['flash', 'qwen3.8-flash', 'deepseek-flash', 'minimax-m3.1-flash'],

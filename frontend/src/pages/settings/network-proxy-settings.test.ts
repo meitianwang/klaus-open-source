@@ -85,8 +85,8 @@ describe('network proxy contracts and settings helpers', () => {
     expect(defaultUseProxyForSource('trae')).toBe(false)
 
     const baseConfig = normalizeNetworkProxyConfig({ mode: 'manual', host: '127.0.0.1', port: 7890 })
-    expect(summarizeBuiltinSourcesProxy(baseConfig, new Set())).toEqual({ proxied: 5, direct: 9 })
-    expect(summarizeBuiltinSourcesProxy(baseConfig, new Set(['bailian', 'kimi']))).toEqual({ proxied: 7, direct: 7 })
+    expect(summarizeBuiltinSourcesProxy(baseConfig, new Set())).toEqual({ proxied: 6, direct: 9 })
+    expect(summarizeBuiltinSourcesProxy(baseConfig, new Set(['bailian', 'kimi']))).toEqual({ proxied: 8, direct: 7 })
 
     const directConfig = normalizeNetworkProxyConfig({ ...baseConfig, mode: 'direct' })
     for (const source of ALL_BUILTIN_MODEL_SOURCES) {

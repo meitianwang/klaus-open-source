@@ -96,6 +96,14 @@ export const AUTH_ERROR_KEYS: Record<string, string> = {
   ark_key_rejected: 'auth_err_ark_key_rejected',
   ark_api_key_empty: 'auth_err_ark_api_key_empty',
   ark_region_unknown: 'auth_err_ark_region_unknown',
+
+  gemini_key_rejected: 'auth_err_gemini_key_rejected',
+  gemini_api_key_empty: 'auth_err_gemini_api_key_empty',
+  gemini_base_url_invalid: 'auth_err_gemini_base_url_invalid',
+  gemini_region_unsupported: 'auth_err_gemini_region_unsupported',
+  gemini_rate_limited: 'auth_err_gemini_rate_limited',
+  gemini_not_signed_in: 'auth_err_gemini_not_signed_in',
+  gemini_network_error: 'auth_err_gemini_network_error',
   claude_cli_credentials_invalid: 'auth_err_local_invalid',
   codex_cli_auth_invalid: 'auth_err_local_invalid',
   qoder_client_credentials_invalid: 'auth_err_local_invalid',
@@ -171,6 +179,7 @@ const CODE_MODE_PREFIXES: Array<[string, string]> = [
   ['qwenwork_', 'qwenwork'],
   ['workbuddy_', 'workbuddy'],
   ['antigravity_', 'antigravity'],
+  ['gemini_', 'gemini'],
   ['cursor_', 'cursor'],
   ['qoder_', 'qoder'],
   ['trae_', 'trae'],
@@ -193,6 +202,7 @@ const NOT_SIGNED_IN_PROSE: Array<[RegExp, string]> = [
   [/not signed in to a MiniMax M Plan|\bMiniMax M Plan is not signed in/i, 'minimax'],
   [/not signed in to a Zhipu Coding Plan|\bZhipu Coding Plan is not signed in/i, 'zhipu'],
   [/not signed in to an Ark Coding Plan|\bArk Coding Plan is not signed in/i, 'ark'],
+  [/not signed in to Gemini API Key|\bGemini API Key is not configured/i, 'gemini'],
 ]
 
 export function stripTransportEnvelope(raw: string): string {
@@ -279,6 +289,7 @@ export function knownModelSourceErrorText(
 
   const license = /^workbuddy_license_rejected:\d+:(.*)$/u.exec(inner)
   if (license) return `${translate('auth_err_workbuddy_license')} ${license[1]}`.trim()
+  if (/^gemini_network_error(?::|$)/u.test(inner)) return translate('auth_err_gemini_network_error')
 
   const prose = knownEngineSourceProseErrorText(inner, translate, fallbackMode)
   if (prose !== undefined) return prose

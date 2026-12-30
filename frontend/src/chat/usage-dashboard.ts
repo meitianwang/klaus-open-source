@@ -371,6 +371,7 @@ export const USAGE_MODE_PROVIDER_KEYS = {
   qwenwork: 'usage_provider_qwenwork',
   workbuddy: 'usage_provider_workbuddy',
   antigravity: 'usage_provider_antigravity',
+  gemini: 'usage_provider_gemini',
   trae: 'usage_provider_trae',
   kiro: 'usage_provider_kiro',
   kimi: 'usage_provider_kimi',
@@ -506,6 +507,8 @@ export function renderUsageSnapshot(snapshot: UsageSnapshotPayload, env?: UsageR
       body = data.windows && data.windows.length
         ? renderUsageWindows(data, env)
         : `<div class="usage-empty">${esc(translate('ark_usage_console_hint'))}</div>`
+    } else if (mode === 'gemini') {
+      body = `<div class="usage-empty">${esc(translate('gemini_usage_console_hint'))}</div>`
     } else {
       body = `<div class="usage-empty">${esc(translate('usage_byok_metered'))}</div>`
     }

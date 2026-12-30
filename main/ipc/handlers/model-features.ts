@@ -1,7 +1,7 @@
 import type { Json } from '../contract';
 import { providerCapabilities, type ProviderCapabilities } from '../../../contracts/provider-capabilities';
 import { ChannelRegistry } from '../registry';
-import { configuredMediaModel, isGoogleMediaSource, supportsGoogleMediaEndpoint, SUBSCRIPTION_MEDIA_MODELS, type MediaModelKind } from '../../../contracts/effective-media-models';
+import { configuredMediaModel, isGeminiSourceMediaCredential, isGoogleMediaSource, supportsGoogleMediaEndpoint, SUBSCRIPTION_MEDIA_MODELS, type MediaModelKind } from '../../../contracts/effective-media-models';
 import { mediaModelCatalog } from '../../services/media-model-catalog';
 import { ModelFeatureSettings } from '../../services/model-features';
 import { object, string, type JsonObject, type EngineRequest } from '../../services/service-types';
@@ -60,9 +60,21 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
     const requested = payload.source;
     if (isGoogleMediaSource(requested)) {
       const model = configuredMediaModel(kind, requested, { ...object(features.getMedia(kind, { source: requested })), ...payload });
-      if (payload.credentialId !== undefined && !(await deps.models?.())?.some(row => object(row).id === payload.credentialId
-        && object(row).provider === requested && supportsGoogleMediaEndpoint(requested, model, object(row).baseUrl))) {
-        return { ok: false, error: 'Choose a matching API key in Model Sources.' };
+      if (payload.credentialId !== undefined) {
+        if (isGeminiSourceMediaCredential(requested, payload.credentialId)) {
+          const state = deps.sourceStatus ? object(await deps.sourceStatus('gemini').catch(() => ({}))) : {};
+          const loggedIn = state.needsLogin !== true && state.needsReimport !== true
+            && (state.loggedIn === true || state.logged_in === true || state.authenticated === true);
+          if (!loggedIn) {
+            return { ok: false, error: 'Configure your Gemini API Key in Model Sources before binding it here.' };
+          }
+          if (!supportsGoogleMediaEndpoint(requested, model, state.apiBase)) {
+            return { ok: false, error: 'This generation route requires the official service endpoint. Clear any custom Base URL in Model Sources → Gemini API Key.' };
+          }
+        } else if (!(await deps.models?.())?.some(row => object(row).id === payload.credentialId
+          && object(row).provider === requested && supportsGoogleMediaEndpoint(requested, model, object(row).baseUrl))) {
+          return { ok: false, error: 'Choose a matching API key in Model Sources.' };
+        }
       }
     } else if (kind === 'music' || kind === 'image' || kind === 'video') {
       if (!subscriptionModelValid(kind, string(payload.source), payload.model)) return { ok: false, error: 'The selected media model is unavailable.' };
@@ -97,8 +109,8 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   const cachedSignedIn = (source: string): Promise<boolean> => cachedProbe(`status:${source}`, () => signedIn(source))
   const cachedCapabilities = (source: string): Promise<ProviderCapabilities> => cachedProbe(`capabilities:${source}`, () => nativeCapabilities(source))
   const catalog = (kind: MediaModelKind, fresh = false) => mediaModelCatalog(kind, features, fresh
-    ? { models: deps.models, signedIn, capabilities: nativeCapabilities }
-    : { models: deps.models, signedIn: cachedSignedIn, capabilities: cachedCapabilities })
+    ? { models: deps.models, sourceStatus: deps.sourceStatus, signedIn, capabilities: nativeCapabilities }
+    : { models: deps.models, sourceStatus: deps.sourceStatus, signedIn: cachedSignedIn, capabilities: cachedCapabilities })
   const readSelection = async (kind: MediaModelKind): Promise<Json> => await catalog(kind) as unknown as Json;
   const writeSelection = async (kind: MediaModelKind, payload: JsonObject): Promise<Json> => {
     const requested = string(payload.selection).trim();

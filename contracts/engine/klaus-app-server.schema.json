@@ -231,6 +231,130 @@
         "additionalProperties": false
       }
     },
+    "engine/completeMultimodal": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineCompleteMultimodalParams",
+        "description": "A standalone multimodal request identifies a configured source, never credentials.",
+        "type": "object",
+        "required": [
+          "images",
+          "maxOutputTokens",
+          "modelId",
+          "operationId",
+          "prompt",
+          "source",
+          "system"
+        ],
+        "properties": {
+          "images": {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/EngineCompleteMultimodalImage"
+            }
+          },
+          "maxOutputTokens": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "modelId": {
+            "type": "string"
+          },
+          "operationId": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "system": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "definitions": {
+          "EngineCompleteMultimodalImage": {
+            "description": "One inline image sent to standalone multimodal inference.",
+            "type": "object",
+            "required": [
+              "base64",
+              "mimeType"
+            ],
+            "properties": {
+              "base64": {
+                "type": "string"
+              },
+              "detail": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mimeType": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineCompleteMultimodalResult",
+        "type": "object",
+        "required": [
+          "modelId",
+          "source",
+          "text"
+        ],
+        "properties": {
+          "modelId": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "engine/cancelMultimodalCompletion": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "SubscriptionCancelTranscriptionParams",
+        "type": "object",
+        "required": [
+          "operationId"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "SubscriptionCancelTranscriptionResult",
+        "type": "object",
+        "required": [
+          "cancelled"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "session/start": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -3175,6 +3299,45 @@
         }
       }
     },
+    "session/realtimePrewarm": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "RealtimePrewarmParams",
+        "type": "object",
+        "properties": {
+          "authMode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "modelProviderId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "RealtimePrewarmResult",
+        "type": "object",
+        "required": [
+          "throttled",
+          "warmed"
+        ],
+        "properties": {
+          "throttled": {
+            "type": "boolean"
+          },
+          "warmed": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
     "session/realtimeStart": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -3354,6 +3517,20 @@
           "text"
         ],
         "properties": {
+          "imageBase64": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "imageMimeType": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requestId": {
             "type": "string"
           },
@@ -5494,6 +5671,14 @@
           "threadId"
         ],
         "properties": {
+          "aroundTurnId": {
+            "description": "Center the returned turn window around this turn identifier instead of stepping sequentially from the newest or oldest end.",
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "cursor": {
             "default": null,
             "type": [
@@ -5832,6 +6017,251 @@
         "type": "object",
         "properties": {
           "session": true
+        },
+        "additionalProperties": false
+      }
+    },
+    "engine/searchSessions": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineSearchSessionsParams",
+        "description": "Full-text search across persisted main-session rollouts.",
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "archivedOnly": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "budgetMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cwds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "includeArchived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "maxHitsPerSession": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0.0
+          },
+          "operationId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "roles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "sinceMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "untilMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "workdir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspacePaths": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineSearchSessionsResult",
+        "description": "Page of full-text session search hits in exact inner-protocol `SessionSearchHit` shape.",
+        "type": "object",
+        "required": [
+          "backend",
+          "complete",
+          "elapsedMs",
+          "hasMore",
+          "indexState",
+          "items"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "indexState": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": true
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "engine/cancelSessionSearch": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineCancelSessionSearchParams",
+        "description": "Cancel an in-flight `engine/searchSessions` operation by caller-assigned id.",
+        "type": "object",
+        "required": [
+          "operationId"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineCancelSessionSearchResult",
+        "type": "object",
+        "required": [
+          "cancelled"
+        ],
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "engine/searchIndexStatus": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineSearchIndexStatusParams",
+        "description": "Read-only status query for the local session search index.",
+        "type": "object",
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "EngineSearchIndexStatusResult",
+        "type": "object",
+        "required": [
+          "backend",
+          "indexedSessions",
+          "pendingDirty",
+          "state",
+          "totalSessions"
+        ],
+        "properties": {
+          "backend": {
+            "type": "string"
+          },
+          "indexedSessions": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "lastUpdatedAt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "pendingDirty": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "state": {
+            "type": "string"
+          },
+          "totalSessions": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
         },
         "additionalProperties": false
       }
@@ -10543,6 +10973,130 @@
             "type": [
               "string",
               "null"
+            ]
+          }
+        }
+      },
+      "result": true
+    },
+    "gemini/status": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "QoderParams",
+        "description": "`qoder/*` and `qwenwork/*` request params for the calls that take nothing but a correlation id: status, logout, importLocal, loginStart.\n\nThese subscriptions are endpoint state, not session state — a settings page signs in with no session bound — so these carry no session id, like the config and rule-store methods.",
+        "type": "object",
+        "properties": {
+          "submissionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": true
+    },
+    "gemini/setApiKey": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "GeminiApiKeyParams",
+        "description": "`gemini/setApiKey` params: an official Google Gemini API key.\n\nThe desktop host stores the secret in the OS credential store (macOS Keychain / Windows DPAPI) and sets `persistSecret: false` so only non-secret metadata is written to disk while the key stays in engine memory. Setting `hydrate: true` loads a previously stored key into memory on startup or engine restart without making a network round trip.",
+        "type": "object",
+        "required": [
+          "apiKey"
+        ],
+        "properties": {
+          "apiKey": {
+            "type": "string"
+          },
+          "baseUrl": {
+            "description": "Optional custom API base URL. Defaults to `https://generativelanguage.googleapis.com`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hydrate": {
+            "description": "Load the key into engine memory without performing a live catalog check.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "persistSecret": {
+            "description": "Whether the engine should persist the raw key in `gemini-api-key.json`. Defaults to `true` for CLI/headless callers; the desktop host passes `false` once it encrypts the key in OS secure storage.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "submissionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": true
+    },
+    "gemini/logout": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "QoderParams",
+        "description": "`qoder/*` and `qwenwork/*` request params for the calls that take nothing but a correlation id: status, logout, importLocal, loginStart.\n\nThese subscriptions are endpoint state, not session state — a settings page signs in with no session bound — so these carry no session id, like the config and rule-store methods.",
+        "type": "object",
+        "properties": {
+          "submissionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "result": true
+    },
+    "gemini/models": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "QoderModelsParams",
+        "description": "`qoder/models` and `qwenwork/models` params.",
+        "type": "object",
+        "properties": {
+          "read": {
+            "default": "warm",
+            "allOf": [
+              {
+                "$ref": "#/definitions/QoderCatalogRead"
+              }
+            ]
+          },
+          "submissionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "definitions": {
+          "QoderCatalogRead": {
+            "description": "Which catalog read `qoder/models` or `qwenwork/models` performs. The reads are not interchangeable, so the caller states which one it needs rather than getting a cache-freshness knob and hoping.",
+            "oneOf": [
+              {
+                "description": "A picker's read (the default). Signed out is an ERROR, so the picker paints EMPTY and agrees with the settings pane's \"not signed in\" instead of fabricating options from a weeks-old file on disk; a cold start waits briefly for the live catalog for the same reason.",
+                "type": "string",
+                "enum": [
+                  "warm"
+                ]
+              },
+              {
+                "description": "A settings page's read: stale-while-revalidate, falling back to whatever catalog is at hand so the pane paints at once and refreshes behind itself.",
+                "type": "string",
+                "enum": [
+                  "cached"
+                ]
+              }
             ]
           }
         }
@@ -20414,6 +20968,12 @@
               "status": {
                 "$ref": "#/definitions/ThreadGoalStatus"
               },
+              "stopReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "threadId": {
                 "type": "string"
               },
@@ -20645,6 +21205,12 @@
               },
               "status": {
                 "$ref": "#/definitions/ThreadGoalStatus"
+              },
+              "stopReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "threadId": {
                 "type": "string"
@@ -20919,6 +21485,12 @@
               },
               "status": {
                 "$ref": "#/definitions/ThreadGoalStatus"
+              },
+              "stopReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "threadId": {
                 "type": "string"

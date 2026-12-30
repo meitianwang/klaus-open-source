@@ -1660,6 +1660,7 @@ export const BOT_WORKER_MODEL_SOURCES = [
   'qwenwork',
   'workbuddy',
   'antigravity',
+  'gemini',
   'trae',
   'kiro',
   'kimi',

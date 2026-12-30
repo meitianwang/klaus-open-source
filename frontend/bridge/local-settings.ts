@@ -118,6 +118,12 @@ export function localSettingsApi(invoke: Invoke) {
       consoleStatus: () => invoke('ark-auth:console-status'),
       consoleLogout: () => invoke('ark-auth:console-logout'),
     },
+    geminiAuth: {
+      status: () => invoke('gemini-auth:status'),
+      setApiKey: (apiKey: string, baseUrl?: string) => invoke('gemini-auth:set-api-key', baseUrl ? { apiKey, baseUrl } : { apiKey }),
+      logout: () => invoke('gemini-auth:logout'),
+      models: () => invoke('gemini-auth:models'),
+    },
     projects: { list: () => invoke('projects:list') },
     workspaces: { list: () => invoke('workspaces:list') },
     workspace: {

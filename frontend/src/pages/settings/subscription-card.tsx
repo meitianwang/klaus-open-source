@@ -536,6 +536,35 @@ export const SUBSCRIPTION_SOURCES: Record<string, SubscriptionSource> = {
       confirmLogoutKey: 'ark_console_confirm_logout',
     },
   },
+  gemini: {
+    mode: 'gemini',
+    idPrefix: 'gemini-auth',
+    label: 'auth_gemini',
+    api: () => w().klaus.localSettings?.geminiAuth ?? w().klaus.geminiAuth,
+    accountFallback: 'gemini_account_fallback',
+    notLoggedIn: 'gemini_card_not_logged_in',
+    loginLabel: 'gemini_apikey_save',
+    logoutLabel: 'gemini_logout',
+    loginOpening: 'gemini_apikey_saving',
+    confirmLogout: 'gemini_confirm_logout',
+    usageGuidance: 'gemini_usage_guidance',
+    login: async () => {},
+    apiKey: {
+      labelKey: 'gemini_apikey_label',
+      placeholderKey: 'gemini_apikey_placeholder',
+      saveKey: 'gemini_apikey_save',
+      savingKey: 'gemini_apikey_saving',
+      savedKey: 'gemini_apikey_saved',
+      failedPrefixKey: 'gemini_apikey_failed_prefix',
+      consoleLabelKey: 'gemini_apikey_console',
+      consoleUrl: 'https://aistudio.google.com/apikey',
+      host: {
+        kind: 'freeText',
+        baseLabelKey: 'gemini_apikey_base_label',
+        basePlaceholder: 'https://generativelanguage.googleapis.com',
+      },
+    },
+  },
 }
 
 function authCodeText(mode: string, code: string, name: string): string | undefined {
@@ -1021,13 +1050,13 @@ export function SourceProxyGuardStrip({ mode }: { mode: 'subscription' | 'antigr
   )
 }
 
-export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnLogin = true }: { mode: string; reloadSeq: number; reload: () => void; activateModelOnLogin?: boolean }) {
+export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnLogin = true, initialStatus }: { mode: string; reloadSeq: number; reload: () => void; activateModelOnLogin?: boolean; initialStatus?: any }) {
   const t = useT()
   const privacyMode = usePrivacyMode()
   const source = SUBSCRIPTION_SOURCES[mode]
   // Seeded from the cross-remount cache: a remount paints the last known
   // credential state instead of a skeleton, and the read below confirms it.
-  const [status, setStatus] = useState<any>(() => subscriptionStatusCache.get(mode) ?? null)
+  const [status, setStatus] = useState<any>(() => initialStatus ?? subscriptionStatusCache.get(mode) ?? null)
   const [statusMsg, setStatusMsg] = useState('')
   const [logoutError, setLogoutError] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
@@ -1272,7 +1301,7 @@ export function SubscriptionCardBody({ mode, reloadSeq, reload, activateModelOnL
       setStatusMsg(t(spec.savedKey))
       await activateSubscriptionMode(source.mode, reload, undefined, { activateModel: activateModelOnLogin })
     } catch (err: any) {
-      setStatusMsg(t(spec.failedPrefixKey) + (err?.message || String(err)))
+      setStatusMsg(t(spec.failedPrefixKey) + authErrorText(source, err?.message || String(err)))
     } finally {
       setSavingKey(false)
     }
