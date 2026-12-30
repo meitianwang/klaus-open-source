@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Row } from './types';
 
 export interface CompactDslActionDescriptor {
-  kind: 'move' | 'click' | 'drag' | 'scroll' | 'type' | 'key' | 'wait' | 'open_url' | 'open_app' | 'confirm' | 'guide';
+  kind: 'move' | 'click' | 'drag' | 'scroll' | 'type' | 'key' | 'wait' | 'open_url' | 'open_app' | 'focus_app' | 'window_frame' | 'confirm' | 'guide';
   payload: Row;
   requiresConfirmation: boolean;
   rawLine: string;
@@ -295,6 +295,32 @@ export function parseCompactDslLine(line: string): CompactDslActionDescriptor | 
         return { kind: 'open_app', payload: { app }, requiresConfirmation: false, rawLine: normalized };
       }
       return null;
+    }
+    case 'open_app': {
+      if (!rest) return null;
+      return { kind: 'open_app', payload: { app: rest }, requiresConfirmation: false, rawLine: normalized };
+    }
+    case 'open_url': {
+      if (!isSafeHttpUrl(rest)) return null;
+      return { kind: 'open_url', payload: { url: rest.trim() }, requiresConfirmation: false, rawLine: normalized };
+    }
+    case 'focus_app':
+    case 'focus': {
+      if (!rest) return null;
+      return { kind: 'focus_app', payload: { app: rest }, requiresConfirmation: false, rawLine: normalized };
+    }
+    case 'window_frame': {
+      const pos = parseTwoCoords(rest);
+      if (!pos) return null;
+      const size = parseTwoCoords(pos.tail);
+      if (!size || size.x < 120 || size.y < 80) return null;
+      const app = size.tail.trim();
+      return {
+        kind: 'window_frame',
+        payload: { x: pos.x, y: pos.y, width: size.x, height: size.y, ...(app ? { app } : {}) },
+        requiresConfirmation: false,
+        rawLine: normalized,
+      };
     }
     case 'confirm': {
       const firstWs = rest.search(/\s/);
@@ -686,8 +712,23 @@ export class StreamingDslExecutor {
         action: descriptor,
       });
     }
-    if (type === 'companion.dsl.completed') {
-      const responseId = typeof event.responseId === 'string' ? event.responseId : 'default';
+    if (
+      type === 'response.output_text.delta'
+      || type === 'response.text.delta'
+      || type === 'response.companion_dsl.delta'
+      || type === 'conversation.output_transcript.delta'
+    ) {
+      const responseId = typeof event.responseId === 'string'
+        ? event.responseId
+        : (typeof event.response_id === 'string' ? event.response_id : 'default');
+      const delta = typeof event.delta === 'string' ? event.delta : (typeof event.text === 'string' ? event.text : '');
+      if (!delta) return false;
+      return this.pushTextDelta(responseId, delta) > 0;
+    }
+    if (type === 'companion.dsl.completed' || type === 'response.completed' || type === 'response.done') {
+      const responseId = typeof event.responseId === 'string'
+        ? event.responseId
+        : (typeof event.response_id === 'string' ? event.response_id : 'default');
       this.markResponseCompleted(responseId, {
         completedAtMs: typeof event.completedAtMs === 'number' ? event.completedAtMs : Date.now(),
       });

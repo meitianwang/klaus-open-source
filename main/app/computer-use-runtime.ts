@@ -8,7 +8,8 @@ import type { Json } from '../ipc/contract';
 import type { ChannelRegistry } from '../ipc/registry';
 import { registerComputerUseSettingsHandlers } from '../ipc/handlers/computer-use';
 import { registerRecordingHandlers } from '../ipc/handlers/recording';
-import { NativeComputerUse, type CompanionGestureEvent, type ComputerUseHelperCommand, type VirtualInputKeyEvent } from '../native/computer-use';
+import { NativeComputerUse, type CompanionGestureEvent, type ComputerUseHelperCommand, type ForegroundChangedEvent, type VirtualInputKeyEvent } from '../native/computer-use';
+import { stripCompanionActionDsl } from '../services/computer-use/companion-stream-dsl';
 import { ComputerUseAudioRecorder } from '../services/computer-use/audio';
 import { ComputerUsePolicyService, computerUseSafetyForbidden } from '../services/computer-use/policy';
 import { ComputerUseAppDetails } from '../services/computer-use/app-details';
@@ -185,6 +186,24 @@ export function shouldShowComputerUseBanner(options: {
 export async function createComputerUseRuntime(registry: ChannelRegistry, deps: ComputerUseRuntimeDependencies) {
   let nativeOverlayRef: NativeOverlayBridge | undefined;
   let deltaFrameStreamRef: DeltaFrameStreamController | undefined;
+  let connectorRef: ComputerUseConnector | undefined;
+  const foregroundListeners = new Set<(fg: { appName: string; bundleId?: string; windowTitle?: string; windowId?: number; pid?: number; atMs: number }) => void>();
+  let foregroundWatchActive = false;
+  const handleNativeForegroundChanged = (event: ForegroundChangedEvent): void => {
+    const normalized = {
+      appName: event.appName || event.bundleId,
+      ...(event.bundleId ? { bundleId: event.bundleId } : {}),
+      ...(event.windowTitle ? { windowTitle: event.windowTitle.slice(0, 160) } : {}),
+      ...(event.windowId > 0 ? { windowId: event.windowId } : {}),
+      ...(event.pid > 0 ? { pid: event.pid } : {}),
+      atMs: event.atMs,
+    };
+    if (!normalized.appName) return;
+    connectorRef?.setCachedForegroundContext(normalized);
+    for (const listener of foregroundListeners) {
+      try { listener(normalized); } catch { /* ignore subscriber errors */ }
+    }
+  };
   const native: NativeComputerUse = new NativeComputerUse({
     command: deps.command,
     autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
@@ -192,6 +211,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     onCompanionGesture: event => { deps.onCompanionGesture?.(event); },
     onOverlayAction: event => { nativeOverlayRef?.dispatchAction(event); },
     onDeltaFrame: frame => { deltaFrameStreamRef?.handleIncomingFrame(frame); },
+    onForegroundChanged: event => { handleNativeForegroundChanged(event); },
   });
   // The native queue applies auto-unlock when an input job actually enters. A
   // separate task backend keeps that decision permanently false for friend work.
@@ -217,7 +237,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   nativeOverlayRef = nativeOverlay;
   const deltaFrameStream = new DeltaFrameStreamController(backend);
   deltaFrameStreamRef = deltaFrameStream;
-  let connectorRef: ComputerUseConnector | undefined;
   let deltaStreamStartFlight: Promise<void> | undefined;
   const startCompanionDeltaStream = (sessionId: string): Promise<void> => {
     if (closing || process.platform !== 'darwin' || !backend.availability().available) {
@@ -2092,6 +2111,38 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     captureForegroundContext(): Promise<{ appName: string; bundleId?: string; windowTitle?: string } | undefined> {
       return connector.captureForegroundContext();
     },
+    onForegroundChanged(listener: (fg: { appName: string; bundleId?: string; windowTitle?: string; windowId?: number; pid?: number; atMs: number }) => void): () => void {
+      foregroundListeners.add(listener);
+      return () => { foregroundListeners.delete(listener); };
+    },
+    async setForegroundWatch(enabled: boolean): Promise<{ enabled: boolean; watching?: boolean }> {
+      if (process.platform !== 'darwin' || closing) {
+        foregroundWatchActive = false;
+        return { enabled: false, watching: false };
+      }
+      if (foregroundWatchActive === enabled) {
+        return { enabled, watching: enabled };
+      }
+      try {
+        const res = await native.request({
+          resourceId: 'cu-fg-watch',
+          operationId: `fg-watch-${Date.now()}`,
+          generation: 1,
+          sequence: 1,
+          method: 'setForegroundWatch',
+          args: { enabled },
+        }, AbortSignal.timeout(1500)) as { watching?: boolean; current?: ForegroundChangedEvent } | undefined;
+        foregroundWatchActive = Boolean(enabled && res?.watching !== false);
+        if (enabled && res?.current) {
+          handleNativeForegroundChanged(res.current);
+        }
+        return { enabled, watching: foregroundWatchActive };
+      } catch (err) {
+        deps.log('foreground-watch', `setForegroundWatch(${String(enabled)}) failed: ${String(err)}`);
+        foregroundWatchActive = false;
+        return { enabled: false, watching: false };
+      }
+    },
     captureFastCompanionFirstFrame(sessionId: string): Promise<{
       path: string;
       mimeType: string;
@@ -2099,6 +2150,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       width: number;
       height: number;
       summary: string;
+      usedDeltaStream?: boolean;
+      zeroSyncDiskWrite?: boolean;
       appName?: string;
       bundleId?: string;
       windowTitle?: string;
@@ -2106,21 +2159,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       const fresh = deltaFrameStream.getFreshFrame(1500);
       if (fresh && fresh.imageBase64) {
         const mimeType = fresh.mimeType || 'image/jpeg';
-        try {
-          const savedPath = storeBytes(Buffer.from(fresh.imageBase64, 'base64'), mimeType, deps.configRoot);
-          if (savedPath) {
-            return Promise.resolve({
-              path: savedPath,
-              mimeType,
-              base64: fresh.imageBase64,
-              width: fresh.width,
-              height: fresh.height,
-              summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
-            });
-          }
-        } catch (err) {
-          deps.log('delta-frame-stream', `failed to persist cached first frame: ${String(err)}`);
-        }
+        return Promise.resolve({
+          path: '',
+          mimeType,
+          base64: fresh.imageBase64,
+          width: fresh.width,
+          height: fresh.height,
+          summary: `delta-stream frame seq=${fresh.seq} (${fresh.width}x${fresh.height})`,
+          usedDeltaStream: true,
+          zeroSyncDiskWrite: true,
+        });
       }
       return connector.captureFastCompanionFirstFrame(sessionId);
     },
@@ -2248,7 +2296,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
                 })
                 .catch(() => {});
             }
-            const rawReply = (companionReplyBuffers.get(id) ?? '').replace(/\s+/g, ' ').trim();
+            const rawReply = stripCompanionActionDsl(companionReplyBuffers.get(id) ?? '').replace(/\s+/g, ' ').trim();
             companionReplyBuffers.delete(id);
             const summaryText = rawReply ? rawReply.slice(0, 240) : undefined;
             const rawReceipt = actionLedger.summarizeTurnReceipt(id, turn);
@@ -2307,6 +2355,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       setNativeSymbolicHotKeyHandler(null);
       setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }
+      foregroundWatchActive = false;
+      foregroundListeners.clear();
       lastCompanionSteerAt.clear();
       const tasks = [releaseAll(), mcp.shutdown()];
       const task = (async () => {

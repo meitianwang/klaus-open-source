@@ -203,6 +203,19 @@ export async function buildMessageInput(text: string, media: Json[], mediaInputM
       const declared = mimeBase(string(file.mimeType) || string(file.type)), ext = extension(name);
       const pdf = declared === 'application/pdf' || ext === 'pdf', mime = pdf ? 'application/pdf' : imageMime(declared) ?? IMAGE_TYPES[ext];
       if (!mime) throw new Error('Use JPEG, PNG, GIF, WebP or PDF for inline content; attach other files as path references');
+      const rawInlineBase64 = !string(file.path) && !pdf && typeof file.inlineBase64 === 'string' ? file.inlineBase64.trim() : '';
+      if (rawInlineBase64) {
+        if (!/^[A-Za-z0-9+/]+=*$/.test(rawInlineBase64) || rawInlineBase64.length % 4 !== 0) {
+          throw new Error('Invalid inline image base64 payload');
+        }
+        const decodedSize = Buffer.byteLength(rawInlineBase64, 'base64');
+        const budget = Math.min(25 * 1024 * 1024, INLINE_TOTAL_LIMIT - total);
+        if (decodedSize <= 0) throw new Error('Inline image attachment is empty');
+        if (decodedSize > budget) throw new Error('Inline image attachment exceeds size limit');
+        total += decodedSize;
+        parts.push({ type: 'image', base64: rawInlineBase64, mimeType: mime });
+        continue;
+      }
       const bytes = await readInline(localPath(file.path), Math.min(pdf ? 20 * 1024 * 1024 : 25 * 1024 * 1024, INLINE_TOTAL_LIMIT - total));
       total += bytes.length;
       parts.push({ type: pdf ? 'document' : 'image', base64: bytes.toString('base64'), mimeType: mime, ...(pdf ? { filename: name } : {}) });
@@ -278,7 +291,12 @@ export class AttachmentService {
     });
   }
   input(text: string, media: Json[], mediaInputMimeTypes: readonly string[] = []): Promise<Json> {
-    return this.run(media.map(value => localPath(object(value).path)), () => buildMessageInput(text, media, mediaInputMimeTypes));
+    const diskPaths = media.flatMap(value => {
+      const item = object(value);
+      if (!string(item.path) && typeof item.inlineBase64 === 'string' && item.inlineBase64.trim()) return [];
+      return [localPath(item.path)];
+    });
+    return this.run(diskPaths, () => buildMessageInput(text, media, mediaInputMimeTypes));
   }
   async answerAttachments(groups: JsonObject): Promise<JsonObject> {
     const entries = Object.entries(groups);

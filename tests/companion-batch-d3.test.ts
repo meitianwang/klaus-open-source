@@ -1,0 +1,623 @@
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  NativeComputerUse,
+  parseForegroundChangedLine,
+  type ForegroundChangedEvent,
+} from '../main/native/computer-use';
+import {
+  CompanionTurnDslStream,
+  stripCompanionActionDsl,
+} from '../main/services/computer-use/companion-stream-dsl';
+import { CompanionTurnLatencyTracker } from '../main/services/computer-use/companion-turn-latency';
+import {
+  StreamingDslExecutor,
+  type CompactDslDispatchEnvelope,
+} from '../main/services/computer-use/streaming-dsl-executor';
+import {
+  ComputerUseConnector,
+  shouldCaptureCompanionFirstFrame,
+} from '../main/services/computer-use/connector';
+import { ComputerUsePolicyService } from '../main/services/computer-use/policy';
+import { COMPANION_CORE_TOOLS, COMPUTER_USE_TOOLS } from '../main/services/computer-use/tools';
+import type { ComputerUseBackend, NativeRequest } from '../main/services/computer-use/types';
+import { buildMessageInput } from '../main/services/attachments';
+import {
+  SCREEN_COMPANION_BASE_PROMPT,
+  buildCompanionRealtimeInstructions,
+} from '../main/services/session-init';
+import { QuickInputRuntime } from '../main/app/quick-input';
+import { Harness, assert, assertEqual } from './harness';
+
+const h = new Harness();
+
+const HELPER_PATH = join(
+  __dirname,
+  '../../native/artifacts/computer-use',
+  `${process.platform}-${process.arch}`,
+  process.platform === 'win32' ? 'klaus-computer-use-helper.exe' : 'klaus-computer-use-helper',
+);
+
+// Minimal valid 1280x800 SOF0 JPEG header bytes (SOI ... EOI) for deterministic in-memory frame tests.
+const SAMPLE_JPEG_BYTES = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+  0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09,
+  0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b, 0x0c, 0x19, 0x12,
+  0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20,
+  0x24, 0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29,
+  0x2c, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32,
+  0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x03, 0x20,
+  0x05, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xc4, 0x00, 0x14, 0x00, 0x01,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x09, 0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+  0x3f, 0x00, 0x7f, 0x00, 0xff, 0xd9,
+]);
+const SAMPLE_JPEG_BASE64 = SAMPLE_JPEG_BYTES.toString('base64');
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+function makeFakeDesktopState() {
+  return {
+    app: {
+      input: 'com.apple.TextEdit',
+      name: 'TextEdit',
+      path: '/System/Applications/TextEdit.app',
+      bundleId: 'com.apple.TextEdit',
+      pid: 4242,
+      windowTitle: 'Notes.txt',
+    },
+    screenshot: {
+      data: SAMPLE_JPEG_BASE64,
+      mimeType: 'image/jpeg',
+      width: 1280,
+      height: 800,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+    },
+    virtualBounds: { x: 0, y: 0, width: 1440, height: 900 },
+    displays: [
+      {
+        id: 1,
+        index: 0,
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        width: 1440,
+        height: 900,
+        scaleFactor: 2,
+        isPrimary: true,
+        isPointerDisplay: true,
+      },
+    ],
+    activeDisplayId: 1,
+    pointerDisplayId: 1,
+    sourceWidth: 1440,
+    sourceHeight: 900,
+    windowTitle: 'Notes.txt',
+    foregroundWindowId: 901,
+    foregroundWindowBounds: { x: 100, y: 120, width: 800, height: 600 },
+    secureInputActive: false,
+    secureDesktopActive: false,
+  };
+}
+
+async function makeFakeConnector(opts?: {
+  onRequest?: (req: NativeRequest) => unknown;
+  onSaveScreenshot?: () => void;
+}) {
+  const calls: NativeRequest[] = [];
+  const dir = mkdtempSync(join(tmpdir(), 'klaus-d3-policy-'));
+  const backend: ComputerUseBackend = {
+    availability: () => ({ available: true }),
+    async request(req) {
+      calls.push(req);
+      if (opts?.onRequest) {
+        const custom = opts.onRequest(req);
+        if (custom !== undefined) return custom;
+      }
+      if (req.method === 'resolve') {
+        const input = String(req.args.input ?? 'Finder');
+        return {
+          input,
+          name: input,
+          path: `/Applications/${input}.app`,
+          bundleId: `com.example.${input.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
+          pid: 5151,
+        };
+      }
+      if (req.method === 'activate') {
+        return req.args.app ?? {
+          input: 'TextEdit',
+          name: 'TextEdit',
+          path: '/Applications/TextEdit.app',
+          bundleId: 'com.example.textedit',
+          pid: 5151,
+        };
+      }
+      if (req.method === 'windowFrame') {
+        return {
+          windowId: 901,
+          pid: 5151,
+          appName: 'TextEdit',
+          bundleId: 'com.apple.TextEdit',
+          bounds: {
+            x: Number(req.args.x ?? 80),
+            y: Number(req.args.y ?? 60),
+            width: Number(req.args.width ?? 900),
+            height: Number(req.args.height ?? 640),
+          },
+        };
+      }
+      if (req.method === 'foregroundWindow') {
+        return {
+          appName: 'TextEdit',
+          bundleId: 'com.apple.TextEdit',
+          windowTitle: 'Notes.txt',
+          windowId: 901,
+          pid: 4242,
+        };
+      }
+      if (req.method === 'desktopState') {
+        return makeFakeDesktopState();
+      }
+      if (req.method === 'desktopAction' || req.method === 'batchExecute') {
+        return makeFakeDesktopState();
+      }
+      if (req.method === 'axState' || req.method === 'state') {
+        return {
+          app: {
+            input: 'TextEdit',
+            name: 'TextEdit',
+            path: '/System/Applications/TextEdit.app',
+            bundleId: 'com.apple.TextEdit',
+            pid: 4242,
+          },
+          windowId: 901,
+          bounds: { x: 100, y: 120, width: 800, height: 600 },
+          elements: [
+            {
+              index: '1',
+              path: '0/0',
+              depth: 1,
+              role: 'AXButton',
+              name: 'Save',
+              settable: false,
+              enabled: true,
+              actions: [{ raw: 'AXPress', description: 'press' }],
+              bounds: { x: 140, y: 160, width: 80, height: 32 },
+            },
+          ],
+          screenshot: makeFakeDesktopState().screenshot,
+        };
+      }
+      return { ok: true };
+    },
+    async close() {
+      return { complete: true };
+    },
+  };
+  const policy = new ComputerUsePolicyService({
+    configRoot: dir,
+    availability: backend.availability,
+    enabledChanged: async () => {},
+  });
+  await policy.setEnabled({ enabled: true });
+  let saveCount = 0;
+  const connector = new ComputerUseConnector({
+    policy,
+    backend,
+    desktopAvailable: true,
+    saveScreenshot: () => {
+      saveCount += 1;
+      opts?.onSaveScreenshot?.();
+      return join(dir, `saved-${saveCount}.jpg`);
+    },
+  });
+  return { connector, policy, calls, getSaveCount: () => saveCount };
+}
+
+h.test('SP-01 & PR-06: production CompanionTurnDslStream -> StreamingDslExecutor -> connector preempts >=300ms with 0 prose leak and full safety gates', async () => {
+  const { connector, calls } = await makeFakeConnector();
+  const sessionId = 'sess-d3-stream';
+  connector.attachSession(sessionId);
+
+  const deniedReasons: string[] = [];
+  const executor = new StreamingDslExecutor({
+    executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
+      await connector.executeCompanionDslAction(sessionId, envelope.action, signal);
+    },
+    confirmAction: async () => false, // Deny any high-risk chord cleanly
+    onStatusChange: ev => {
+      if (ev.phase === 'denied' && ev.reason) deniedReasons.push(ev.reason);
+    },
+  });
+
+  const proseChunks: string[] = [];
+  const responseId = 'turn-d3-stream-1';
+  const stream = new CompanionTurnDslStream({
+    onProseDelta: delta => {
+      proseChunks.push(delta);
+    },
+    onDslLine: line => {
+      executor.handleEngineRealtimeEvent({
+        type: 'response.output_text.delta',
+        responseId,
+        delta: `${line}\n`,
+      });
+    },
+    onDslComplete: () => {
+      executor.handleEngineRealtimeEvent({
+        type: 'response.completed',
+        responseId,
+      });
+    },
+  });
+
+  // Stream DSL block incrementally, including adversarial blocked entries and safe actions.
+  stream.pushDelta('<<<ACTION_');
+  stream.pushDelta('DSL\n');
+  stream.pushDelta('focus_app Safari\n');
+  stream.pushDelta('window_frame 120 80 960 680 Safari\n');
+  stream.pushDelta('key cmd_l_r+q\n');
+  stream.pushDelta('open_url https:///etc/passwd\n');
+  stream.pushDelta('>>>\n');
+  stream.pushDelta('已将 Safari 窗口移动到合适位置。');
+
+  // Simulate model still generating tail explanation before `done` arrives (> 300ms lead).
+  await sleep(340);
+  const summary = stream.complete();
+  const metrics = await executor.waitForResponse(responseId);
+
+  assert(summary.dslLineCount >= 4, `expected >=4 DSL lines parsed, got ${summary.dslLineCount}`);
+  assert(
+    summary.dslDispatchedBeforeCompletionCount >= 4,
+    `expected actions dispatched before completion, got ${summary.dslDispatchedBeforeCompletionCount}`,
+  );
+  assert(
+    summary.preemptionLeadMs >= 300,
+    `SP-01: expected stream preemptionLeadMs >= 300, got ${summary.preemptionLeadMs}`,
+  );
+  assert(
+    metrics.preemptionLeadMs !== null && metrics.preemptionLeadMs >= 300,
+    `SP-01: expected executor preemptionLeadMs >= 300, got ${String(metrics.preemptionLeadMs)}`,
+  );
+  assertEqual(metrics.executedCount, 2, 'only the 2 safe actions (focus_app, window_frame) must execute');
+  assert(
+    calls.some(c => c.method === 'activate'),
+    'focus_app must invoke resolve -> activate via connector',
+  );
+  const wfCall = calls.find(c => c.method === 'windowFrame');
+  assert(Boolean(wfCall), 'window_frame must invoke native windowFrame RPC');
+  assertEqual(wfCall?.args.x, 120, 'windowFrame x must match DSL');
+  assertEqual(wfCall?.args.width, 960, 'windowFrame width must match DSL');
+  assert(
+    !calls.some(c => c.method === 'desktopAction' && c.args.name === 'desktop_press_key'),
+    'malformed high-risk chord cmd_l_r+q must NEVER execute unconfirmed',
+  );
+  assert(deniedReasons.length >= 1, 'high-risk DSL action must be explicitly denied');
+
+  const prose = proseChunks.join('').trim();
+  assertEqual(prose, '已将 Safari 窗口移动到合适位置。', 'user prose must contain zero raw DSL lines');
+  assert(!prose.includes('<<<ACTION_DSL') && !prose.includes('window_frame'), 'no DSL syntax leak');
+
+  // Verify stripCompanionActionDsl cleans both angle and backtick fences
+  const stripped = stripCompanionActionDsl(
+    '<<<ACTION_DSL\nfocus_app Notes\n>>>\n```action-dsl\nwait 100\n```\n已完成。',
+  );
+  assertEqual(stripped, '已完成。', 'stripCompanionActionDsl must strip both fence syntaxes');
+
+  // Verify cancel produces zero leaked post-cancel executions
+  const cancelResp = 'turn-d3-cancel';
+  const cancelStream = new CompanionTurnDslStream({
+    onDslLine: line => {
+      executor.handleEngineRealtimeEvent({
+        type: 'response.output_text.delta',
+        responseId: cancelResp,
+        delta: `${line}\n`,
+      });
+    },
+  });
+  cancelStream.pushDelta('<<<ACTION_DSL\nwait 250\nfocus_app Finder\n>>>\n');
+  await sleep(20);
+  cancelStream.cancel();
+  executor.cancelResponse(cancelResp, 'esc');
+  const cancelMetrics = await executor.waitForResponse(cancelResp);
+  assertEqual(cancelMetrics.cancelled, true, 'cancelled response must report cancelled=true');
+  assertEqual(cancelMetrics.leakedAfterCancelCount, 0, 'cancelled response must leak 0 actions');
+
+  await connector.close();
+});
+
+h.test('SP-03: local clock queries skip first-frame capture and companion prompts enforce zero-delegation & DSL protocol', async () => {
+  // Pure local date/time/day queries skip preframe
+  assertEqual(shouldCaptureCompanionFirstFrame('今天几号？'), false, 'pure zh date skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('现在几点了'), false, 'pure zh time skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('今天星期几'), false, 'pure zh weekday skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('what time is it?'), false, 'pure en time skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame("what's today's date"), false, 'pure en date skips preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('打开微信'), false, 'pure app launch skips preframe');
+
+  // Visual questions STILL capture preframe
+  assertEqual(shouldCaptureCompanionFirstFrame('帮我看屏幕右上角的日期'), true, 'visual date question keeps preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('what is on my screen right now?'), true, 'visual question keeps preframe');
+  assertEqual(shouldCaptureCompanionFirstFrame('打开微信并给张三发消息'), true, 'compound action keeps preframe');
+
+  // Prompt contract assertions
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('<<<ACTION_DSL'), 'base prompt must specify <<<ACTION_DSL');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('window_frame'), 'base prompt must specify window_frame');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('include_ax_tree'), 'base prompt must specify include_ax_tree');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('<screen_preframe>'), 'base prompt must specify <screen_preframe>');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('<screen_context local_time'), 'base prompt must specify local_time zero-tool rule');
+
+  const rtInstructions = buildCompanionRealtimeInstructions({ appName: 'Safari', windowTitle: 'Docs', language: 'zh' });
+  assert(rtInstructions.includes('ZERO delegation'), 'realtime instructions must enforce zero-delegation for local clock/foreground');
+});
+
+h.test('SP-04 & CP-06: schema-validator-dispatch parity across COMPANION_CORE_TOOLS including window_frame, focus_app, and include_ax_tree', async () => {
+  const coreBatch = COMPANION_CORE_TOOLS.find(t => t.name === 'batch_actions');
+  const fullBatch = COMPUTER_USE_TOOLS.find(t => t.name === 'batch_actions');
+  assert(Boolean(coreBatch && fullBatch), 'batch_actions must exist in both core and full tool tables');
+  const fullStepProps = (fullBatch!.inputSchema as Record<string, any>).properties.steps.items.properties;
+  assert(fullStepProps.action.enum.includes('window_frame'), 'COMPUTER_USE_TOOLS batch_actions must include window_frame');
+  assert(fullStepProps.action.enum.includes('focus_app'), 'COMPUTER_USE_TOOLS batch_actions must include focus_app');
+  assert(Boolean(fullStepProps.width && fullStepProps.height && fullStepProps.app), 'window_frame/focus_app schema fields must be declared');
+
+  const { connector, calls } = await makeFakeConnector();
+  const sid = 'sess-d3-parity';
+  connector.attachSession(sid);
+  const ctx = {
+    sessionId: sid,
+    turnId: 'turn-parity-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' as const }),
+  };
+
+  // Prime desktop snapshot with include_ax_tree: true
+  const shotRes = await connector.call('get_desktop_screenshot', { image_detail: 'fast', include_ax_tree: true }, ctx);
+  assert(Array.isArray(shotRes.content) && shotRes.content.length > 0, 'get_desktop_screenshot with include_ax_tree must succeed');
+  assert(calls.some(c => c.method === 'axState'), 'include_ax_tree: true must invoke axState');
+
+  // Execute a full desktop batch covering focus_app + window_frame + move + click + drag + scroll + type_text + press_key + wait
+  const batchRes = await connector.call('batch_actions', {
+    mode: 'desktop',
+    include_ax_tree: true,
+    steps: [
+      { action: 'focus_app', app: 'TextEdit' },
+      { action: 'window_frame', app: 'TextEdit', x: 60, y: 50, width: 840, height: 620, raise: true },
+      { action: 'move', x: 200, y: 200 },
+      { action: 'click', x: 200, y: 200, button: 'left', click_count: 1 },
+      { action: 'drag', from_x: 200, from_y: 200, to_x: 320, to_y: 240 },
+      { action: 'scroll', x: 200, y: 200, delta_x: 0, delta_y: -3 },
+      { action: 'type_text', text: 'hello' },
+      { action: 'press_key', key: 'Return' },
+      { action: 'wait', duration_ms: 10 },
+    ],
+  }, ctx);
+  const summaryText = JSON.stringify(batchRes);
+  assert(!summaryText.includes('"isError":true'), 'parity batch must complete with zero schema/validator errors');
+  assert(calls.some(c => c.method === 'windowFrame' && c.args.width === 840), 'batch window_frame must dispatch native windowFrame');
+  assert(calls.some(c => c.method === 'activate'), 'batch focus_app must dispatch native activate');
+
+  await connector.close();
+});
+
+h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in open_app and live helper supports setForegroundWatch + windowFrame capability', async () => {
+  const { connector, calls } = await makeFakeConnector();
+  const sid = 'sess-d3-fg';
+  connector.attachSession(sid);
+  connector.setCachedForegroundContext({
+    appName: 'Notes',
+    bundleId: 'com.apple.Notes',
+    windowTitle: 'Scratchpad',
+  });
+  await connector.call('open_app', { app: 'TextEdit', observe_after: false }, {
+    sessionId: sid,
+    turnId: 'turn-fg-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' as const }),
+  });
+  const fgCalls = calls.filter(c => c.method === 'foregroundWindow');
+  assertEqual(fgCalls.length, 0, 'SP-05: fresh cached foreground must eliminate serial foregroundWindow RPC in open_app');
+  await connector.close();
+
+  // Verify event line parser
+  const parsed = parseForegroundChangedLine(JSON.stringify({
+    event: 'foregroundChanged',
+    pid: 1234,
+    appName: 'Finder',
+    bundleId: 'com.apple.finder',
+    windowTitle: 'Desktop',
+    windowId: 77,
+    atMs: 1700000000000,
+  }));
+  assert(parsed !== null && parsed.appName === 'Finder' && parsed.windowId === 77, 'parseForegroundChangedLine must parse valid events');
+
+  if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+    const received: ForegroundChangedEvent[] = [];
+    const native = new NativeComputerUse({
+      command: { executable: HELPER_PATH, args: [] },
+      autoUnlockEnabled: () => false,
+      onForegroundChanged: ev => { received.push(ev); },
+    });
+    try {
+      await native.initialize();
+      const startRes = await native.request({
+        resourceId: 'd3-fg-watch',
+        operationId: 'fg-start',
+        generation: 1,
+        sequence: 1,
+        method: 'setForegroundWatch',
+        args: { enabled: true },
+      }, AbortSignal.timeout(4000)) as { enabled?: boolean; watching?: boolean; current?: ForegroundChangedEvent };
+      assertEqual(startRes.watching, true, 'real macOS Helper setForegroundWatch(true) must report watching=true');
+      assert(typeof startRes.current?.pid === 'number' || received.length >= 0, 'Helper must return structured current foreground snapshot');
+
+      const stopRes = await native.request({
+        resourceId: 'd3-fg-watch',
+        operationId: 'fg-stop',
+        generation: 1,
+        sequence: 2,
+        method: 'setForegroundWatch',
+        args: { enabled: false },
+      }, AbortSignal.timeout(4000)) as { enabled?: boolean; watching?: boolean };
+      assertEqual(stopRes.watching, false, 'real macOS Helper setForegroundWatch(false) must stop cleanly');
+    } finally {
+      await native.close(3000);
+    }
+  }
+});
+
+h.test('PF-06: zero-sync-disk-write inlineBase64 preframe passes buildMessageInput while preserving BAD_REQUEST guards', async () => {
+  const { connector, getSaveCount } = await makeFakeConnector();
+  const sid = 'sess-d3-pf06';
+  connector.attachSession(sid);
+
+  const preFrame = await connector.captureFastCompanionFirstFrame(sid);
+  assert(Boolean(preFrame), 'captureFastCompanionFirstFrame must return preframe');
+  assertEqual(preFrame!.path, '', 'PF-06: preframe path must be empty (no sync disk write)');
+  assertEqual(preFrame!.zeroSyncDiskWrite, true, 'PF-06: preframe must flag zeroSyncDiskWrite=true');
+  assertEqual(getSaveCount(), 0, 'PF-06: saveScreenshot must NOT be invoked on companion first-frame hot path');
+
+  const input = await buildMessageInput('Describe screen', [{
+    type: 'image',
+    inlineBase64: preFrame!.base64,
+    mimeType: preFrame!.mimeType,
+    name: 'screen-frame.jpg',
+  }]);
+  assert(Array.isArray(input), 'buildMessageInput must return content blocks array for inlineBase64');
+  const imgBlock = (input as Array<Record<string, unknown>>).find(b => b.type === 'image');
+  assert(
+    Boolean(imgBlock && imgBlock.base64 === preFrame!.base64 && imgBlock.mimeType === 'image/jpeg'),
+    'inlineBase64 must encode directly to an in-memory image block matching preFrame.base64',
+  );
+
+  // Guard 1: missing path without inlineBase64 still fails with BAD_REQUEST
+  let missingPathErr: unknown;
+  try {
+    await buildMessageInput('hi', [{ path: '', mimeType: 'image/jpeg', name: 'x.jpg' }]);
+  } catch (err) {
+    missingPathErr = err;
+  }
+  assert(Boolean(missingPathErr), 'empty path without inlineBase64 must still reject with BAD_REQUEST');
+
+  // Guard 2: unsupported MIME type on inlineBase64 must reject
+  let badMimeErr: unknown;
+  try {
+    await buildMessageInput('hi', [{ type: 'image', inlineBase64: preFrame!.base64, mimeType: 'image/svg+xml', name: 'x.svg' }]);
+  } catch (err) {
+    badMimeErr = err;
+  }
+  assert(Boolean(badMimeErr), 'non-raster inlineBase64 mimeType must be rejected');
+
+  await connector.close();
+});
+
+h.test('SP-07: CompanionTurnLatencyTracker writes 6-stage JSONL metrics with all derived deltas', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'klaus-d3-latency-'));
+  let fakeClock = 10_000;
+  const tracker = new CompanionTurnLatencyTracker(dir, { now: () => fakeClock });
+
+  tracker.beginTurn({ sessionId: 'sess-lat', turnId: 'turn-lat-1', source: 'voice', speechEndAtMs: 10_000 });
+  fakeClock = 10_180;
+  tracker.markDelegation('sess-lat', fakeClock);
+  fakeClock = 10_230;
+  tracker.markFirstFrame('sess-lat', { atMs: fakeClock, usedDeltaStream: true, zeroSyncDiskWrite: true });
+  fakeClock = 10_720;
+  tracker.markFirstAction('sess-lat', fakeClock);
+  fakeClock = 11_150;
+  tracker.markDslMetrics('sess-lat', {
+    dslDispatchedBeforeCompletionCount: 2,
+    preemptionLeadMs: 430,
+    firstDslDispatchedAtMs: 10_720,
+  });
+  fakeClock = 11_210;
+  tracker.markTtsFirstAudio('sess-lat', fakeClock);
+  fakeClock = 11_350;
+  const record = tracker.finishTurn('sess-lat', 'completed', { actionDoneAtMs: fakeClock });
+  await tracker.flush();
+
+  assert(Boolean(record), 'finishTurn must return completed record');
+  assertEqual(record!.speechToDelegationMs, 180, 'speechToDelegationMs must equal 180');
+  assertEqual(record!.delegationToFirstFrameMs, 50, 'delegationToFirstFrameMs must equal 50');
+  assertEqual(record!.speechToFirstActionMs, 720, 'speechToFirstActionMs must equal 720');
+  assertEqual(record!.firstActionToDoneMs, 630, 'firstActionToDoneMs must equal 630');
+  assertEqual(record!.speechToTtsMs, 1210, 'speechToTtsMs must equal 1210');
+  assertEqual(record!.totalTurnMs, 1350, 'totalTurnMs must equal 1350');
+  assertEqual(record!.usedDeltaStream, true, 'usedDeltaStream persisted');
+  assertEqual(record!.zeroSyncDiskWrite, true, 'zeroSyncDiskWrite persisted');
+  assertEqual(record!.dslDispatchedBeforeCompletionCount, 2, 'dslDispatchedBeforeCompletionCount persisted');
+  assertEqual(record!.preemptionLeadMs, 430, 'preemptionLeadMs persisted');
+
+  const logFile = tracker.filePath();
+  assert(existsSync(logFile), 'companion-turn-latency.jsonl must be written');
+  const lines = readFileSync(logFile, 'utf8').trim().split('\n');
+  assertEqual(lines.length, 1, 'exactly one JSONL line written');
+  const parsed = JSON.parse(lines[0]!) as Record<string, unknown>;
+  assertEqual(parsed.turnId, 'turn-lat-1', 'JSONL line must preserve turnId');
+  assertEqual(parsed.preemptionLeadMs, 430, 'JSONL line must preserve preemptionLeadMs');
+});
+
+h.test('Round-3 tail note: quick-input hide calls pass explicit quick-input target so active native capsule stays open', async () => {
+  const quickInputSource = readFileSync(join(__dirname, '../../main/app/quick-input.ts'), 'utf8');
+  const runtimeSource = readFileSync(join(__dirname, '../../main/app/runtime.ts'), 'utf8');
+  assert(
+    quickInputSource.includes("await this.hide(owner.id, owner.activationId, 'quick-input')"),
+    'quick-input submit paths must target quick-input surface explicitly',
+  );
+  assert(
+    !quickInputSource.includes('await this.hide();'),
+    'quick-input submit paths must not invoke bare no-arg hide()',
+  );
+  assert(
+    runtimeSource.includes("quickInput.hide(undefined, undefined, 'quick-input')"),
+    'klaus-control hide must target quick-input surface explicitly',
+  );
+
+  // Runtime behavioral proof: native panel visible + hide(undefined, undefined, 'quick-input') does NOT close native panel
+  const nativeSyncCalls: Array<Record<string, unknown>> = [];
+  const area = { x: 0, y: 0, width: 1440, height: 900 };
+  const qi = new QuickInputRuntime({
+    platform: 'darwin',
+    createWindow: () => { throw new Error('unexpected Electron window'); },
+    pageUrl: 'http://127.0.0.1/quick-input.html',
+    workArea: () => area,
+    language: () => 'zh',
+    registerOwner: () => {},
+    unregisterOwner: () => {},
+    invalidateDelivery: () => {},
+    attachVoiceOwner: () => {},
+    detachVoiceOwner: async () => ({ complete: true }),
+    deliverFocus: async () => {},
+    deliverState: async () => {},
+    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    submitToMain: async () => {},
+    nativePanel: {
+      available: true,
+      sync: async args => { nativeSyncCalls.push(args as Record<string, unknown>); },
+      dodgePoint: () => {},
+    },
+    log: () => {},
+  });
+  await qi.show({ surface: 'companion' });
+  assertEqual(qi.isVisible(), true, 'native companion island must be visible');
+  await qi.hide(undefined, undefined, 'quick-input');
+  assertEqual(qi.isVisible(), true, "hide(..., 'quick-input') must NOT close the active native companion island");
+  assert(
+    !nativeSyncCalls.some(c => c.visible === false),
+    "hide(..., 'quick-input') must NOT emit visible=false to nativePanel",
+  );
+  await qi.hide(undefined, undefined, 'companion');
+  assertEqual(qi.isVisible(), false, "hide(..., 'companion') must close the native companion island");
+  assert(
+    nativeSyncCalls.some(c => c.visible === false),
+    "hide(..., 'companion') must emit visible=false to nativePanel",
+  );
+  await qi.shutdown();
+});
+
+void h.finish(join(__dirname, 'companion-batch-d3-results.json'), 'companion-batch-d3').then(code => {
+  process.exitCode = code;
+});

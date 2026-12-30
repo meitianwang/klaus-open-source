@@ -110,6 +110,8 @@ import { registerUsageHandlers } from '../ipc/handlers/usage';
 import { createMobileRuntime, mobileEngineOwner } from './mobile-runtime';
 import { RemoteExecutionHost } from '../services/remote-execution-host';
 import { SIDEBAR_UNREAD_SESSIONS_KEY, parseSidebarUnreadSessions, serializeSidebarUnreadSessions } from '../../shared/sidebar-preferences';
+import { CompanionTurnDslStream, stripCompanionActionDsl } from '../services/computer-use/companion-stream-dsl';
+import { CompanionTurnLatencyTracker } from '../services/computer-use/companion-turn-latency';
 import { createConnectorsRuntime } from './connectors-runtime';
 import { MOBILE_DISPATCH_CHANNELS, type MobileBridgeService } from '../services/mobile/service';
 import { claudeUsageCacheKey, readAntigravityUsageCacheKey, UsageService } from '../services/usage';
@@ -590,6 +592,51 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const companionAssistantReplyBuffer = new Map<string, string>();
   const COMPANION_REPLY_BUFFER_MAX_CHARS = 4000;
+  const companionLatencyTracker = new CompanionTurnLatencyTracker(configRoot);
+  const formatLocalClockMinute = (now: Date): string => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    const offsetMin = -now.getTimezoneOffset();
+    const sign = offsetMin >= 0 ? '+' : '-';
+    const absOff = Math.abs(offsetMin);
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || `UTC${sign}${pad(Math.floor(absOff / 60))}:${pad(absOff % 60)}`;
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} (${weekdays[now.getDay()]}) ${pad(now.getHours())}:${pad(now.getMinutes())} (${tz})`;
+  };
+  const companionDslStreams = new Map<string, { turnKey: string; stream: CompanionTurnDslStream }>();
+  const ensureCompanionDslStream = (sid: string, turnId?: string): { turnKey: string; stream: CompanionTurnDslStream } => {
+    const existing = companionDslStreams.get(sid);
+    if (existing) return existing;
+    const turnKey = turnId || `companion-turn-${Date.now()}`;
+    const stream = new CompanionTurnDslStream({
+      onProseDelta: delta => {
+        if (!delta) return;
+        companionLatencyTracker.markTtsFirstAudio(sid);
+        const prev = companionAssistantReplyBuffer.get(sid) ?? '';
+        const next = prev.length >= COMPANION_REPLY_BUFFER_MAX_CHARS
+          ? prev
+          : `${prev}${delta}`.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
+        companionAssistantReplyBuffer.set(sid, next);
+        quickInputRef?.setNativeReplyText(next);
+      },
+      onDslLine: (line, ts) => {
+        companionLatencyTracker.markFirstAction(sid, ts);
+        computerUse?.handleRealtimeDslEvent(sid, {
+          type: 'response.output_text.delta',
+          responseId: turnKey,
+          delta: `${line}\n`,
+        });
+      },
+      onDslComplete: () => {
+        computerUse?.handleRealtimeDslEvent(sid, {
+          type: 'response.completed',
+          responseId: turnKey,
+        });
+      },
+    });
+    const entry = { turnKey, stream };
+    companionDslStreams.set(sid, entry);
+    return entry;
+  };
   const chat = new ChatEventForwarder(emit, events => {
     const isCompanionEvent = (event: unknown): boolean => {
       const sid = object(event)?.sessionId;
@@ -602,18 +649,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const value = object(event);
       const sid = typeof value?.sessionId === 'string' ? value.sessionId : '';
       if (!sid) continue;
+      const turnId = typeof value?.turnId === 'string' && value.turnId ? value.turnId : undefined;
       if (value?.type === 'user_message' || value?.type === 'turn_started') {
+        const stale = companionDslStreams.get(sid);
+        if (stale) {
+          stale.stream.cancel();
+          companionDslStreams.delete(sid);
+        }
         companionAssistantReplyBuffer.delete(sid);
         quickInputRef.setNativeReplyText('');
+        if (value.type === 'turn_started') {
+          ensureCompanionDslStream(sid, turnId);
+        }
       } else if (value?.type === 'text_delta' && typeof value.text === 'string' && value.text.length > 0) {
-        const prev = companionAssistantReplyBuffer.get(sid) ?? '';
-        const next = prev.length >= COMPANION_REPLY_BUFFER_MAX_CHARS
-          ? prev
-          : `${prev}${value.text}`.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
-        companionAssistantReplyBuffer.set(sid, next);
-        quickInputRef.setNativeReplyText(next);
+        ensureCompanionDslStream(sid, turnId).stream.pushDelta(value.text);
       } else if (value?.type === 'message_complete') {
-        const text = typeof value.text === 'string' ? value.text.trim() : '';
+        const text = typeof value.text === 'string' ? stripCompanionActionDsl(value.text).trim() : '';
         if (text) {
           const bounded = text.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
           companionAssistantReplyBuffer.set(sid, bounded);
@@ -621,11 +672,38 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
       } else if (value?.type === 'api_error' && typeof value.message === 'string' && value.message.trim()) {
         quickInputRef.setNativeReplyText(value.message.trim());
-        if (value.terminal === true) companionAssistantReplyBuffer.delete(sid);
+        if (value.terminal === true) {
+          const activeStream = companionDslStreams.get(sid);
+          if (activeStream) {
+            activeStream.stream.cancel();
+            companionDslStreams.delete(sid);
+            computerUse?.preemptPendingActions(sid, activeStream.turnKey, { notifyEngine: false });
+          }
+          companionAssistantReplyBuffer.delete(sid);
+          companionLatencyTracker.finishTurn(sid, 'error');
+        }
       } else if (value?.type === 'done' || value?.type === 'interrupted') {
-        const finalText = companionAssistantReplyBuffer.get(sid)?.trim();
+        const activeStream = companionDslStreams.get(sid);
+        if (activeStream) {
+          if (value.type === 'done') {
+            const summary = activeStream.stream.complete();
+            if (summary.dslLineCount > 0) {
+              companionLatencyTracker.markDslMetrics(sid, {
+                dslDispatchedBeforeCompletionCount: summary.dslDispatchedBeforeCompletionCount,
+                preemptionLeadMs: summary.preemptionLeadMs,
+                firstDslDispatchedAtMs: summary.firstDslDispatchedAtMs,
+              });
+            }
+          } else {
+            activeStream.stream.cancel();
+            computerUse?.preemptPendingActions(sid, activeStream.turnKey, { notifyEngine: false });
+          }
+          companionDslStreams.delete(sid);
+        }
+        const finalText = stripCompanionActionDsl(companionAssistantReplyBuffer.get(sid) ?? '').trim();
         companionAssistantReplyBuffer.delete(sid);
         if (finalText) quickInputRef.setNativeReplyText(finalText);
+        companionLatencyTracker.finishTurn(sid, value.type === 'done' ? 'completed' : 'cancelled');
       }
     }
     for (const event of nonCompanionEvents) {
@@ -3669,7 +3747,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }).catch(() => {});
   };
   refreshCustomModelCache();
-  let syncCompanionRealtimeContext: (() => void) | undefined;
+  let syncCompanionRealtimeContext: ((pushedFg?: { appName: string; bundleId?: string; windowTitle?: string }, options?: { clockOnly?: boolean }) => void) | undefined;
   let syncTrayStateRef: (() => void) | undefined;
   computerUse = await createComputerUseRuntime(registry, { configRoot,
     onControlStateChange: () => {
@@ -4236,8 +4314,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
       const { sessionId, created } = await ensureCompanionSession();
       signal.throwIfAborted();
+      companionLatencyTracker.beginTurn({ sessionId, turnId: value.submissionId, source: 'typed' });
       const wantPreFrame = shouldCaptureCompanionFirstFrame(value.text);
-      const freshFg = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 3000
+      const freshFg = cachedCompanionForeground && Date.now() - cachedCompanionForeground.capturedAtMs <= 5000
         ? Promise.resolve(cachedCompanionForeground.value)
         : computerUse?.captureForegroundContext().catch(() => undefined) ?? Promise.resolve(undefined);
       const [fgContext, preFrame] = await Promise.all([
@@ -4247,18 +4326,28 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           : Promise.resolve(undefined),
       ]);
       signal.throwIfAborted();
+      if (preFrame) {
+        companionLatencyTracker.markFirstFrame(sessionId, {
+          usedDeltaStream: preFrame.usedDeltaStream === true,
+          zeroSyncDiskWrite: preFrame.zeroSyncDiskWrite === true,
+        });
+      }
       const fgApp = preFrame?.appName ?? fgContext?.appName;
       const fgBundle = preFrame?.bundleId ?? fgContext?.bundleId;
       const fgTitle = preFrame?.windowTitle ?? fgContext?.windowTitle;
-      const contextPrefix = fgApp
-        ? `<screen_context foreground_app="${fgApp.replace(/"/g, "'")}"${fgBundle ? ` bundle_id="${fgBundle.replace(/"/g, "'")}"` : ''}${fgTitle ? ` window_title="${fgTitle.replace(/"/g, "'").slice(0, 120)}"` : ''} />\n`
-        : '';
+      const localClock = formatLocalClockMinute(new Date()).replace(/"/g, "'");
+      const contextPrefix = `<screen_context local_time="${localClock}"${fgApp ? ` foreground_app="${fgApp.replace(/"/g, "'")}"` : ''}${fgBundle ? ` bundle_id="${fgBundle.replace(/"/g, "'")}"` : ''}${fgTitle ? ` window_title="${fgTitle.replace(/"/g, "'").slice(0, 120)}"` : ''} />\n`;
       const preFramePrefix = preFrame
         ? `<screen_preframe>${preFrame.summary}</screen_preframe>\n`
         : '';
+      const preFrameMedia = preFrame?.base64
+        ? [{ type: 'image', inlineBase64: preFrame.base64, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }]
+        : preFrame?.path
+          ? [{ path: preFrame.path, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }]
+          : undefined;
       const payload = {
         text: `${contextPrefix}${preFramePrefix}${value.text}`,
-        ...(preFrame?.path ? { media: [{ path: preFrame.path, name: 'screen-frame.jpg', mimeType: preFrame.mimeType }] } : {}),
+        ...(preFrameMedia ? { media: preFrameMedia } : {}),
         displayMetadata: {
           clientMessageId: value.submissionId,
           displayText: value.text,
@@ -5309,6 +5398,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         // Warm resident first frame immediately on speech onset without waiting for keyword heuristics.
         primeRealtimePreFrame(event.sessionId);
       } else if (event.kind === 'response.audio.delta' || event.kind === 'response.output_audio.delta') {
+        companionLatencyTracker.markTtsFirstAudio(event.sessionId);
         if (companionVoicePhase !== 'speaking') {
           companionVoicePhase = 'speaking';
           syncTrayStateRef?.();
@@ -5341,6 +5431,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (event.kind === 'conversation.item.input_audio_transcription.completed') {
         const transcript = (event.text ?? '').trim();
         if (transcript) {
+          companionLatencyTracker.beginTurn({ sessionId: event.sessionId, turnId: event.turnId ?? `voice-${Date.now()}`, source: 'voice' });
           const completedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
             ? event.payload.user_bidi_turn_id.trim() || undefined
             : undefined;
@@ -5358,10 +5449,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           }
         }
       } else if (event.kind === 'companion.dsl.action' || event.kind === 'companion.dsl.completed' || event.kind === 'companion.dsl.cancelled') {
+        if (event.kind === 'companion.dsl.action') {
+          companionLatencyTracker.markFirstAction(event.sessionId);
+        }
         if (event.payload) {
           computerUse?.handleRealtimeDslEvent(event.sessionId, event.payload);
         }
       } else if (event.kind === 'task.queued') {
+        companionLatencyTracker.markDelegation(event.sessionId);
         lastCompanionSessionId = event.sessionId;
         const queuedBidiTurnId = typeof event.payload?.user_bidi_turn_id === 'string'
           ? event.payload.user_bidi_turn_id.trim() || undefined
@@ -5402,6 +5497,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (nested && (nested.result !== undefined || nested.error !== undefined)) {
           activeDelegatedBidiTurnBySession.delete(event.sessionId);
           computerUse?.clearCompanionSession(event.sessionId, { keepDeltaStream: true });
+          companionLatencyTracker.finishTurn(event.sessionId, nested.error !== undefined ? 'error' : 'completed');
         }
       }
     },
@@ -5417,6 +5513,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         activeDelegatedBidiTurnBySession.clear();
         computerUse?.clearCompanionSession(lastCompanionSessionId);
         void computerUse?.stopCompanionDeltaStream().catch(() => {});
+        if (foregroundWatchUnsub) {
+          foregroundWatchUnsub();
+          foregroundWatchUnsub = undefined;
+        }
+        void computerUse?.setForegroundWatch(false).catch(() => {});
         if (realtimeContextSyncTimer) {
           clearInterval(realtimeContextSyncTimer);
           realtimeContextSyncTimer = undefined;
@@ -5429,11 +5530,21 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           void computerUse?.ensureCompanionDeltaStream(activeSid).catch(() => {});
           primeRealtimePreFrame(activeSid);
         }
-        if (phase === 'active' && !realtimeContextSyncTimer) {
-          realtimeContextSyncTimer = setInterval(() => {
-            syncCompanionRealtimeContext?.();
-          }, 4000);
-          realtimeContextSyncTimer.unref?.();
+        if (phase === 'active') {
+          if (!foregroundWatchUnsub && computerUse) {
+            foregroundWatchUnsub = computerUse.onForegroundChanged(fg => {
+              cachedCompanionForeground = { value: fg, capturedAtMs: Date.now() };
+              syncCompanionRealtimeContext?.(fg);
+            });
+            void computerUse.setForegroundWatch(true).catch(() => {});
+          }
+          if (!realtimeContextSyncTimer) {
+            // Pure in-memory clock minute rollover sync (D1-FIX-16) — zero periodic Helper foreground polling (PF-05).
+            realtimeContextSyncTimer = setInterval(() => {
+              syncCompanionRealtimeContext?.(undefined, { clockOnly: true });
+            }, 60_000);
+            realtimeContextSyncTimer.unref?.();
+          }
         }
       }
       syncTrayStateRef?.();
@@ -5448,6 +5559,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   });
   let lastSyncedRealtimeContextDigest = '';
   let realtimeContextSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let foregroundWatchUnsub: (() => void) | undefined;
   let realtimeContextSyncInFlight = false;
   let lastPreFramePrimedAtMs = 0;
   const primeRealtimePreFrame = (sessionId: string): void => {
@@ -5456,6 +5568,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     lastPreFramePrimedAtMs = nowMs;
     void computerUse?.captureFastCompanionFirstFrame(sessionId).then(frame => {
       if (!frame || !companionRealtime?.reserved()) return;
+      companionLatencyTracker.markFirstFrame(sessionId, {
+        usedDeltaStream: frame.usedDeltaStream === true,
+        zeroSyncDiskWrite: frame.zeroSyncDiskWrite === true,
+      });
       void companionRealtime.appendContext(`<screen_preframe>${frame.summary}</screen_preframe>`, {
         role: 'system',
         imageBase64: frame.base64,
@@ -5464,29 +5580,22 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }).catch(() => {});
   };
   let lastSyncedRealtimeClockMinute = '';
-  const formatLocalClockMinute = (now: Date): string => {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-    const offsetMin = -now.getTimezoneOffset();
-    const sign = offsetMin >= 0 ? '+' : '-';
-    const absOff = Math.abs(offsetMin);
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || `UTC${sign}${pad(Math.floor(absOff / 60))}:${pad(absOff % 60)}`;
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} (${weekdays[now.getDay()]}) ${pad(now.getHours())}:${pad(now.getMinutes())} (${tz})`;
-  };
-  syncCompanionRealtimeContext = (): void => {
+  syncCompanionRealtimeContext = (pushedFg?: { appName: string; bundleId?: string; windowTitle?: string }, options?: { clockOnly?: boolean }): void => {
     if (!companionRealtime?.reserved() || realtimeContextSyncInFlight || !computerUse) return;
     realtimeContextSyncInFlight = true;
     void (async () => {
       try {
-        const fg = await computerUse!.captureForegroundContext().catch(() => undefined);
+        const fg = options?.clockOnly
+          ? undefined
+          : (pushedFg ?? await computerUse!.captureForegroundContext().catch(() => undefined));
         if (!companionRealtime?.reserved()) return;
-        const notes = computerUse!.taskNotes.list().slice(0, 4);
+        const notes = options?.clockOnly ? [] : computerUse!.taskNotes.list().slice(0, 4);
         const fgPart = fg ? `${fg.appName}|${fg.windowTitle ?? ''}` : '';
         const notesPart = notes.map(n => `${n.id}:${n.updatedAt}`).join(',');
         const clockMinute = formatLocalClockMinute(new Date());
         const clockChanged = clockMinute !== lastSyncedRealtimeClockMinute;
         const digest = `${fgPart}##${notesPart}`;
-        const contextChanged = Boolean(digest && digest !== '##' && digest !== lastSyncedRealtimeContextDigest);
+        const contextChanged = !options?.clockOnly && Boolean(digest && digest !== '##' && digest !== lastSyncedRealtimeContextDigest);
         if (!contextChanged && !clockChanged) return;
         if (contextChanged) lastSyncedRealtimeContextDigest = digest;
         if (clockChanged) lastSyncedRealtimeClockMinute = clockMinute;
@@ -5597,7 +5706,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       shortcuts: () => ['main', 'quickInput'].map(slot => ({ ...shortcuts!.state(slot as 'main' | 'quickInput') })) as unknown as Json,
       card: () => quickInput.snapshot(),
       show: async context => { context.assertCurrent(); return await quickInput.show(); },
-      hide: async context => { context.assertCurrent(); return await quickInput.hide(); },
+      hide: async context => { context.assertCurrent(); return await quickInput.hide(undefined, undefined, 'quick-input'); },
       setShortcut: async (which, value) => {
         const commandId = which === 'main' ? 'summonMainWindow' : 'openQuickInput';
         if (value === 'off') await keymap.update(commandId, { type: 'clear' });

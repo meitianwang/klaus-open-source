@@ -72,6 +72,8 @@ export interface NativeRequest {
     | 'listApps'
     | 'resolve'
     | 'activate'
+    | 'windowFrame'
+    | 'setForegroundWatch'
     | 'state'
     | 'action'
     | 'appshot'

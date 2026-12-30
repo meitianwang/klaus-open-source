@@ -217,8 +217,8 @@ const guideTools = new Set(['show_screen_guide', 'clear_screen_guide']);
 const noteTools = new Set(['write_task_note', 'read_task_notes']);
 export const BATCH_ACTIONS_MAX_STEPS = 16;
 export const BATCH_WAIT_MAX_MS = 5000;
-const BATCH_AX_ACTIONS = new Set(['click', 'drag', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'wait', 'confirm']);
-const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_drag', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'wait', 'confirm']);
+const BATCH_AX_ACTIONS = new Set(['click', 'drag', 'type_text', 'set_value', 'select_text', 'press_key', 'paste', 'scroll', 'window_frame', 'focus_app', 'wait', 'confirm']);
+const BATCH_DESKTOP_ACTIONS = new Set(['desktop_click', 'desktop_move', 'desktop_drag', 'desktop_scroll', 'desktop_type_text', 'desktop_press_key', 'desktop_paste', 'window_frame', 'focus_app', 'wait', 'confirm']);
 const BATCH_DESKTOP_COMPACT_ALIASES: Readonly<Record<string, string>> = {
   click: 'desktop_click',
   move: 'desktop_move',
@@ -372,6 +372,31 @@ function validateBatchSteps(mode: 'ax' | 'desktop', stepsValue: unknown): Valida
         : number(rawConfirm, `batch_actions.steps[${index}].duration_ms`, 500, 15000, true);
       return { index, action, raw: row, waitMs };
     }
+    if (action === 'focus_app') {
+      const app = string(row.app, `batch_actions.steps[${index}].app`, 256).trim();
+      if (!app) throw new Error(`batch_actions.steps[${index}].app must be non-empty`);
+      return { index, action, raw: row, validated: { app } };
+    }
+    if (action === 'window_frame') {
+      const validated: Row = {};
+      if (row.x !== undefined) validated.x = number(row.x, `batch_actions.steps[${index}].x`, -16384, 16384);
+      if (row.y !== undefined) validated.y = number(row.y, `batch_actions.steps[${index}].y`, -16384, 16384);
+      if (row.width !== undefined) validated.width = number(row.width, `batch_actions.steps[${index}].width`, 120, 16384);
+      if (row.height !== undefined) validated.height = number(row.height, `batch_actions.steps[${index}].height`, 80, 16384);
+      if (row.app !== undefined) validated.app = string(row.app, `batch_actions.steps[${index}].app`, 256).trim();
+      if (row.focus !== undefined) {
+        if (typeof row.focus !== 'boolean') throw new Error(`Invalid batch_actions.steps[${index}].focus`);
+        validated.focus = row.focus;
+      }
+      if (row.raise !== undefined) {
+        if (typeof row.raise !== 'boolean') throw new Error(`Invalid batch_actions.steps[${index}].raise`);
+        validated.raise = row.raise;
+      }
+      if (validated.x === undefined && validated.y === undefined && validated.width === undefined && validated.height === undefined && !validated.focus && !validated.raise) {
+        throw new Error(`batch_actions.steps[${index}] window_frame requires x/y, width/height, focus, or raise`);
+      }
+      return { index, action, raw: row, validated };
+    }
     const stepArgs: Row = {};
     for (const [k, v] of Object.entries(row)) {
       if (k !== 'action') stepArgs[k] = v;
@@ -392,6 +417,12 @@ function summarizeBatchStepPayload(
   }
   if (action === 'confirm') {
     return { summary: `confirm(${String(raw.duration_ms ?? raw.ms ?? 3500)}ms)`, redactedInput: false };
+  }
+  if (action === 'focus_app') {
+    return { summary: `focus_app:${String(raw.app ?? '')}`, redactedInput: false };
+  }
+  if (action === 'window_frame') {
+    return { summary: `window_frame(${String(raw.x ?? '_')},${String(raw.y ?? '_')} ${String(raw.width ?? '_')}x${String(raw.height ?? '_')})`, redactedInput: false };
   }
   if (
     action === 'type_text' || action === 'set_value' || action === 'paste'
@@ -422,17 +453,23 @@ const DESKTOP_TURN_GATE = 'Call get_desktop_screenshot in this assistant turn be
 const COMPANION_PREFRAME_TTL_MS = 15_000;
 const PURE_APP_LAUNCH_ZH_RE = /^(?:帮我|请|麻烦)?(?:打开|启动|切到|切换到|切回|打开一下|开一下)[\s\u3000]*[\u4e00-\u9fffA-Za-z0-9 ._-]{1,28}[。！!]?$/;
 const PURE_APP_LAUNCH_EN_RE = /^(?:please\s+)?(?:open|launch|switch\s+to|focus)\s+[A-Za-z0-9 ._-]{1,32}[.!]?$/i;
+const PURE_LOCAL_CLOCK_ZH_RE = /^(?:请问|告诉我|帮我查一下)?(?:今天|现在)?(?:是)?(?:几月几号|几号|什么日期|星期几|周几|礼拜几|几点(?:了|钟)?|什么时间|日期和?时间)[？?。！!]?$/;
+const PURE_LOCAL_CLOCK_EN_RE = /^(?:what(?:'s| is)\s+(?:today(?:'s)?\s+date|the\s+(?:date|time|day(?:\s+of\s+the\s+week)?))|what\s+time\s+is\s+it|what\s+day\s+is\s+(?:it|today))[?.!]*$/i;
+const VISUAL_INTENT_RE = /(?:屏幕|画面|窗口|截屏|截图|右上角|左上角|菜单栏|看看|看下|帮我看|点击|打开|切换|screen|window|screenshot|look|click|open|check)/i;
 const COMPOUND_ACTION_RE = /(?:并|并且|然后|再去|再帮|给他|给她|给|发送|发消息|点击|点一下|输入|搜索|查找|看看|帮我看|回复|删除|关闭|截图|\band\b|\bthen\b|\bclick\b|\bsend\b|\bsearch\b|\btype\b|\breply\b)/i;
 
 /**
  * Decide whether a Screen Companion request benefits from a parallel lightweight
- * first-frame desktop screenshot. Skips pure single-app launch commands so
- * `open_app` stays single-step with zero screenshot overhead.
+ * first-frame desktop screenshot. Skips pure single-app launch commands and pure
+ * local clock/date questions (already answered directly from `<screen_context local_time>`).
  */
 export function shouldCaptureCompanionFirstFrame(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (!COMPOUND_ACTION_RE.test(trimmed) && (PURE_APP_LAUNCH_ZH_RE.test(trimmed) || PURE_APP_LAUNCH_EN_RE.test(trimmed))) {
+    return false;
+  }
+  if (!VISUAL_INTENT_RE.test(trimmed) && (PURE_LOCAL_CLOCK_ZH_RE.test(trimmed) || PURE_LOCAL_CLOCK_EN_RE.test(trimmed))) {
     return false;
   }
   return true;
@@ -874,7 +911,17 @@ export class ComputerUseConnector {
   private generation = 0;
   private closing = false;
   private lastCapturedForegroundSelector?: string;
+  private cachedForeground?: { appName: string; bundleId?: string; windowTitle?: string; atMs: number };
   constructor(private readonly deps: ComputerUseDependencies) {}
+  setCachedForegroundContext(fg?: { appName: string; bundleId?: string; windowTitle?: string }): void {
+    if (!fg || (!fg.appName && !fg.bundleId)) return;
+    if (fg.bundleId && computerUseSafetyForbidden({ input: fg.bundleId, bundleId: fg.bundleId })) return;
+    if (evaluatePrivacyProtection({ input: fg.bundleId ?? fg.appName, name: fg.appName || undefined, bundleId: fg.bundleId, windowTitle: fg.windowTitle })) {
+      return;
+    }
+    this.cachedForeground = { ...fg, atMs: Date.now() };
+    this.lastCapturedForegroundSelector = fg.bundleId ? `bundle:${fg.bundleId}` : fg.appName;
+  }
   private persistScreenshotIfNeeded(sessionId: string, data: string, mimeType: string): string {
     if (this.deps.policy.isCompanionSession(sessionId)) {
       return '';
@@ -2129,6 +2176,43 @@ export class ComputerUseConnector {
                   ledgerMeta.skipParentLedger = true;
                   continue;
                 }
+                if (step.action === 'focus_app') {
+                  const targetInput = string(step.validated!.app, 'app');
+                  this.deps.policy.guardInput(context.sessionId, targetInput);
+                  await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+                  let targetResolved: AppIdentity;
+                  try {
+                    targetResolved = appIdentity(await invoke('resolve', { input: targetInput }, lease.signal));
+                  } catch (primaryErr) {
+                    const alias = LOCALIZED_APP_ALIASES[targetInput] ?? LOCALIZED_APP_ALIASES[targetInput.replace(/[。！!.,]+$/u, '').trim()];
+                    if (!alias || alias.toLowerCase() === targetInput.toLowerCase()) throw primaryErr;
+                    this.deps.policy.guardInput(context.sessionId, alias);
+                    targetResolved = appIdentity(await invoke('resolve', { input: alias }, lease.signal));
+                  }
+                  await invoke('activate', { app: targetResolved, inputAction: false }, lease.signal);
+                  enteredAny = true;
+                  const dur = Math.round(performance.now() - stepStarted);
+                  executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                  emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, targetResolved.bundleId ? `bundle:${targetResolved.bundleId}` : targetResolved.name);
+                  ledgerMeta.skipParentLedger = true;
+                  continue;
+                }
+                if (step.action === 'window_frame') {
+                  const frameArgs: Row = { ...step.validated!, inputAction: false };
+                  if (typeof frameArgs.app === 'string' && frameArgs.app) {
+                    this.deps.policy.guardInput(context.sessionId, frameArgs.app);
+                    const targetResolved = appIdentity(await invoke('resolve', { input: frameArgs.app }, lease.signal));
+                    frameArgs.app = targetResolved;
+                  }
+                  await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+                  await invoke('windowFrame', frameArgs, lease.signal);
+                  enteredAny = true;
+                  const dur = Math.round(performance.now() - stepStarted);
+                  executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                  emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                  ledgerMeta.skipParentLedger = true;
+                  continue;
+                }
 
                 const values = desktopActionValues(step.action, step.validated!, pinned);
                 await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
@@ -2536,6 +2620,32 @@ export class ComputerUseConnector {
                 ledgerMeta.skipParentLedger = true;
                 continue;
               }
+              if (step.action === 'focus_app') {
+                const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
+                const targetInput = string(step.validated!.app, 'app');
+                this.deps.policy.guardInput(context.sessionId, targetInput);
+                await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+                const targetResolved = appIdentity(await invoke('resolve', { input: targetInput }, lease.signal));
+                await invoke('activate', { app: targetResolved, inputAction: false }, lease.signal);
+                enteredAny = true;
+                const dur = Math.round(performance.now() - stepStarted);
+                executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                ledgerMeta.skipParentLedger = true;
+                continue;
+              }
+              if (step.action === 'window_frame') {
+                const summarized = summarizeBatchStepPayload(step.action, step.raw, false);
+                const frameArgs: Row = { ...step.validated!, app: active, windowId: cached.snapshot.windowId, inputAction: false };
+                await this.deps.waitIfSoftYielding?.(context.sessionId, lease.signal);
+                await invoke('windowFrame', frameArgs, lease.signal);
+                enteredAny = true;
+                const dur = Math.round(performance.now() - stepStarted);
+                executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: dur });
+                emitStepLedger(step.action, i, 'completed', dur, summarized.summary, false, appSelector);
+                ledgerMeta.skipParentLedger = true;
+                continue;
+              }
 
               const stepAction = step.validated!;
               const values: Row = {
@@ -2893,7 +3003,10 @@ export class ComputerUseConnector {
           const operation = previous.catch(() => {}).then(async () => {
             check();
             await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
-            const prevForeground = await this.captureForegroundContext();
+            const freshCachedFg = this.cachedForeground && (Date.now() - this.cachedForeground.atMs) <= 5000
+              ? this.cachedForeground
+              : undefined;
+            const prevForeground = freshCachedFg ?? await this.captureForegroundContext();
             const previousCandidate = prevForeground
               ? (prevForeground.bundleId ? `bundle:${prevForeground.bundleId}` : prevForeground.appName)
               : (owner.lastFocusedAppSelector ?? this.lastCapturedForegroundSelector);
@@ -3615,20 +3728,86 @@ export class ComputerUseConnector {
       return;
     }
 
-    if (action.kind === 'open_app') {
+    if (action.kind === 'open_app' || action.kind === 'focus_app') {
       const input = typeof p.app === 'string' ? p.app.trim() : '';
       if (!input) throw new Error('An application name, bundle ID, or path is required');
       this.deps.policy.guardInput(sessionId, input);
       await this.deps.guardInteraction?.(sessionId, signal);
       await this.deps.waitIfSoftYielding?.(sessionId, signal);
       if (signal.aborted) throw new Error('Streaming DSL action aborted');
+      const resolveApp = async (selector: string): Promise<AppIdentity> => appIdentity(await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'resolve',
+        args: { input: selector },
+      }, signal));
+      let resolved: AppIdentity;
+      try {
+        resolved = await resolveApp(input);
+      } catch (primaryErr) {
+        const alias = LOCALIZED_APP_ALIASES[input] ?? LOCALIZED_APP_ALIASES[input.replace(/[。！!.,]+$/u, '').trim()];
+        if (!alias || alias.toLowerCase() === input.toLowerCase()) throw primaryErr;
+        this.deps.policy.guardInput(sessionId, alias);
+        resolved = await resolveApp(alias);
+      }
       await this.deps.backend.request({
         resourceId: owner.resourceId,
         operationId: randomUUID(),
         generation: owner.generation,
         sequence: ++owner.sequence,
         method: 'activate',
-        args: { input },
+        args: { app: resolved, inputAction: false },
+      }, signal);
+      return;
+    }
+
+    if (action.kind === 'window_frame') {
+      const x = typeof p.x === 'number' && Number.isFinite(p.x) ? p.x : undefined;
+      const y = typeof p.y === 'number' && Number.isFinite(p.y) ? p.y : undefined;
+      const width = typeof p.width === 'number' && Number.isFinite(p.width) && p.width >= 120 ? p.width : undefined;
+      const height = typeof p.height === 'number' && Number.isFinite(p.height) && p.height >= 80 ? p.height : undefined;
+      if (x === undefined && y === undefined && width === undefined && height === undefined) {
+        throw new Error('window_frame requires valid position or size');
+      }
+      await this.deps.guardInteraction?.(sessionId, signal);
+      await this.deps.waitIfSoftYielding?.(sessionId, signal);
+      if (signal.aborted) throw new Error('Streaming DSL action aborted');
+      const frameArgs: Row = {
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        raise: true,
+        inputAction: false,
+      };
+      if (typeof p.app === 'string' && p.app.trim()) {
+        const selector = p.app.trim();
+        this.deps.policy.guardInput(sessionId, selector);
+        const resolved = appIdentity(await this.deps.backend.request({
+          resourceId: owner.resourceId,
+          operationId: randomUUID(),
+          generation: owner.generation,
+          sequence: ++owner.sequence,
+          method: 'resolve',
+          args: { input: selector },
+        }, signal));
+        frameArgs.app = resolved;
+      } else {
+        const fg = this.cachedForeground && (Date.now() - this.cachedForeground.atMs) <= 5000
+          ? this.cachedForeground
+          : await this.captureForegroundContext().catch(() => undefined);
+        if (fg?.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
+        if (fg?.appName) this.deps.policy.guardInput(sessionId, fg.appName);
+      }
+      await this.deps.backend.request({
+        resourceId: owner.resourceId,
+        operationId: randomUUID(),
+        generation: owner.generation,
+        sequence: ++owner.sequence,
+        method: 'windowFrame',
+        args: frameArgs,
       }, signal);
       return;
     }
@@ -3753,6 +3932,8 @@ export class ComputerUseConnector {
     width: number;
     height: number;
     summary: string;
+    usedDeltaStream?: boolean;
+    zeroSyncDiskWrite?: boolean;
     appName?: string;
     bundleId?: string;
     windowTitle?: string;
@@ -3775,8 +3956,6 @@ export class ComputerUseConnector {
         windowTitle: result.windowTitle ?? result.app?.windowTitle,
       });
       if (privacy) return undefined;
-      // Pre-frame media attachments submitted to sessions.send/followUp require a readable local file path.
-      const savedPath = this.deps.saveScreenshot(result.screenshot.data, result.screenshot.mimeType);
       const image = result.screenshot.bounds ?? result.virtualBounds;
       let owner = this.owners.get(sessionId);
       if (!owner) {
@@ -3804,12 +3983,14 @@ export class ComputerUseConnector {
       const focusSummary = result.app ? `foreground=${result.app.name}` : 'no_foreground_app';
       const summary = `Pre-captured active display frame (${result.screenshot.width}x${result.screenshot.height} JPEG, mapped to ${Math.round(image.width)}x${Math.round(image.height)} at (${Math.round(image.x)},${Math.round(image.y)}), ${focusSummary}). Desktop observation is already primed for this turn.`;
       return {
-        path: savedPath,
+        path: '',
         mimeType: result.screenshot.mimeType,
         base64: result.screenshot.data,
         width: result.screenshot.width,
         height: result.screenshot.height,
         summary,
+        usedDeltaStream: false,
+        zeroSyncDiskWrite: true,
         ...(result.app?.name ? { appName: result.app.name } : {}),
         ...(result.app?.bundleId ? { bundleId: result.app.bundleId } : {}),
         ...((result.windowTitle ?? result.app?.windowTitle) ? { windowTitle: (result.windowTitle ?? result.app?.windowTitle)!.slice(0, 160) } : {}),
@@ -3847,11 +4028,13 @@ export class ComputerUseConnector {
         windowTitle,
       })) return undefined;
       this.lastCapturedForegroundSelector = bundleId ? `bundle:${bundleId}` : appName;
-      return {
+      const snapshot = {
         appName: appName || bundleId!,
         ...(bundleId ? { bundleId } : {}),
         ...(windowTitle ? { windowTitle: windowTitle.slice(0, 160) } : {}),
       };
+      this.cachedForeground = { ...snapshot, atMs: Date.now() };
+      return snapshot;
     } catch {
       return undefined;
     }

@@ -1229,12 +1229,13 @@ export const COMPUTER_USE_TOOLS = [
           "type": "boolean"
         },
         "steps": {
-          "description": "Ordered list of 1 to 16 allowlisted steps. ax allows click, type_text, set_value, select_text, press_key, paste, scroll, wait, confirm. desktop allows desktop_click, desktop_move, desktop_scroll, desktop_type_text, desktop_press_key, desktop_paste, wait, confirm.",
+          "description": "Ordered list of 1 to 16 allowlisted steps. ax allows click, drag, type_text, set_value, select_text, press_key, paste, scroll, window_frame, focus_app, wait, confirm. desktop allows desktop_click, desktop_move, desktop_drag, desktop_scroll, desktop_type_text, desktop_press_key, desktop_paste, window_frame, focus_app, wait, confirm.",
           "items": {
             "properties": {
               "action": {
                 "enum": [
                   "click",
+                  "drag",
                   "type_text",
                   "set_value",
                   "select_text",
@@ -1243,10 +1244,13 @@ export const COMPUTER_USE_TOOLS = [
                   "scroll",
                   "desktop_click",
                   "desktop_move",
+                  "desktop_drag",
                   "desktop_scroll",
                   "desktop_type_text",
                   "desktop_press_key",
                   "desktop_paste",
+                  "window_frame",
+                  "focus_app",
                   "wait",
                   "confirm"
                 ],
@@ -1265,6 +1269,26 @@ export const COMPUTER_USE_TOOLS = [
               "confirm_reason": {
                 "description": "Optional reason when a batch step performs a sensitive action (delete, send, pay, overwrite) to require in-place confirmation before the batch runs",
                 "type": "string"
+              },
+              "app": {
+                "description": "Target application name, bundle ID, or full path for focus_app or window_frame",
+                "type": "string"
+              },
+              "width": {
+                "description": "Target window width in logical screen points for window_frame",
+                "type": "number"
+              },
+              "height": {
+                "description": "Target window height in logical screen points for window_frame",
+                "type": "number"
+              },
+              "focus": {
+                "description": "Whether window_frame should also focus the target application",
+                "type": "boolean"
+              },
+              "raise": {
+                "description": "Whether window_frame should raise the window to front",
+                "type": "boolean"
               }
             },
             "required": [
@@ -1385,7 +1409,7 @@ export const COMPANION_CORE_TOOLS = [
   },
   {
     name: 'batch_actions',
-    description: 'Run 1-16 desktop steps atomically (click/move/drag/scroll/type_text/press_key/paste/wait/confirm) and return one fresh frame.',
+    description: 'Run 1-16 desktop steps atomically (click/move/drag/scroll/type_text/press_key/paste/window_frame/focus_app/wait/confirm) and return one fresh frame.',
     inputSchema: {
       type: 'object',
       required: ['steps'],
@@ -1403,6 +1427,11 @@ export const COMPANION_CORE_TOOLS = [
               action: { type: 'string' },
               x: { type: 'number' },
               y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+              app: { type: 'string' },
+              focus: { type: 'boolean' },
+              raise: { type: 'boolean' },
               button: { type: 'string', enum: ['left', 'right', 'middle'] },
               click_count: { type: 'integer' },
               from_x: { type: 'number' },

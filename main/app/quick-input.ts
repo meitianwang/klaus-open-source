@@ -708,7 +708,7 @@ export class QuickInputRuntime {
         }
         return;
       }
-      void this.hide().catch(error => this.deps.log(errorText(error)));
+      void this.hide(owner.id, owner.activationId, 'quick-input').catch(error => this.deps.log(errorText(error)));
     });
     window.on('focus', () => {
       if (!owner.destroyed && window.isFocused()) {
@@ -1059,7 +1059,7 @@ export class QuickInputRuntime {
           if (abort.signal.aborted || owner.destroyed) throw new Error('quick-input-cancelled');
           if (fast.handled) {
             this.retry = undefined; owner.preserveDraft = false;
-            if (fast.action === 'stop' && owner.activationId === submission.activationId) await this.hide();
+            if (fast.action === 'stop' && owner.activationId === submission.activationId) await this.hide(owner.id, owner.activationId, 'quick-input');
             return { ok: true, handledFastCommand: true, ...(fast.action ? { action: fast.action } : {}), ...(fast.feedback ? { feedback: fast.feedback } : {}) };
           }
         }
@@ -1087,7 +1087,7 @@ export class QuickInputRuntime {
       await this.deps.submitToMain({ text, submissionId: id }, abort.signal);
       if (abort.signal.aborted || owner.destroyed) throw new Error('quick-input-cancelled');
       this.retry = undefined; owner.preserveDraft = false;
-      if (owner.activationId === submission.activationId) await this.hide();
+      if (owner.activationId === submission.activationId) await this.hide(owner.id, owner.activationId, 'quick-input');
       return { ok: true };
     }).catch(error => {
       const message = extractQuickInputErrorText(error, this.language());
@@ -1203,7 +1203,7 @@ export class QuickInputRuntime {
           if (fast.handled) {
             this.nativeRetry = undefined;
             if (fast.feedback) this.nativeReplyText = fast.feedback;
-            if (fast.action === 'stop') await this.hide();
+            if (fast.action === 'stop') await this.hide(undefined, undefined, 'companion');
             return { ok: true, handledFastCommand: true, ...(fast.action ? { action: fast.action } : {}), ...(fast.feedback ? { feedback: fast.feedback } : {}) };
           }
         }
@@ -1233,7 +1233,7 @@ export class QuickInputRuntime {
       await this.deps.submitToMain({ text, submissionId: id }, abort.signal);
       if (abort.signal.aborted) throw new Error('quick-input-cancelled');
       this.nativeRetry = undefined;
-      await this.hide();
+      await this.hide(undefined, undefined, 'companion');
       return { ok: true };
     }).catch(error => {
       const message = extractQuickInputErrorText(error, this.language());

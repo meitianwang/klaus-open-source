@@ -56,6 +56,34 @@ export interface DeltaFrameEvent {
   imageBytes: number;
   imageBase64?: string;
 }
+export interface ForegroundChangedEvent {
+  pid: number;
+  appName: string;
+  bundleId: string;
+  windowTitle: string;
+  windowId: number;
+  atMs: number;
+}
+
+export function parseForegroundChangedLine(line: string): ForegroundChangedEvent | null {
+  if (!line.includes('"event":"foregroundChanged"') && !line.includes('"event": "foregroundChanged"')) {
+    return null;
+  }
+  try {
+    const parsed = object(JSON.parse(line), 'foregroundChanged event');
+    if (parsed.event !== 'foregroundChanged' || typeof parsed.pid !== 'number') return null;
+    return {
+      pid: parsed.pid,
+      appName: typeof parsed.appName === 'string' ? parsed.appName : '',
+      bundleId: typeof parsed.bundleId === 'string' ? parsed.bundleId : '',
+      windowTitle: typeof parsed.windowTitle === 'string' ? parsed.windowTitle : '',
+      windowId: typeof parsed.windowId === 'number' ? parsed.windowId : 0,
+      atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function parseDeltaFrameLine(line: string): DeltaFrameEvent | null {
   if (!line.includes('"event":"deltaFrame"') && !line.includes('"event": "deltaFrame"')) {
@@ -176,6 +204,8 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'deltaFrameStreamStatus',
   'systemSettingsWindowBounds',
   'foregroundWindow',
+  'windowFrame',
+  'setForegroundWatch',
   'evaluatePrivacyRedaction',
   'setExcludedWindowIds',
   'overlayStatus',
@@ -231,6 +261,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     onCompanionGesture?(event: CompanionGestureEvent): void;
     onOverlayAction?(event: NativeOverlayActionEvent): void;
     onDeltaFrame?(event: DeltaFrameEvent): void;
+    onForegroundChanged?(event: ForegroundChangedEvent): void;
   }) {}
   supportsNativeOverlay(): boolean {
     return this.nativeOverlaySupported && this.persistentSessionSupported && !this.closing;
@@ -463,7 +494,7 @@ export class NativeComputerUse implements ComputerUseBackend {
               }
             } catch { /* fall through */ }
             // Ignore unrelated push events while waiting for the inline handshake sync ack.
-            if (parseDeltaFrameLine(line) || parseCompanionGestureLine(line) || parseOverlayActionLine(line)) {
+            if (parseDeltaFrameLine(line) || parseCompanionGestureLine(line) || parseOverlayActionLine(line) || parseForegroundChangedLine(line)) {
               continue;
             }
             this.killPersistent(session, false);
@@ -529,6 +560,11 @@ export class NativeComputerUse implements ComputerUseBackend {
         const deltaFrame = parseDeltaFrameLine(line);
         if (deltaFrame) {
           this.options.onDeltaFrame?.(deltaFrame);
+          continue;
+        }
+        const foregroundEvent = parseForegroundChangedLine(line);
+        if (foregroundEvent) {
+          this.options.onForegroundChanged?.(foregroundEvent);
           continue;
         }
         const cb = session.onLine;

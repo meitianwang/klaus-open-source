@@ -1505,7 +1505,7 @@ static NSDictionary *Activate(NSDictionary *args) {
         NSDictionary *fresh = Resolve(Text(identity[@"path"]));
         if (![Text(fresh[@"path"]) isEqualToString:Text(identity[@"path"])] || ![Text(fresh[@"bundleId"]) isEqualToString:Text(identity[@"bundleId"])]) Fail(@"Application changed after approval");
         __block BOOL finished = NO; __block NSError *failure = nil; __block NSRunningApplication *opened = nil;
-        NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration; configuration.activates = NO;
+        NSWorkspaceOpenConfiguration *configuration = NSWorkspaceOpenConfiguration.configuration; configuration.activates = YES;
         [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:identity[@"path"]] configuration:configuration completionHandler:^(NSRunningApplication *value, NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{ opened = value; failure = error; finished = YES; });
         }];
@@ -1514,23 +1514,55 @@ static NSDictionary *Activate(NSDictionary *args) {
     }
     Check();
     if (app.hidden) [app unhide];
-    if (@available(macOS 14.0, *)) {
-        [NSApp yieldActivationToApplication:app];
+    pid_t targetPid = app.processIdentifier;
+    BOOL inputAction = [args[@"inputAction"] boolValue];
+    BOOL alreadyFrontmost = (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == targetPid)
+        || (!inputAction && app.activationPolicy != NSApplicationActivationPolicyRegular && app.active);
+    if (!alreadyFrontmost) {
+        dispatch_semaphore_t activateSem = dispatch_semaphore_create(0);
+        __block BOOL workspaceActivated = NO;
+        id observer = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+            object:nil
+            queue:nil
+            usingBlock:^(NSNotification *note) {
+                NSRunningApplication *activatedApp = note.userInfo[NSWorkspaceApplicationKey];
+                if (activatedApp && activatedApp.processIdentifier == targetPid) {
+                    workspaceActivated = YES;
+                    dispatch_semaphore_signal(activateSem);
+                }
+            }];
+        @try {
+            if (@available(macOS 14.0, *)) {
+                [NSApp yieldActivationToApplication:app];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 #pragma clang diagnostic pop
-        AXUIElementRef target = AXUIElementCreateApplication(app.processIdentifier);
-        if (target) {
-            AXUIElementSetAttributeValue(target, kAXFrontmostAttribute, kCFBooleanTrue);
-            CFRelease(target);
+                AXUIElementRef target = AXUIElementCreateApplication(targetPid);
+                if (target) {
+                    AXUIElementSetAttributeValue(target, kAXFrontmostAttribute, kCFBooleanTrue);
+                    CFRelease(target);
+                }
+            } else [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            double deadline = CFAbsoluteTimeGetCurrent() + 2.0;
+            while (CFAbsoluteTimeGetCurrent() < deadline) {
+                Check();
+                if (workspaceActivated
+                    || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == targetPid
+                    || (!inputAction && app.activationPolicy != NSApplicationActivationPolicyRegular && app.active)) {
+                    break;
+                }
+                if (RunningSessionLoop && !NSThread.isMainThread) {
+                    dispatch_semaphore_wait(activateSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)));
+                } else {
+                    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
+                }
+            }
+        } @finally {
+            if (observer) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:observer];
         }
-    } else [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-    BOOL inputAction = [args[@"inputAction"] boolValue];
-    WaitUntil(^BOOL {
-        return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == app.processIdentifier
-            || (!inputAction && app.activationPolicy != NSApplicationActivationPolicyRegular && app.active);
-    }, 2);
+    }
     CGWindowID requestedWindowId = args[@"windowId"] ? (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX) : kCGNullWindowID;
     AXUIElementRef appAx = AXUIElementCreateApplication(app.processIdentifier);
     if (appAx) {
@@ -1553,6 +1585,339 @@ static NSDictionary *Activate(NSDictionary *args) {
     NSMutableDictionary *activated = [Identity(app, Text(identity[@"input"])) mutableCopy];
     activated[@"autoUnlocked"] = @YES; return activated;
 }
+static CFTypeRef CopyAxAttr(AXUIElementRef element, CFStringRef attribute) {
+    CFTypeRef value = NULL;
+    return AXUIElementCopyAttributeValue(element, attribute, &value) == kAXErrorSuccess ? value : NULL;
+}
+static BOOL WriteFramedJson(NSDictionary *payload);
+
+static NSDictionary *SetWindowFrame(NSDictionary *args) {
+    Permissions(NO);
+    BOOL unlocked = NO;
+    if ([args[@"inputAction"] boolValue]) unlocked = GuardInteraction(args);
+    NSRunningApplication *app = nil;
+    if (args[@"pid"]) {
+        pid_t reqPid = (pid_t)Numeric(args[@"pid"], 1, INT32_MAX);
+        app = [NSRunningApplication runningApplicationWithProcessIdentifier:reqPid];
+    } else if (Dict(args[@"app"]).count > 0) {
+        NSDictionary *identity = Dict(args[@"app"]);
+        if (identity[@"pid"]) {
+            app = VerifiedApplication(identity);
+        } else {
+            NSString *bundleId = Text(identity[@"bundleId"]);
+            NSString *name = Text(identity[@"name"]).length ? Text(identity[@"name"]) : Text(identity[@"input"]);
+            for (NSRunningApplication *candidate in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (candidate.terminated) continue;
+                if (bundleId.length && [candidate.bundleIdentifier isEqualToString:bundleId]) { app = candidate; break; }
+                if (name.length && [candidate.localizedName caseInsensitiveCompare:name] == NSOrderedSame) { app = candidate; break; }
+            }
+        }
+    } else {
+        app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    }
+    if (!app || app.terminated || app.processIdentifier <= 0) Fail(@"Target application is not running");
+    pid_t targetPid = app.processIdentifier;
+    CGWindowID requestedWid = args[@"windowId"] ? (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX) : kCGNullWindowID;
+    AXUIElementRef appAx = AXUIElementCreateApplication(targetPid);
+    if (!appAx) Fail(@"Could not inspect target application windows");
+    AXUIElementRef axWindow = NULL;
+    @try {
+        NSArray *windows = (__bridge_transfer NSArray *)CopyAxAttr(appAx, kAXWindowsAttribute);
+        if (requestedWid != kCGNullWindowID && [windows isKindOfClass:NSArray.class]) {
+            for (id candidate in windows) {
+                if (!IsElement(candidate)) continue;
+                AXUIElementRef winRef = (__bridge AXUIElementRef)candidate;
+                if (WindowIdentifier(winRef) == requestedWid) {
+                    axWindow = (AXUIElementRef)CFRetain(winRef);
+                    break;
+                }
+            }
+        }
+        if (!axWindow) {
+            CFTypeRef focused = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+            if (focused && CFGetTypeID(focused) == AXUIElementGetTypeID()) axWindow = (AXUIElementRef)focused;
+            else if (focused) CFRelease(focused);
+        }
+        if (!axWindow) {
+            CFTypeRef mainWin = CopyAxAttr(appAx, kAXMainWindowAttribute);
+            if (mainWin && CFGetTypeID(mainWin) == AXUIElementGetTypeID()) axWindow = (AXUIElementRef)mainWin;
+            else if (mainWin) CFRelease(mainWin);
+        }
+        if (!axWindow && [windows isKindOfClass:NSArray.class]) {
+            for (id candidate in windows) {
+                if (!IsElement(candidate)) continue;
+                AXUIElementRef winRef = (__bridge AXUIElementRef)candidate;
+                CGRect b = ElementBounds(winRef);
+                if (b.size.width >= 60 && b.size.height >= 40) {
+                    axWindow = (AXUIElementRef)CFRetain(winRef);
+                    break;
+                }
+            }
+        }
+        if (!axWindow) Fail(@"Target application has no accessible window to move or resize");
+
+        CGRect current = ElementBounds(axWindow);
+        BOOL hasPos = (args[@"x"] != nil || args[@"y"] != nil);
+        BOOL hasSize = (args[@"width"] != nil || args[@"height"] != nil);
+        double targetX = args[@"x"] != nil ? Numeric(args[@"x"], -16384, 16384) : current.origin.x;
+        double targetY = args[@"y"] != nil ? Numeric(args[@"y"], -16384, 16384) : current.origin.y;
+        double targetW = args[@"width"] != nil ? Numeric(args[@"width"], 120, 16384) : current.size.width;
+        double targetH = args[@"height"] != nil ? Numeric(args[@"height"], 80, 16384) : current.size.height;
+        if (!hasPos && !hasSize && ![args[@"focus"] boolValue] && ![args[@"raise"] boolValue]) {
+            Fail(@"windowFrame requires x/y, width/height, raise, or focus");
+        }
+        if (hasPos) {
+            CGPoint pt = CGPointMake(targetX, targetY);
+            AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pt);
+            if (posVal) {
+                AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute, posVal);
+                CFRelease(posVal);
+            }
+        }
+        if (hasSize) {
+            CGSize sz = CGSizeMake(targetW, targetH);
+            AXValueRef sizeVal = AXValueCreate(kAXValueCGSizeType, &sz);
+            if (sizeVal) {
+                AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute, sizeVal);
+                CFRelease(sizeVal);
+            }
+        }
+        if (hasPos && hasSize) {
+            CGPoint pt = CGPointMake(targetX, targetY);
+            AXValueRef posVal = AXValueCreate(kAXValueCGPointType, &pt);
+            if (posVal) {
+                AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute, posVal);
+                CFRelease(posVal);
+            }
+        }
+        BOOL shouldRaise = (args[@"raise"] == nil) ? YES : [args[@"raise"] boolValue];
+        BOOL shouldFocus = [args[@"focus"] boolValue];
+        if (shouldRaise || shouldFocus) {
+            AXUIElementSetAttributeValue(axWindow, kAXMinimizedAttribute, kCFBooleanFalse);
+            AXUIElementPerformAction(axWindow, kAXRaiseAction);
+        }
+        if (shouldFocus) {
+            if (app.hidden) [app unhide];
+            if (@available(macOS 14.0, *)) {
+                [NSApp yieldActivationToApplication:app];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+                AXUIElementSetAttributeValue(appAx, kAXFrontmostAttribute, kCFBooleanTrue);
+            } else {
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            }
+        }
+        CGRect actual = ElementBounds(axWindow);
+        CGWindowID wid = WindowIdentifier(axWindow);
+        NSMutableDictionary *out = [@{
+            @"windowId": @(wid),
+            @"pid": @(targetPid),
+            @"appName": app.localizedName ?: @"",
+            @"bundleId": app.bundleIdentifier ?: @"",
+            @"bounds": Rectangle(actual),
+            @"requested": Rectangle(CGRectMake(targetX, targetY, targetW, targetH)),
+        } mutableCopy];
+        if (unlocked) out[@"autoUnlocked"] = @YES;
+        return out;
+    } @finally {
+        if (axWindow) CFRelease(axWindow);
+        CFRelease(appAx);
+    }
+}
+
+static BOOL gForegroundWatchEnabled = NO;
+static id gForegroundWorkspaceObserver = nil;
+static AXObserverRef gForegroundAxObserver = NULL;
+static pid_t gForegroundAxObservedPid = 0;
+static NSString *gForegroundLastSignature = nil;
+static uint64_t gForegroundDebounceGen = 0;
+
+static NSDictionary *CaptureForegroundSnapshotPayload(void) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || front.processIdentifier <= 0) return nil;
+    pid_t frontPid = front.processIdentifier;
+    if (frontPid == getpid()) return nil;
+    NSString *appName = front.localizedName ?: @"";
+    NSString *bundleId = front.bundleIdentifier ?: @"";
+    NSString *windowTitle = @"";
+    CGWindowID wid = kCGNullWindowID;
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *info in infos) {
+        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != frontPid) continue;
+        if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] != 0) continue;
+        NSString *title = [info[(__bridge NSString *)kCGWindowName] isKindOfClass:NSString.class]
+            ? info[(__bridge NSString *)kCGWindowName] : @"";
+        if ((frontPid == HostPid() || frontPid == getpid()) && IsHostOverlayTitle(title)) continue;
+        CGRect frame = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+        if (frame.size.width < 20 || frame.size.height < 20) continue;
+        wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        windowTitle = title;
+        break;
+    }
+    if (windowTitle.length == 0 && AXIsProcessTrusted()) {
+        AXUIElementRef appAx = AXUIElementCreateApplication(frontPid);
+        if (appAx) {
+            CFTypeRef focused = CopyAxAttr(appAx, kAXFocusedWindowAttribute);
+            if (focused && CFGetTypeID(focused) == AXUIElementGetTypeID()) {
+                CFTypeRef titleRef = CopyAxAttr((AXUIElementRef)focused, kAXTitleAttribute);
+                if (titleRef && CFGetTypeID(titleRef) == CFStringGetTypeID()) {
+                    windowTitle = (__bridge NSString *)titleRef;
+                }
+                if (titleRef) CFRelease(titleRef);
+                if (wid == kCGNullWindowID) wid = WindowIdentifier((AXUIElementRef)focused);
+            }
+            if (focused) CFRelease(focused);
+            CFRelease(appAx);
+        }
+    }
+    if ((frontPid == HostPid() || frontPid == getpid()) && IsHostOverlayTitle(windowTitle)) return nil;
+    return @{
+        @"event": @"foregroundChanged",
+        @"pid": @(frontPid),
+        @"appName": appName,
+        @"bundleId": bundleId,
+        @"windowTitle": windowTitle ?: @"",
+        @"windowId": @(wid),
+        @"atMs": @(NowMs()),
+    };
+}
+
+static void DetachForegroundAxObserverOnMain(void) {
+    if (gForegroundAxObserver) {
+        CFRunLoopSourceRef src = AXObserverGetRunLoopSource(gForegroundAxObserver);
+        if (src) CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+        CFRelease(gForegroundAxObserver);
+        gForegroundAxObserver = NULL;
+        gForegroundAxObservedPid = 0;
+    }
+}
+
+static void EmitForegroundWatchSnapshotOnMain(BOOL forceEmit) {
+    if (!gForegroundWatchEnabled) return;
+    NSDictionary *payload = CaptureForegroundSnapshotPayload();
+    if (!payload) return;
+    NSString *sig = [NSString stringWithFormat:@"%@|%@|%@|%@",
+        payload[@"pid"] ?: @0,
+        payload[@"bundleId"] ?: @"",
+        payload[@"windowTitle"] ?: @"",
+        payload[@"windowId"] ?: @0];
+    if (!forceEmit && gForegroundLastSignature && [gForegroundLastSignature isEqualToString:sig]) {
+        return;
+    }
+    gForegroundLastSignature = sig;
+    WriteFramedJson(payload);
+}
+
+static void ScheduleForegroundWatchEmitOnMain(BOOL forceEmit) {
+    if (!gForegroundWatchEnabled) return;
+    uint64_t gen = ++gForegroundDebounceGen;
+    int64_t delayNs = forceEmit ? 0 : (int64_t)(80 * NSEC_PER_MSEC);
+    if (delayNs == 0) {
+        EmitForegroundWatchSnapshotOnMain(YES);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_main_queue(), ^{
+        if (!gForegroundWatchEnabled || gen != gForegroundDebounceGen) return;
+        EmitForegroundWatchSnapshotOnMain(NO);
+    });
+}
+
+static void KlausForegroundAxCallback(AXObserverRef observer, AXUIElementRef element, CFStringRef notification, void *refcon) {
+    (void)observer; (void)element; (void)notification; (void)refcon;
+    if (!gForegroundWatchEnabled) return;
+    ScheduleForegroundWatchEmitOnMain(NO);
+}
+
+static void AttachForegroundAxObserverForPidOnMain(pid_t pid) {
+    if (!gForegroundWatchEnabled || pid <= 0 || pid == getpid()) return;
+    if (gForegroundAxObserver && gForegroundAxObservedPid == pid) return;
+    DetachForegroundAxObserverOnMain();
+    if (!AXIsProcessTrusted()) return;
+    AXObserverRef obs = NULL;
+    if (AXObserverCreate(pid, KlausForegroundAxCallback, &obs) != kAXErrorSuccess || !obs) return;
+    AXUIElementRef appAx = AXUIElementCreateApplication(pid);
+    if (appAx) {
+        AXObserverAddNotification(obs, appAx, kAXFocusedWindowChangedNotification, NULL);
+        AXObserverAddNotification(obs, appAx, kAXTitleChangedNotification, NULL);
+        CFRelease(appAx);
+    }
+    CFRunLoopSourceRef src = AXObserverGetRunLoopSource(obs);
+    if (src) CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+    gForegroundAxObserver = obs;
+    gForegroundAxObservedPid = pid;
+}
+
+static void StopForegroundWatchRpc(void) {
+    void (^teardown)(void) = ^{
+        gForegroundWatchEnabled = NO;
+        gForegroundDebounceGen += 1;
+        gForegroundLastSignature = nil;
+        if (gForegroundWorkspaceObserver) {
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:gForegroundWorkspaceObserver];
+            gForegroundWorkspaceObserver = nil;
+        }
+        DetachForegroundAxObserverOnMain();
+    };
+    if (NSThread.isMainThread) teardown();
+    else dispatch_sync(dispatch_get_main_queue(), teardown);
+}
+
+static NSDictionary *SetForegroundWatchRpc(NSDictionary *args) {
+    BOOL enabled = [args[@"enabled"] boolValue];
+    if (!enabled) {
+        StopForegroundWatchRpc();
+        return @{@"enabled": @NO, @"watching": @NO};
+    }
+    __block NSDictionary *initial = nil;
+    void (^setup)(void) = ^{
+        gForegroundWatchEnabled = YES;
+        gForegroundLastSignature = nil;
+        if (!gForegroundWorkspaceObserver) {
+            gForegroundWorkspaceObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                object:nil
+                queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    if (!gForegroundWatchEnabled) return;
+                    NSRunningApplication *activated = note.userInfo[NSWorkspaceApplicationKey];
+                    if (activated && activated.processIdentifier > 0 && activated.processIdentifier != getpid()) {
+                        AttachForegroundAxObserverForPidOnMain(activated.processIdentifier);
+                    }
+                    ScheduleForegroundWatchEmitOnMain(NO);
+                }];
+        }
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (front && front.processIdentifier > 0 && front.processIdentifier != getpid()) {
+            AttachForegroundAxObserverForPidOnMain(front.processIdentifier);
+        }
+        initial = CaptureForegroundSnapshotPayload();
+        if (initial) {
+            gForegroundLastSignature = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                initial[@"pid"] ?: @0,
+                initial[@"bundleId"] ?: @"",
+                initial[@"windowTitle"] ?: @"",
+                initial[@"windowId"] ?: @0];
+        }
+    };
+    if (NSThread.isMainThread) setup();
+    else dispatch_sync(dispatch_get_main_queue(), setup);
+    NSMutableDictionary *res = [@{
+        @"enabled": @YES,
+        @"watching": @YES,
+        @"axObserverAttached": (gForegroundAxObserver != NULL) ? @YES : @NO,
+    } mutableCopy];
+    if (initial) {
+        res[@"initial"] = initial;
+        res[@"current"] = initial;
+    }
+    return res;
+}
+
 static NSDictionary *Window(AXUIElementRef app, pid_t pid, id *rootOut, BOOL allowAppearance) {
     double start = CFAbsoluteTimeGetCurrent(), limit = start + (allowAppearance ? 1 : 0), lastTrace = 0;
     BOOL attemptedSpaceSwitch = NO;
@@ -8792,6 +9157,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                     NSDictionary *args = request[@"args"] ? Dict(request[@"args"]) : @{};
                     if ([method isEqualToString:@"shutdown"]) {
                         KlausOverlayShutdown();
+                        StopForegroundWatchRpc();
                         StopDeltaFrameStreamRpc();
                         [ResidentPool stopSynchronously];
                         [DisplayPool stopAll];
@@ -8822,6 +9188,8 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         else if ([method isEqualToString:@"resolve"]) result = Resolve(Text(args[@"input"]));
                         else if ([method isEqualToString:@"listApps"]) result = ListApps();
                         else if ([method isEqualToString:@"activate"]) result = Activate(args);
+                        else if ([method isEqualToString:@"windowFrame"]) result = SetWindowFrame(args);
+                        else if ([method isEqualToString:@"setForegroundWatch"]) result = SetForegroundWatchRpc(args);
                         else if ([method isEqualToString:@"state"]) result = State(args);
                         else if ([method isEqualToString:@"desktopState"]) result = DesktopState(args);
                         else if ([method isEqualToString:@"appshot"]) result = Appshot(args);
@@ -8869,6 +9237,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
     } @finally {
         KlausOverlayShutdown();
         KlausOverlaySetEventEmitter(nil);
+        StopForegroundWatchRpc();
         StopDeltaFrameStreamRpc();
         [ResidentPool stopSynchronously];
         ResidentPool = nil;
@@ -8948,7 +9317,7 @@ int main(int argc, const char *argv[]) {
             Check();
             if ([method isEqualToString:@"capabilities"]) {
                 NSDictionary *secure = SecureInputStatus();
-                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"deltaFrameStream": @YES, @"hotkeyDaemon": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
+                result = @{@"version": @1, @"supported": @YES, @"autoUnlock": @YES, @"audio": @YES, @"desktop": @YES, @"persistentSession": @YES, @"nativeOverlay": @YES, @"deltaFrameStream": @YES, @"windowFrame": @YES, @"foregroundWatch": @YES, @"hotkeyDaemon": @YES, @"secureInputActive": secure[@"active"], @"permissions": @{@"accessibility": (AXIsProcessTrusted() ? @YES : @NO), @"screenRecording": (CGPreflightScreenCaptureAccess() ? @YES : @NO), @"input": (CGPreflightPostEventAccess() ? @YES : @NO)}};
             }
             else if ([method isEqualToString:@"sessionLoop"]) { RunSessionLoop(leftover); return 0; }
             else if ([method isEqualToString:@"loginPasswordPresence"]) result = @{@"hasLoginPassword": [KlausSystemLockScreenPlatform() hasPassword] ? @YES : @NO};
@@ -8961,6 +9330,7 @@ int main(int argc, const char *argv[]) {
             else if ([method isEqualToString:@"resolve"]) result = Resolve(Text(args[@"input"]));
             else if ([method isEqualToString:@"listApps"]) result = ListApps();
             else if ([method isEqualToString:@"activate"]) result = Activate(args);
+            else if ([method isEqualToString:@"windowFrame"]) result = SetWindowFrame(args);
             else if ([method isEqualToString:@"state"]) result = State(args);
             else if ([method isEqualToString:@"desktopState"]) result = DesktopState(args);
             else if ([method isEqualToString:@"appshot"]) result = Appshot(args);

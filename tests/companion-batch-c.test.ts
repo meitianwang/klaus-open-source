@@ -821,9 +821,15 @@ h.test('RC-NEW-01/03/04/05: computer-use-runtime wires real delta stream lifecyc
     const firstFrame = await runtime.captureFastCompanionFirstFrame('sess-live');
     assert(firstFrame !== undefined, 'captureFastCompanionFirstFrame must succeed from live delta stream');
     assertEqual(firstFrame!.base64, liveFrame!.imageBase64, 'captureFastCompanionFirstFrame must reuse live delta stream frame');
-    assert(typeof firstFrame!.path === 'string' && firstFrame!.path.length > 0 && existsSync(firstFrame!.path), 'RC2-NEW-01: cached firstFrame must persist to a readable local file path');
-    const builtMsg = await buildMessageInput('check screen', [{ path: firstFrame!.path, name: 'screen-frame.jpg', mimeType: firstFrame!.mimeType }]);
-    assert(builtMsg !== null && typeof builtMsg === 'object', 'RC2-NEW-01: persisted firstFrame path must pass real attachments.buildMessageInput without BAD_REQUEST');
+    assertEqual(firstFrame!.path, '', 'PF-06: cached firstFrame must skip synchronous disk write on hot path');
+    assertEqual(firstFrame!.zeroSyncDiskWrite, true, 'PF-06: cached firstFrame must report zeroSyncDiskWrite=true');
+    const builtMsg = await buildMessageInput('check screen', [{
+      type: 'image',
+      inlineBase64: firstFrame!.base64,
+      name: 'screen-frame.jpg',
+      mimeType: firstFrame!.mimeType,
+    }]);
+    assert(builtMsg !== null && typeof builtMsg === 'object', 'RC2-NEW-01 / PF-06: in-memory firstFrame inlineBase64 must pass real attachments.buildMessageInput without BAD_REQUEST');
 
     await runtime.pauseCompanionDeltaStream();
     assertEqual(runtime.deltaFrameStream.isPaused(), true, 'pauseCompanionDeltaStream must pause real stream');
@@ -1098,12 +1104,19 @@ h.test('RC2-NEW-01 & RC2-NEW-03: cached preframe passes attachments, all termina
       await sleep(25);
     }
     const preFrame = await runtime.captureFastCompanionFirstFrame('sess-stop');
-    assert(preFrame && preFrame.path.length > 0 && existsSync(preFrame.path), 'cached preframe must write a real file');
-    const jpegHeader = readFileSync(preFrame!.path).subarray(0, 2);
-    assertEqual(jpegHeader[0], 0xff, 'persisted preframe must start with JPEG SOI 0xff');
-    assertEqual(jpegHeader[1], 0xd8, 'persisted preframe must start with JPEG SOI 0xd8');
-    const msgInput = await buildMessageInput('describe', [{ path: preFrame!.path, name: 'screen-frame.jpg', mimeType: preFrame!.mimeType }]);
-    assert(msgInput !== null && typeof msgInput === 'object', 'attachments.buildMessageInput must accept persisted preframe path');
+    assert(preFrame && preFrame.base64.length > 0, 'cached preframe must provide in-memory base64');
+    assertEqual(preFrame!.path, '', 'PF-06: cached preframe must avoid synchronous disk write on hot path');
+    assertEqual(preFrame!.zeroSyncDiskWrite, true, 'PF-06: cached preframe must report zeroSyncDiskWrite=true');
+    const jpegHeader = Buffer.from(preFrame!.base64, 'base64').subarray(0, 2);
+    assertEqual(jpegHeader[0], 0xff, 'in-memory preframe must start with JPEG SOI 0xff');
+    assertEqual(jpegHeader[1], 0xd8, 'in-memory preframe must start with JPEG SOI 0xd8');
+    const msgInput = await buildMessageInput('describe', [{
+      type: 'image',
+      inlineBase64: preFrame!.base64,
+      name: 'screen-frame.jpg',
+      mimeType: preFrame!.mimeType,
+    }]);
+    assert(msgInput !== null && typeof msgInput === 'object', 'attachments.buildMessageInput must accept in-memory preframe inlineBase64 without BAD_REQUEST');
 
     // Pure streaming DSL (no prior tool call) must arm escapeWatcher and cancel cleanly on stopTurn()
     runtime.handleRealtimeDslEvent('sess-stop', {

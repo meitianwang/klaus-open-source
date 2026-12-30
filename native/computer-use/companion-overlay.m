@@ -3535,6 +3535,10 @@ static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL d
     if (isExpanded && [args[@"focusInput"] boolValue]) {
         [self focusIslandTextField];
     }
+    if (!self.islandAnimating && !self.guideActive && !self.pointerActive) {
+        [[KlausMetalRegistry shared] releaseIdlePipelines];
+        malloc_zone_pressure_relief(NULL, 0);
+    }
 
     NSString *frontBundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
     NSDictionary *boundsDict = [self islandVisibleBoundsTopLeft] ?: @{};
