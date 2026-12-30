@@ -8,7 +8,7 @@ import { errorMessage } from '../main/services/service-types';
 import { configRootFrom, expandHomePrefix, homeFrom } from '../main/services/config-root';
 import { guestModeActive, isLoggedIn, klausAuthStatus, readStoredAuth } from '../main/services/auth';
 import { AUTH_MODES, DEFAULT_AUTH_MODE } from '../main/services/model-sources';
-import { isFailure, kvDel, kvGet, kvOpt, kvSet, kvSnapshot, settingsDbPath } from '../main/services/settings';
+import { isFailure, kvDel, kvGet, kvOpt, kvSet, kvSnapshot, settingsDbPath, withSettingsDb, withSettingsTransaction } from '../main/services/settings';
 import { registerServiceHandlerTests } from './service-handlers';
 import { registerUsageCacheTests } from './usage-cache';
 
@@ -246,6 +246,25 @@ h.test('the settings schema matches the one the retired shell created', () => {
   db.close();
   assertEqual(row.sql.replace(/\s+/g, ' ').trim(), 'CREATE TABLE settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL )', 'two columns, TEXT/TEXT');
   assertEqual(settingsDbPath(root), join(root, 'settings.db'), 'and the file is settings.db in the config root');
+});
+
+h.test('settings reuse isolates profiles and recovers closed handles without replaying writes', () => {
+  const root = freshRoot(), other = freshRoot();
+  const first = withSettingsDb(root, db => db);
+  kvSet('probe', 'before', root);
+  assert(withSettingsDb(root, db => db === first), 'shared handle');
+  assertEqual(first.prepare('PRAGMA synchronous').get()?.synchronous, 1, 'normal on WAL');
+  try {
+    withSettingsTransaction(root, () => {
+      withSettingsTransaction(root, () => kvSet('probe', 'after', root));
+      kvSet('probe', 'independent', other);
+      throw new Error('cancel');
+    });
+  } catch (error) { assertEqual((error as Error).message, 'cancel', 'preserve original failure'); }
+  assertEqual(kvGet('probe', root), 'before', 'outer rollback');
+  first.close();
+  assertEqual(kvGet('probe', root), 'before', 'reopened');
+  assertEqual(kvGet('probe', other), 'independent', 'nested profile isolated');
 });
 
 h.test('settings snapshot reads every row', () => {

@@ -1401,12 +1401,12 @@ h.test('catalog page decorates 1000 metadata rows using one settings connection 
   const client = new CatalogClient().reply('engine/listSessions', { sessions: { items: rows, nextCursor: 'opaque-page-2', membershipFingerprint: 'members-v1', metadataFingerprint: 'metadata-v1' } });
   const { service } = serviceWith(client, root, workspaces);
   await service.client();
-  let closed = 0;
-  const close = DatabaseSync.prototype.close;
-  DatabaseSync.prototype.close = function() { closed++; return close.call(this); };
+  const handles = new Set<DatabaseSync>();
+  const prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function(sql) { handles.add(this); return prepare.call(this, sql); };
   try {
     const page = await service.catalogPage({ limit: 1000 });
-    assertEqual(closed, remoteCatalogVector.catalog.databaseConnectionsPerPage, 'all row decoration shares one database connection');
+    assertEqual(handles.size, remoteCatalogVector.catalog.databaseConnectionsPerPage, 'all row decoration shares one database connection');
     assertEqual(page.rows.length, 1000, 'page rows are never truncated');
     assertEqual(client.sent('engine/listSessions').length, 1, 'a page does not eagerly enumerate its cursor');
     assertEqual(page.nextCursor, 'opaque-page-2', 'caller owns the next page');
@@ -1423,11 +1423,13 @@ h.test('catalog page decorates 1000 metadata rows using one settings connection 
     const projectRoots = (page: { rows: Json[] }) => Array.from({ length: 6 }, (_, index) => page.rows.map(object).find(row => row?.id === `catalog-${index + 1}`)?.projectRoot);
     assertDeepEqual(projectRoots(page), [null, null, '/historical-origin', paths[3], null, '/historical-origin'], 'default, configured, historical, ordinary, scratch and canonicalized paths retain their ownership');
     withSettingsDb(root, db => db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(nextRoot, 'worktrees.root'));
-    closed = 0;
+    const firstHandle = [...handles][0];
+    handles.clear();
     const nextPage = await service.catalogPage({ limit: 1000 });
-    assertEqual(closed, remoteCatalogVector.catalog.databaseConnectionsPerPage, 'distinct directories and changed settings still share one page connection');
+    assertEqual(handles.size, remoteCatalogVector.catalog.databaseConnectionsPerPage, 'distinct directories and changed settings still share one page connection');
     assertDeepEqual(projectRoots(nextPage), [null, paths[1], '/historical-origin', null, null, '/historical-origin'], 'the next page observes the changed root while retaining recorded historical ownership');
-  } finally { DatabaseSync.prototype.close = close; await service.shutdown(); }
+    assert(firstHandle && handles.has(firstHandle), 'the second page reuses the same profile connection');
+  } finally { DatabaseSync.prototype.prepare = prepare; await service.shutdown(); }
 });
 
 h.test('catalog page filters private and archived entries and default pagination is metadata-only', async () => {

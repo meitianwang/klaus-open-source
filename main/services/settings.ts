@@ -1,11 +1,11 @@
 // The existing settings.db remains in the resolved Klaus business-data directory.
 // Node's SQLite implementation preserves its schema, WAL transactions and busy timeout.
-// Startup takes a consistent snapshot before this store can apply migrations. Each
-// operation owns a short connection; product mutations use an explicit transaction.
+// Startup takes a consistent snapshot before this store can apply migrations. Reuse
+// one connection for the active profile and isolate nested profile access.
 
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { configRootFrom } from './config-root';
 import { AUTH_MODES, DEFAULT_AUTH_MODE } from './model-sources';
@@ -71,7 +71,12 @@ function open(configRoot: string): DatabaseSync {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 3000');
-    db.exec('PRAGMA journal_mode = WAL');
+    try {
+      const mode = db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode;
+      db.exec(mode === 'wal' ? 'PRAGMA synchronous = NORMAL' : 'PRAGMA synchronous = FULL');
+    } catch {
+      db.exec('PRAGMA synchronous = FULL');
+    }
     db.exec(SETTINGS_DDL);
     for (const retiredSearchKey of ['klaus.webSearch.brave.apiKey', 'klaus.webSearch.custom.authorization']) {
       if (db.prepare('SELECT 1 FROM settings WHERE key = ?').get(retiredSearchKey)) {
@@ -86,21 +91,64 @@ function open(configRoot: string): DatabaseSync {
   }
 }
 
-export function withSettingsDb<T>(configRoot: string, operation: (db: DatabaseSync) => T): T {
-  const db = open(configRoot);
-  try { return operation(db); } finally { db.close(); }
+interface SettingsConnection {
+  db: DatabaseSync;
+  depth: number;
+  failed: boolean;
 }
 
-/** Keep each product mutation atomic; callbacks must stay synchronous. */
+const connections = new Map<string, SettingsConnection>();
+
+function release(path: string, connection: SettingsConnection): void {
+  connections.delete(path);
+  if (connection.db.isOpen) connection.db.close();
+}
+
+export function closeSettingsDatabases(): void {
+  for (const [path, connection] of connections) {
+    if (connection.depth === 0) release(path, connection);
+  }
+}
+process.once('exit', closeSettingsDatabases);
+
+export function withSettingsDb<T>(configRoot: string, operation: (db: DatabaseSync) => T): T {
+  const path = resolve(settingsDbPath(configRoot));
+  let connection = connections.get(path);
+  if (!connection?.db.isOpen) {
+    closeSettingsDatabases();
+    connection = { db: open(configRoot), depth: 0, failed: false };
+    connections.set(path, connection);
+  }
+  const { db } = connection;
+  connection.depth++;
+  try {
+    return operation(db);
+  } catch (error) {
+    // Never replay a callback that may have already written data.
+    if ((error as NodeJS.ErrnoException)?.code === 'ERR_SQLITE_ERROR') connection.failed = true;
+    throw error;
+  } finally {
+    connection.depth--;
+    if (!connection.depth && connections.get(path) === connection) {
+      if (connection.failed || !db.isOpen || db.isTransaction || connections.size > 1) release(path, connection);
+    }
+  }
+}
+
+/** Nested writes must roll back with the outer operation. */
 export function withSettingsTransaction<T>(configRoot: string, operation: (db: DatabaseSync) => T): T {
   return withSettingsDb(configRoot, db => {
-    db.exec('BEGIN IMMEDIATE');
+    const nested = db.isTransaction;
+    db.exec(nested ? 'SAVEPOINT settings_write' : 'BEGIN IMMEDIATE');
     try {
       const result = operation(db);
-      db.exec('COMMIT');
+      if (result instanceof Promise) throw new TypeError('Settings transactions must be synchronous');
+      db.exec(nested ? 'RELEASE settings_write' : 'COMMIT');
       return result;
     } catch (error) {
-      db.exec('ROLLBACK');
+      if (db.isOpen && db.isTransaction) {
+        db.exec(nested ? 'ROLLBACK TO settings_write; RELEASE settings_write' : 'ROLLBACK');
+      }
       throw error;
     }
   });
@@ -120,25 +168,19 @@ function describe(error: unknown): string {
  * owed").
  */
 export function kvOpt(key: string, configRoot: string = configRootFrom()): string | undefined | SettingsFailure {
-  let db: DatabaseSync | undefined;
   try {
-    db = open(configRoot);
-    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string | number | bigint | Uint8Array | null }
-      | undefined;
-    if (row === undefined || row.value === null) return undefined;
-    // The column is declared TEXT NOT NULL, but node:sqlite can hand back a number or
-    // Buffer for a value another writer stored differently. Coercing to string matches the
-    // Rust, which types the column as String and would have failed the read otherwise.
-    return typeof row.value === 'string' ? row.value : String(row.value);
+    return withSettingsDb(configRoot, db => {
+      const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+        | { value: string | number | bigint | Uint8Array | null }
+        | undefined;
+      if (row === undefined || row.value === null) return undefined;
+      // The column is declared TEXT NOT NULL, but node:sqlite can hand back a number or
+      // Buffer for a value another writer stored differently. Coercing to string matches the
+      // Rust, which types the column as String and would have failed the read otherwise.
+      return typeof row.value === 'string' ? row.value : String(row.value);
+    });
   } catch (error) {
     return { code: 'SETTINGS_DB_READ_FAILED', message: describe(error) };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Closing a database that failed to open is not a second error worth reporting.
-    }
   }
 }
 
@@ -159,19 +201,13 @@ function kvPut(db: DatabaseSync, key: string, value: string): void {
 
 /** `kv_del` (`settings.rs:~204-208`). */
 export function kvDel(key: string, configRoot: string = configRootFrom()): true | SettingsFailure {
-  let db: DatabaseSync | undefined;
   try {
-    db = open(configRoot);
-    db.prepare('DELETE FROM settings WHERE key = ?').run(key);
-    return true;
+    return withSettingsDb(configRoot, db => {
+      db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+      return true as const;
+    });
   } catch (error) {
     return { code: 'SETTINGS_DB_WRITE_FAILED', message: describe(error) };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // As above.
-    }
   }
 }
 
@@ -187,19 +223,13 @@ export function kvSet(key: string, value: string, configRoot: string = configRoo
     // the settings row, or every later read would reject the stored mode.
     stored = source;
   }
-  let db: DatabaseSync | undefined;
   try {
-    db = open(configRoot);
-    kvPut(db, key, stored);
-    return true;
+    return withSettingsDb(configRoot, db => {
+      kvPut(db, key, stored);
+      return true as const;
+    });
   } catch (error) {
     return { code: 'SETTINGS_DB_WRITE_FAILED', message: describe(error) };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // As above.
-    }
   }
 }
 
@@ -212,26 +242,20 @@ export function kvSet(key: string, value: string, configRoot: string = configRoo
  * against a different open/close policy.
  */
 export function kvSnapshot(configRoot: string = configRootFrom()): Record<string, string> | SettingsFailure {
-  let db: DatabaseSync | undefined;
   try {
-    db = open(configRoot);
-    const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
-      key: string | number | bigint | Uint8Array;
-      value: string | number | bigint | Uint8Array;
-    }>;
-    const out: Record<string, string> = {};
-    for (const row of rows) {
-      out[String(row.key)] = typeof row.value === 'string' ? row.value : String(row.value);
-    }
-    return out;
+    return withSettingsDb(configRoot, db => {
+      const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
+        key: string | number | bigint | Uint8Array;
+        value: string | number | bigint | Uint8Array;
+      }>;
+      const out: Record<string, string> = {};
+      for (const row of rows) {
+        out[String(row.key)] = typeof row.value === 'string' ? row.value : String(row.value);
+      }
+      return out;
+    });
   } catch (error) {
     return { code: 'SETTINGS_DB_READ_FAILED', message: describe(error) };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // As above.
-    }
   }
 }
 
