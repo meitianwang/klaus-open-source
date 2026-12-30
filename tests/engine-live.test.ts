@@ -205,7 +205,7 @@ function registerLiveTests(binary: string): void {
     await manager.shutdownAll();
   });
 
-  h.test('atomic side startup materializes an ephemeral endpoint with the requested identity', async () => {
+  h.test('atomic side startup materializes a persisted side endpoint with the requested identity', async () => {
     const manager = new EngineManager('0.0.0-live');
     try {
       const engine = await manager.attach(engineOpts());
@@ -222,16 +222,26 @@ function registerLiveTests(binary: string): void {
       }, 30_000) as Promise<{ sessionId: string; initialized: Record<string, unknown> }>;
       const side = await startSide();
       assertEqual(side.sessionId, sideId, 'startup returns the preallocated endpoint identity');
-      for (const [key, value] of Object.entries({ accepted: true, threadId: sideId, role: 'side_task', parentThreadId: parentId, ephemeral: true })) {
+      for (const [key, value] of Object.entries({ accepted: true, threadId: sideId, role: 'side_task', parentThreadId: parentId, ephemeral: false })) {
         assertEqual(side.initialized[key], value, `the initialized side contract carries ${key}`);
       }
       const subscribed = (await engine.client.requestWithTimeout('session/subscribe', { sessionId: sideId }, 15_000)) as { subscribed?: boolean };
       assertEqual(subscribed.subscribed, true, 'the materialized endpoint accepts its subscription');
       await engine.client.requestWithTimeout('session/history', { sessionId: sideId }, 15_000);
-      const stored = (await engine.client.requestWithTimeout('engine/readSessionSummary', { sessionId: sideId }, 15_000)) as { session?: unknown };
-      assertEqual(stored.session, null, 'reading the side transcript does not persist an ephemeral thread');
+      const stored = (await engine.client.requestWithTimeout('engine/readSessionSummary', { sessionId: sideId }, 15_000)) as {
+        session?: { id?: string; role?: string; parentThreadId?: string } | null;
+      };
+      assert(stored.session !== null && stored.session !== undefined, 'store-backed side startup persists its own side-task rollout');
+      assertEqual(stored.session?.id, sideId, 'persisted summary keeps the side thread identity');
+      assertEqual(stored.session?.role, 'side_task', 'persisted summary keeps the side_task role');
+      assertEqual(stored.session?.parentThreadId, parentId, 'persisted summary keeps the parent link');
+      const listed = (await engine.client.requestWithTimeout('engine/listSessions', { options: { includeArchived: true } }, 15_000)) as {
+        sessions: { items: Array<{ id: string }> };
+      };
+      assert(!listed.sessions.items.some(row => row.id === sideId), 'persisted side threads stay hidden from the default session listing');
       await engine.client.requestWithTimeout('session/close', { sessionId: sideId }, 15_000);
-      assertEqual((await startSide()).sessionId, sideId, 'a fully drained side identity can be reused');
+      await requestAcknowledged(engine.client, 'session/deleteSession', { threadId: sideId }, 'deleted');
+      assertEqual((await startSide()).sessionId, sideId, 'a closed and deleted side identity can be reused');
       await engine.client.requestWithTimeout('session/close', { sessionId: sideId }, 15_000);
       await engine.client.requestWithTimeout('session/close', { sessionId: parentId }, 15_000);
     } finally { await manager.shutdownAll(); }

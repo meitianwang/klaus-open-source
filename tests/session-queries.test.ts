@@ -249,6 +249,28 @@ h.test('a live prediction context reads the mapped session without admitting a t
   await f.service.shutdown(); f.forwarder.close();
 });
 
+h.test('predictMessage suppresses unconfigured local custom endpoints and honors pre-aborted signals', async () => {
+  const f = fixture(), aborted = new AbortController(); aborted.abort();
+  await f.service.predictMessage('renderer-id', 'turn-1', 'next', null, aborted.signal).then(
+    () => { throw new Error('A pre-aborted prediction must reject'); },
+    error => assertEqual(error.name, 'AbortError', 'pre-aborted prediction rejects before config/read'),
+  );
+  assertEqual(f.client.calls.length, 0, 'pre-aborted prediction makes no engine calls');
+  f.client.respond = (method): Json => {
+    if (method === 'config/read') {
+      return { values: { modelProviders: { localQwen: { provider: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', default: true } } } };
+    }
+    throw new Error(`Unexpected prediction RPC while suppressed: ${method}`);
+  };
+  assertDeepEqual(
+    await f.service.predictMessage('renderer-id', 'turn-1', 'next', null, new AbortController().signal),
+    { suggestion: null },
+    'unconfigured local custom endpoint suppresses prediction execution',
+  );
+  assertDeepEqual(f.client.calls.map(call => call.method), ['config/read'], 'suppression stops before session/predictMessage');
+  await f.service.shutdown(); f.forwarder.close();
+});
+
 h.test('context statistics match committed numeric vectors without inventing per-resource usage',()=>{
   const fixture=JSON.parse(readFileSync(join(__dirname,'../../contracts/vectors/context-statistics-vectors.json'),'utf8')) as {vectors:Array<{name:string;input:Json;expected:Record<string,Json>}>};
   for(const vector of fixture.vectors){

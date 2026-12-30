@@ -4251,7 +4251,6 @@ export class SessionService {
     if (this.isSessionClosing(rendererId) || this.deleted.has(rendererId)
       || (sideTask !== undefined && (sideTask.phase !== 'active' || sideTask.archived))
       || this.deps.isPrivateThread?.(rendererId) || !this.deps.state.liveSession(rendererId)) return null;
-    if (await this.shouldSuppressBackgroundFeature(rendererId, 'prediction')) return null;
     this.scheduleIdleRetirement(rendererId);
     const context = await this.directories.run(async () => {
       signal?.throwIfAborted();
@@ -4277,7 +4276,9 @@ export class SessionService {
       source: readSessionModel(rendererId, this.configRoot).source };
   }
   async predictMessage(rendererId: string, sourceTurnId: string, prompt: string, effort: string | null, signal: AbortSignal): Promise<{ suggestion: string | null }> {
+    signal.throwIfAborted();
     if (await this.shouldSuppressBackgroundFeature(rendererId, 'prediction')) return { suggestion: null };
+    signal.throwIfAborted();
     this.predictionQueries.set(rendererId, (this.predictionQueries.get(rendererId) ?? 0) + 1);
     try {
       return await this.directories.run(async () => this.resourceRoots(rendererId), async () => {

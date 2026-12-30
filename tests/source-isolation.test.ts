@@ -30,9 +30,11 @@ h.test('ordinary queued images retain their original count and base64 shape admi
     validateInput(Array.from({ length: vector.ordinaryQueueImageCount }, () => image()), source);
     validateInput([image(vector.ordinaryQueueNoncanonicalPadding)], source);
   }
-  assert(refused(() => validateInput(Array.from({ length: vector.ordinaryQueueImageCount }, () => image()), 'antigravity')), 'native source retains its own aggregate limit');
-  assert(refused(() => validateInput([image(vector.ordinaryQueueNoncanonicalPadding)], 'antigravity')), 'native source requires canonical encoding');
-  validateInput([native()], 'antigravity');
+  for (const nativeSource of vector.nativeMediaSources) {
+    assert(refused(() => validateInput(Array.from({ length: vector.ordinaryQueueImageCount }, () => image()), nativeSource)), `${nativeSource} retains its native aggregate limit`);
+    assert(refused(() => validateInput([image(vector.ordinaryQueueNoncanonicalPadding)], nativeSource)), `${nativeSource} requires canonical encoding`);
+    validateInput([native()], nativeSource);
+  }
   assert(refused(() => validateInput([native()])), 'an unspecified source does not enable native media');
 });
 
@@ -85,7 +87,7 @@ h.test('unknown phone sends over HTTP and WebSocket cannot initialize preference
 });
 
 h.test('ordinary phone model selection retains known-row eligibility and still rejects unknown identities', async () => {
-  for (const source of [...vector.ordinarySources, 'antigravity']) {
+  for (const source of [...vector.ordinarySources, ...vector.nativeMediaSources]) {
     const projection = new MobileModelConfigProjection(async (channel): Promise<Json> => {
       if (channel === 'settings:models:list') return [{ id: 'known' }];
       if (channel === 'session:get-main-model-options') return { options: [{ value: `${source}:known`, label: 'Known', available: false }] };
@@ -136,12 +138,16 @@ h.test('ordinary phone files keep reference payloads while the native source opt
   const descriptor = { type: 'file', path: '/uploads/voice.webm', name: 'voice.webm', mimeType: 'audio/webm;codecs=opus' };
   const ordinary = followUpPayload('listen', [descriptor]);
   assertDeepEqual(ordinary.media, [], 'ordinary phone files are references');
-  assertDeepEqual(object(ordinary.displayMetadata).attachments, [{ type: 'file', name: 'voice.webm' }], 'ordinary display envelope stays unchanged');
+  assertDeepEqual(object(ordinary.displayMetadata).attachments, [{
+    type: 'file', name: 'voice.webm', path: '/uploads/voice.webm', mimeType: 'audio/webm;codecs=opus',
+  }], 'ordinary display envelope retains file path and MIME metadata for replay and edit recovery');
   const input = [{ type: 'file', filename: 'voice.webm', mimeType: 'audio/webm;codecs=opus', data: 'UklGRg==' }];
   assertEqual(mediaItems(input)[0]?.mimeType, 'application/octet-stream', 'ordinary MIME admission stays narrow');
-  const nativeInput = mediaItems(input, 'antigravity');
-  assertEqual(nativeInput[0]?.mimeType, descriptor.mimeType, 'native phone input retains codec parameters');
-  assertEqual(object((followUpPayload('listen', [descriptor], 'antigravity').media as Json[])[0]).type, 'media', 'native route stays explicit');
+  for (const nativeSource of vector.nativeMediaSources) {
+    const nativeInput = mediaItems(input, nativeSource);
+    assertEqual(nativeInput[0]?.mimeType, descriptor.mimeType, `${nativeSource} phone input retains codec parameters`);
+    assertEqual(object((followUpPayload('listen', [descriptor], nativeSource).media as Json[])[0]).type, 'media', `${nativeSource} route stays explicit`);
+  }
 });
 
 void (async () => {
