@@ -102,7 +102,6 @@ export function formatBotThinkingLevelLabel(
 
 export function BotWorkerModelPicker({
   idPrefix,
-  mode = 'worker',
   draft,
   onChange,
   thinkingLevel,
@@ -112,7 +111,6 @@ export function BotWorkerModelPicker({
   disabled = false,
 }: {
   idPrefix: string
-  mode?: 'bot' | 'worker'
   draft: BotWorkerModelDraft
   onChange: (next: BotWorkerModelDraft) => void
   thinkingLevel?: string | null
@@ -201,7 +199,7 @@ export function BotWorkerModelPicker({
     if (thinkingUnsupportedForModel) {
       return [{ value: '', label: t('bots_thinking_level_unsupported') }]
     }
-    const defaultLabel = mode === 'worker' && !draft.source
+    const defaultLabel = !draft.source
       ? t('bots_thinking_level_follow_bot')
       : t('bots_thinking_level_default')
     const levels = [...supportedThinkingLevels]
@@ -215,7 +213,7 @@ export function BotWorkerModelPicker({
         label: formatBotThinkingLevelLabel(level, t),
       })),
     ]
-  }, [thinkingUnsupportedForModel, mode, draft.source, supportedThinkingLevels, effectiveThinkingValue, t])
+  }, [thinkingUnsupportedForModel, draft.source, supportedThinkingLevels, effectiveThinkingValue, t])
 
   const renderSourceIcon = (source: string) => {
     if (!source) return undefined
@@ -230,8 +228,8 @@ export function BotWorkerModelPicker({
     )
   }
 
-  const followLabel = mode === 'bot' ? t('bots_model_follow_default') : t('bots_worker_model_follow_bot')
-  const fieldLabel = mode === 'bot' ? t('bots_model_label') : t('bots_worker_model_label')
+  const followLabel = t('bots_worker_model_follow_bot')
+  const fieldLabel = t('bots_worker_model_label')
 
   const sourceItems = useMemo<DropdownSelectItem[]>(() => {
     const items: DropdownSelectItem[] = [
@@ -326,9 +324,7 @@ export function BotWorkerModelPicker({
   const modelLabelId = `${idPrefix}-model-label`
   const thinkingLabelId = `${idPrefix}-thinking-label`
 
-  const hintText = mode === 'bot'
-    ? (draft.source ? t('bots_model_hint_pinned') : t('bots_model_hint_follow'))
-    : (draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow'))
+  const hintText = draft.source ? t('bots_worker_model_hint_pinned') : t('bots_worker_model_hint_follow')
 
   const thinkingDisabled = Boolean(
     disabled
@@ -344,8 +340,7 @@ export function BotWorkerModelPicker({
   return (
     <div
       className={styles.field}
-      data-bot-worker-model-picker={mode === 'worker' ? idPrefix : undefined}
-      data-bot-model-picker={mode === 'bot' ? idPrefix : undefined}
+      data-bot-worker-model-picker={idPrefix}
     >
       {compactHintInPopover ? (
         <div className={styles.labelWithInfo}>

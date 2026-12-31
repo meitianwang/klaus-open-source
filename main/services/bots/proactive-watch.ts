@@ -194,6 +194,7 @@ export interface BotProactiveWatchServiceDeps {
       runtimePolicyOverride: RuntimePolicy;
       webSearchAccessOverride?: WebSearchAccess;
       modelOverride?: string;
+      inheritModelFromSessionId?: string;
       thinkingOverride?: string;
       preserveThinkingDefault?: boolean;
       orchestrationModeOverride?: boolean;
@@ -1171,8 +1172,13 @@ export class BotProactiveWatchService {
         title: `Proactive Watch · ${bot.name}`,
         runtimePolicyOverride: runtimePolicy,
         ...(config.sources.publicWeb ? { webSearchAccessOverride: 'live' as WebSearchAccess } : {}),
-        ...(bot.model ? { modelOverride: bot.model } : {}),
+        ...(bot.homeSessionId
+          ? { inheritModelFromSessionId: bot.homeSessionId }
+          : bot.model
+            ? { modelOverride: bot.model }
+            : {}),
         thinkingOverride: 'low',
+        preserveThinkingDefault: true,
         orchestrationModeOverride: false,
         ultraModeOverride: false,
         hostMetadata: {

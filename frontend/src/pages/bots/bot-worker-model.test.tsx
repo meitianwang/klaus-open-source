@@ -102,7 +102,7 @@ test('shared bot workerModel helpers validate source:modelId references and reje
   })
 })
 
-test('BotWorkerModelPicker and BotRightPanel render follow and pinned states without hover tooltip attributes', () => {
+test('BotWorkerModelPicker and BotRightPanel render follow and pinned states without hover tooltip attributes', async () => {
   resetBotWorkerModelCatalogCacheForTests()
   ;(globalThis as any).window.currentLang = 'zh'
 
@@ -167,10 +167,24 @@ test('BotWorkerModelPicker and BotRightPanel render follow and pinned states wit
 
   const panelHtml = renderToStaticMarkup(<BotRightPanel />)
   expect(panelHtml).toContain('data-bot-worker-model-picker="bots-settings-worker-model"')
+  expect(panelHtml).not.toContain('bots-settings-model')
+  expect(panelHtml).not.toContain('data-bot-model-picker')
+  expect(panelHtml).not.toContain('>Bot 模型<')
+  expect(panelHtml).toContain('跟随当前 Bot 模型')
   expect(panelHtml).toContain('Codex')
   expect(panelHtml).toContain('gpt-5.4')
   expect(panelHtml).not.toContain(' title=')
   expect(panelHtml).not.toContain('data-klaus-tip')
+
+  const { BotCreateView } = await import('./BotsPage')
+  const createHtml = renderToStaticMarkup(<BotCreateView initialTemplateId={null} hasExistingBots />)
+  expect(createHtml).toContain('data-bot-worker-model-picker="bots-create-worker-model"')
+  expect(createHtml).not.toContain('bots-create-model')
+  expect(createHtml).not.toContain('data-bot-model-picker')
+  expect(createHtml).not.toContain('>Bot 模型<')
+  expect(createHtml).toContain('跟随当前 Bot 模型')
+  expect(createHtml).not.toContain(' title=')
+  expect(createHtml).not.toContain('data-klaus-tip')
 })
 
 async function withHappyDom<T>(run: (domWindow: Window) => Promise<T>): Promise<T> {
@@ -405,9 +419,9 @@ test('BotWorkerModelPicker does not cache per-source error snapshots across remo
   })
 })
 
-test('Bot model and thinking effort i18n keys, supported levels, and dual pickers stay synchronized without tooltips', () => {
-  const keys = Object.keys(botsEn).filter(k => k.startsWith('bots_model_') || k.startsWith('bots_thinking_level_'))
-  expect(keys.length).toBeGreaterThanOrEqual(14)
+test('Bot worker thinking effort i18n keys, supported levels, and picker stay synchronized without tooltips', () => {
+  const keys = Object.keys(botsEn).filter(k => k.startsWith('bots_thinking_level_'))
+  expect(keys.length).toBeGreaterThanOrEqual(12)
   for (const key of keys) {
     expect(typeof botsZh[key]).toBe('string')
     expect(botsZh[key].length).toBeGreaterThan(0)
@@ -422,8 +436,7 @@ test('Bot model and thinking effort i18n keys, supported levels, and dual picker
 
   const html = renderToStaticMarkup(
     <BotWorkerModelPicker
-      idPrefix="bot-own-model"
-      mode="bot"
+      idPrefix="bot-worker-thinking"
       compact
       compactHintInPopover
       draft={{ source: 'codex', modelId: 'gpt-5.4' }}
@@ -432,9 +445,9 @@ test('Bot model and thinking effort i18n keys, supported levels, and dual picker
       onThinkingLevelChange={() => {}}
     />,
   )
-  expect(html).toContain('bot-own-model-source-trigger')
-  expect(html).toContain('bot-own-model-model-trigger')
-  expect(html).toContain('bot-own-model-thinking-trigger')
+  expect(html).toContain('bot-worker-thinking-source-trigger')
+  expect(html).toContain('bot-worker-thinking-model-trigger')
+  expect(html).toContain('bot-worker-thinking-thinking-trigger')
   expect(html).not.toContain(' title=')
   expect(html).not.toContain('data-klaus-tip')
 })
@@ -525,7 +538,6 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
         root.render(
           <BotWorkerModelPicker
             idPrefix="worker-ag"
-            mode="worker"
             compact
             compactHintInPopover
             draft={{ source: 'antigravity', modelId: 'gemini-4-neon-xhigh' }}
@@ -567,7 +579,6 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
         root.render(
           <BotWorkerModelPicker
             idPrefix="worker-ag"
-            mode="worker"
             compact
             compactHintInPopover
             draft={{ source: 'antigravity', modelId: 'gemini-flash-fixed' }}
@@ -589,7 +600,6 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
         root.render(
           <BotWorkerModelPicker
             idPrefix="worker-codex"
-            mode="worker"
             compact
             compactHintInPopover
             draft={{ source: 'codex', modelId: 'gpt-5.4' }}
@@ -614,7 +624,6 @@ test('BotWorkerModelPicker dynamically loads Antigravity levels, converges think
         root.render(
           <BotWorkerModelPicker
             idPrefix="worker-follow"
-            mode="worker"
             compact
             compactHintInPopover
             draft={{ source: '', modelId: '' }}

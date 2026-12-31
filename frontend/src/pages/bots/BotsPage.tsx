@@ -153,8 +153,6 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
   const [autonomy, setAutonomy] = useState<BotAutonomy>(defaultTemplate.autonomy)
   const [notificationPolicy, setNotificationPolicy] = useState<BotNotificationPolicy>(DEFAULT_BOT_NOTIFICATION_POLICY)
   const [standingRules, setStandingRules] = useState<BotStandingRulesConfig | null>(null)
-  const [modelDraft, setModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
-  const [thinkingLevel, setThinkingLevel] = useState<string | null>(null)
   const [workerModelDraft, setWorkerModelDraft] = useState<BotWorkerModelDraft>(() => parseBotWorkerModelDraft(null))
   const [workerThinkingLevel, setWorkerThinkingLevel] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -208,11 +206,6 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
 
   const handleSubmit = async () => {
     if (submitting || !name.trim()) return
-    const resolvedModel = resolveBotWorkerModelDraft(modelDraft)
-    if (!resolvedModel.ok) {
-      ;(window as any).showToast?.(t('bots_model_pick_required'))
-      return
-    }
     const resolvedWorkerModel = resolveBotWorkerModelDraft(workerModelDraft)
     if (!resolvedWorkerModel.ok) {
       ;(window as any).showToast?.(t('bots_worker_model_pick_required'))
@@ -232,8 +225,6 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
         autonomy,
         notificationPolicy,
         ...(standingRules ? { standingRules } : {}),
-        model: resolvedModel.value,
-        thinkingLevel,
         workerModel: resolvedWorkerModel.value,
         workerThinkingLevel,
         templateId: selectedTemplate,
@@ -534,20 +525,7 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
       />
 
       <BotWorkerModelPicker
-        idPrefix="bots-create-model"
-        mode="bot"
-        compact
-        compactHintInPopover
-        draft={modelDraft}
-        thinkingLevel={thinkingLevel}
-        onChange={setModelDraft}
-        onThinkingLevelChange={setThinkingLevel}
-        disabled={submitting}
-      />
-
-      <BotWorkerModelPicker
         idPrefix="bots-create-worker-model"
-        mode="worker"
         compact
         compactHintInPopover
         draft={workerModelDraft}

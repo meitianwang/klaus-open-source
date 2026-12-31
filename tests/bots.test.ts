@@ -7258,6 +7258,14 @@ test('Bot model and thinkingLevel persist, override home session init, sync live
     assert.equal(persisted?.workerModel, 'subscription:claude-sonnet-4-6');
     assert.equal(persisted?.workerThinkingLevel, 'low');
 
+    // Resetting a Bot home conversation inherits the previous home session's live composer model & thinking
+    // instead of reverting to legacy bot.model / bot.thinkingLevel fields.
+    const resetResult = await service.ensureHomeSession(bot.id, { reset: true });
+    assert.equal(resetResult.previousSessionId, sessionId);
+    assert.equal(createdOptions[1]?.inheritModelFromSessionId, sessionId);
+    assert.equal(createdOptions[1]?.modelOverride, undefined);
+    assert.equal(createdOptions[1]?.thinkingOverride, undefined);
+
     await service.close();
     await reloaded.close();
   });

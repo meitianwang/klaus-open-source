@@ -1527,12 +1527,12 @@ export class BotFollowupCheckService {
           runtimePolicyOverride: checkPolicy,
           ...(bot.workerModel
             ? { modelOverride: bot.workerModel }
-            : bot.model
-              ? { modelOverride: bot.model }
-              : bot.homeSessionId
-                ? { inheritModelFromSessionId: bot.homeSessionId }
+            : bot.homeSessionId
+              ? { inheritModelFromSessionId: bot.homeSessionId }
+              : bot.model
+                ? { modelOverride: bot.model }
                 : {}),
-          ...((bot.workerThinkingLevel || (!bot.workerModel ? bot.thinkingLevel : null))
+          ...((bot.workerThinkingLevel || (!bot.workerModel && !bot.homeSessionId ? bot.thinkingLevel : null))
             ? {
               thinkingOverride: (bot.workerThinkingLevel || bot.thinkingLevel)!,
               preserveThinkingDefault: true,

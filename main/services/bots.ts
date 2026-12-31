@@ -2943,8 +2943,12 @@ export class BotsService {
       const created = object(await this.deps.sessions.newSession({
         localWorkdir: current.botDir,
         title: current.name,
-        ...(current.model ? { modelOverride: current.model } : {}),
-        ...(current.thinkingLevel ? { thinkingOverride: current.thinkingLevel, preserveThinkingDefault: true } : {}),
+        ...(previousSessionId
+          ? { inheritModelFromSessionId: previousSessionId }
+          : {
+            ...(current.model ? { modelOverride: current.model } : {}),
+            ...(current.thinkingLevel ? { thinkingOverride: current.thinkingLevel, preserveThinkingDefault: true } : {}),
+          }),
         orchestrationModeOverride: false,
         ultraModeOverride: false,
         ...(current.autonomy === 'auto' ? { runtimePolicyOverride: presetRuntimePolicy('bypassPermissions') } : {}),

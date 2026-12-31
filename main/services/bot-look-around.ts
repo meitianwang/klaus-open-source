@@ -771,12 +771,12 @@ export class BotLookAroundService {
         title: `${bot.name} · Look-around`,
         localWorkdir: bot.botDir,
         runtimePolicyOverride: readOnlyPolicy,
-        ...(bot.model
-          ? { modelOverride: bot.model }
-          : bot.homeSessionId
-            ? { inheritModelFromSessionId: bot.homeSessionId }
-            : {}),
-        ...(bot.thinkingLevel ? { thinkingOverride: bot.thinkingLevel, preserveThinkingDefault: true } : {}),
+        ...(bot.homeSessionId
+          ? { inheritModelFromSessionId: bot.homeSessionId }
+          : {
+            ...(bot.model ? { modelOverride: bot.model } : {}),
+            ...(bot.thinkingLevel ? { thinkingOverride: bot.thinkingLevel, preserveThinkingDefault: true } : {}),
+          }),
         orchestrationModeOverride: false,
         ultraModeOverride: false,
         hostMetadata: {
