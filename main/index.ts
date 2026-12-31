@@ -180,7 +180,7 @@ if (notificationProbe) {
             }
           }
         }
-        await runtime?.shutdown();
+        await runtime?.shutdown({ deferUpdaterDispose: true });
         if (!app.isPackaged && process.connected) await new Promise<void>(resolve => {
           process.send?.({ type: 'klaus:dev:closed', engineCount: runtime?.engine.liveProcessCount() ?? 0, native: runtime?.nativeCounts() }, () => resolve());
         });
@@ -189,6 +189,11 @@ if (notificationProbe) {
       // A failed data-owner shutdown retains the native lock until process exit.
       if (!failed) {
         try { await guard.close(); } catch (error) { failed = true; console.error('Klaus instance shutdown:', error); }
+      }
+      if (!failed && !ownershipFailure && !quitState.shouldAllowWithoutPrompt()) {
+        await withShutdownDeadline(async () => { await runtime?.finishDeferredUpdaterQuit({ install: true }); }, 6_000, error => console.error('Klaus update on quit:', error));
+      } else {
+        await withShutdownDeadline(async () => { await runtime?.finishDeferredUpdaterQuit({ install: false }); }, 2_000, error => console.error('Klaus updater shutdown:', error));
       }
       quitReady = true;
       if ((failed || ownershipFailure) && !quitState.shouldAllowWithoutPrompt()) app.exit(1); else app.quit();

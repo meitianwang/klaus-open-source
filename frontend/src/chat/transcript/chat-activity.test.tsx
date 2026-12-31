@@ -822,4 +822,34 @@ describe('single glyph source across surfaces', () => {
     ;(window as any).currentLang = 'en'
     expect(activitySummaryIconTool({ mode: 'summary', summary: advisorOnlySummary })?.toolName).toBe('advisor')
   })
+
+  test('continue_thread renders navigable activity rows with target title, model detail, and remote device wording', () => {
+    const prevKnown = (window as any).getKnownSessionInfo
+    try {
+      ;(window as any).getKnownSessionInfo = (id: string) => id === 'worker-42' ? { title: 'Release Notes Draft' } : null
+      expect(chatActivityKind('continue_thread', { threadId: 'worker-42' })).toBe('continue')
+      expect(chatActivityTarget('continue_thread', { threadId: 'worker-42' }, 'row')).toBe('worker-42')
+      expect(chatActivityTarget('continue_thread', { threadId: 'worker-42', hostId: 'remote-box' }, 'row')).toBeNull()
+
+      const enHtml = renderToStaticMarkup(<ChatActivity tool={{
+        toolName: 'continue_thread',
+        args: { threadId: 'worker-42', model: 'antigravity:gemini-4-neon-xhigh' },
+        state: 'done',
+      }} />)
+      expect(enHtml).toContain('data-chat-activity="continue"')
+      expect(enHtml).toContain('data-chat-activity-thread-id="worker-42"')
+      expect(enHtml).toContain('Continued Release Notes Draft — antigravity:gemini-4-neon-xhigh')
+
+      ;(window as any).currentLang = 'zh'
+      const zhHtml = renderToStaticMarkup(<ChatActivity tool={{
+        toolName: 'continue_thread',
+        args: { threadId: 'worker-42', model: 'antigravity:gemini-4-neon-xhigh' },
+        state: 'done',
+      }} />)
+      expect(zhHtml).toContain('已继续「Release Notes Draft」 — antigravity:gemini-4-neon-xhigh')
+    } finally {
+      ;(window as any).currentLang = 'en'
+      ;(window as any).getKnownSessionInfo = prevKnown
+    }
+  })
 })

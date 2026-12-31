@@ -7687,6 +7687,95 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
       rmSync(configRoot, { recursive: true, force: true });
     }
   });
+
+  test('recordWorkerContinued re-arms wakeup after quota pause, revives linked execution item, and coordinator rewrites continue_thread schema', async () => {
+    const configRoot = mkdtempSync(join(tmpdir(), 'klaus-bots-continue-rearm-'));
+    try {
+      const wakeups: Array<{ sessionId: string; text: string }> = [];
+      const bots = new BotsService({
+        configRoot,
+        sessions: {
+          async newSession() { return { id: 'bot-home-cont' }; },
+          async rename() { return null; },
+          async deliverDelegation(targetId, req) {
+            wakeups.push({ sessionId: targetId, text: req.text });
+            return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+          },
+          async listSessions() { return [{ id: 'bot-home-cont', title: 'Media Bot' }]; },
+          isSessionWorking() { return false; },
+        },
+      });
+      const { bot } = await bots.create({ name: 'Media Bot', role: 'Coordinator' });
+      const home = await bots.ensureHomeSession(bot.id);
+      assert.ok(home);
+      bots.recordDispatchedThread(bot.id, {
+        callerSessionId: home.sessionId,
+        threadId: 'worker-quota-1',
+        title: 'Publish draft',
+        prompt: 'Write post',
+      });
+      const execItem = bots.upsertItem({
+        botId: bot.id,
+        title: 'Publish draft',
+        status: 'working',
+        linkedSessionIds: ['worker-quota-1'],
+      }).item;
+
+      // Simulate quota exhaustion pausing the worker and consuming its initial wakeup.
+      bots.observeChatEvents([
+        {
+          type: 'api_error',
+          sessionId: 'worker-quota-1',
+          turnId: 'turn-quota-1',
+          terminal: true,
+          kind: 'quota',
+          error: 'antigravity_quota_exhausted [RESOURCE_EXHAUSTED]: Quota reached.',
+        },
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(wakeups.length, 1, 'quota pause wakes coordinator once');
+      assert.equal(
+        bots.listItems(bot.id).find(item => item.id === execItem.id)?.status,
+        'waiting',
+        'quota pause moves linked execution item to waiting',
+      );
+
+      // Coordinator now calls continue_thread -> recordWorkerContinued re-arms awaitingBotWakeup and revives board item.
+      const rearmed = bots.recordWorkerContinued(bot.id, {
+        callerSessionId: home.sessionId,
+        threadId: 'worker-quota-1',
+        turnAliases: ['turn-resumed-2'],
+      });
+      assert.equal(rearmed, true, 'recordWorkerContinued re-arms tracked worker');
+      assert.equal(
+        bots.listItems(bot.id).find(item => item.id === execItem.id)?.status,
+        'working',
+        'linked execution item revived to working',
+      );
+
+      // When the resumed turn completes, the coordinator receives its completion wakeup.
+      bots.observeChatEvents([
+        { sessionId: 'worker-quota-1', type: 'done', turnId: 'turn-resumed-2' },
+      ]);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(wakeups.length, 2, 're-armed continued worker wakes coordinator upon completion');
+
+      // Coordinator dynamic tool rewriting updates continue_thread description and model parameter description.
+      const { applyBotCoordinatorThreadToolOverrides } = await import('../main/services/bot-worker-lifecycle');
+      const continueSpec = applyBotCoordinatorThreadToolOverrides({
+        type: 'function',
+        name: 'continue_thread',
+        description: 'generic',
+        inputSchema: { type: 'object', properties: { threadId: { type: 'string' }, model: { type: 'string', description: 'generic' } } },
+      }) as { description?: string; inputSchema?: { properties?: { model?: { description?: string } } } };
+      assert.match(String(continueSpec.description), /WITHOUT inserting a new user message bubble/);
+      assert.match(String(continueSpec.inputSchema?.properties?.model?.description), /continue_thread/);
+
+      await bots.close();
+    } finally {
+      rmSync(configRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 

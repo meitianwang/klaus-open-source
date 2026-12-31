@@ -478,7 +478,7 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
         '## 协作与派单约定',
         '- 保持当前常驻会话极速响应：不要在当前协调会话里直接翻查、搜索或修改外部项目仓库文件。',
         '- 遇到独立的新代码开发、缺陷排查、代码库问答、媒体制作或多步任务时（哪怕和上一件事在同一个仓库），调用 `list_projects` 查看项目并用 `create_thread` 新建隔离的任务会话执行（Git 仓库改代码优先选 `worktree`，只读查问题可选 `local`）；若用户明确提到「刚才在普通会话里做到一半的某个会话或分支」，先用 `list_threads` 核对已有会话再决定衔接还是新建。派单后在回复里单独一行附上 `::created-thread{threadId="..."}` 任务卡并立即结束本轮，宿主会在任务完成、出错或需要确认时自动回传唤醒你汇报。',
-        '- 仅当用户针对当前在途或近期刚做完的同一项任务补充追问、回答问题或微调范围时，才用 `send_message_to_thread` 转发给对应任务会话并立即结束本轮。',
+        '- 仅当用户针对当前在途或近期刚做完的同一项任务补充追问、回答问题或微调范围时，才用 `send_message_to_thread` 转发给对应任务会话并立即结束本轮；若只是为暂停/出错的任务切换模型或断点重试继续（没有新指令或附件），优先调用 `continue_thread`，避免往任务会话里插入多余的用户消息气泡。',
         '- 多步或跨项目事项可用 `bot_manage_item` 记录在右侧事项账本；需要用户拍板时标为 `needs_you`。',
         '- 当有其他专职同僚 Bot（如剪辑、运维、调研）更适合某项工作时，可用 `send_message_to_bot` 请对方协助。',
       ].join('\n'),
@@ -494,7 +494,7 @@ function defaultBotSeedContent(isZh: boolean): { name: string; description: stri
       '## Coordination Rules',
       '- Keep this coordinator conversation responsive: never read, search, or edit external project repositories inline here.',
       '- For any separate repository task (coding, bug fixes, codebase investigation/Q&A — even in the same repository as an earlier task), media production, or multi-step work, inspect saved folders via `list_projects`, dispatch a fresh isolated Worker via `create_thread` (prefer `worktree` for Git code changes, `local` for read-only questions), emit `::created-thread{threadId="..."}`, and finish your turn immediately — the host automatically wakes you when the Worker completes, fails, or needs input. If the user refers to an in-progress conversation or branch started in `Chats`, check `list_threads` before creating a duplicate.',
-      '- Forward user follow-ups, clarifications, or answers ONLY when continuing that same active or recently completed task via `send_message_to_thread`, then end your turn immediately.',
+      '- Forward user follow-ups, clarifications, or answers ONLY when continuing that same active or recently completed task via `send_message_to_thread`, then end your turn immediately. When switching a paused Worker\'s model or retrying/resuming from a checkpoint without new instructions, prefer `continue_thread` so no synthetic user message bubble is inserted into the Worker chat.',
       '- Track multi-step items on your board with `bot_manage_item` and mark genuine user blockers as `needs_you`.',
       '- When a specialist peer Bot is a better fit for part of a request, hand off that slice with `send_message_to_bot`.',
     ].join('\n'),
@@ -1414,7 +1414,7 @@ export class BotsService {
 
   noteWorkerContinued(
     sessionId: string | null | undefined,
-    options?: { hostId?: string | null; turnAliases?: Iterable<string> },
+    options?: { hostId?: string | null; turnAliases?: Iterable<string>; forceRearmWakeup?: boolean },
   ): boolean {
     if (!sessionId) return false;
     this.ensureExistingWorkerLedgersHydrated();
@@ -1440,6 +1440,7 @@ export class BotsService {
           || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
         if (!matchesSession) return false;
         if (item.status === 'canceled') return true;
+        if (options?.forceRearmWakeup && tracksWorkerStatus(item) && item.status === 'done') return true;
         return tracksWorkerStatus(item) && (item.status === 'waiting' || item.status === 'needs_you');
       });
       for (const linked of linkedItems) {
@@ -1999,6 +2000,7 @@ export class BotsService {
     requestedModel: string;
     unattended: boolean;
     currentWorkerModel?: string | null;
+    toolName?: 'send_message_to_thread' | 'continue_thread';
   }): void {
     const botContext = this.actionEvaluationContextForSession(args.callerSessionId, args.unattended);
     if (!botContext) return;
@@ -2015,6 +2017,7 @@ export class BotsService {
       targetThreadId: args.targetThreadId,
       currentWorkerModel,
       requestedModel: args.requestedModel,
+      ...(args.toolName ? { toolName: args.toolName } : {}),
     });
   }
 
@@ -3976,6 +3979,59 @@ export class BotsService {
     return true;
   }
 
+  recordWorkerContinued(
+    botId: string,
+    info: {
+      callerSessionId: string;
+      threadId: string;
+      hostId?: string | null;
+      hostName?: string | null;
+      title?: string;
+      workdir?: string | null;
+      unattended?: boolean;
+      turnAliases?: Iterable<string>;
+    },
+  ): boolean {
+    const bot = this.get(botId);
+    if (!bot || !info.threadId || !info.callerSessionId) return false;
+    const ref = parseWorkerSessionKey(info.threadId, info.hostId);
+    if (!ref.threadId || !ref.sessionKey) return false;
+    this.ensureExistingWorkerLedgersHydrated();
+    const owner = this.workerLifecycle.ownerForWorker(ref.sessionKey);
+    if (owner?.botId === bot.id) {
+      const ok = this.noteWorkerContinued(ref.threadId, {
+        hostId: ref.hostId,
+        turnAliases: info.turnAliases,
+        forceRearmWakeup: true,
+      });
+      if (ok && ref.isRemote) {
+        this.syncRemoteWorkerWatches();
+        this.schedulePostDispatchRemoteReconcile(ref.hostId);
+      }
+      return ok;
+    }
+    // Adopting an existing conversation that was not yet in this Bot's ledger
+    // (for example, continuing a chat started in Chats).
+    const armed = this.recordWorkerFollowUp(bot.id, {
+      callerSessionId: info.callerSessionId,
+      threadId: ref.threadId,
+      hostId: ref.hostId,
+      hostName: info.hostName,
+      prompt: '',
+      title: info.title,
+      workdir: info.workdir,
+      unattended: info.unattended,
+    });
+    if (armed && info.turnAliases) {
+      this.noteWorkerContinued(ref.threadId, {
+        hostId: ref.hostId,
+        turnAliases: info.turnAliases,
+        forceRearmWakeup: true,
+      });
+    }
+    return armed;
+  }
+
   authorizeUnattendedWorkerFollowUp(
     botId: string,
     callerSessionId: string,
@@ -4124,7 +4180,7 @@ export class BotsService {
         '- **Dispatch or forward, then finish immediately**:',
         '  1. If the user follows up, asks a question, answers a prompt, or adjusts scope on the same active or recently completed Worker task, forward that message directly via `send_message_to_thread` (including any user-supplied file paths in `attachments`) and **end your turn immediately**.',
         '  2. For any separate repository task, codebase investigation/Q&A, bug fix, media production, or multi-step job — even in the same repository as an earlier task — call `list_projects` (when needed) and dispatch a fresh isolated Worker via `create_thread` (`environment: { type: "worktree" }` for Git code changes so parallel Workers stay isolated, or `"local"` for read-only codebase questions), emit `::created-thread{threadId="..."}` on its own line in a brief confirmation, and **end your turn immediately**. If the user refers to an in-progress conversation or branch already open in `Chats` that is not in your dispatched Workers, check `list_threads` / `read_thread` before creating a duplicate. Never poll or block with `wait_threads` after dispatching (`wait_threads` only returns an instant snapshot in coordinator chats).',
-        `- **Automatic Worker wakeups and quota recovery**: When a managed Worker pauses on \`quota_exhausted\`, a long rate-limit reset, \`model_unlisted\`/model entitlement refusal, or an expired source login, inspect read-only availability first via \`account.usage\` with \`{ source: "all" }\`, relevant \`*Auth.status\`, and \`session.mainModelOptions\`/\`model.tierOptions\` (never change the global active source or open login tabs). **Same model, different account**: if another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via \`send_message_to_thread\`, keeping its work item \`working\` and briefly noting the account switch. **Different model (strict user approval required)**: if the current model has no available account with quota and continuing requires switching to a DIFFERENT model, **NEVER** switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand; instead, report the blocker alongside the available signed-in models and remaining quota from your read-only check, mark the work item \`needs_you\` (with structured \`options\` when presenting 2–4 concrete model choices), and ask the user which model to switch to. Only after the user chooses a target model (or per a prior explicit user fallback rule), call \`send_message_to_thread\` with \`model: "<source>:<modelId>"\` (changes only that Worker and never alters the global new-chat default) and resume from its checkpoint. For other completion or blocker wakeups, summarize the result or required user action clearly and concisely; include \`::created-thread{threadId="<source-thread-id>"}\` when the user needs to open that Worker, and **do NOT** thank or acknowledge a completed Worker via \`send_message_to_thread\`.`,
+        `- **Automatic Worker wakeups and quota recovery**: When a managed Worker pauses on \`quota_exhausted\`, a long rate-limit reset, \`model_unlisted\`/model entitlement refusal, or an expired source login, inspect read-only availability first via \`account.usage\` with \`{ source: "all" }\`, relevant \`*Auth.status\`, and \`session.mainModelOptions\`/\`model.tierOptions\` (never change the global active source or open login tabs). **Same model, different account**: if another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via \`continue_thread\` (omitting \`model\`, so no synthetic user bubble is inserted), keeping its work item \`working\` and briefly noting the account switch. **Different model (strict user approval required)**: if the current model has no available account with quota and continuing requires switching to a DIFFERENT model, **NEVER** switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand; instead, report the blocker alongside the available signed-in models and remaining quota from your read-only check, mark the work item \`needs_you\` (with structured \`options\` when presenting 2–4 concrete model choices), and ask the user which model to switch to. Only after the user chooses a target model (or per a prior explicit user fallback rule), call \`continue_thread\` with \`model: "<source>:<modelId>"\` (changes only that Worker and never alters the global new-chat default) to resume directly from its checkpoint without adding a fake user bubble. Likewise, when retrying a failed or stopped Worker after user confirmation without new instructions, call \`continue_thread\` instead of \`send_message_to_thread\`. For other completion or blocker wakeups, summarize the result or required user action clearly and concisely; include \`::created-thread{threadId="<source-thread-id>"}\` when the user needs to open that Worker, and **do NOT** thank or acknowledge a completed Worker via \`send_message_to_thread\`.`,
         '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`; when the user needs to choose among 2–4 concrete approaches, pass structured `options` with optional `description`, `recommended`, and `multiSelect` instead of only writing choices in prose). Close answered decision cards with `status: "done"` or `"canceled"`, even when dispatching work. Panel answers already close decision cards. Only the automatic execution card tracks dispatched work. If dispatch fails, report the failure and keep any unresolved question open. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
         '- **Quiet bounded follow-up checks**: When waiting on an external condition outside local Worker chats (such as an external CI/build pipeline, release notarization, pull-request checks, deployment rollout, or external reply), schedule a bounded quiet check with `bot_followup_check({ action: "schedule", title, checkPrompt, delayMinutes, maxChecks, ttlMinutes })` rather than creating a recurring scheduled task. Always specify an explicit deadline (`ttlMinutes` or `expiresAt`, up to 72h) and bounded `maxChecks`; be honest that checks run locally while this computer and app are awake (missed deadlines expire safely on wake).',
       ].join('\n'),

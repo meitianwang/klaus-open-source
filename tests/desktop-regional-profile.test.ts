@@ -527,4 +527,60 @@ h.test('transitional bridge keeps dual-region switching active and never loses c
     assert.equal(readFileSync(join(unifiedRoot, 'sessions', 's-bridge-new', 'rollout.jsonl'), 'utf8'), '{"id":"bridge-chat-after-t1"}\n');
   });
 });
+h.test('AccountService.clientConfig attaches desktop client, version, OS, and arch and coalesces concurrent calls', async () => {
+  await asyncFixture(async root => {
+    const configRoot = join(root, '.klaus');
+    mkdirSync(configRoot, { recursive: true });
+    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+    const account = new AccountService({
+      configRoot,
+      request: async () => ({}),
+      push: () => {},
+      appVersion: '0.8.18',
+      platform: 'win32',
+      arch: 'x64',
+      clientConfigCacheTtlMs: 30_000,
+      serverUrl: 'https://config.example.test',
+      openExternal: async () => {},
+      onAuthChanged: async () => {},
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((value, key) => { headers[key] = value; });
+        seen.push({ url: String(input), headers });
+        await new Promise(resolveWait => setTimeout(resolveWait, 15));
+        return new Response(JSON.stringify({
+          version: 1,
+          minClientVersion: '0.8.15',
+          endpoints: {},
+          features: {},
+          announcement: null,
+          guide: null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    try {
+      const [first, second] = await Promise.all([account.clientConfig(), account.clientConfig()]);
+      assert.equal((first as { ok?: boolean }).ok, true);
+      assert.equal((second as { ok?: boolean }).ok, true);
+      assert.equal(seen.length, 1, 'concurrent callers share one in-flight request');
+      const parsed = new URL(seen[0]!.url);
+      assert.equal(parsed.pathname, '/api/client/config');
+      assert.equal(parsed.searchParams.get('client'), 'desktop');
+      assert.equal(parsed.searchParams.get('version'), '0.8.18');
+      assert.equal(parsed.searchParams.get('os'), 'win32');
+      assert.equal(parsed.searchParams.get('arch'), 'x64');
+      assert.equal(seen[0]!.headers['x-klaus-client'], 'desktop');
+      assert.equal(seen[0]!.headers['x-klaus-version'], '0.8.18');
+      assert.equal(seen[0]!.headers['x-klaus-os'], 'win32');
+      assert.equal(seen[0]!.headers['x-klaus-arch'], 'x64');
+
+      // Subsequent call within TTL reuses the short in-memory cache.
+      const third = await account.clientConfig();
+      assert.equal((third as { ok?: boolean }).ok, true);
+      assert.equal(seen.length, 1);
+    } finally {
+      await account.close();
+    }
+  });
+});
 void h.finish(join(__dirname, 'desktop-regional-profile-result.json'), 'desktop-regional-profile').then(code => { process.exitCode = code; });

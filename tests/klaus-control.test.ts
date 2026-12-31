@@ -961,6 +961,71 @@ void (async () => {
         assert(sectionText.includes(token), `manual Bot section mentions ${token}`);
       }
     });
+    await h.test('session.mainModelOptions aggregates all signed-in sources by default and preserves single-source filtering', async () => {
+      const f = fixture({}, {
+        dispatch: async (channel, payload): Promise<Json> => {
+          f.calls.push({ channel, payload });
+          if (channel === 'settings:models:tiers:options') {
+            return {
+              ok: true,
+              sources: [
+                {
+                  source: 'codex',
+                  status: 'ready',
+                  options: [{ modelId: 'gpt-5.4', label: 'GPT-5.4' }],
+                },
+                {
+                  source: 'antigravity',
+                  status: 'ready',
+                  options: [{ modelId: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon' }],
+                },
+                {
+                  source: 'cursor',
+                  status: 'unavailable',
+                  reason: 'Sign in to Cursor before using this source',
+                  options: [],
+                },
+              ],
+            } as Json;
+          }
+          if (channel === 'session:get-main-model-options') {
+            return {
+              options: [{ value: `${String(payload.source || 'codex')}:single-model`, label: 'Single Source Model' }],
+            };
+          }
+          return { ok: true };
+        },
+      });
+
+      // Default call (omitted source) returns options across all signed-in sources.
+      const allRes = await f.query('session', 'mainModelOptions');
+      assert.equal(object(allRes).success, true);
+      const allBody = JSON.parse(text(allRes)) as {
+        options: Array<{ value: string; source: string; modelId: string }>;
+        sources: Array<{ source: string; status: string; optionCount: number }>;
+      };
+      assert.deepEqual(
+        allBody.options.map(o => o.value),
+        ['codex:gpt-5.4', 'antigravity:gemini-4-neon-xhigh'],
+        'default mainModelOptions includes both codex and antigravity models',
+      );
+      assert.equal(allBody.sources.length, 3, 'sources summary reports all inspected sources');
+      assert.equal(f.calls.at(-1)?.channel, 'settings:models:tiers:options');
+
+      // Explicit source:'all' also aggregates all sources.
+      const explicitAllRes = await f.query('session', 'mainModelOptions', { source: 'all' });
+      assert.equal(object(explicitAllRes).success, true);
+      assert.equal(JSON.parse(text(explicitAllRes)).options.length, 2);
+
+      // Explicit single source forwards directly to session:get-main-model-options.
+      const singleRes = await f.query('session', 'mainModelOptions', { source: 'antigravity', read: 'cached' });
+      assert.equal(object(singleRes).success, true);
+      assert.deepEqual(f.calls.at(-1), {
+        channel: 'session:get-main-model-options',
+        payload: { source: 'antigravity', read: 'cached' },
+      });
+      assert.equal(JSON.parse(text(singleRes)).options[0].value, 'antigravity:single-model');
+    });
   } finally { await Promise.all(services.map(service => service.close())); await rm(directory, { recursive: true, force: true }); }
   process.exitCode = await h.finish(join(__dirname, 'klaus-control-result.json'), 'klaus-control');
 })();

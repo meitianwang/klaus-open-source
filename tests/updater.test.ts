@@ -7,7 +7,14 @@ import { join } from 'node:path';
 import { ChannelRegistry } from '../main/ipc/registry';
 import { registerUpdaterHandlers, UPDATER_CHANNELS } from '../main/ipc/handlers/updater';
 import { PendingUpdateInstallConfirmations } from '../main/updater/confirm-requests';
-import { UpdateService, type PendingUpdate, type UpdateStatus } from '../main/updater/service';
+import {
+  DEFAULT_CHECK_INTERVAL_MS,
+  DOWNLOADED_CHECK_INTERVAL_MAX_MS,
+  DOWNLOADED_CHECK_INTERVAL_MIN_MS,
+  UpdateService,
+  type PendingUpdate,
+  type UpdateStatus,
+} from '../main/updater/service';
 import { parseReleaseEnvelope } from '../main/updater/policy';
 import { serveVerifiedMacUpdate } from '../main/updater/platform';
 import { Harness } from './harness';
@@ -777,6 +784,142 @@ void (async () => {
       deepEqual(requestedFeeds, [domesticUrl, internationalUrl]);
     } finally {
       await service.dispose();
+      await cleanDirectory(directory);
+    }
+  });
+  await h.test('downloaded state persists downloadedAt, throttles background polling to 4–6h, and gates quit-time auto-install with cooldown', async () => {
+    const f = updateFixture(), directory = await mkdtemp(join(tmpdir(), 'klaus-updater-quit-throttle-'));
+    const cacheRoot = join(directory, 'cache');
+    let clock = Date.parse('2026-12-31T00:00:00Z');
+    let quitInstalls = 0;
+    let feedHits = 0;
+    const artifactUrl = 'https://updates.example.invalid/Klaus-1.1.0-arm64.zip';
+    const release = {
+      ...f.release(),
+      version: '1.1.0',
+      expiresAt: '2027-01-20T00:00:00Z',
+      artifact: { ...f.release().artifact, url: artifactUrl },
+    };
+    const envelope = f.envelope(release);
+    const makeService = (onQuitInstall: () => Promise<void> = async () => { quitInstalls++; }) => new UpdateService({
+      currentVersion: '1.0.0',
+      cacheRoot,
+      policy: { ...f.policy, feedUrl: 'https://updates.example.invalid/feed.json' },
+      autoDownload: () => true,
+      now: () => clock,
+      random: () => 0.5,
+      firstCheckDelayMs: 60_000,
+      emit: () => {},
+      fetch: async input => {
+        const url = String(input);
+        if (url === 'https://updates.example.invalid/feed.json') {
+          feedHits++;
+          return new Response(JSON.stringify(envelope), { status: 200 });
+        }
+        if (url === artifactUrl) {
+          return new Response(new Uint8Array(f.artifact), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+      installer: {
+        install: async () => {},
+        installOnQuit: async () => { await onQuitInstall(); },
+        dispose: async () => {},
+      },
+    });
+
+    const first = makeService();
+    try {
+      first.start();
+      await first.check({ explicit: true });
+      await new Promise(resolveWait => setTimeout(resolveWait, 40));
+      const snap = first.snapshot();
+      equal(snap.state, 'downloaded');
+      equal(snap.downloadedAt, clock);
+      equal(snap.installOnQuit, true);
+
+      // Once downloaded, scheduled cadence shifts from 15m into the 4–6h window.
+      // Clear first-timer semantics by checking next delay directly.
+      const firstAfterStart = new UpdateService({
+        currentVersion: '1.0.0',
+        cacheRoot,
+        policy: { ...f.policy, feedUrl: 'https://updates.example.invalid/feed.json' },
+        autoDownload: () => false,
+        now: () => clock,
+        random: () => 0.5,
+        firstCheckDelayMs: 5,
+        emit: () => {},
+        fetch: async input => {
+          const url = String(input);
+          if (url === 'https://updates.example.invalid/feed.json') {
+            return new Response(JSON.stringify(envelope), { status: 200 });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        },
+        installer: { install: async () => {}, installOnQuit: async () => {}, dispose: async () => {} },
+      });
+      try {
+        firstAfterStart.start();
+        await new Promise(resolveWait => setTimeout(resolveWait, 60));
+        // Adopted disk cache preserves original downloadedAt timestamp and schedules 4–6h cadence.
+        equal(firstAfterStart.snapshot().state, 'downloaded');
+        equal(firstAfterStart.snapshot().downloadedAt, clock);
+        const delay = firstAfterStart.getScheduledCheckDelayMs();
+        ok(delay !== null && delay >= DOWNLOADED_CHECK_INTERVAL_MIN_MS && delay <= DOWNLOADED_CHECK_INTERVAL_MAX_MS, `expected 4-6h delay, got ${delay}`);
+        // Switching out of downloaded (e.g. via no-update 204) returns to 15m cadence.
+      } finally {
+        await firstAfterStart.dispose();
+      }
+
+      // Quit-time auto-install verifies locally without hitting the feed again.
+      const hitsBeforeQuit = feedHits;
+      await first.pauseForQuitInstall();
+      equal(first.hasPendingUpdateForQuit(), true);
+      const outcome = await first.installOnQuit();
+      equal(outcome.ok, true);
+      equal(outcome.started, true);
+      equal(quitInstalls, 1);
+      equal(feedHits, hitsBeforeQuit, 'quit-time auto-install must not block on network feed checks');
+      // Second call in the same process is guarded against loops.
+      const duplicate = await first.installOnQuit();
+      equal(duplicate.ok, false);
+    } finally {
+      await first.dispose();
+    }
+
+    // A subsequent process adopting the same digest inside the 24h cooldown skips quit-install to avoid popup storms.
+    clock += 10 * 60_000;
+    const second = makeService();
+    try {
+      await second.check();
+      await new Promise(resolveWait => setTimeout(resolveWait, 40));
+      equal(second.snapshot().state, 'downloaded');
+      const skipped = await second.installOnQuit();
+      equal(skipped.ok, false);
+      equal(skipped.error, 'quit_install_cooldown');
+      equal(quitInstalls, 1);
+    } finally {
+      await second.dispose();
+    }
+
+    // Also verify idle cadence stays at 15 minutes when no update is downloaded.
+    const idleService = new UpdateService({
+      currentVersion: '1.0.0',
+      cacheRoot: join(directory, 'cache-idle'),
+      policy: { ...f.policy, feedUrl: 'https://updates.example.invalid/feed.json' },
+      now: () => clock,
+      firstCheckDelayMs: 5,
+      emit: () => {},
+      fetch: async () => new Response(null, { status: 204 }),
+      installer: { install: async () => {}, dispose: async () => {} },
+    });
+    try {
+      idleService.start();
+      await new Promise(resolveWait => setTimeout(resolveWait, 50));
+      equal(idleService.snapshot().state, 'idle');
+      equal(idleService.getScheduledCheckDelayMs(), DEFAULT_CHECK_INTERVAL_MS);
+    } finally {
+      await idleService.dispose();
       await cleanDirectory(directory);
     }
   });

@@ -450,5 +450,126 @@ void (async () => {
     ok(sequence.indexOf('cron:end') < sequence.indexOf('sessions:start'));
     ok(sequence.indexOf('sessions:end') < sequence.indexOf('engine:fallback'));
   });
+  await h.test('PlatformUpdateInstaller.installOnQuit uses silent non-relaunching handoff on Windows and macOS', async () => {
+    const signed = updateFixture();
+    const directory = await mkdtemp(join(tmpdir(), 'klaus-updater-quit-platform-'));
+    const exeFile = join(directory, 'update.exe');
+    const zipFile = join(directory, 'update.zip');
+    await writeFile(exeFile, signed.artifact);
+    await writeFile(zipFile, signed.artifact);
+    const app = Object.assign(new EventEmitter(), { quit: () => {} }) as unknown as Pick<App, 'quit' | 'once'>;
+    let quitAndInstallCalled = 0;
+    const native = Object.assign(new EventEmitter(), {
+      setFeedURL: () => {},
+      checkForUpdates: () => { queueMicrotask(() => native.emit('update-downloaded')); },
+      quitAndInstall: () => { quitAndInstallCalled++; },
+    }) as unknown as AutoUpdater;
+
+    // 1. Windows same-app with windowsAuthenticode='not-configured': spawns `/S --updated /D=...` hidden without `--force-run`.
+    const winRelease = {
+      ...signed.release(),
+      platform: 'win32' as const,
+      artifact: { ...signed.release().artifact, kind: 'nsis' as const, url: 'https://updates.example.invalid/Klaus-Setup-1.1.0-x64.exe' },
+    };
+    const winProof = parseReleaseEnvelope(signed.envelope(winRelease), {
+      ...signed.policy,
+      platform: 'win32',
+    });
+    let winArgs: readonly string[] = [];
+    let winOptions: SpawnOptions | undefined;
+    const winInstaller = new PlatformUpdateInstaller({
+      identity: {
+        platform: 'win32',
+        executable: join(directory, 'Programs/Klaus/Klaus.exe'),
+        windowsAuthenticode: 'not-configured',
+      },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => { throw new Error('installOnQuit must not call prepareToQuit again'); },
+      installationFailedAfterPrepare: () => { throw new Error('installOnQuit must not open modal failure dialogs'); },
+    }, {
+      verifySignature: async () => {},
+      spawnInstaller: ((_file: string, args: readonly string[], options: SpawnOptions) => {
+        winArgs = args;
+        winOptions = options;
+        const child = Object.assign(new EventEmitter(), { unref: () => {} }) as unknown as ChildProcess;
+        queueMicrotask(() => child.emit('spawn'));
+        return child;
+      }) as typeof spawn,
+    });
+
+    // 2. macOS same-app staged via prepare(): relies on Squirrel termination without calling quitAndInstall().
+    const macProof = parseReleaseEnvelope(signed.envelope(signed.release()), signed.policy);
+    const macInstaller = new PlatformUpdateInstaller({
+      identity: {
+        platform: 'darwin',
+        executable: join(directory, 'Applications/Klaus.app/Contents/MacOS/Klaus'),
+        teamId: '5TMKAXN7M6',
+      },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => {},
+      installationFailedAfterPrepare: () => {},
+    }, {
+      verifySignature: async () => {},
+      spawnInstaller: (() => { throw new Error('same-app macOS quit handoff should not spawn a shell installer'); }) as typeof spawn,
+    });
+
+    // 3. macOS cross-app staged via prepare(): spawns swap script with KLAUS_NO_RELAUNCH=1.
+    const crossProof = parseReleaseEnvelope(signed.envelope({ ...signed.release(), application: 'ai.klaus.desktop' }), {
+      ...signed.policy,
+      application: 'ai.klaus.desktop.international',
+      acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+    });
+    let crossEnv: NodeJS.ProcessEnv | undefined;
+    const crossInstaller = new PlatformUpdateInstaller({
+      identity: {
+        platform: 'darwin',
+        executable: join(directory, 'Applications/Klaus International.app/Contents/MacOS/Klaus International'),
+        application: 'ai.klaus.desktop.international',
+        acceptedApplications: ['ai.klaus.desktop.international', 'ai.klaus.desktop'],
+        teamId: '5TMKAXN7M6',
+      },
+      app,
+      autoUpdater: native,
+      log: () => {},
+      prepareToQuit: async () => {},
+      installationFailedAfterPrepare: () => {},
+    }, {
+      verifySignature: async () => {},
+      extractMacZip: async (_zipPath, destinationDir) => {
+        const { mkdir } = await import('node:fs/promises');
+        await mkdir(join(destinationDir, 'Klaus.app/Contents/MacOS'), { recursive: true });
+      },
+      spawnInstaller: ((_file: string, _args: readonly string[], options: SpawnOptions) => {
+        crossEnv = options.env;
+        const child = Object.assign(new EventEmitter(), { unref: () => {} }) as unknown as ChildProcess;
+        queueMicrotask(() => child.emit('spawn'));
+        return child;
+      }) as typeof spawn,
+    });
+
+    try {
+      await winInstaller.installOnQuit({ proof: winProof, file: exeFile }, new AbortController().signal);
+      deepEqual(winArgs, ['/S', '--updated', `/D=${join(directory, 'Programs/Klaus')}`]);
+      equal(winOptions?.windowsHide, true);
+      equal(winOptions?.detached, true);
+
+      await macInstaller.prepare({ proof: macProof, file: zipFile }, new AbortController().signal);
+      await macInstaller.installOnQuit({ proof: macProof, file: zipFile }, new AbortController().signal);
+      equal(quitAndInstallCalled, 0, 'quit-time macOS handoff lets Squirrel apply on app.quit() without relaunch');
+
+      await crossInstaller.prepare({ proof: crossProof, file: zipFile }, new AbortController().signal);
+      await crossInstaller.installOnQuit({ proof: crossProof, file: zipFile }, new AbortController().signal);
+      equal(crossEnv?.KLAUS_NO_RELAUNCH, '1');
+    } finally {
+      await winInstaller.dispose();
+      await macInstaller.dispose();
+      await crossInstaller.dispose();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   process.exitCode = await h.finish(join(__dirname, 'updater-handoff.result.json'), 'updater-handoff');
 })();

@@ -409,6 +409,179 @@ void (async () => {
     }
   });
 
+  await h.test('FeatureGatesService notifies onRelayUrlChanged only when the normalized trusted relay origin changes', async () => {
+    const configRoot = mkdtempSync(join(tmpdir(), 'klaus-feature-gates-relay-notify-'));
+    let currentServer = 'https://klaus-ai.cn';
+    let accountId: string | null = 'domestic:alice';
+    let response: Json = {
+      ok: true,
+      config: {
+        features: { teamCollaboration: false },
+        endpoints: { relayUrl: 'https://relay.klaus-ai.cn' },
+      },
+    };
+    const notified: Array<string | undefined> = [];
+    const service = new FeatureGatesService({
+      configRoot,
+      clientConfig: async () => response,
+      accountId: () => accountId,
+      serverUrl: () => currentServer,
+      push: () => {},
+      onRelayUrlChanged: origin => notified.push(origin),
+      log: () => {},
+    });
+    try {
+      // 1. Upgrade first launch (no cached relayUrl): first config fetch notifies once with the dedicated relay origin.
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn']);
+
+      // 2. Subsequent refreshes with the same origin (even with whitespace, uppercase, or trailing slash) do not re-notify.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: '  HTTPS://RELAY.KLAUS-AI.CN/  ' },
+        },
+      };
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn']);
+
+      // Transient config failure keeps the last known relayUrl without firing a spurious notification.
+      response = { ok: false, error: 'temporary_outage' };
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn']);
+
+      // Switching to another trusted same-region relay origin notifies once.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'https://relay2.klaus-ai.cn' },
+        },
+      };
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn', 'https://relay2.klaus-ai.cn']);
+
+      // 3. Clearing relayUrl to "" rolls back to the control-plane origin and notifies once; missing key / repeated "" stays silent.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: '' },
+        },
+      };
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn', 'https://relay2.klaus-ai.cn', 'https://klaus-ai.cn']);
+
+      response = { ok: true, config: { features: { teamCollaboration: false } } };
+      await service.refresh();
+      assert.equal(notified.length, 3, 'missing endpoints key after rollback must not re-notify');
+
+      // 4. Untrusted, cross-region, non-HTTPS, or malformed relayUrl candidates fall back to control-plane without jitter.
+      for (const untrusted of [
+        'https://relay.klaus-ai.site',
+        'https://klaus-ai.cn.evil.example',
+        'http://relay.klaus-ai.cn',
+        'https://relay.klaus-ai.cn:8443',
+        'https://relay.klaus-ai.cn/custom',
+        'not-a-valid-url',
+      ]) {
+        response = {
+          ok: true,
+          config: {
+            features: { teamCollaboration: false },
+            endpoints: { relayUrl: untrusted },
+          },
+        };
+        await service.refresh();
+      }
+      assert.equal(notified.length, 3, 'rejected untrusted relayUrl candidates must not trigger reconnect jitter');
+
+      // Re-enable dedicated relay, then verify an untrusted override safely rolls back once to control-plane.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'https://relay.klaus-ai.cn' },
+        },
+      };
+      await service.refresh();
+      assert.deepEqual(notified, ['https://relay.klaus-ai.cn', 'https://relay2.klaus-ai.cn', 'https://klaus-ai.cn', 'https://relay.klaus-ai.cn']);
+
+      // Cold boot from the persisted cache already has relay.klaus-ai.cn, so a matching refresh is silent.
+      const warmNotified: Array<string | undefined> = [];
+      const warmBoot = new FeatureGatesService({
+        configRoot,
+        clientConfig: async () => ({
+          ok: true,
+          config: {
+            features: { teamCollaboration: false },
+            endpoints: { relayUrl: 'https://relay.klaus-ai.cn/' },
+          },
+        }),
+        accountId: () => accountId,
+        serverUrl: () => currentServer,
+        push: () => {},
+        onRelayUrlChanged: origin => warmNotified.push(origin),
+        log: () => {},
+      });
+      try {
+        await warmBoot.refresh();
+        assert.deepEqual(warmNotified, [], 'warm boot with matching cached relayUrl must not trigger reconnect');
+      } finally {
+        warmBoot.close();
+      }
+
+      // Untrusted origin while on dedicated relay falls back once to control-plane, then clearing stays silent.
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'https://relay.klaus-ai.site' },
+        },
+      };
+      await service.refresh();
+      assert.equal(notified.length, 5);
+      assert.equal(notified[4], 'https://klaus-ai.cn');
+
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: '' },
+        },
+      };
+      await service.refresh();
+      assert.equal(notified.length, 5, 'clearing an already-rejected relayUrl must not re-notify');
+
+      // Multi-site switch: cross-region candidate on the new site is rejected silently; trusted new-site relay notifies once.
+      currentServer = 'https://klaus-ai.site';
+      accountId = 'international:alice';
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'https://relay.klaus-ai.cn' },
+        },
+      };
+      await service.accountChanged();
+      assert.equal(notified.length, 5, 'cross-region relayUrl on international site must be rejected without notifying');
+
+      response = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'https://relay.klaus-ai.site' },
+        },
+      };
+      await service.refresh();
+      assert.equal(notified.length, 6);
+      assert.equal(notified[5], 'https://relay.klaus-ai.site');
+    } finally {
+      service.close();
+    }
+  });
+
   process.exitCode = await h.finish(join(__dirname, 'feature-gates-result.json'), 'feature-gates');
   clearTimeout(deadline);
 })().catch(error => { clearTimeout(deadline); process.stderr.write(String(error) + '\n'); process.exitCode = 1; });

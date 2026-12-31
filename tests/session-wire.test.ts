@@ -928,12 +928,12 @@ h.test('deferred dynamic tool namespaces pack low-frequency families, preserve c
   assertDeepEqual(
     namespaces.map(ns => ({ name: ns.name, count: Array.isArray(ns.tools) ? ns.tools.length : 0, allDeferred: Array.isArray(ns.tools) && ns.tools.every(t => object(t)?.deferLoading === true) })),
     [
-      { name: 'threads', count: 22, allDeferred: true },
+      { name: 'threads', count: 23, allDeferred: true },
       { name: 'media', count: 4, allDeferred: true },
       { name: 'cron', count: 3, allDeferred: true },
       { name: 'visuals', count: 3, allDeferred: true },
     ],
-    'all 22 tools across the 4 families are grouped into deferred namespaces',
+    'all 23 tools across the 4 families are grouped into deferred namespaces',
   );
 
   // Bot Coordinator override keeps `threads` flat & direct while deferring the other 3 families.
@@ -9033,6 +9033,78 @@ h.test('continueTurn on queued turns fires onTurnContinued only when session/res
       Array.isArray(continuedCalls[0]?.aliases) && continuedCalls[0]!.aliases!.includes('queued-turn-9'),
       'admitted queued resume passes resumed turnId alias',
     );
+  } finally {
+    await service.shutdown();
+  }
+});
+
+h.test('continueDelegation resumes without a user bubble, persists transcriptNotice, scopes model override to target session only, and rolls back on failure', async () => {
+  const root = byoRoot();
+  const client = modelChangeClient()
+    .replySubmit('start-if-idle', 'cont-turn-42')
+    .reply('engine/readSessionSummary', { session: { id: 'worker-continue-1' } })
+    .reply('session/queueSnapshot', {
+      queueSnapshot: { status: 'authoritative', revision: 1, items: [] },
+    });
+  let failContinue = false;
+  const originalRequest = client.requestWithTimeout.bind(client);
+  client.requestWithTimeout = async (method: string, params: Json) => {
+    if (method === 'turn/submit' && (params as Record<string, Json>).mode === 'continue-if-idle' && failContinue) {
+      throw new Error('Simulated continue admission failure');
+    }
+    return originalRequest(method, params);
+  };
+
+  const { service, state, pushed } = serviceWith(client, root);
+  try {
+    await service.client();
+    state.rememberSession('worker-continue-1', 'live-delegation-continue', {}, { source: 'custom', selection: 'custom:fixture' });
+    setSessionModel('worker-continue-1', 'custom:fixture', 'custom', root, { thinkingLevel: 'medium', updateDefaults: false });
+    const snapshotBefore = snapshotSessionModelOverrideState(root, 'worker-continue-1');
+    const globalBefore = readSessionModel('', root);
+
+    // 1. Pre-admission failure rolls back all 5 session model tables and never mutates global defaults.
+    failContinue = true;
+    const failed = await service.continueDelegation('worker-continue-1', {
+      model: 'custom:next-model',
+      thinkingLevel: 'high',
+      transcriptNotice: '已由内容与自媒体 Bot切换为 custom:next-model 并继续',
+    });
+    assertEqual(failed.ok, false, 'failed continueDelegation reports error');
+    assertDeepEqual(snapshotSessionModelOverrideState(root, 'worker-continue-1'), snapshotBefore, 'target session model tables rolled back after admission failure');
+    assertDeepEqual(readSessionModel('', root), globalBefore, 'global default model unchanged on failure');
+
+    // 2. Successful continueDelegation updates only the target session, sends empty input + transcriptNotice, and emits live notice with turnId.
+    failContinue = false;
+    pushed.length = 0;
+    let admittedAliases: readonly string[] | undefined;
+    const resumed = await service.continueDelegation('worker-continue-1', {
+      model: 'custom:next-model',
+      thinkingLevel: 'high',
+      effort: 'high',
+      note: 'Quota restored on Gemini.',
+      transcriptNotice: '已由内容与自媒体 Bot切换为 custom:next-model 并继续',
+      onAdmitted: aliases => { admittedAliases = aliases; },
+    });
+    assertEqual(resumed.ok, true, `continueDelegation succeeds: ${JSON.stringify(resumed)}`);
+    if (resumed.ok) {
+      assertEqual(resumed.overridesApplied, true, 'model override applied on idle continuation');
+    }
+    assertEqual(readSessionModel('worker-continue-1', root).mode, 'custom:next-model', 'target session model updated');
+    assertDeepEqual(readSessionModel('', root), globalBefore, 'global default model never altered by continueDelegation');
+    const continueSubmits = client.sentSubmit('continue-if-idle');
+    assert(continueSubmits.length >= 1, 'turn/submit issued with continue-if-idle mode');
+    const lastSubmit = object(continueSubmits[continueSubmits.length - 1]!)!;
+    assert(Array.isArray(lastSubmit.input) && lastSubmit.input.length === 0, 'continueDelegation sends empty input with no synthetic user bubble');
+    const runOpts = object(lastSubmit.options)!;
+    assertEqual(runOpts.transcriptNotice, '已由内容与自媒体 Bot切换为 custom:next-model 并继续', 'transcriptNotice passed to engine for HookNotice persistence');
+    assert(typeof runOpts.systemPromptAppend === 'string' && runOpts.systemPromptAppend.includes('Quota restored on Gemini.'), 'optional note passed via systemPromptAppend rather than user bubble');
+    const expectedTurnId = String(lastSubmit.submissionId);
+    assert(Array.isArray(admittedAliases) && admittedAliases.includes(expectedTurnId), 'onAdmitted receives admitted turnId alias');
+    const noticeEvent = pushed.map(e => object(e)).find(e => e?.type === 'notice' && e?.sessionId === 'worker-continue-1');
+    assert(Boolean(noticeEvent), 'live notice event emitted for target session');
+    assertEqual(noticeEvent?.content, '已由内容与自媒体 Bot切换为 custom:next-model 并继续', 'live notice carries lightweight status line');
+    assertEqual(noticeEvent?.turnId, expectedTurnId, 'live notice carries turnId for deduplication against persisted HookNotice');
   } finally {
     await service.shutdown();
   }

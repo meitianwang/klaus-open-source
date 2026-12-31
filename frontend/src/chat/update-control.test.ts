@@ -103,14 +103,15 @@ describe('desktop update control', () => {
     expect(about).toContain('settingsHintFor(status, checkFailed)')
   })
 
-  test('the menu contract declares the Check for Updates states and the service checks every 15 minutes', () => {
+  test('the menu contract declares the Check for Updates states and the service polls every 15 minutes normally and every 4-6 hours once downloaded', () => {
     const labels = readFrontendFile('../main/app/native-menu-labels.ts')
     const service = readFrontendFile('../main/updater/service.ts')
     expect(labels).toContain("check: 'Check for Updates…'")
     expect(labels).toContain("check: '检查更新…'")
-    // One immediate startup check, then every 15 minutes.
-    expect(service).toContain('15 * 60_000')
-    expect(service).not.toContain('4 * 60 * 60_000')
+    // One immediate startup check, then every 15 minutes normally, slowing to 4-6 hours while downloaded.
+    expect(service).toContain('DEFAULT_CHECK_INTERVAL_MS = 15 * 60_000')
+    expect(service).toContain('DOWNLOADED_CHECK_INTERVAL_MIN_MS = 4 * 60 * 60_000')
+    expect(service).toContain('DOWNLOADED_CHECK_INTERVAL_MAX_MS = 6 * 60 * 60_000')
   })
 
   test('transfer progress is throttled in the host, not by the renderer', () => {

@@ -566,14 +566,16 @@ export function evaluateBotCrossModelDelegation(args: {
   targetThreadId: string;
   currentWorkerModel: string | null | undefined;
   requestedModel: string | null | undefined;
+  toolName?: 'send_message_to_thread' | 'continue_thread';
 }): void {
   if (!isDifferentModelSelection(args.currentWorkerModel, args.requestedModel)) {
     return;
   }
   const { botContext } = args;
+  const toolLabel = args.toolName ?? 'send_message_to_thread';
   if (botContext.unattended) {
     throw new Error(
-      `Safety floor blocked (send_message_to_thread): Unattended scheduled runs of Bot "${botContext.botName}" cannot switch Worker "${args.targetThreadId}" from "${args.currentWorkerModel}" to a different model "${args.requestedModel}". Report the quota/model blocker for the user to approve in an attended conversation.`,
+      `Safety floor blocked (${toolLabel}): Unattended scheduled runs of Bot "${botContext.botName}" cannot switch Worker "${args.targetThreadId}" from "${args.currentWorkerModel}" to a different model "${args.requestedModel}". Report the quota/model blocker for the user to approve in an attended conversation.`,
     );
   }
   const hasLease = Boolean(
@@ -588,7 +590,7 @@ export function evaluateBotCrossModelDelegation(args: {
   );
   if (!botContext.isHumanInitiatedTurn && !hasLease) {
     throw new Error(
-      `Safety floor blocked (send_message_to_thread): Autonomous cross-model switching on Worker "${args.targetThreadId}" (from "${args.currentWorkerModel}" to "${args.requestedModel}") is prohibited even when standing rules are set to "Act directly". Inspect read-only quota first via account.usage, create a needs_you item with concrete model options via bot_manage_item, and wait for the user's explicit model choice before switching models.`,
+      `Safety floor blocked (${toolLabel}): Autonomous cross-model switching on Worker "${args.targetThreadId}" (from "${args.currentWorkerModel}" to "${args.requestedModel}") is prohibited even when standing rules are set to "Act directly". Inspect read-only quota first via account.usage, create a needs_you item with concrete model options via bot_manage_item, and wait for the user's explicit model choice before switching models.`,
     );
   }
 }

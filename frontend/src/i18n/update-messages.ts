@@ -44,6 +44,16 @@ export const updateEn = {
   update_changelog_hint: 'Open release notes in your browser to see new features and fixes',
   update_page_title: 'App update',
   update_page_subtitle: 'Check your current version, read what’s new, and manage app updates',
+  update_stale_reminder_title: 'v{version} is ready to install',
+  update_stale_reminder_body: 'You are on v{current}. v{version} has finished downloading and passed verification. Restart now to finish updating, or it will install automatically the next time you quit Klaus.',
+  update_stale_reminder_later: 'Later',
+  client_notice_dismiss: 'Dismiss notice',
+  client_notice_learn_more: 'Learn more',
+  client_min_version_soft_body: 'Your version (v{current}) is outdated. Please update to v{minVersion} or newer for the latest fixes and stability.',
+  client_min_version_hard_title: 'Update required to continue',
+  client_min_version_hard_body: 'Your current version (v{current}) is below the minimum supported version (v{minVersion}). Update Klaus to continue using online services.',
+  client_min_version_check: 'Check for updates',
+  client_min_version_open_download: 'Download from website',
 }
 
 export const updateZh = {
@@ -90,4 +100,14 @@ export const updateZh = {
   update_changelog_hint: '在浏览器中查看各版本的新功能与修复说明',
   update_page_title: '更新应用',
   update_page_subtitle: '查看当前版本、了解新功能并管理应用更新',
+  update_stale_reminder_title: 'v{version} 已准备就绪',
+  update_stale_reminder_body: '当前版本为 v{current}，新版本 v{version} 已下载完成并通过校验。现在重启即可完成更新，或者下次退出 Klaus 时也会自动安装。',
+  update_stale_reminder_later: '稍后',
+  client_notice_dismiss: '关闭提示',
+  client_notice_learn_more: '查看详情',
+  client_min_version_soft_body: '当前版本（v{current}）偏旧，建议升级至 v{minVersion} 及以上版本以获得最新修复与连接稳定性。',
+  client_min_version_hard_title: '需要更新后继续使用',
+  client_min_version_hard_body: '当前版本（v{current}）低于最低支持版本（v{minVersion}），请更新 Klaus 后再继续使用。',
+  client_min_version_check: '检查更新',
+  client_min_version_open_download: '前往官网下载',
 }

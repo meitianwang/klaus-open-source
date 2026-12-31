@@ -28,6 +28,9 @@ export interface AccountDeps extends OAuthWindowHooks {
   locale?: () => string;
   timeZone?: () => string;
   appVersion: string;
+  platform?: string;
+  arch?: string;
+  clientConfigCacheTtlMs?: number;
   loginWindow?: (active: boolean) => void | Promise<void>;
   beforeWipeLocal?: () => void | Promise<void>;
   afterWipeLocal?: () => void | Promise<void>;
@@ -89,6 +92,8 @@ export class AccountService {
   private epoch = 0;
   private closed = false;
   private wiping?: Promise<Json>;
+  private clientConfigInFlight?: { key: string; promise: Promise<Json> };
+  private clientConfigCache?: { key: string; at: number; value: Json };
   constructor(readonly deps: AccountDeps) {
     this.configRoot = deps.configRoot ?? configRootFrom();
     this.regions = new CloudRegionStore({
@@ -131,6 +136,8 @@ export class AccountService {
   private markerPath(): string { return join(this.configRoot, 'klaus-guest-mode'); }
   private invalidate(): void {
     this.epoch++;
+    this.clientConfigInFlight = undefined;
+    this.clientConfigCache = undefined;
     this.loginController?.abort();
     for (const controller of this.pending) controller.abort();
   }
@@ -354,13 +361,64 @@ export class AccountService {
       return { ok: true, subscription: object(response.body).subscription ?? null };
     } catch (error) { return { ok: false, error: errorMessage(error) }; }
   }
+  private clientConfigPath(): string {
+    const params = new URLSearchParams();
+    params.set('client', 'desktop');
+    const version = (this.deps.appVersion || '').trim();
+    const os = (this.deps.platform ?? process.platform).trim();
+    const arch = (this.deps.arch ?? process.arch).trim();
+    if (version) params.set('version', version);
+    if (os) params.set('os', os);
+    if (arch) params.set('arch', arch);
+    return '/api/client/config?' + params.toString();
+  }
   async clientConfig(): Promise<Json> {
+    const token = this.token();
+    const cacheKey = `${this.epoch}:${this.serverUrl}:${token}`;
+    const cacheTtlMs = Math.max(0, this.deps.clientConfigCacheTtlMs ?? 0);
+    if (
+      cacheTtlMs > 0
+      && this.clientConfigCache
+      && this.clientConfigCache.key === cacheKey
+      && Date.now() - this.clientConfigCache.at < cacheTtlMs
+    ) {
+      return this.clientConfigCache.value;
+    }
+    if (this.clientConfigInFlight && this.clientConfigInFlight.key === cacheKey) {
+      return this.clientConfigInFlight.promise;
+    }
+    const epoch = this.epoch;
+    const version = (this.deps.appVersion || '').trim();
+    const os = (this.deps.platform ?? process.platform).trim();
+    const arch = (this.deps.arch ?? process.arch).trim();
+    const headers: Record<string, string> = {
+      'x-klaus-client': 'desktop',
+      ...(version ? { 'x-klaus-version': version } : {}),
+      ...(os ? { 'x-klaus-os': os } : {}),
+      ...(arch ? { 'x-klaus-arch': arch } : {}),
+      ...(token ? { authorization: 'Bearer ' + token } : {}),
+    };
+    const promise = (async (): Promise<Json> => {
+      try {
+        const response = await this.http(this.clientConfigPath(), { headers }, 4000);
+        if (response.ok && response.body !== null) {
+          const result: Json = { ok: true, config: response.body };
+          if (cacheTtlMs > 0 && !this.closed && epoch === this.epoch) {
+            this.clientConfigCache = { key: cacheKey, at: Date.now(), value: result };
+          }
+          return result;
+        }
+      } catch { /* The login screen retains its local defaults. */ }
+      return { ok: false, error: 'config_unavailable' };
+    })();
+    this.clientConfigInFlight = { key: cacheKey, promise };
     try {
-      const token = this.token();
-      const response = await this.http('/api/client/config', { headers: token ? { authorization: 'Bearer ' + token } : {} }, 4000);
-      if (response.ok && response.body !== null) return { ok: true, config: response.body };
-    } catch { /* The login screen retains its local defaults. */ }
-    return { ok: false, error: 'config_unavailable' };
+      return await promise;
+    } finally {
+      if (this.clientConfigInFlight?.promise === promise) {
+        this.clientConfigInFlight = undefined;
+      }
+    }
   }
   async updateProfile(displayName: string): Promise<Json> {
     return this.updateUser('/api/auth/profile', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ displayName }) }, 'update_failed');

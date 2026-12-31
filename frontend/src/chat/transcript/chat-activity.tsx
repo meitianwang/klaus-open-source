@@ -10,7 +10,7 @@ import { mediaGenerationKind, mediaGenerationSummaryState } from './media-genera
 import { genericActivityLabel, semanticActivity, semanticActivityLabel, unwrapIndirectToolCall } from './activity-semantic'
 
 export type ChatActivityKind =
-  | 'read' | 'list' | 'list_archived' | 'send' | 'create' | 'fork' | 'wait' | 'list_hosts' | 'list_projects'
+  | 'read' | 'list' | 'list_archived' | 'send' | 'continue' | 'create' | 'fork' | 'wait' | 'list_hosts' | 'list_projects'
   | 'pin' | 'unpin' | 'archive' | 'restore' | 'rename'
 export type ChatActivityTool = { toolName: string; args: unknown; state: string; toolCallId?: string; content?: string; output?: { text?: string } | null; media?: Array<{ path: string; mimeType?: string }> }
 export type ChatActivityVariant = 'row' | 'summary' | 'summary-text'
@@ -344,6 +344,7 @@ export function chatActivityKind(toolName: string, args?: unknown): ChatActivity
   if (toolName === 'list_threads') return 'list'
   if (toolName === 'list_archived_threads') return 'list_archived'
   if (toolName === 'send_message_to_thread') return 'send'
+  if (toolName === 'continue_thread') return 'continue'
   if (toolName === 'create_thread') return 'create'
   if (toolName === 'fork_thread') return 'fork'
   if (toolName === 'wait_threads') return 'wait'
@@ -502,7 +503,7 @@ export function chatActivityState(state: string, leading: boolean): ChatActivity
  * that happens to take a `threadId` must not gain navigation, so this is an
  * allowlist and not a "has threadId" test.
  */
-const NAVIGABLE_CHAT_ACTIVITY_KINDS: ReadonlySet<ChatActivityKind> = new Set(['read', 'send'])
+const NAVIGABLE_CHAT_ACTIVITY_KINDS: ReadonlySet<ChatActivityKind> = new Set(['read', 'send', 'continue'])
 
 export function chatActivityTarget(toolName: string, args: unknown, variant: ChatActivityVariant = 'row'): string | null {
   const unwrapped = unwrapIndirectToolCall(toolName, args)
@@ -761,6 +762,14 @@ export function chatActivitySentHead(args: unknown, limit = 80): string {
   return [head.length > limit && head ? `${head.slice(0, limit)}…` : head, delegationAttachmentTag(record?.attachments)].filter(Boolean).join(' ')
 }
 
+export function chatActivityContinueDetail(args: unknown, limit = 80): string {
+  const record = args as Record<string, unknown> | null
+  const model = typeof record?.model === 'string' ? record.model.trim() : ''
+  const rawNote = typeof record?.note === 'string' ? record.note.trim().replace(/\s+/g, ' ') : ''
+  const note = rawNote.length > limit ? `${rawNote.slice(0, limit)}…` : rawNote
+  return [model, note].filter(Boolean).join(' · ')
+}
+
 export function ChatActivity({ tool, variant = 'row', leading = true, navigate }: {
   tool: ChatActivityTool
   variant?: ChatActivityVariant
@@ -777,29 +786,30 @@ export function ChatActivity({ tool, variant = 'row', leading = true, navigate }
   if (!isDynamicActivityTool(tool.toolName, tool.args)) return null
   const completed = chatActivityCompleted(tool.state)
   const target = chatActivityTarget(tool.toolName, tool.args, variant)
-  const // Only settled send rows name the destination. Other chat actions and
+  const // Only settled send/continue rows name the destination. Other chat actions and
     // summary lines use their localized lifecycle wording.
-    targetTitle = variant === 'row' && kind === 'send' && completed && !chatActivityFailed(tool.state) && tool.state !== 'skipped' ? chatActivityTargetTitle(tool.toolName, tool.args) : ''
-  const // The message opening rides on EVERY settled send row, local or remote,
-    // including a failed one (it says what did not get through): dropping it when
-    // the destination cannot be named (a remote chat this device has never
-    // listed) left the row saying nothing at all — "sent message to chat" with
-    // no to-whom and no saying-what.
-    sentHead = variant === 'row' && tool.toolName === 'send_message_to_thread' && completed
-      ? chatActivitySentHead(tool.args)
+    targetTitle = variant === 'row' && (kind === 'send' || kind === 'continue') && completed && !chatActivityFailed(tool.state) && tool.state !== 'skipped' ? chatActivityTargetTitle(tool.toolName, tool.args) : ''
+  const // The message opening (or model/note detail for continue_thread) rides on
+    // EVERY settled row, local or remote, including a failed one.
+    sentHead = variant === 'row' && completed
+      ? (tool.toolName === 'send_message_to_thread'
+        ? chatActivitySentHead(tool.args)
+        : tool.toolName === 'continue_thread'
+          ? chatActivityContinueDetail(tool.args)
+          : '')
       : ''
-  const // A cross-computer send names the destination COMPUTER, not a chat title:
+  const // A cross-computer send/continue names the destination COMPUTER, not a chat title:
     // the target conversation lives on another device and this device has no
     // title for it. Unresolved falls through to the generic wording — but still
-    // carries the message head, which is the half that must never drop.
-    remoteDevice = variant === 'row' && tool.toolName === 'send_message_to_thread'
+    // carries the detail head, which is the half that must never drop.
+    remoteDevice = variant === 'row' && (tool.toolName === 'send_message_to_thread' || tool.toolName === 'continue_thread')
       ? deviceNameForHost((tool.args as Record<string, unknown> | null)?.hostId as string | undefined)
       : ''
   const state = chatActivityState(tool.state, leading)
   const stateKey = state === 'following' ? 'completed_following' : state
   const label = <ActivityLabel active={!completed}>
-    {remoteDevice
-      ? t(`chat_activity_send_remote_${stateKey}`).replace('{device}', remoteDevice) + (sentHead ? ` — ${sentHead}` : '')
+    {remoteDevice && (kind === 'send' || kind === 'continue')
+      ? t(`chat_activity_${kind}_remote_${stateKey}`).replace('{device}', remoteDevice) + (sentHead ? ` — ${sentHead}` : '')
       : targetTitle
         ? t(`chat_activity_${kind}_to_${stateKey}`).replace('{title}', targetTitle) + (sentHead ? ` — ${sentHead}` : '')
         : dynamicActivityLabel(t, tool, completed, leading) + (sentHead ? ` — ${sentHead}` : '')}

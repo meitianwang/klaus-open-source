@@ -186,7 +186,7 @@ async function ready() {
   await waitFor(() => evaluate('Boolean(window.klaus&&window.__KLAUS_DESKTOP__&&window.switchSession)'), 20_000, 'production renderer and bridge');
   await waitFor(() => evaluate("!document.getElementById('boot-screen')||getComputedStyle(document.getElementById('boot-screen')).display==='none'"), 20_000, 'workbench ready');
   await waitFor(() => {
-    const request = provider?.httpRequests.find(row => row.path === '/api/client/config');
+    const request = provider?.httpRequests.find(row => row.path === '/api/client/config' || row.path.startsWith('/api/client/config?'));
     const path = join(profile, 'electron-host.log');
     if (!request || !existsSync(path)) return false;
     assert(statSync(path).size <= 1024 * 1024, 'the owned startup diagnostic remains bounded');

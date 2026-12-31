@@ -19,6 +19,7 @@ import { projectRows, projectWorkspaceGroups } from '../main/services/mobile/pro
 import { ensureProfileScopedDeviceSeed, formatFallbackDeviceName, mobileDeviceId, MobileSettingsStore, readDefaultMobileDeviceName } from '../main/services/mobile/settings';
 import { DEFAULT_FULL_REGISTER_INTERVAL_MS, DEFAULT_HEARTBEAT_MS, HEARTBEAT_JITTER_RATIO, isLoopbackTimeoutError, isRetryableLoopbackSocketError, jitterHeartbeatDelay, MobileRelay } from '../main/services/mobile/relay';
 import { MOBILE_LOOPBACK_HEADERS_TIMEOUT_MS, MOBILE_LOOPBACK_KEEP_ALIVE_TIMEOUT_MS, MobileBridgeService } from '../main/services/mobile/service';
+import { FeatureGatesService } from '../main/services/feature-gates';
 import { ClientMessageChunks, ReliableDelivery, ReliableDeliveryStore, stopSocket } from '../main/services/mobile/transport';
 import { activeFollowEvents, followQuestions } from '../main/services/mobile/follow-snapshot';
 import { MobileTaskStreams } from '../main/services/mobile/task-stream';
@@ -3184,6 +3185,284 @@ void (async () => {
       await Promise.all([
         new Promise<void>(resolve => controlServer.close(() => resolve())),
         new Promise<void>(resolve => relayServer.close(() => resolve())),
+      ]);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  await h.test('feature-gate relayUrl updates smoothly switch the active /desktop tunnel once without jitter or backoff', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'klaus-mobile-relay-switch-'));
+    const controlUpgrades: string[] = [];
+    const relayUpgrades: string[] = [];
+    const controlCloseCodes: number[] = [];
+    const relayCloseCodes: number[] = [];
+    const relayEvents: Array<{ event: string; fields: JsonObject }> = [];
+    const activeControlSockets = new Set<WebSocket>();
+    const activeRelaySockets = new Set<WebSocket>();
+    const controlWs = new WebSocketServer({ noServer: true });
+    const relayWs = new WebSocketServer({ noServer: true });
+
+    const controlServer = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      const chunks: Buffer[] = [];
+      req.on('data', chunk => chunks.push(chunk as Buffer));
+      req.on('end', () => {
+        if (req.method === 'POST' && (path === '/api/mobile/devices/register' || path === '/api/mobile/devices/heartbeat')) {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404).end('not_found');
+      });
+    });
+    controlServer.on('upgrade', (req, socket, head) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      controlUpgrades.push(path);
+      controlWs.handleUpgrade(req, socket, head, ws => {
+        activeControlSockets.add(ws);
+        ws.on('close', code => {
+          controlCloseCodes.push(code);
+          activeControlSockets.delete(ws);
+        });
+      });
+    });
+
+    const relayServer = createServer((_req, res) => {
+      res.writeHead(404).end('not_found');
+    });
+    relayServer.on('upgrade', (req, socket, head) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      relayUpgrades.push(path);
+      relayWs.handleUpgrade(req, socket, head, ws => {
+        activeRelaySockets.add(ws);
+        ws.on('close', code => {
+          relayCloseCodes.push(code);
+          activeRelaySockets.delete(ws);
+        });
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>(resolve => controlServer.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>(resolve => relayServer.listen(0, '127.0.0.1', resolve)),
+    ]);
+    const controlOrigin = `http://127.0.0.1:${(controlServer.address() as { port: number }).port}`;
+    const relayOrigin = `http://127.0.0.1:${(relayServer.address() as { port: number }).port}`;
+    const resolveTestRelayOrigin = (candidate?: string): string => {
+      if (!candidate) return controlOrigin;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.pathname === '/' && !parsed.search && !parsed.hash && (parsed.origin === controlOrigin || parsed.origin === relayOrigin)) {
+          return parsed.origin;
+        }
+      } catch { /* fall back to controlOrigin */ }
+      return controlOrigin;
+    };
+
+    let configResponse: Json = { ok: true, config: { features: { teamCollaboration: false } } };
+    let bridgeRef: MobileBridgeService | undefined;
+    const gates = new FeatureGatesService({
+      configRoot: root,
+      clientConfig: async () => configResponse,
+      accountId: () => 'u-switch',
+      push: () => {},
+      onRelayUrlChanged: () => { bridgeRef?.refreshRelayEndpoint(); },
+      log: () => {},
+    });
+
+    const owner = { engine: { isClosed: () => false } as never, generation: 1 };
+    const bridge = new MobileBridgeService({
+      configRoot: root,
+      serverURL: () => controlOrigin,
+      relayURL: () => resolveTestRelayOrigin(gates.relayUrl()),
+      account: () => ({ userId: 'u-switch', token: 'tok-switch' }),
+      dispatch: async () => ({}),
+      engineOwner: () => owner,
+      machineIdentifier: async () => 'switch-machine',
+      retryDelaysMs: [60_000],
+      log: (event, fields) => relayEvents.push({ event, fields }),
+    });
+    bridgeRef = bridge;
+
+    try {
+      // 1. Upgrade first launch with no cached relayUrl: initial /desktop socket lands on controlOrigin.
+      await bridge.set({ enabled: true, port: 0 });
+      await waitFor(() => controlUpgrades.length === 1 && activeControlSockets.size === 1, 4000, 'Initial control-plane socket connected');
+      const initialStatus = object(await bridge.get());
+      const initialPort = object(initialStatus.settings).port;
+      assert.equal(relayUpgrades.length, 0);
+
+      // First config refresh advertises the dedicated relay origin -> smooth switch without hitting the 60s retryDelaysMs backoff.
+      configResponse = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: relayOrigin },
+        },
+      };
+      const switchStartedAt = Date.now();
+      await gates.refresh();
+      await waitFor(() => relayUpgrades.length === 1 && activeRelaySockets.size === 1, 4000, 'Switched smoothly to dedicated relay');
+      assert.equal(Date.now() - switchStartedAt < 4000, true, 'Endpoint switch must bypass reconnect backoff');
+      assert.equal(controlUpgrades.length, 1);
+      assert.deepEqual(controlCloseCodes, [1000], 'Previous tunnel closes cleanly with code 1000');
+
+      const switchedStatus = object(await bridge.get());
+      assert.equal(object(switchedStatus.settings).port, initialPort, 'Local loopback bridge stays running without restart');
+      assert.equal(object(switchedStatus.settings).relayConnected, true);
+      assert.equal(object(switchedStatus.settings).relayError, null);
+      assert.equal(relayEvents.filter(entry => entry.event === 'relay_endpoint_switch').length, 1);
+
+      // 2. Subsequent identical refreshes (or manual refreshRelayEndpoint calls) must not reconnect.
+      configResponse = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: `  ${relayOrigin.toUpperCase()}/  ` },
+        },
+      };
+      await gates.refresh();
+      assert.equal(bridge.refreshRelayEndpoint(), false);
+      await sleep(100);
+      assert.equal(relayUpgrades.length, 1);
+      assert.equal(controlUpgrades.length, 1);
+
+      // 3. Clearing relayUrl to "" rolls back smoothly once to controlOrigin; missing key or invalid URL does not jitter.
+      configResponse = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: '' },
+        },
+      };
+      await gates.refresh();
+      // An immediate duplicate refresh while the switch is in flight is deduplicated.
+      assert.equal(bridge.refreshRelayEndpoint(), false);
+      await waitFor(() => controlUpgrades.length === 2 && activeControlSockets.size === 1, 4000, 'Rolled back smoothly to controlOrigin');
+      assert.deepEqual(relayCloseCodes, [1000]);
+      assert.equal(relayUpgrades.length, 1);
+
+      configResponse = { ok: true, config: { features: { teamCollaboration: false } } };
+      await gates.refresh();
+      configResponse = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: 'http://untrusted.example.invalid' },
+        },
+      };
+      await gates.refresh();
+      assert.equal(bridge.refreshRelayEndpoint(), false);
+      await sleep(100);
+      assert.equal(controlUpgrades.length, 2, 'Missing or invalid relayUrl must not trigger extra reconnects');
+      assert.equal(relayUpgrades.length, 1);
+
+      // 4. Explicit manual relayOverride stays pinned even if dynamic relayURL changes.
+      await bridge.set({ relayUrl: controlOrigin });
+      await waitFor(() => controlUpgrades.length === 3 && activeControlSockets.size === 1, 4000, 'Manual override connected');
+      configResponse = {
+        ok: true,
+        config: {
+          features: { teamCollaboration: false },
+          endpoints: { relayUrl: relayOrigin },
+        },
+      };
+      await gates.refresh();
+      assert.equal(bridge.refreshRelayEndpoint(), false);
+      await sleep(100);
+      assert.equal(controlUpgrades.length, 3);
+      assert.equal(relayUpgrades.length, 1);
+    } finally {
+      gates.close();
+      await bridge.close();
+      for (const ws of activeControlSockets) ws.terminate();
+      for (const ws of activeRelaySockets) ws.terminate();
+      controlWs.close();
+      relayWs.close();
+      controlServer.closeAllConnections();
+      relayServer.closeAllConnections();
+      await Promise.all([
+        new Promise<void>(resolve => controlServer.close(() => resolve())),
+        new Promise<void>(resolve => relayServer.close(() => resolve())),
+      ]);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  await h.test('MobileRelay switches smoothly during an in-flight CONNECTING handshake without setting error state or backoff', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'klaus-mobile-relay-connecting-switch-'));
+    const stalledSockets = new Set<import('node:stream').Duplex>();
+    let stalledUpgrades = 0;
+    let targetUpgrades = 0;
+    const targetWs = new WebSocketServer({ noServer: true });
+    const targetSockets = new Set<WebSocket>();
+
+    const controlServer = createServer((req, res) => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      req.resume();
+      req.on('end', () => {
+        if (req.method === 'POST' && (path === '/api/mobile/devices/register' || path === '/api/mobile/devices/heartbeat')) {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404).end('not_found');
+      });
+    });
+    controlServer.on('upgrade', (_req, socket) => {
+      stalledUpgrades += 1;
+      stalledSockets.add(socket);
+      socket.on('close', () => stalledSockets.delete(socket));
+      // Intentionally hold the upgrade open without responding so the client stays CONNECTING.
+    });
+
+    const targetServer = createServer((_req, res) => { res.writeHead(404).end('not_found'); });
+    targetServer.on('upgrade', (req, socket, head) => {
+      targetUpgrades += 1;
+      targetWs.handleUpgrade(req, socket, head, ws => {
+        targetSockets.add(ws);
+        ws.on('close', () => targetSockets.delete(ws));
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>(resolve => controlServer.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>(resolve => targetServer.listen(0, '127.0.0.1', resolve)),
+    ]);
+    const controlOrigin = `http://127.0.0.1:${(controlServer.address() as { port: number }).port}`;
+    const targetOrigin = `http://127.0.0.1:${(targetServer.address() as { port: number }).port}`;
+    let activeOrigin = controlOrigin;
+
+    const settings = new MobileSettingsStore(root, () => activeOrigin, {}).read();
+    const relay = new MobileRelay(
+      { ...settings, enabled: true, localBaseURL: 'http://127.0.0.1:1' },
+      {
+        configRoot: root,
+        serverURL: () => controlOrigin,
+        relayURL: () => activeOrigin,
+        account: () => ({ userId: 'u-conn-switch', token: 'tok-conn-switch' }),
+        machineIdentifier: async () => 'conn-switch-machine',
+        retryDelaysMs: [60_000],
+      },
+    );
+
+    try {
+      relay.start();
+      await waitFor(() => stalledUpgrades === 1, 4000, 'Initial handshake reached stalled control server');
+      // Still CONNECTING to controlOrigin; switching target immediately aborts old dial and connects to targetOrigin.
+      activeOrigin = targetOrigin;
+      assert.equal(relay.refreshRelayEndpoint(), true);
+      assert.equal(relay.refreshRelayEndpoint(), false, 'Duplicate call while switch is in flight is ignored');
+      await waitFor(() => targetUpgrades === 1 && relay.status().connected, 4000, 'Connected to targetOrigin without backoff');
+      assert.equal(relay.status().error, null);
+      assert.equal(relay.powerStatus().enableFailed, false);
+      assert.equal(relay.refreshRelayEndpoint(), false, 'Already connected to targetOrigin must be a no-op');
+    } finally {
+      await relay.close();
+      for (const s of stalledSockets) s.destroy();
+      for (const ws of targetSockets) ws.terminate();
+      targetWs.close();
+      controlServer.closeAllConnections();
+      targetServer.closeAllConnections();
+      await Promise.all([
+        new Promise<void>(resolve => controlServer.close(() => resolve())),
+        new Promise<void>(resolve => targetServer.close(() => resolve())),
       ]);
       await rm(root, { recursive: true, force: true });
     }

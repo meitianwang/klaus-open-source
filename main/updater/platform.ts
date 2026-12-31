@@ -38,7 +38,7 @@ const CROSS_BUNDLE_MAC_SWAP_SCRIPT = [
   '  /bin/rm -rf "$KLAUS_OLD_APP" 2>/dev/null || true',
   'fi',
   '/bin/rm -rf "$KLAUS_STAGE_ROOT" 2>/dev/null || true',
-  '/usr/bin/open -n "$KLAUS_TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$KLAUS_TARGET_APP" >/dev/null 2>&1',
+  'if [ "${KLAUS_NO_RELAUNCH:-0}" != "1" ]; then /usr/bin/open -n "$KLAUS_TARGET_APP" >/dev/null 2>&1 || /usr/bin/open "$KLAUS_TARGET_APP" >/dev/null 2>&1; fi',
 ].join('\n');
 
 export interface PlatformIdentity {
@@ -541,6 +541,132 @@ export class PlatformUpdateInstaller implements UpdateInstaller {
         this.options.installationFailedAfterPrepare(error, staged);
       }
     });
+  }
+  async installOnQuit(update: PendingUpdate, signal: AbortSignal): Promise<void> {
+    if (this.abort || this.handingOff) return;
+    const abort = new AbortController();
+    this.abort = abort;
+    const timeoutMs = Math.min(this.options.timeoutMs ?? 5_000, 5_000);
+    const combined = AbortSignal.any([signal, abort.signal, AbortSignal.timeout(timeoutMs)]);
+    const awaitSpawn = (child: ReturnType<typeof spawn>): Promise<void> =>
+      new Promise<void>((resolveSpawn, rejectSpawn) => {
+        if (combined.aborted) {
+          rejectSpawn(combined.reason instanceof Error ? combined.reason : new Error('Quit install timed out'));
+          return;
+        }
+        const onAbort = (): void => {
+          cleanup();
+          rejectSpawn(combined.reason instanceof Error ? combined.reason : new Error('Quit install timed out'));
+        };
+        const onSpawn = (): void => { cleanup(); resolveSpawn(); };
+        const onError = (error: Error): void => { cleanup(); rejectSpawn(error); };
+        const cleanup = (): void => {
+          combined.removeEventListener('abort', onAbort);
+          child.off('spawn', onSpawn);
+          child.off('error', onError);
+        };
+        combined.addEventListener('abort', onAbort, { once: true });
+        child.once('spawn', onSpawn);
+        child.once('error', onError);
+      });
+    try {
+      const identity = this.options.identity;
+      const targetApplication = update.proof.release.application;
+      const isCrossApplication = this.assertAcceptedTargetApplication(targetApplication);
+
+      if (identity.platform === 'darwin' && !isCrossApplication && this.executableReplacedOnDisk()) {
+        this.handingOff = true;
+        return;
+      }
+
+      if (identity.platform === 'win32') {
+        if (update.proof.release.artifact.kind !== 'nsis') {
+          throw new Error('Windows update is not a full NSIS installer');
+        }
+        if (!this.isPreparedFor(update)) {
+          await this.system.verifySignature(identity.executable, identity, combined);
+          combined.throwIfAborted();
+          await this.system.verifySignature(update.file, identity, combined);
+          combined.throwIfAborted();
+        }
+        // Silent NSIS update without `--force-run` applies in the background after Klaus
+        // exits, avoiding visible installer windows and unexpected relaunches on quit.
+        const installerArgs = isCrossApplication
+          ? ['/S', '--updated']
+          : ['/S', '--updated', `/D=${dirname(identity.executable)}`];
+        const child = this.system.spawnInstaller(
+          update.file,
+          installerArgs,
+          { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: !isCrossApplication },
+        );
+        await awaitSpawn(child);
+        child.on('error', error => this.options.log(`Update installer process error on quit: ${error.message}`));
+        child.unref();
+        this.handingOff = true;
+        return;
+      }
+
+      if (isCrossApplication) {
+        const currentBundle = resolve(identity.executable, '../../..');
+        const transitionRoot = this.isPreparedFor(update) ? this.prepared?.macTransitionRoot : undefined;
+        const transitionBundle = this.isPreparedFor(update) ? this.prepared?.macTransitionBundle : undefined;
+        if (!transitionRoot || !transitionBundle) {
+          throw new Error('Cross-application macOS update is not staged yet');
+        }
+        await this.system.verifySignature(
+          currentBundle,
+          { ...identity, acceptedApplications: [identity.application ?? UPDATE_APPLICATION] },
+          combined,
+        );
+        combined.throwIfAborted();
+        await this.system.verifySignature(
+          transitionBundle,
+          { ...identity, application: targetApplication, acceptedApplications: [targetApplication] },
+          combined,
+        );
+        combined.throwIfAborted();
+        const targetBundle = join(dirname(currentBundle), basename(transitionBundle));
+        const child = this.system.spawnInstaller(
+          '/bin/sh',
+          ['-c', CROSS_BUNDLE_MAC_SWAP_SCRIPT],
+          {
+            detached: true,
+            stdio: 'ignore',
+            env: {
+              ...process.env,
+              KLAUS_OLD_PID: String(process.pid),
+              KLAUS_OLD_APP: currentBundle,
+              KLAUS_STAGE_ROOT: transitionRoot,
+              KLAUS_STAGE_APP: transitionBundle,
+              KLAUS_TARGET_APP: targetBundle,
+              KLAUS_NO_RELAUNCH: '1',
+            },
+          },
+        );
+        await awaitSpawn(child);
+        child.on('error', error => this.options.log(`Update bundle swap process error on quit: ${error.message}`));
+        child.unref();
+        this.handingOff = true;
+        return;
+      }
+
+      if (this.isPreparedFor(update) && this.prepared?.macStaged) {
+        // Squirrel.Mac already verified and staged this bundle during `prepare()` and
+        // applies it on normal termination without relaunching the app.
+        this.options.log('Prepared macOS update will finish installing on quit');
+        this.handingOff = true;
+        return;
+      }
+
+      throw new Error('macOS update is not staged yet');
+    } catch (error) {
+      this.options.log(`Quit-time update handoff skipped: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    } finally {
+      await this.bridge?.close();
+      this.bridge = undefined;
+      if (this.abort === abort) this.abort = undefined;
+    }
   }
   async dispose(): Promise<void> {
     if (!this.handingOff) {

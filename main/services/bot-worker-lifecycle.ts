@@ -164,14 +164,23 @@ const BOT_COORDINATOR_CREATE_THREAD_DESCRIPTION =
   + 'After a successful call, include ::created-thread{threadId="..."} (or ::created-thread{threadId="..." hostId="..."} when dispatched on another computer) on its own line in your response and end your turn immediately without calling wait_threads — the host automatically wakes this Bot conversation when the Worker completes, fails, or needs user input (both locally and across connected computers).';
 
 const BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION =
-  'Omit model for routine dispatch unless the user explicitly requires one. When switching a paused Worker to a different model via send_message_to_thread, pass "<source>:<modelId>" ONLY when the user explicitly chose that target model or previously authorized specific fallback models; this changes only the target conversation and never alters the default for new conversations. Never switch a Worker to a different model without explicit user authorization.';
+  'Omit model for routine dispatch unless the user explicitly requires one. When switching a paused Worker to a different model via continue_thread (preferred) or send_message_to_thread, pass "<source>:<modelId>" ONLY when the user explicitly chose that target model or previously authorized specific fallback models; this changes only the target conversation and never alters the default for new conversations. Never switch a Worker to a different model without explicit user authorization.';
+
+const BOT_COORDINATOR_CONTINUE_THREAD_DESCRIPTION =
+  'Resume a paused, stopped, failed, or quota-exhausted Worker conversation directly from its last checkpoint WITHOUT inserting a new user message bubble (matching the Continue/Retry button in that conversation; only a lightweight system status line is recorded). '
+  + 'ALWAYS prefer continue_thread over send_message_to_thread when switching a paused Worker to another model, resuming after switching accounts for the same model, or retrying after a transient failure when there are no new user instructions or attachments to deliver. '
+  + 'HARD RULE for switching to a DIFFERENT model: inspect read-only availability first via account.usage {source:"all"}, relevant *Auth.status, and session.mainModelOptions/model.tierOptions (without changing the global active source or opening login tabs). '
+  + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and call continue_thread (omitting model). '
+  + 'If continuing requires switching to a DIFFERENT model, NEVER switch on your own unless the user explicitly specified allowed fallback model(s) beforehand — report the blocker with available signed-in models and quota, mark the work item needs_you (with structured options for 2–4 choices), and wait for the user\'s explicit choice. Only after the user approves a target model, call continue_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default). '
+  + 'Pass hostId alongside threadId for a remote Worker. Close only the answered decision card before continuing, then end your turn promptly without calling wait_threads — the host automatically tracks and wakes this Bot.';
 
 const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
-  'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to continue). '
+  'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to message). '
   + 'You are authorized to forward owner follow-ups on the same task (in-flight or recently completed) directly to your dispatched Worker without asking for separate confirmation first; if the user starts a separate, unrelated task — even in the same repository — dispatch a new isolated Worker with create_thread instead. Ask first only before discarding substantial in-progress work. '
+  + 'Do NOT use send_message_to_thread merely to switch a paused Worker\'s model or retry after a failure when there are no new instructions or attachments — use continue_thread instead so no synthetic user message bubble is inserted into the Worker chat. '
   + 'When a managed Worker pauses on quota_exhausted, a long rate-limit reset, model_unlisted/model entitlement refusal, or source login expiry, inspect read-only availability first via account.usage {source:"all"}, relevant *Auth.status, and session.mainModelOptions/model.tierOptions (without changing the global active source or opening login tabs). '
-  + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via send_message_to_thread (omitting model). '
-  + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call send_message_to_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint. '
+  + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via continue_thread (omitting model). '
+  + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call continue_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint without inserting a user bubble. '
   + 'Pass relevant local file paths in attachments when the user supplied screenshots or documents. When targeting a Worker on another computer, always pass its hostId alongside threadId. '
   + 'Close only the answered decision before forwarding. The host tracks the execution card and sends completion or blocker notifications automatically. Finish your turn promptly without polling wait_threads.';
 
@@ -402,6 +411,24 @@ export function applyBotCoordinatorThreadToolOverrides(spec: Json): Json {
             : {}),
         },
       },
+    };
+  }
+  if (name === 'continue_thread') {
+    const schema = object(row.inputSchema);
+    const props = object(schema.properties);
+    const modelProp = object(props.model);
+    return {
+      ...row,
+      description: BOT_COORDINATOR_CONTINUE_THREAD_DESCRIPTION,
+      ...(Object.keys(modelProp).length ? {
+        inputSchema: {
+          ...schema,
+          properties: {
+            ...props,
+            model: { ...modelProp, description: BOT_COORDINATOR_MODEL_PARAMETER_DESCRIPTION },
+          },
+        },
+      } : {}),
     };
   }
   if (name === 'send_message_to_thread') {
@@ -1097,7 +1124,7 @@ export class BotWorkerLifecycleStore {
 
   noteWorkerContinued(
     threadId: string,
-    options?: { hostId?: string | null; turnAliases?: Iterable<string> },
+    options?: { hostId?: string | null; turnAliases?: Iterable<string>; forceRearmWakeup?: boolean },
   ): WorkerContinuedResult | null {
     const key = parseWorkerSessionKey(threadId, options?.hostId).sessionKey;
     if (!key) return null;
@@ -1105,7 +1132,7 @@ export class BotWorkerLifecycleStore {
     if (!worker) return null;
     const now = this.now();
     const previousStatus = worker.status;
-    const rearmedWakeup = worker.awaitingBotWakeup || worker.wasAwaitingBotWakeupBeforeStop === true;
+    const rearmedWakeup = Boolean(options?.forceRearmWakeup) || worker.awaitingBotWakeup || worker.wasAwaitingBotWakeupBeforeStop === true;
 
     worker.status = 'working';
     worker.awaitingBotWakeup = rearmedWakeup;
@@ -1809,7 +1836,7 @@ export class BotWorkerLifecycleStore {
     }
     const anyRemote = Boolean((current && isRemoteWorkerHostId(current.hostId)) || others.some(w => isRemoteWorkerHostId(w.hostId)));
     const remotePairReminder = anyRemote
-      ? ' Always pass the listed `hostId` alongside `threadId` whenever calling `send_message_to_thread`, `read_thread`, or `wait_threads` for a remote Worker.'
+      ? ' Always pass the listed `hostId` alongside `threadId` whenever calling `continue_thread`, `send_message_to_thread`, `read_thread`, or `wait_threads` for a remote Worker.'
       : '';
     if (current) {
       const currentTargetArgs = isRemoteWorkerHostId(current.hostId)

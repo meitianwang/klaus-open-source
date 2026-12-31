@@ -21,6 +21,7 @@
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { writePrivateJson } from './account-files';
+import { resolveTrustedRelayOrigin } from './relay-endpoint';
 import type { Json } from '../ipc/contract';
 
 /** Features this client build knows, with the value used until the server
@@ -52,6 +53,8 @@ export interface FeatureGatesDeps {
   serverUrl?(): string;
   push(features: Record<string, boolean>): void;
   onChanged?(features: Record<string, boolean>): void;
+  /** Called when the normalized effective relay origin changes after a config refresh. */
+  onRelayUrlChanged?(relayOrigin: string | undefined): void;
   log(message: string): void;
   refreshIntervalMs?: number;
   firstRefreshDelayMs?: number;
@@ -93,6 +96,23 @@ function extractRelayUrl(endpoints: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return trimmed || undefined;
+}
+
+function normalizeStandaloneRelayOrigin(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (parsed.username || parsed.password) return undefined;
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) return undefined;
+  if (parsed.protocol === 'https:') return parsed.origin;
+  if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+    return parsed.origin;
+  }
+  return undefined;
 }
 
 export class FeatureGatesService {
@@ -137,6 +157,13 @@ export class FeatureGatesService {
     return this.serverRelayUrl;
   }
 
+  private effectiveRelayOrigin(serverUrl: string | undefined, rawRelayUrl: string | undefined): string | undefined {
+    if (typeof serverUrl === 'string' && serverUrl.trim()) {
+      return resolveTrustedRelayOrigin(serverUrl, rawRelayUrl);
+    }
+    return normalizeStandaloneRelayOrigin(rawRelayUrl);
+  }
+
   start(): void {
     if (this.closed || this.timer) return;
     this.firstTimer = setTimeout(() => { void this.refresh(); }, this.deps.firstRefreshDelayMs ?? FIRST_REFRESH_DELAY_MS);
@@ -171,11 +198,13 @@ export class FeatureGatesService {
           this.refreshPending = false;
           if (this.closed) return;
           const accountId = this.deps.accountId();
-          const serverKey = this.deps.serverUrl ? normalizeServerKey(this.deps.serverUrl()) : null;
+          const rawServerUrl = this.deps.serverUrl ? this.deps.serverUrl() : undefined;
+          const serverKey = this.deps.serverUrl ? normalizeServerKey(rawServerUrl) : null;
           try {
             const resolved = await this.deps.clientConfig();
             if (this.closed) return;
-            const currentServerKey = this.deps.serverUrl ? normalizeServerKey(this.deps.serverUrl()) : null;
+            const currentRawServerUrl = this.deps.serverUrl ? this.deps.serverUrl() : undefined;
+            const currentServerKey = this.deps.serverUrl ? normalizeServerKey(currentRawServerUrl) : null;
             if (this.deps.accountId() !== accountId || currentServerKey !== serverKey) {
               continue;
             }
@@ -185,6 +214,10 @@ export class FeatureGatesService {
             const features = booleanMap(config?.features);
             if (!features) { this.deps.log('client config carried no feature map; keeping last known gates'); continue; }
             const previous = JSON.stringify(this.snapshot().features);
+            const previousRawRelayUrl = this.deps.serverUrl && this.boundServerKey !== currentServerKey
+              ? undefined
+              : this.serverRelayUrl;
+            const previousRelayOrigin = this.effectiveRelayOrigin(currentRawServerUrl, previousRawRelayUrl);
             const relayUrl = extractRelayUrl(config?.endpoints);
             this.serverFeatures = features;
             this.serverRelayUrl = relayUrl;
@@ -196,10 +229,14 @@ export class FeatureGatesService {
               ...(this.deps.serverUrl ? { serverUrl: serverKey } : {}),
               fetchedAt: Date.now(),
             } satisfies GateCache);
+            const nextRelayOrigin = this.effectiveRelayOrigin(currentRawServerUrl, relayUrl);
             if (JSON.stringify(this.snapshot().features) !== previous) {
               const snapshot = this.snapshot().features;
               this.deps.push(snapshot);
               this.deps.onChanged?.(snapshot);
+            }
+            if (nextRelayOrigin !== previousRelayOrigin) {
+              this.deps.onRelayUrlChanged?.(nextRelayOrigin);
             }
           } catch (error) {
             this.deps.log(`feature gate refresh failed: ${error instanceof Error ? error.message : String(error)}`);

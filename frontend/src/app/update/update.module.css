@@ -285,6 +285,68 @@
 .bannerActions { display: flex; align-items: center; gap: 6px; }
 .bannerActions > :first-child { flex: 1; min-width: 0; }
 
+/* Control-plane notice strip: sits directly beneath #header in #main when an
+   announcement or soft minimum-version reminder is active. */
+.noticeStack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 16px 0;
+  flex: none;
+  -webkit-app-region: no-drag;
+}
+.noticeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--fg);
+  font-size: var(--text-body-sm);
+  line-height: 1.45;
+}
+.noticeRow[data-level="warning"] {
+  border-color: color-mix(in srgb, #b45309 32%, var(--border));
+  background: color-mix(in srgb, #f59e0b 8%, var(--bg-elevated));
+}
+.noticeRow[data-level="danger"] {
+  border-color: color-mix(in srgb, #b91c1c 36%, var(--border));
+  background: color-mix(in srgb, #ef4444 8%, var(--bg-elevated));
+}
+.noticeText {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.noticeActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.noticeClose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-tertiary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.noticeClose:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .backdrop, .dialog { animation: none; }
   .stepSpinner { animation-duration: 2s; }

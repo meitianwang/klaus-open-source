@@ -152,6 +152,8 @@ function describeGroupToolActivity(toolName: string, input: JsonObject, isZh: bo
       return isZh ? `派发任务会话${shortTitle}` : `Dispatching conversation${shortTitle}`;
     case 'send_message_to_thread':
       return isZh ? '跟进任务会话' : 'Following up conversation';
+    case 'continue_thread':
+      return isZh ? '继续任务会话' : 'Continuing conversation';
     case 'send_message_to_bot':
       return isZh ? '联系协作 Bot' : 'Messaging peer Bot';
     case 'wait_threads':

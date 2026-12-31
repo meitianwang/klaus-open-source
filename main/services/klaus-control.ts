@@ -211,6 +211,52 @@ export class KlausControlService {
       if (name === 'read_thread' && Object.hasOwn(payload, 'sessionId')) { payload.threadId = payload.sessionId!; delete payload.sessionId; }
       const result = await this.deps.threadTool(name, payload, context); context.assertCurrent(); return redact(result);
     }
+    if (!write && key === 'session' && action === 'mainModelOptions') {
+      const requestedSource = string(payload.source).trim();
+      if (!requestedSource || requestedSource === 'all') {
+        try {
+          const tierCatalog = object(await this.call(context, 'settings:models:tiers:options', {}));
+          if (Array.isArray(tierCatalog.sources)) {
+            const options: JsonObject[] = [];
+            const sources: JsonObject[] = [];
+            for (const rawSource of tierCatalog.sources) {
+              const sourceRow = object(rawSource);
+              const sourceName = string(sourceRow.source).trim();
+              if (!sourceName) continue;
+              const rawOptions = Array.isArray(sourceRow.options) ? sourceRow.options : [];
+              sources.push({
+                source: sourceName,
+                status: string(sourceRow.status) || 'unavailable',
+                optionCount: rawOptions.length,
+                ...(typeof sourceRow.reason === 'string' && sourceRow.reason ? { reason: sourceRow.reason } : {}),
+              });
+              for (const rawOption of rawOptions) {
+                const option = object(rawOption);
+                const modelId = string(option.modelId).trim();
+                const value = string(option.value).trim() || (modelId ? `${sourceName}:${modelId}` : '');
+                if (!value) continue;
+                options.push({
+                  ...option,
+                  value,
+                  source: sourceName,
+                  ...(modelId ? { modelId } : {}),
+                  label: string(option.label) || modelId || value,
+                });
+              }
+            }
+            context.assertCurrent();
+            return toolText(renderResult(op.channel, { options, sources }));
+          }
+        } catch {
+          // Fall back to the single-source IPC handler in minimal environments where tier options are unavailable.
+        }
+      }
+      const singlePayload: JsonObject = { ...payload };
+      if (requestedSource === 'all') delete singlePayload.source;
+      const result = await this.call(context, op.channel, singlePayload);
+      context.assertCurrent();
+      return toolText(renderResult(op.channel, result));
+    }
     if (op.channel.startsWith('@')) return this.special(op.channel.slice(1), payload, args, context);
     if (mediaControlKind(key)) {
       try {

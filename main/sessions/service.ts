@@ -352,6 +352,32 @@ export interface DelegationDeliveryRequest {
 export type DelegationDeliveryResult =
   | { ok: true; route: 'turn' | 'steer'; archived: boolean; overridesApplied: boolean; notice?: string; messageId?: string }
   | { ok: false; error: string; archived?: boolean; unconfirmed?: boolean; removed?: boolean; messageId?: string; notice?: string };
+
+export interface DelegationContinueRequest {
+  /** Optional target-session model override ("<source>:<modelId>" or provider-local id). Never updates global defaults. */
+  model?: string;
+  /** Optional persisted target-session thinking level (`off`..`max`). Never updates global defaults. */
+  thinkingLevel?: string;
+  /** Optional per-turn reasoning effort override. */
+  effort?: string;
+  /** Optional lightweight transcript-only status notice persisted as `hook_notice` and emitted live on admission. */
+  transcriptNotice?: string;
+  /** Optional internal steering/recovery note appended only to this turn's system prompt (never rendered as a user bubble). */
+  note?: string;
+  /** Optional synchronous callback invoked once the continued turn is admitted (before the RPC promise settles). */
+  onAdmitted?: (turnAliases?: readonly string[]) => void;
+}
+export type DelegationContinueResult =
+  | {
+    ok: true;
+    route: 'continued' | 'resumed-queued' | 'resumed-goal';
+    archived: boolean;
+    overridesApplied: boolean;
+    turnId?: string;
+    notice?: string;
+  }
+  | { ok: false; error: string; archived?: boolean };
+
 interface HostedTurn {
   token: symbol;
   controller: AbortController;
@@ -2596,9 +2622,13 @@ export class SessionService {
     this.deps.onInput?.(rendererId);
     return questionWire(reply as unknown as AsyncQuestionAnswerReply);
   }
-  notice(rendererId: string, content: string, options?: { code?: string; noticeId?: string }): void {
-    this.deps.pushChatEvents([{ type: 'notice', sessionId: rendererId, content,
-      ...(options?.code ? { code: options.code } : {}), ...(options?.noticeId ? { noticeId: options.noticeId } : {}) }]);
+  notice(rendererId: string, content: string, options?: { code?: string; noticeId?: string; turnId?: string }): void {
+    this.deps.pushChatEvents([{
+      type: 'notice', sessionId: rendererId, content,
+      ...(options?.code ? { code: options.code } : {}),
+      ...(options?.noticeId ? { noticeId: options.noticeId } : {}),
+      ...(options?.turnId ? { turnId: options.turnId } : {}),
+    }]);
   }
 
   /**
@@ -5761,7 +5791,17 @@ export class SessionService {
   }
 
   /** Continue a stopped or failed turn with an empty input (`chat:continue`). */
-  async continueTurn(rendererId: string, onAdmitted?: () => void, onEmpty?: () => Json | Promise<Json>, validate?: () => void | Promise<void>): Promise<Json> {
+  async continueTurn(
+    rendererId: string,
+    onAdmitted?: () => void,
+    onEmpty?: () => Json | Promise<Json>,
+    validate?: () => void | Promise<void>,
+    continueOptions?: {
+      turnOptions?: Json;
+      transcriptNotice?: string;
+      onAdmittedWithMeta?: (meta: { route: 'continued' | 'resumed-queued' | 'resumed-goal'; turnAliases?: readonly string[] }) => void;
+    },
+  ): Promise<Json> {
     await this.ensureNotArchivedForTurn(rendererId);
     const engineId = await this.resolveLiveSession(rendererId);
     const client = await this.client();
@@ -5778,23 +5818,35 @@ export class SessionService {
       const installed = this.deps.state.installQueueSnapshot(rendererId, snapshot);
       if (installed) this.deps.pushChatEvents([queueSnapshotEvent(rendererId, installed)]);
       let notifiedContinued = false;
-      const notifyContinued = (turnAliases?: readonly string[]): void => {
+      const liveTranscriptNotice = typeof continueOptions?.transcriptNotice === 'string' && continueOptions.transcriptNotice.trim()
+        ? continueOptions.transcriptNotice.trim()
+        : '';
+      const notifyContinued = (
+        route: 'continued' | 'resumed-queued' | 'resumed-goal',
+        turnAliases?: readonly string[],
+      ): void => {
         if (notifiedContinued || this.pendingTurns.isStopped(rendererId)) return;
         notifiedContinued = true;
+        if (liveTranscriptNotice) {
+          const turnId = turnAliases?.find(alias => typeof alias === 'string' && alias.trim().length > 0);
+          this.notice(rendererId, liveTranscriptNotice, turnId ? { turnId } : undefined);
+        }
         this.deps.onTurnContinued?.(rendererId, turnAliases);
+        continueOptions?.onAdmittedWithMeta?.({ route, turnAliases });
       };
       const buildStartObservation = (): TurnStartObservation | undefined => (
-        onAdmitted || this.deps.onTurnContinued
+        onAdmitted || this.deps.onTurnContinued || Boolean(liveTranscriptNotice) || Boolean(continueOptions?.onAdmittedWithMeta)
           ? {
             confirmed: false,
             admitted: turnAliases => {
               if (this.pendingTurns.isStopped(rendererId)) return;
-              notifyContinued(turnAliases);
+              notifyContinued('continued', turnAliases);
               onAdmitted?.();
             },
           }
           : undefined
       );
+      const startTurnOptions = continueOptions?.turnOptions ?? null;
       if (!hasPendingMainTurn(snapshot)) {
         if (onEmpty) {
           await validate?.();
@@ -5809,7 +5861,7 @@ export class SessionService {
           const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
           if (goalOutcome === 'scheduled') {
             if (!this.pendingTurns.isStopped(rendererId)) {
-              notifyContinued();
+              notifyContinued('resumed-goal');
               onAdmitted?.();
             }
             return { ok: true };
@@ -5817,7 +5869,7 @@ export class SessionService {
         } else {
           await validate?.();
         }
-        await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
+        await this.startTurnLocked(client, rendererId, engineId, [], startTurnOptions, undefined, undefined, undefined,
           buildStartObservation(), 'continue-if-idle');
         return { ok: true };
       }
@@ -5846,7 +5898,7 @@ export class SessionService {
         this.sideTasks.working(rendererId, true);
         const turnAliases = [submissionId, pendingResume?.turnId]
           .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
-        notifyContinued(turnAliases);
+        notifyContinued('resumed-queued', turnAliases);
         onAdmitted?.();
       };
       client.on('event', observeAdmission);
@@ -5871,12 +5923,12 @@ export class SessionService {
           const goalOutcome = await this.resumeStalledGoalOnContinue(rendererId, engineId);
           if (goalOutcome === 'scheduled') {
             if (!this.pendingTurns.isStopped(rendererId)) {
-              notifyContinued();
+              notifyContinued('resumed-goal');
               onAdmitted?.();
             }
             return { ok: true };
           }
-          await this.startTurnLocked(client, rendererId, engineId, [], null, undefined, undefined, undefined,
+          await this.startTurnLocked(client, rendererId, engineId, [], startTurnOptions, undefined, undefined, undefined,
             buildStartObservation(), 'continue-if-idle');
         } else {
           if (!admitted) {
@@ -5886,7 +5938,7 @@ export class SessionService {
             this.sideTasks.working(rendererId, true);
             const turnAliases = [submissionId, outcome.turnId]
               .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
-            notifyContinued(turnAliases);
+            notifyContinued('resumed-queued', turnAliases);
             onAdmitted?.();
           }
           try { await this.resumeStalledGoalOnContinue(rendererId, engineId); } catch { /* Queued turn is already running. */ }
@@ -6473,6 +6525,116 @@ export class SessionService {
       }
     }
     return { ok: false, error: 'The conversation changed state repeatedly while this message was being delivered.' };
+  }
+
+  /**
+   * Continue an existing paused, stopped, or failed conversation from its checkpoint
+   * without appending any synthetic user message bubble (matching UI `chat:continue`),
+   * optionally applying a target-session-only model/thinking override (`updateDefaults: false`)
+   * and persisting a lightweight provider-invisible transcript status notice.
+   */
+  async continueDelegation(targetId: string, request: DelegationContinueRequest = {}): Promise<DelegationContinueResult> {
+    if (this.closing) return { ok: false, error: 'The application is closing' };
+    let row: Record<string, Json>;
+    try {
+      row = await this.threadRow(targetId);
+    } catch (error) {
+      return { ok: false, error: sessionFailureMessage(error) };
+    }
+    if (row.deleted === true) return { ok: false, error: 'The conversation was not found' };
+    if (this.isSideTask(targetId)) return { ok: false, error: 'The conversation was not found' };
+    if (row.archived === true || this.isKnownArchived(targetId)) {
+      return { ok: false, archived: true, error: this.archivedError().message };
+    }
+    const archived = false;
+    const parsedModel = parseScopedDelegationModel(request.model);
+    if (parsedModel.invalid) {
+      return { ok: false, error: 'Select a valid model' };
+    }
+    const scopedModel = parsedModel.scoped;
+    const thinkingLevelOverride = typeof request.thinkingLevel === 'string' && request.thinkingLevel.trim()
+      ? request.thinkingLevel.trim()
+      : undefined;
+    if (thinkingLevelOverride !== undefined && !validThinkingLevel(thinkingLevelOverride)) {
+      return { ok: false, error: 'Select a valid thinking level' };
+    }
+    const priorOverrideSnapshot = (scopedModel || thinkingLevelOverride)
+      ? snapshotSessionModelOverrideState(this.configRoot, targetId)
+      : null;
+    let appliedScopedOverride = false;
+    let acceptedScopedTurn = false;
+    const rollbackScopedOverride = (): void => {
+      if (acceptedScopedTurn) return;
+      if (!appliedScopedOverride || !priorOverrideSnapshot) return;
+      restoreSessionModelOverrideState(this.configRoot, targetId, priorOverrideSnapshot);
+      this.deps.state.markModelChanged(targetId);
+      appliedScopedOverride = false;
+    };
+    const transcriptNotice = typeof request.transcriptNotice === 'string' && request.transcriptNotice.trim()
+      ? request.transcriptNotice.trim()
+      : undefined;
+    const noteText = typeof request.note === 'string' && request.note.trim()
+      ? request.note.trim()
+      : undefined;
+    const turnOptions: JsonObject = {};
+    const rawModel = typeof request.model === 'string' ? request.model.trim() : '';
+    if (rawModel && !scopedModel && !parsedModel.invalid) turnOptions.model = rawModel;
+    const effort = delegationEffort(request.effort);
+    if (effort) turnOptions.effort = effort;
+    if (transcriptNotice) turnOptions.transcriptNotice = transcriptNotice;
+    if (noteText) {
+      turnOptions.systemPromptAppend = `[Host-Verified Continue Note]\n${noteText}`;
+    }
+    const hasTurnOptions = Object.keys(turnOptions).length > 0;
+    let route: 'continued' | 'resumed-queued' | 'resumed-goal' = 'continued';
+    let admittedTurnId: string | undefined;
+    try {
+      if (scopedModel) {
+        await this.prepareModelChange(targetId);
+        setSessionModel(targetId, scopedModel.selection, scopedModel.source, this.configRoot, {
+          ...(thinkingLevelOverride ? { thinkingLevel: thinkingLevelOverride } : {}),
+          updateDefaults: false,
+        });
+        this.deps.state.markModelChanged(targetId);
+        appliedScopedOverride = true;
+      } else if (thinkingLevelOverride) {
+        applySessionThinkingSelection(targetId, thinkingLevelOverride, this.configRoot, undefined, { updateDefaults: false });
+        this.deps.state.markModelChanged(targetId);
+        appliedScopedOverride = true;
+      }
+      const outcome = object(await this.continueTurn(targetId, undefined, undefined, undefined, {
+        ...(hasTurnOptions ? { turnOptions } : {}),
+        ...(transcriptNotice ? { transcriptNotice } : {}),
+        onAdmittedWithMeta: meta => {
+          acceptedScopedTurn = true;
+          route = meta.route;
+          admittedTurnId = meta.turnAliases?.find(alias => typeof alias === 'string' && alias.trim().length > 0);
+          request.onAdmitted?.(meta.turnAliases);
+        },
+      }));
+      if (outcome?.ok === false) {
+        rollbackScopedOverride();
+        return { ok: false, error: typeof outcome.error === 'string' && outcome.error.trim() ? outcome.error.trim() : 'The conversation could not be continued.' };
+      }
+      acceptedScopedTurn = true;
+      const overridesApplied = appliedScopedOverride
+        || typeof turnOptions.model === 'string'
+        || typeof turnOptions.effort === 'string';
+      return {
+        ok: true,
+        route,
+        archived,
+        overridesApplied,
+        ...(admittedTurnId ? { turnId: admittedTurnId } : {}),
+        ...(transcriptNotice ? { notice: transcriptNotice } : {}),
+      };
+    } catch (error) {
+      rollbackScopedOverride();
+      if (error instanceof IpcHandlerError && error.code === 'SESSION_ARCHIVED') {
+        return { ok: false, archived: true, error: sessionFailureMessage(error) };
+      }
+      return { ok: false, error: sessionFailureMessage(error) };
+    }
   }
 
   private delegationOverridesRequested(request: DelegationDeliveryRequest): boolean {

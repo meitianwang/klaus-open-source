@@ -21,11 +21,105 @@ export interface UpdateStatus {
   errorKind?: UpdateFailure | null
   explicit?: boolean
   progress?: UpdateProgress | null
+  downloadedAt?: number | null
+  installOnQuit?: boolean
 }
 
 /** A dismissed offer stays quiet for half a day, then announces itself again. */
 export const DISMISS_TTL_MS = 12 * 60 * 60 * 1000
 export const DISMISS_STORAGE_KEY = 'klaus_update_dismissed'
+/** Minimum age in `downloaded` state before surfacing a one-time explicit reminder. */
+export const STALE_DOWNLOAD_REMINDER_DELAY_MS = 48 * 60 * 60 * 1000
+/** Minimum release lag required to surface the stale downloaded reminder. */
+export const STALE_DOWNLOAD_MIN_VERSION_LAG = 2
+export const STALE_REMINDER_STORAGE_KEY = 'klaus_update_stale_reminder_shown'
+
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+
+export interface ParsedSemver {
+  major: number
+  minor: number
+  patch: number
+  prerelease: string | null
+}
+
+export function parseSemver(raw: string | null | undefined): ParsedSemver | null {
+  if (typeof raw !== 'string') return null
+  const match = SEMVER_RE.exec(raw.trim())
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ?? null,
+  }
+}
+
+export function compareSemver(leftRaw: string | null | undefined, rightRaw: string | null | undefined): number | null {
+  const left = parseSemver(leftRaw)
+  const right = parseSemver(rightRaw)
+  if (!left || !right) return null
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1
+  if (left.prerelease === right.prerelease) return 0
+  if (left.prerelease === null) return 1
+  if (right.prerelease === null) return -1
+  return left.prerelease < right.prerelease ? -1 : 1
+}
+
+/**
+ * Returns true when `availableVersion` is at least `minLag` releases ahead of
+ * `currentVersion` (for example 0.8.15 -> 0.8.17 is 2 patch releases behind,
+ * 0.8.15 -> 0.9.1 is 2 releases behind, and any major bump qualifies).
+ */
+export function isLaggingAtLeastVersions(
+  currentVersion: string | null | undefined,
+  availableVersion: string | null | undefined,
+  minLag = STALE_DOWNLOAD_MIN_VERSION_LAG,
+): boolean {
+  const current = parseSemver(currentVersion)
+  const available = parseSemver(availableVersion)
+  if (!current || !available || minLag <= 0) return false
+  const cmp = compareSemver(currentVersion, availableVersion)
+  if (cmp === null || cmp >= 0) return false
+  if (available.major > current.major) return true
+  if (available.minor > current.minor) {
+    const minorDiff = available.minor - current.minor
+    if (minorDiff >= minLag) return true
+    return minorDiff + available.patch >= minLag
+  }
+  return available.patch - current.patch >= minLag
+}
+
+export interface StaleReminderInput {
+  status: UpdateStatus | null
+  now: number
+  acknowledgedVersion: string | null
+  installRequested?: boolean
+  hardBlockActive?: boolean
+}
+
+/**
+ * Surfaces a one-time-per-version ready reminder only when the client is at
+ * least 2 versions behind and the verified download has sat ready for >= 48h.
+ */
+export function shouldShowStaleDownloadedReminder({
+  status,
+  now,
+  acknowledgedVersion,
+  installRequested,
+  hardBlockActive,
+}: StaleReminderInput): boolean {
+  if (!status || status.supported === false || status.state !== 'downloaded') return false
+  if (installRequested === true || hardBlockActive === true) return false
+  const available = status.availableVersion
+  if (!available || acknowledgedVersion === available) return false
+  if (!isLaggingAtLeastVersions(status.currentVersion, available, STALE_DOWNLOAD_MIN_VERSION_LAG)) return false
+  const downloadedAt = status.downloadedAt
+  if (typeof downloadedAt !== 'number' || !Number.isFinite(downloadedAt) || downloadedAt <= 0) return false
+  return now - downloadedAt >= STALE_DOWNLOAD_REMINDER_DELAY_MS
+}
 
 export interface DismissRecord { version: string; timestamp: number }
 

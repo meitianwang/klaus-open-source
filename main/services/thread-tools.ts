@@ -10,7 +10,7 @@ import { toolText } from './cron-tools';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import { projectThreadRead, replyPreview, THREAD_RESPONSE_MAX_CHARS, toolActivity } from './thread-tool-projection';
 import { DELEGATION_TAG_OPEN, buildBotDelegationProvenanceReminder, encodeDelegationEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
-import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
+import type { DelegationContinueRequest, DelegationContinueResult, DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { ThreadWaitCoordinator, type ThreadWaitState, type WaitOutcome } from './thread-wait';
 import type { RemoteThreadClient, RemoteThreadOperation } from './remote-thread-client';
 import type { SidebarOrganizationController } from './sidebar-organization';
@@ -26,7 +26,7 @@ import { SIDEBAR_ORGANIZE_MODES, SIDEBAR_SORT_MODES, type SidebarOrganizeMode, t
  */
 export type ThreadToolName =
   | 'list_threads' | 'list_archived_threads' | 'read_thread' | 'wait_threads' | 'list_hosts' | 'list_projects'
-  | 'send_message_to_thread' | 'create_thread' | 'fork_thread'
+  | 'send_message_to_thread' | 'continue_thread' | 'create_thread' | 'fork_thread'
   | 'set_thread_pinned' | 'set_thread_archived' | 'set_thread_title'
   | 'move_thread_to_project'
   | 'create_sidebar_section' | 'rename_sidebar_section' | 'delete_sidebar_section'
@@ -35,7 +35,7 @@ export type ThreadToolName =
   | 'update_sidebar_preferences';
 
 /** Tools that mutate another conversation (or create one). */
-export const THREAD_WRITE_TOOLS = ['send_message_to_thread', 'create_thread', 'fork_thread',
+export const THREAD_WRITE_TOOLS = ['send_message_to_thread', 'continue_thread', 'create_thread', 'fork_thread',
   'set_thread_pinned', 'set_thread_archived', 'set_thread_title',
   'move_thread_to_project',
   'create_sidebar_section', 'rename_sidebar_section', 'delete_sidebar_section',
@@ -83,6 +83,7 @@ export interface ThreadToolsDeps {
     listSessions(): Promise<Json[]>;
     listArchivedSessions(): Promise<Json[]>;
     deliverDelegation(targetId: string, request: DelegationDeliveryRequest): Promise<DelegationDeliveryResult>;
+    continueDelegation?(targetId: string, request: DelegationContinueRequest): Promise<DelegationContinueResult>;
     newSession(options: ThreadCreateSessionOptions): Promise<Json>;
     forkSession(rendererId: string, beforeMessageUuid?: string): Promise<Json>;
     rename(id: string, title: string): Promise<null>;
@@ -175,13 +176,15 @@ export interface ThreadToolsDeps {
   botStandingRulesProvenanceLines?(botId: string): readonly string[];
   /** Pre-register a newly created Worker conversation before engine session initialization builds hooks/instructions. */
   onBeforeBotWorkerInit?(botId: string, threadId: string, title?: string): (() => void) | void;
-  /** Enforce the non-overridable cross-model switch approval gate on `send_message_to_thread`. */
+  /** Enforce the non-overridable cross-model switch approval gate on `send_message_to_thread` and `continue_thread`. */
   authorizeBotModelOverride?(args: {
     botId: string;
     callerSessionId: string;
     targetThreadId: string;
     requestedModel: string;
     unattended: boolean;
+    currentWorkerModel?: string | null;
+    toolName?: 'send_message_to_thread' | 'continue_thread';
   }): Promise<void> | void;
   /**
    * Resolve and validate an explicit model target (`"<source>:<modelId>"`, `"<source>"`,
@@ -217,6 +220,18 @@ export interface ThreadToolsDeps {
     requestedAt?: number;
     messageId?: string;
   }): boolean | void;
+  /** Optional notification when a Bot resumes a local or remote conversation from its checkpoint via `continue_thread`. */
+  onBotThreadContinued?(botId: string, info: {
+    callerSessionId: string;
+    threadId: string;
+    hostId?: string;
+    hostName?: string | null;
+    workdir?: string;
+    unattended?: boolean;
+    turnAliases?: Iterable<string>;
+  }): boolean | void;
+  /** Optional locale predicate used for lightweight system transcript notices (defaults to English). */
+  isChineseLocale?(): boolean;
   /**
    * Optional scoped allowlist check permitting a scheduled Bot run to send bounded
    * follow-ups exclusively to local Worker conversations previously dispatched by the same Bot.
@@ -252,6 +267,25 @@ function persistedThinkingLevel(value: string | undefined): string | undefined {
   const normalized = effortLevel(value);
   return normalized === 'ultra' ? 'max' : normalized;
 }
+/** Lightweight system status line recorded in a continued thread instead of a user bubble. */
+export function formatContinueTranscriptNotice(args: {
+  actorName?: string | null;
+  model?: string | null;
+  isZh: boolean;
+}): string {
+  const actor = typeof args.actorName === 'string' ? args.actorName.trim() : '';
+  const model = typeof args.model === 'string' ? args.model.trim() : '';
+  if (args.isZh) {
+    if (actor && model) return `已由${actor}切换为 ${model} 并继续`;
+    if (actor) return `已由${actor}重试继续`;
+    if (model) return `已切换为 ${model} 并继续`;
+    return '已从断点继续';
+  }
+  if (actor && model) return `Switched to ${model} and continued by ${actor}`;
+  if (actor) return `Retried and continued by ${actor}`;
+  if (model) return `Switched to ${model} and continued`;
+  return 'Continued from checkpoint';
+}
 const attachmentPaths: JsonObject = { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 4096 }, description: 'Optional local file paths (images, PDFs, audio, video, or other files) to send with the message. Relative paths resolve from this conversation working directory.' };
 
 export const THREAD_TOOL_SPECS: JsonObject[] = [
@@ -281,6 +315,15 @@ export const THREAD_TOOL_SPECS: JsonObject[] = [
     inputSchema: { type: 'object', properties: { threadId: { type: 'string', description: 'Thread id to continue.' }, hostId: { type: 'string', description: 'Optional host id returned by create_thread or list_threads.' }, prompt: { type: 'string', minLength: 0, maxLength: 128_000, description: 'Follow-up prompt to send. May be empty when attachments are provided.' }, attachments: attachmentPaths, model: { ...text(256), description: 'Optional destination-only model override, passed only when the user explicitly requested or previously authorized switching that conversation to a specific model. Prefer a source-qualified value such as "<source>:<modelId>"; it never changes the new-chat default.' },
       thinking: { type: 'string', description: 'Optional reasoning effort override for the destination only. Must be supported by the destination model.', enum: [...THINKING_ARGUMENTS] } },
     required: ['threadId'], additionalProperties: false } },
+  { type: 'function', name: 'continue_thread', readOnly: false,
+    description: 'Resume a paused, stopped, failed, or quota-exhausted conversation directly from its last checkpoint WITHOUT inserting a new user message bubble (matching the Continue/Retry button in that conversation; only a lightweight system status line is recorded). Prefer continue_thread over send_message_to_thread when switching a paused conversation\'s model, resuming after switching accounts, or retrying after a failure with no new user instructions or attachments. Omit model and thinking to keep its current settings. Pass model only when the user explicitly requested or previously authorized switching that destination to a specific model; a source-qualified model ("<source>:<modelId>") applies to that destination alone and never changes new-chat defaults. Use the hostId returned by list_threads or create_thread for another computer on the same Klaus account. Cannot interrupt an already-running conversation; use send_message_to_thread when steering an active turn or delivering new user text/attachments.',
+    inputSchema: { type: 'object', properties: {
+      threadId: { type: 'string', description: 'Thread id to resume from its last checkpoint.' },
+      hostId: { type: 'string', description: 'Optional host id returned by create_thread or list_threads.' },
+      model: { ...text(256), description: 'Optional destination-only model override, passed only when the user explicitly requested or previously authorized switching that conversation to a specific model. Prefer a source-qualified value such as "<source>:<modelId>"; it never changes the new-chat default.' },
+      thinking: { type: 'string', description: 'Optional reasoning effort override for the destination only. Must be supported by the destination model.', enum: [...THINKING_ARGUMENTS] },
+      note: { ...text(2000), description: 'Optional brief system-level continuation context for the resumed turn (not rendered as a user message bubble).' },
+    }, required: ['threadId'], additionalProperties: false } },
   { type: 'function', name: 'create_thread', readOnly: false,
     description: 'Create a separate task only when the user explicitly asks for a new task. The prompt appears as a user-visible message in the new task. Write clear, cohesive, human-readable prose. Use project for repository work, or projectless for work without a repository. Set hostId on the projectless target to create it on another computer. Use attachments for initial files. Call list_projects before using project; a project row carries the hostId of the computer it lives on, and creating against a remote project row creates the conversation on that computer. Default to the local environment; use worktree only when the user explicitly requests it and isGitRepository is true. Do not specify a model unless the user explicitly requests a specific model; otherwise omit it to use the configured default. Creation starts the first turn and returns the new threadId together with the hostId of the computer that runs it; a worktree environment is created before the conversation starts, so the call returns only once both exist. For subtasks of the CURRENT request use a sub-agent instead, even when the user says "subagent". After a successful call, emit ::created-thread{threadId="..."} on its own line in your final response (also include hostId="..." when created on another computer).',
     inputSchema: { type: 'object', properties: { title: { type: 'string', minLength: 1, maxLength: 2000, description: 'Optional title applied when the thread is created, including while a worktree is pending. It is normalized like an automatically generated title.' }, prompt: { type: 'string', minLength: 0, maxLength: 128_000, description: 'Initial prompt for the new thread. May be empty when attachments are provided.' }, attachments: attachmentPaths,
@@ -427,6 +470,7 @@ export function withThreadToolsGate(definitions: Json[], enabled: boolean): Json
 /** Parsed arguments for the mutating tools, one shape per tool. */
 export type ThreadWriteArguments =
   | { tool: 'send_message_to_thread'; threadId: string; prompt: string; attachments?: string[]; model?: string; thinking?: string }
+  | { tool: 'continue_thread'; threadId: string; model?: string; thinking?: string; note?: string }
   | { tool: 'create_thread'; prompt: string; attachments?: string[]; title?: string; target: ParsedTarget; model?: string; thinking?: string }
   | { tool: 'fork_thread'; threadId?: string; environment: ParsedEnvironment }
   | { tool: 'set_thread_pinned'; threadId: string; pinned: boolean }
@@ -662,6 +706,16 @@ function parseWriteArguments(name: string, input: Json, hasVerifiedAttachments =
     case 'send_message_to_thread': {
       return { tool: name, threadId: requiredString(fields, 'threadId', name), prompt, ...(attachments ? { attachments } : {}),
         ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }) };
+    }
+    case 'continue_thread': {
+      const note = optionalString(fields, 'note');
+      return {
+        tool: name,
+        threadId: requiredString(fields, 'threadId', name),
+        ...(model === undefined ? {} : { model }),
+        ...(thinking === undefined ? {} : { thinking }),
+        ...(note === undefined ? {} : { note }),
+      };
     }
     case 'create_thread': {
       const title = optionalString(fields, 'title');
@@ -965,6 +1019,18 @@ export class ThreadToolsService {
           }
           if (args.tool === 'send_message_to_thread') {
             if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
+            if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
+              await this.deps.authorizeBotModelOverride({
+                botId: botCaller.botId,
+                callerSessionId: context.sessionId,
+                targetThreadId: args.threadId,
+                requestedModel: args.model,
+                unattended: Boolean(context.unattended),
+                currentWorkerModel: 'remote:unknown',
+                toolName: 'send_message_to_thread',
+              });
+              check();
+            }
             const { attachments: _paths, ...payload } = object(input);
             const sendStartedAt = (this.deps.now ?? Date.now)();
             result = await this.remoteRequest(hostId, 'send_message_to_thread', { ...payload, ...attachmentPayload }, context, signal);
@@ -989,6 +1055,40 @@ export class ThreadToolsService {
                   unattended: context.unattended,
                 }) === true;
               } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
+            }
+          } else if (args.tool === 'continue_thread') {
+            if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
+            if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
+              await this.deps.authorizeBotModelOverride({
+                botId: botCaller.botId,
+                callerSessionId: context.sessionId,
+                targetThreadId: args.threadId,
+                requestedModel: args.model,
+                unattended: Boolean(context.unattended),
+                currentWorkerModel: 'remote:unknown',
+                toolName: 'continue_thread',
+              });
+              check();
+            }
+            const payload: JsonObject = {
+              ...object(input),
+              ...(botCaller?.botName ? { senderName: botCaller.botName } : {}),
+            };
+            result = await this.remoteRequest(hostId, 'continue_thread', payload, context, signal);
+            if (result.ok !== true || result.threadId !== args.threadId || result.continued !== true) {
+              throw new Error('The remote host returned an invalid continuation acknowledgement.');
+            }
+            if (botCaller && botCaller.role !== 'automation') {
+              const peerName = route.hostName;
+              try {
+                followUpTrackingArmed = this.deps.onBotThreadContinued?.(botCaller.botId, {
+                  callerSessionId: context.sessionId,
+                  threadId: args.threadId,
+                  hostId,
+                  ...(peerName ? { hostName: peerName } : {}),
+                  unattended: context.unattended,
+                }) === true;
+              } catch { /* Never fail a confirmed remote continuation if Bot tracking errors. */ }
             }
           } else if (args.tool === 'create_thread' && creation) {
             result = await this.remoteRequest(hostId, 'create_thread', { ...this.remoteCreatePayload(args), ...attachmentPayload }, context, signal);
@@ -1019,7 +1119,7 @@ export class ThreadToolsService {
           } else throw new Error('This conversation operation is available only on the local host.');
         } else result = await this.mutateThread(args, context, check, creation ?? undefined, armed => { followUpTrackingArmed = armed; });
         check();
-        if (args.tool === 'send_message_to_thread' && result.ok === true) {
+        if ((args.tool === 'send_message_to_thread' || args.tool === 'continue_thread') && result.ok === true) {
           result.followUp = deliveryFollowUp(
             args.threadId,
             hostId,
@@ -1479,6 +1579,47 @@ export class ThreadToolsService {
         return { ok: true, threadId: parsed.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started', overridesApplied: delivered.overridesApplied,
           archived: delivered.archived, ...(delivered.messageId === undefined ? {} : { messageId: delivered.messageId }), ...(delivered.notice === undefined ? {} : { notice: delivered.notice }) };
       }
+      if (name === 'continue_thread') {
+        if (!this.deps.sessions.continueDelegation) throw new Error('Checkpoint continuation is unavailable on this host.');
+        const { senderName: rawSenderName, ...rawFields } = args;
+        const senderName = typeof rawSenderName === 'string' && rawSenderName.trim() && rawSenderName.length <= 120
+          ? rawSenderName.trim()
+          : undefined;
+        const parsed = parseWriteArguments(name, rawFields);
+        if (parsed.tool !== 'continue_thread') throw new Error('Invalid remote continuation.');
+        const localCallerId = caller.hostId === context.localHostId ? caller.threadId as string : '';
+        this.assertTarget(parsed.threadId, localCallerId);
+        const resolvedModel = parsed.model !== undefined
+          ? (this.deps.resolveCreateThreadModel
+            ? (await this.deps.resolveCreateThreadModel(parsed.model, parsed.threadId, localCallerId || null)).selection
+            : parsed.model)
+          : undefined;
+        const thinkingOverride = resolvedModel && modelSource(resolvedModel)
+          ? persistedThinkingLevel(parsed.thinking)
+          : undefined;
+        const transcriptNotice = formatContinueTranscriptNotice({
+          actorName: senderName,
+          model: resolvedModel,
+          isZh: this.deps.isChineseLocale?.() ?? false,
+        });
+        const continued = await this.deps.sessions.continueDelegation(parsed.threadId, {
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          ...(thinkingOverride === undefined ? {} : { thinkingLevel: thinkingOverride }),
+          ...(parsed.thinking === undefined ? {} : { effort: effortLevel(parsed.thinking) }),
+          ...(parsed.note === undefined ? {} : { note: parsed.note }),
+          transcriptNotice,
+        });
+        if (!continued.ok) throw new Error(continued.error);
+        return {
+          ok: true,
+          threadId: parsed.threadId,
+          continued: true,
+          overridesApplied: continued.overridesApplied,
+          archived: continued.archived,
+          transcriptNotice,
+          ...(continued.notice === undefined ? {} : { notice: continued.notice }),
+        };
+      }
       if (name === 'list_projects') {
         // The peer only needs this computer's own saved projects; the local rows
         // already carry the hostId this destination answers under.
@@ -1508,7 +1649,8 @@ export class ThreadToolsService {
       check(); return result;
     };
     const key = addressKey(callerId, input.requestId), body = createHash('sha256').update(JSON.stringify({ name, args })).digest('hex');
-    if (name === 'send_message_to_thread') {
+    const idempotentRemoteWrite = name === 'send_message_to_thread' || name === 'continue_thread';
+    if (idempotentRemoteWrite) {
       const now = Date.now();
       for (const [id, entry] of this.received) if (entry.settled && entry.expiresAt < now) this.received.delete(id);
       const previous = this.received.get(key);
@@ -1520,7 +1662,7 @@ export class ThreadToolsService {
     }
     const result = Promise.resolve().then(perform);
     this.pending.add(result); void result.finally(() => this.pending.delete(result)).catch(() => {});
-    if (name === 'send_message_to_thread') {
+    if (idempotentRemoteWrite) {
       const entry = { body, expiresAt: Date.now() + 5 * 60_000, result, settled: false };
       this.received.set(key, entry); void result.finally(() => { entry.settled = true; }).catch(() => {});
     }
@@ -1566,7 +1708,7 @@ export class ThreadToolsService {
         && (args.threadId ?? caller) === caller;
       if (isSelfArchiveOrTitle) {
         // Permitted: mutates only the calling scheduled conversation itself.
-      } else if (args.tool === 'send_message_to_thread' && attribution && this.deps.authorizeBotUnattendedFollowUp) {
+      } else if ((args.tool === 'send_message_to_thread' || args.tool === 'continue_thread') && attribution && this.deps.authorizeBotUnattendedFollowUp) {
         const verdict = this.deps.authorizeBotUnattendedFollowUp(attribution.botId, caller, args.threadId);
         if (!verdict.allowed) {
           throw new Error(verdict.reason || 'A scheduled run cannot change another conversation. Report the finding and let the user act on it from an attended conversation.');
@@ -1596,6 +1738,7 @@ export class ThreadToolsService {
             targetThreadId: args.threadId,
             requestedModel: resolvedModel,
             unattended: Boolean(context.unattended),
+            toolName: 'send_message_to_thread',
           });
           check();
         }
@@ -1649,6 +1792,78 @@ export class ThreadToolsService {
           overridesApplied: delivered.overridesApplied, archived: delivered.archived,
           ...(delivered.messageId === undefined ? {} : { messageId: delivered.messageId }),
           ...(delivered.notice === undefined ? {} : { notice: delivered.notice }) };
+      }
+      case 'continue_thread': {
+        this.assertTarget(args.threadId, caller);
+        if (!this.deps.sessions.continueDelegation) {
+          throw new Error('Checkpoint continuation is unavailable on this host.');
+        }
+        const targetWorkdir = attribution
+          ? await this.deps.sessions.directory(args.threadId).catch(() => '')
+          : '';
+        check();
+        const resolvedModel = args.model !== undefined
+          ? (this.deps.resolveCreateThreadModel
+            ? (await this.deps.resolveCreateThreadModel(args.model, args.threadId, caller)).selection
+            : args.model)
+          : undefined;
+        if (attribution && resolvedModel !== undefined && this.deps.authorizeBotModelOverride) {
+          await this.deps.authorizeBotModelOverride({
+            botId: attribution.botId,
+            callerSessionId: caller,
+            targetThreadId: args.threadId,
+            requestedModel: resolvedModel,
+            unattended: Boolean(context.unattended),
+            toolName: 'continue_thread',
+          });
+          check();
+        }
+        const thinkingOverride = resolvedModel && modelSource(resolvedModel)
+          ? persistedThinkingLevel(args.thinking)
+          : undefined;
+        const stampBotContinuation = Boolean(attribution && (attribution.role !== 'automation' || context.unattended));
+        const transcriptNotice = formatContinueTranscriptNotice({
+          actorName: attribution?.botName,
+          model: resolvedModel,
+          isZh: this.deps.isChineseLocale?.() ?? false,
+        });
+        let trackingRecorded = false;
+        const recordContinuation = (turnAliases?: Iterable<string>): void => {
+          if (trackingRecorded || !stampBotContinuation || !attribution) return;
+          trackingRecorded = true;
+          let armed = false;
+          try {
+            armed = this.deps.onBotThreadContinued?.(attribution.botId, {
+              callerSessionId: caller,
+              threadId: args.threadId,
+              ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
+              ...(context.unattended ? { unattended: true } : {}),
+              ...(turnAliases ? { turnAliases } : {}),
+            }) === true;
+          } catch { /* Never fail a confirmed local continuation if Bot tracking errors. */ }
+          onFollowUpArmed?.(armed);
+        };
+        const continued = await this.deps.sessions.continueDelegation(args.threadId, {
+          ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+          ...(thinkingOverride === undefined ? {} : { thinkingLevel: thinkingOverride }),
+          ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
+          ...(args.note === undefined ? {} : { note: args.note }),
+          transcriptNotice,
+          onAdmitted: turnAliases => recordContinuation(turnAliases),
+        });
+        if (!continued.ok) {
+          throw new Error(continued.error);
+        }
+        recordContinuation();
+        return {
+          ok: true,
+          threadId: args.threadId,
+          continued: true,
+          overridesApplied: continued.overridesApplied,
+          archived: continued.archived,
+          transcriptNotice,
+          ...(continued.notice === undefined ? {} : { notice: continued.notice }),
+        };
       }
       case 'create_thread': {
         const created = await this.createThread(args, context, check, creation);

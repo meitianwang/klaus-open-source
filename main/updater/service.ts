@@ -32,6 +32,10 @@ export interface UpdateStatus {
   /** True when a person asked for this attempt; only those get a result notice. */
   explicit: boolean;
   progress: UpdateProgress | null;
+  /** Epoch milliseconds when the verified download entered `downloaded` state. */
+  downloadedAt?: number | null;
+  /** True when the verified download is ready to auto-install on normal quit. */
+  installOnQuit?: boolean;
 }
 export interface InstallResult { ok: boolean; error?: string; started?: boolean; cancelled?: boolean }
 export interface PendingUpdate { proof: VerifiedRelease; file: string }
@@ -42,6 +46,8 @@ export interface UpdateInstaller {
   clearPrepared?(): void;
   /** Only called by the explicit install channel, after fresh metadata and file verification. */
   install(update: PendingUpdate, signal: AbortSignal, onPhase?: (phase: UpdateInstallPhase) => void): Promise<void>;
+  /** Hands off a verified download during normal app quit without relaunching or blocking exit. */
+  installOnQuit?(update: PendingUpdate, signal: AbortSignal): Promise<void>;
   dispose(): Promise<void>;
 }
 export interface UpdateServiceOptions {
@@ -61,6 +67,16 @@ export interface UpdateServiceOptions {
   /** Short ceiling for the pre-install withdrawal check so offline installs do not stall. */
   installCheckTimeoutMs?: number;
   downloadTimeoutMs?: number;
+  /** Startup delay before the initial background check (defaults to 5 seconds). */
+  firstCheckDelayMs?: number;
+  /** Background check interval while not in `downloaded` state (defaults to 15 minutes). */
+  checkIntervalMs?: number;
+  /** Background check interval while in `downloaded` state (defaults to 4–6 hours jittered). */
+  downloadedCheckIntervalMs?: number;
+  /** Maximum time allowed for quit-time auto-install verification and handoff. */
+  quitInstallTimeoutMs?: number;
+  /** Minimum interval before retrying quit-time auto-install for the same release digest. */
+  quitInstallRetryCooldownMs?: number;
   /** Progress push interval; a finished transfer always pushes immediately. */
   progressIntervalMs?: number;
   /** Injectable clock so progress pacing is testable without real waiting. */
@@ -68,6 +84,13 @@ export interface UpdateServiceOptions {
   random?: () => number;
 }
 
+export const DEFAULT_CHECK_INTERVAL_MS = 15 * 60_000;
+export const DOWNLOADED_CHECK_INTERVAL_MIN_MS = 4 * 60 * 60_000;
+export const DOWNLOADED_CHECK_INTERVAL_MAX_MS = 6 * 60 * 60_000;
+export const QUIT_INSTALL_TIMEOUT_MS = 5_000;
+export const QUIT_INSTALL_RETRY_COOLDOWN_MS = 24 * 60 * 60_000;
+const DOWNLOADED_AT_FILENAME = 'downloaded-at.json';
+const QUIT_INSTALL_ATTEMPT_FILENAME = 'quit-install-attempt.json';
 const PROGRESS_INTERVAL_MS = 200;
 /** Exponential smoothing weight: keeps the reported speed readable, not jittery. */
 const SPEED_SMOOTHING_ALPHA = 0.3;
@@ -96,14 +119,19 @@ export class UpdateService {
   private operation?: Promise<void>;
   private pending?: PendingUpdate;
   private directory?: string;
+  private downloadedAt: number | null = null;
   private disposed = false;
   private handingOff = false;
+  private started = false;
+  private quitInstallAttempted = false;
+  private scheduledCheckDelayMs: number | null = null;
   private first?: NodeJS.Timeout;
   private cadence?: NodeJS.Timeout;
   private queuedInstall?: NodeJS.Immediate;
   private releaseQueuedSignal?: () => void;
   private readonly fetcher: typeof fetch;
   private readonly now: () => number;
+  private readonly random: () => number;
   private readonly progressIntervalMs: number;
   private lastProgressAt?: number;
   private lastProgressBytes?: number;
@@ -118,6 +146,7 @@ export class UpdateService {
   constructor(private readonly options: UpdateServiceOptions) {
     this.fetcher = options.fetch ?? fetch;
     this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? Math.random;
     this.progressIntervalMs = options.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
     this.activeRegion = options.initialRegion;
     this.status = {
@@ -132,6 +161,30 @@ export class UpdateService {
     };
   }
   snapshot(): UpdateStatus { return { ...this.status, progress: this.status.progress ? { ...this.status.progress } : null }; }
+  getScheduledCheckDelayMs(): number | null { return this.scheduledCheckDelayMs; }
+  private nextCheckDelayMs(): number {
+    if (this.status.state === 'downloaded') {
+      if (this.options.downloadedCheckIntervalMs !== undefined) {
+        return Math.max(1, this.options.downloadedCheckIntervalMs);
+      }
+      const span = DOWNLOADED_CHECK_INTERVAL_MAX_MS - DOWNLOADED_CHECK_INTERVAL_MIN_MS;
+      const sample = Math.max(0, Math.min(0.999999, this.random()));
+      return DOWNLOADED_CHECK_INTERVAL_MIN_MS + Math.floor(sample * span);
+    }
+    return Math.max(1, this.options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS);
+  }
+  private scheduleNextCheck(): void {
+    if (!this.started || !this.status.supported || this.disposed || this.handingOff || this.first) return;
+    if (this.cadence) clearTimeout(this.cadence);
+    const delay = this.nextCheckDelayMs();
+    this.scheduledCheckDelayMs = delay;
+    this.cadence = setTimeout(() => {
+      this.cadence = undefined;
+      this.scheduledCheckDelayMs = null;
+      void this.check();
+    }, delay);
+    this.cadence.unref();
+  }
   private publish(
     state: UpdateStatus['state'],
     error: string | null = null,
@@ -139,17 +192,29 @@ export class UpdateService {
     extra: { errorKind?: UpdateFailure | null; progress?: UpdateProgress | null } = {},
   ): void {
     if (this.disposed) return;
+    const previousState = this.status.state;
+    const downloadedAt = state === 'downloaded' || state === 'installing'
+      ? (this.downloadedAt ?? this.now())
+      : undefined;
+    const installOnQuit = state === 'downloaded' && this.status.supported && Boolean(this.options.installer.installOnQuit);
     // A phase change clears stale transfer counters unless the caller supplies
     // the ones belonging to the new phase.
     this.status = {
-      ...this.status,
+      supported: this.status.supported,
       state,
-      error,
+      currentVersion: this.status.currentVersion,
       availableVersion: version,
+      error,
       errorKind: extra.errorKind ?? (error ? this.status.errorKind : null),
+      explicit: this.status.explicit,
       progress: extra.progress ?? null,
+      ...(downloadedAt !== undefined ? { downloadedAt } : {}),
+      ...(installOnQuit ? { installOnQuit: true } : {}),
     };
     this.options.emit(this.snapshot());
+    if ((previousState === 'downloaded') !== (state === 'downloaded') && !this.controller) {
+      this.scheduleNextCheck();
+    }
   }
   /** Resets pacing so a new transfer never inherits the previous one's speed. */
   private resetProgressClock(): void {
@@ -189,14 +254,15 @@ export class UpdateService {
     });
   }
   start(): void {
-    if (!this.status.supported || this.first || this.cadence || this.disposed) return;
-    this.schedule = new DownloadSchedule(this.options.cacheRoot, this.now, this.options.random ?? Math.random);
-    // One immediate startup check and a 15-minute cadence, so a
-    // release published mid-session reaches an already-running app quickly.
-    // Still unref'd: neither timer keeps the process alive on its own.
-    this.first = setTimeout(() => { this.first = undefined; void this.check(); }, 5_000);
-    this.cadence = setInterval(() => { void this.check(); }, 15 * 60_000);
-    this.first.unref(); this.cadence.unref();
+    if (!this.status.supported || this.started || this.disposed) return;
+    this.started = true;
+    this.schedule = new DownloadSchedule(this.options.cacheRoot, this.now, this.random);
+    // One immediate startup check followed by a state-aware cadence: 15 minutes
+    // normally so new releases reach running clients quickly, slowing to 4–6 hours
+    // while a verified update is already downloaded to reduce origin traffic.
+    // Unref'd so timers never keep the process alive on their own.
+    this.first = setTimeout(() => { this.first = undefined; void this.check(); }, this.options.firstCheckDelayMs ?? 5_000);
+    this.first.unref();
   }
   private async request(url: string, signal: AbortSignal, limit: number): Promise<Buffer | undefined> {
     const policy = this.options.policy!;
@@ -237,6 +303,7 @@ export class UpdateService {
     this.controller?.abort(new Error('Update region changed'));
     this.pending = undefined;
     this.directory = undefined;
+    this.downloadedAt = null;
     this.options.installer.clearPrepared?.();
     if (this.status.state !== 'idle' || this.status.error !== null || this.status.availableVersion !== null) {
       this.publish('idle', null, null);
@@ -256,6 +323,44 @@ export class UpdateService {
     await rm(metadataPath, { force: true }).catch(() => {});
     await writeFile(metadataPath, JSON.stringify({ payload: proof.payload, signature: proof.signature }), { mode: 0o400 });
     await chmod(metadataPath, 0o400).catch(() => {});
+  }
+  private async writeDownloadedAt(directory: string, at: number): Promise<void> {
+    const path = join(directory, DOWNLOADED_AT_FILENAME);
+    await chmod(path, 0o600).catch(() => {});
+    await writeFile(path, JSON.stringify({ downloadedAt: at }), { mode: 0o600 }).catch(() => {});
+  }
+  private async readDownloadedAt(directory: string, fallbackMs: number): Promise<number> {
+    try {
+      const raw = await readFile(join(directory, DOWNLOADED_AT_FILENAME), 'utf8');
+      const parsed = JSON.parse(raw) as { downloadedAt?: unknown };
+      if (typeof parsed?.downloadedAt === 'number' && Number.isFinite(parsed.downloadedAt) && parsed.downloadedAt > 0) {
+        return parsed.downloadedAt;
+      }
+    } catch { /* Fall back to file modification timestamp when migrating older caches. */ }
+    return Number.isFinite(fallbackMs) && fallbackMs > 0 ? fallbackMs : this.now();
+  }
+  private quitInstallAttemptPath(): string {
+    return join(this.options.cacheRoot, QUIT_INSTALL_ATTEMPT_FILENAME);
+  }
+  private async readQuitInstallAttempt(): Promise<{ digest: string; attemptedAt: number } | undefined> {
+    try {
+      const raw = await readFile(this.quitInstallAttemptPath(), 'utf8');
+      const parsed = JSON.parse(raw) as { digest?: unknown; attemptedAt?: unknown };
+      if (
+        typeof parsed?.digest === 'string' && parsed.digest
+        && typeof parsed?.attemptedAt === 'number' && Number.isFinite(parsed.attemptedAt)
+      ) {
+        return { digest: parsed.digest, attemptedAt: parsed.attemptedAt };
+      }
+    } catch { /* Missing or unreadable marker means no prior attempt is recorded. */ }
+    return undefined;
+  }
+  private async writeQuitInstallAttempt(digest: string, attemptedAt: number): Promise<void> {
+    await mkdir(this.options.cacheRoot, { recursive: true, mode: 0o700 }).catch(() => {});
+    await writeFile(this.quitInstallAttemptPath(), JSON.stringify({ digest, attemptedAt }), { mode: 0o600 }).catch(() => {});
+  }
+  private async clearQuitInstallAttempt(): Promise<void> {
+    await rm(this.quitInstallAttemptPath(), { force: true }).catch(() => {});
   }
   private async removeDownloadDirectory(directory: string): Promise<void> {
     await chmod(directory, 0o700).catch(() => {});
@@ -304,6 +409,7 @@ export class UpdateService {
       }
       this.directory = candidateDir;
       this.pending = { proof, file };
+      this.downloadedAt = await this.readDownloadedAt(candidateDir, fileStat.mtimeMs);
       await this.pruneStaleDownloads();
       return true;
     }
@@ -347,6 +453,7 @@ export class UpdateService {
       }
       this.directory = candidateDir;
       this.pending = adopted;
+      this.downloadedAt = await this.readDownloadedAt(candidateDir, fileStat.mtimeMs);
       await this.pruneStaleDownloads();
       return adopted;
     }
@@ -354,9 +461,11 @@ export class UpdateService {
   }
   private async clearPending(): Promise<void> {
     this.pending = undefined;
+    this.downloadedAt = null;
     this.options.installer.clearPrepared?.();
     const directory = this.directory; this.directory = undefined;
     if (directory) await this.removeDownloadDirectory(directory);
+    await this.clearQuitInstallAttempt();
   }
   /**
    * Returns after the feed response; transfer progress continues on
@@ -496,10 +605,14 @@ export class UpdateService {
         partial = undefined;
         await chmod(file, 0o400);
         await this.writeEnvelopeMetadata(activeDownloadDir, proof);
+        const downloadedAt = this.now();
+        await this.writeDownloadedAt(activeDownloadDir, downloadedAt);
         const completedDir = activeDownloadDir;
         activeDownloadDir = undefined;
         this.directory = completedDir;
         this.pending = { proof, file };
+        this.downloadedAt = downloadedAt;
+        await this.clearQuitInstallAttempt();
         controller.signal.throwIfAborted();
         await this.options.installer.prepare?.({ proof, file }, controller.signal);
         controller.signal.throwIfAborted();
@@ -563,6 +676,7 @@ export class UpdateService {
         this.automaticTransfer = false;
         checked();
         if (this.controller === controller) this.controller = undefined;
+        this.scheduleNextCheck();
       }
     })();
     await responseReady;
@@ -659,6 +773,7 @@ export class UpdateService {
         await this.options.installer.install(update, controller.signal, phase => {
           this.publishInstallPhase(phase, total);
         });
+        await this.clearQuitInstallAttempt();
         this.handingOff = true;
         result = { ok: true, started: true };
       } catch (error) {
@@ -695,10 +810,92 @@ export class UpdateService {
     if (!this.disposed) await this.cleanupTransfer();
     if (!this.handingOff && !this.pending) await this.clearPending();
   }
+  hasPendingUpdateForQuit(): boolean {
+    return Boolean(
+      this.status.supported
+      && !this.disposed
+      && !this.handingOff
+      && !this.quitInstallAttempted
+      && this.pending
+      && this.options.installer.installOnQuit,
+    );
+  }
+  /** Stops background checks without discarding a verified download awaiting quit-time install. */
+  async pauseForQuitInstall(): Promise<void> {
+    this.started = false;
+    clearTimeout(this.first);
+    clearTimeout(this.cadence);
+    this.first = undefined;
+    this.cadence = undefined;
+    this.scheduledCheckDelayMs = null;
+    this.clearQueuedInstall();
+    if (this.controller) {
+      this.controller.abort(new Error('Application is quitting'));
+      await this.operation;
+    }
+  }
+  /**
+   * Automatically hands off an already-downloaded, verified update during normal app quit.
+   *
+   * Never blocks on network requests, never pops modal error dialogs, bounds execution time,
+   * and records a per-digest attempt marker so a blocked unsigned Windows installer cannot
+   * trigger repeated popup loops across consecutive quits.
+   */
+  async installOnQuit(): Promise<InstallResult> {
+    if (!this.status.supported) return { ok: false, error: this.status.error ?? 'updates_unavailable' };
+    if (this.disposed || this.handingOff || this.quitInstallAttempted || this.controller || this.queuedInstall) {
+      return { ok: false, error: 'update_operation_in_progress' };
+    }
+    const update = this.pending;
+    if (!update) return { ok: false, error: 'no_update_downloaded' };
+    if (!this.options.installer.installOnQuit) return { ok: false, error: 'quit_install_unsupported' };
+
+    const expiresAt = Date.parse(update.proof.release.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) {
+      await this.clearPending();
+      return { ok: false, error: 'Downloaded update release has expired' };
+    }
+
+    const cooldownMs = this.options.quitInstallRetryCooldownMs ?? QUIT_INSTALL_RETRY_COOLDOWN_MS;
+    const previousAttempt = await this.readQuitInstallAttempt();
+    if (
+      previousAttempt
+      && previousAttempt.digest === update.proof.digest
+      && cooldownMs > 0
+      && this.now() - previousAttempt.attemptedAt < cooldownMs
+    ) {
+      return { ok: false, error: 'quit_install_cooldown' };
+    }
+
+    this.quitInstallAttempted = true;
+    const controller = new AbortController();
+    this.controller = controller;
+    const timeoutMs = Math.max(100, this.options.quitInstallTimeoutMs ?? QUIT_INSTALL_TIMEOUT_MS);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
+    try {
+      await this.verify(update, signal);
+      signal.throwIfAborted();
+      await this.writeQuitInstallAttempt(update.proof.digest, this.now());
+      await this.options.installer.installOnQuit(update, signal);
+      this.handingOff = true;
+      return { ok: true, started: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (isArtifactTrustFailure(message)) {
+        await this.clearPending();
+      }
+      return { ok: false, error: message };
+    } finally {
+      if (this.controller === controller) this.controller = undefined;
+    }
+  }
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    clearTimeout(this.first); clearInterval(this.cadence);
+    this.started = false;
+    clearTimeout(this.first); clearTimeout(this.cadence);
+    this.first = undefined; this.cadence = undefined;
+    this.scheduledCheckDelayMs = null;
     await this.cancel();
     await this.options.installer.dispose();
   }

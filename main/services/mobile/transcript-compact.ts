@@ -340,6 +340,11 @@ export function compactMobileToolInput(toolName: string, rawInput: unknown, resu
         if (Object.keys(summary).length) compact.target = summary;
       }
     }
+    if (lower === 'continue_thread') {
+      if (typeof parsed.model === 'string' && parsed.model.trim()) compact.model = truncateScalar(parsed.model);
+      if (typeof parsed.thinking === 'string' && parsed.thinking.trim()) compact.thinking = truncateScalar(parsed.thinking);
+      if (typeof parsed.note === 'string' && parsed.note.trim()) compact.note = truncateSingleLine(parsed.note, 120);
+    }
     const commandValue = parsed.command ?? parsed.cmd;
     if (typeof commandValue === 'string' && commandValue.trim()) {
       compact.command = truncateSingleLine(commandValue, MAX_COMMAND_CHARS);

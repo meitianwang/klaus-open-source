@@ -570,6 +570,11 @@ export class MobileBridgeService {
     for (const peer of this.run?.peers ?? []) peer.diagnostics.reset();
     this.run?.relay?.resetDiagnostics();
   }
+  /** Smoothly switch the active relay tunnel when the resolved relay origin changes. */
+  refreshRelayEndpoint(): boolean {
+    if (this.closed) return false;
+    return this.run?.relay?.refreshRelayEndpoint() ?? false;
+  }
   private async stop(): Promise<void> {
     if (this.pendingBotsBroadcast) {
       clearTimeout(this.pendingBotsBroadcast);

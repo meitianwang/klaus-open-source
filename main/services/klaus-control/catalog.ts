@@ -276,7 +276,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "mainModelOptions",
         "channel": "session:get-main-model-options",
-        "args": "",
+        "args": "{ source?: 'all'|'custom'|'codex'|'cursor'|'subscription'|'qoder'|'qwenwork'|'workbuddy'|'antigravity'|'gemini'|'trae'|'kiro'|'kimi'|'bailian'|'minimax'|'zhipu'|'ark', read?: 'warm'|'cached' } — omits source or passes 'all' to aggregate selectable models across all signed-in/configured sources; pass a specific source to query only that source",
         "confirm": false,
         "currentSession": false
       },

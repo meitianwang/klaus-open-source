@@ -9,9 +9,12 @@ import { useT } from '../../i18n'
 import { desktopDistribution, loadDesktopDistribution, subscribeDesktopDistribution } from '../distribution'
 import { displayPercent, formatBytes, remainingTime, type UpdateProgress, type UpdateStatus } from './model'
 import {
-  deferUpdate, downloadUpdate, installUpdate, respondInstallConfirmation, subscribeUpdate, updateSnapshot,
+  checkForUpdate, deferUpdate, dismissAnnouncement, dismissSoftMinVersion,
+  dismissStaleReadyReminder, downloadUpdate, installUpdate, openExternalNoticeUrl,
+  respondInstallConfirmation, subscribeUpdate, updateSnapshot,
   type UpdateInstallConfirmation, type UpdateSnapshot,
 } from './store'
+import type { ClientAnnouncement } from './client-config'
 import styles from './update.module.css'
 
 export function useUpdateSnapshot(): UpdateSnapshot {
@@ -265,11 +268,302 @@ export function UpdateConfirmInstallModal({ request }: { request: UpdateInstallC
   </ModalPortal>
 }
 
-/** Modal installation hand-off and active-session confirmation, mounted once per renderer. */
+function useDesktopDistributionState() {
+  const [distribution, setDistribution] = useState(desktopDistribution)
+  useEffect(() => {
+    let cancelled = false
+    const unsubscribe = subscribeDesktopDistribution(() => {
+      if (!cancelled) setDistribution(desktopDistribution())
+    })
+    void loadDesktopDistribution().then(value => {
+      if (!cancelled) setDistribution(value)
+    }).catch(() => {})
+    return () => { cancelled = true; unsubscribe() }
+  }, [])
+  return distribution
+}
+
+/**
+ * One-time explicit ready reminder surfaced when the client lags >= 2 versions
+ * behind and the verified download has waited >= 48 hours without installation.
+ */
+export function UpdateStaleReminderModal({
+  status,
+  pending,
+}: {
+  status: UpdateStatus | null
+  pending: boolean
+}) {
+  const t = useT()
+  const titleId = useId()
+  const descId = useId()
+  const version = status?.availableVersion ?? ''
+  const current = status?.currentVersion ?? ''
+  const onDismiss = useCallback(() => { dismissStaleReadyReminder() }, [])
+  const onInstall = useCallback(() => {
+    dismissStaleReadyReminder()
+    void installUpdate()
+  }, [])
+  const container = useDialogFocus(onDismiss)
+
+  return <ModalPortal>
+    <div className={styles.backdrop} onClick={event => { if (event.target === event.currentTarget) onDismiss() }}>
+      <div
+        className={styles.dialog}
+        ref={container}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        data-surface="update-stale-reminder"
+      >
+        <div className={styles.head}>
+          <UpdateAppBadge />
+          <div className={styles.headText}>
+            <h2 className={styles.title} id={titleId}>{fill(t('update_stale_reminder_title'), { version })}</h2>
+            <p className={styles.subtitle} id={descId}>{fill(t('update_stale_reminder_body'), { version, current })}</p>
+          </div>
+        </div>
+        <div className={styles.confirmActions}>
+          <button type="button" className="btn-sm" data-action="update-stale-later" disabled={pending} onClick={onDismiss}>
+            {t('update_stale_reminder_later')}
+          </button>
+          <button type="button" className="btn-sm btn-primary" data-action="update-stale-install" data-autofocus="true" disabled={pending} onClick={onInstall}>
+            {pending ? t('update_preparing') : t('update_restart')}
+          </button>
+        </div>
+      </div>
+    </div>
+  </ModalPortal>
+}
+
+/**
+ * Blocking modal raised only when `/api/client/config` explicitly reports a
+ * hard minimum client version above the running build. Always exposes a direct
+ * website download fallback so users can recover even when auto-update is off.
+ */
+export function UpdateMinVersionGateModal({
+  currentVersion,
+  minVersion,
+  status,
+  downloadRequested,
+  installRequested,
+}: {
+  currentVersion: string
+  minVersion: string
+  status: UpdateStatus | null
+  downloadRequested: boolean
+  installRequested: boolean
+}) {
+  const t = useT()
+  const titleId = useId()
+  const descId = useId()
+  const distribution = useDesktopDistributionState()
+  const container = useDialogFocus()
+  const state = status?.state ?? 'idle'
+  const supported = status?.supported !== false
+  const downloading = state === 'downloading'
+  const downloaded = state === 'downloaded' && Boolean(status?.availableVersion)
+  const available = state === 'available' && Boolean(status?.availableVersion)
+  const checking = state === 'checking'
+  const percent = displayPercent(status?.progress)
+  const downloadUrl = `${distribution.siteUrl.replace(/\/+$/, '')}/download`
+
+  const onPrimary = useCallback(() => {
+    if (downloaded) { void installUpdate(); return }
+    if (available) { void downloadUpdate(); return }
+    if (supported) { void checkForUpdate(); return }
+    openExternalNoticeUrl(downloadUrl)
+  }, [available, downloadUrl, downloaded, supported])
+
+  const onOpenWebsite = useCallback(() => { openExternalNoticeUrl(downloadUrl) }, [downloadUrl])
+
+  const primaryLabel = downloaded
+    ? (installRequested ? t('update_preparing') : t('update_restart'))
+    : downloading
+      ? `${t('update_banner_downloading')} ${percent}%`
+      : available
+        ? (downloadRequested ? t('update_banner_downloading') : t('update_download_action'))
+        : checking
+          ? t('update_checking_hint')
+          : supported
+            ? t('client_min_version_check')
+            : t('client_min_version_open_download')
+
+  const primaryDisabled = downloading || checking || downloadRequested || installRequested
+
+  return <ModalPortal>
+    <div className={styles.backdrop}>
+      <div
+        className={styles.dialog}
+        ref={container}
+        tabIndex={-1}
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descId}
+        data-surface="min-version-hard"
+      >
+        <div className={styles.head}>
+          <UpdateAppBadge />
+          <div className={styles.headText}>
+            <h2 className={styles.title} id={titleId}>{t('client_min_version_hard_title')}</h2>
+            <p className={styles.subtitle} id={descId}>
+              {fill(t('client_min_version_hard_body'), { current: currentVersion, minVersion })}
+            </p>
+          </div>
+        </div>
+        {downloading && (
+          <div className={styles.installBody}>
+            <div className={styles.track} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+              <div className={`${styles.fill} ${styles.fillActive}`} style={{ width: `${percent}%` }} />
+            </div>
+          </div>
+        )}
+        <div className={styles.confirmActions}>
+          {supported && (
+            <button type="button" className="btn-sm" data-action="min-version-website" onClick={onOpenWebsite}>
+              {t('client_min_version_open_download')}
+            </button>
+          )}
+          <button type="button" className="btn-sm btn-primary" data-action="min-version-update" data-autofocus="true" disabled={primaryDisabled} onClick={onPrimary}>
+            {primaryLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  </ModalPortal>
+}
+
+function AnnouncementRow({ announcement }: { announcement: ClientAnnouncement }) {
+  const t = useT()
+  const onOpenLink = useCallback(() => {
+    if (announcement.url) openExternalNoticeUrl(announcement.url)
+  }, [announcement.url])
+
+  return (
+    <div className={styles.noticeRow} data-surface="client-announcement" data-level={announcement.level} role="status">
+      <span className={styles.noticeText}>{announcement.text}</span>
+      <div className={styles.noticeActions}>
+        {announcement.url && (
+          <button type="button" className="btn-sm" data-action="announcement-link" onClick={onOpenLink}>
+            {announcement.actionLabel || t('client_notice_learn_more')}
+          </button>
+        )}
+        <button
+          type="button"
+          className={styles.noticeClose}
+          data-action="announcement-dismiss"
+          aria-label={t('client_notice_dismiss')}
+          onClick={dismissAnnouncement}
+        >
+          ×
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Top-of-workspace strip hosting control-plane announcements and soft
+ * minimum-version reminders. Renders nothing when neither is active.
+ */
+export function ClientNoticeStrip() {
+  const t = useT()
+  const distribution = useDesktopDistributionState()
+  const { status, announcement, minVersion, minVersionSoftVisible, downloadRequested, installRequested } = useUpdateSnapshot()
+  const state = status?.state ?? 'idle'
+  const supported = status?.supported !== false
+  const downloading = state === 'downloading'
+  const downloaded = state === 'downloaded' && Boolean(status?.availableVersion)
+  const available = state === 'available' && Boolean(status?.availableVersion)
+  const checking = state === 'checking'
+  const percent = displayPercent(status?.progress)
+  const downloadUrl = `${distribution.siteUrl.replace(/\/+$/, '')}/download`
+
+  const onSoftAction = useCallback(() => {
+    if (downloaded) { void installUpdate(); return }
+    if (available) { void downloadUpdate(); return }
+    if (supported) { void checkForUpdate(); return }
+    openExternalNoticeUrl(downloadUrl)
+  }, [available, downloadUrl, downloaded, supported])
+
+  if (!announcement && !minVersionSoftVisible) return null
+
+  const softActionLabel = downloaded
+    ? (installRequested ? t('update_preparing') : t('update_restart'))
+    : downloading
+      ? `${t('update_banner_downloading')} ${percent}%`
+      : available
+        ? (downloadRequested ? t('update_banner_downloading') : t('update_download_action'))
+        : checking
+          ? t('update_checking_hint')
+          : supported
+            ? t('client_min_version_check')
+            : t('client_min_version_open_download')
+
+  const softDisabled = downloading || checking || downloadRequested || installRequested
+
+  return (
+    <div className={styles.noticeStack} data-surface="client-notice-strip">
+      {announcement && <AnnouncementRow announcement={announcement} />}
+      {minVersionSoftVisible && minVersion.kind === 'soft' && (
+        <div className={styles.noticeRow} data-surface="min-version-soft" data-level="warning" role="status">
+          <span className={styles.noticeText}>
+            {fill(t('client_min_version_soft_body'), {
+              current: minVersion.currentVersion,
+              minVersion: minVersion.minVersion,
+            })}
+          </span>
+          <div className={styles.noticeActions}>
+            <button type="button" className="btn-sm btn-primary" data-action="min-version-soft-update" disabled={softDisabled} onClick={onSoftAction}>
+              {softActionLabel}
+            </button>
+            <button
+              type="button"
+              className={styles.noticeClose}
+              data-action="min-version-soft-dismiss"
+              aria-label={t('client_notice_dismiss')}
+              onClick={dismissSoftMinVersion}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Modal installation hand-off, hard version gate, active-session confirmation, and stale reminder. */
 export function UpdateOverlays() {
-  const { status, surfaces, pendingConfirmation } = useUpdateSnapshot()
+  const {
+    status,
+    surfaces,
+    pendingConfirmation,
+    minVersion,
+    minVersionHardVisible,
+    staleReadyReminder,
+    downloadRequested,
+    installRequested,
+  } = useUpdateSnapshot()
   return <>
     {surfaces.installingOverlay && <UpdateInstallingOverlay status={status} />}
-    {!surfaces.installingOverlay && pendingConfirmation && <UpdateConfirmInstallModal request={pendingConfirmation} />}
+    {!surfaces.installingOverlay && minVersionHardVisible && minVersion.kind === 'hard' && (
+      <UpdateMinVersionGateModal
+        currentVersion={minVersion.currentVersion}
+        minVersion={minVersion.minVersion}
+        status={status}
+        downloadRequested={downloadRequested}
+        installRequested={installRequested}
+      />
+    )}
+    {!surfaces.installingOverlay && !minVersionHardVisible && pendingConfirmation && (
+      <UpdateConfirmInstallModal request={pendingConfirmation} />
+    )}
+    {!surfaces.installingOverlay && !minVersionHardVisible && !pendingConfirmation && staleReadyReminder && (
+      <UpdateStaleReminderModal status={status} pending={installRequested} />
+    )}
   </>
 }

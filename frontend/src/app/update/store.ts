@@ -5,9 +5,15 @@
 // this same snapshot, so no two surfaces can disagree about the phase.
 import {
   DISMISS_STORAGE_KEY, initialNoticeState, isDismissed, noticeFor,
-  parseDismissRecord, surfacesFor,
+  parseDismissRecord, shouldShowStaleDownloadedReminder, STALE_DOWNLOAD_REMINDER_DELAY_MS,
+  STALE_REMINDER_STORAGE_KEY, surfacesFor,
   type DismissRecord, type NoticeState, type UpdateNotice, type UpdateStatus, type UpdateSurfaces,
 } from './model'
+import {
+  ANNOUNCEMENT_DISMISSED_KEY, evaluateMinVersion, isSoftMinVersionDismissed,
+  MIN_VERSION_SOFT_DISMISSED_KEY, parseClientConfigNotice,
+  type ClientAnnouncement, type MinVersionStatus, type ParsedClientConfigNotice,
+} from './client-config'
 
 export interface UpdateInstallConfirmation {
   requestId: string
@@ -25,6 +31,18 @@ export interface UpdateSnapshot {
   installRequested: boolean
   /** Host-parked pre-install confirmation waiting for the user's decision. */
   pendingConfirmation: UpdateInstallConfirmation | null
+  /** Live control-plane notice config (never cached on disk, so offline launches stay unblocked). */
+  clientConfig: ParsedClientConfigNotice | null
+  /** Evaluated minimum-version state for the running build. */
+  minVersion: MinVersionStatus
+  /** True when a soft minimum-version banner should be displayed. */
+  minVersionSoftVisible: boolean
+  /** True when a hard minimum-version gate modal should block work until updated. */
+  minVersionHardVisible: boolean
+  /** Active control-plane announcement that has not been dismissed by `id`. */
+  announcement: ClientAnnouncement | null
+  /** One-time explicit reminder when lagging >= 2 versions with a download sitting >= 48h. */
+  staleReadyReminder: boolean
 }
 
 type Listener = () => void
@@ -35,12 +53,22 @@ interface UpdaterBridge {
   install?: () => Promise<{ ok?: boolean; error?: string; cancelled?: boolean }>
   answerInstallConfirm?: (requestId: string, confirmed: boolean) => Promise<unknown>
 }
+interface AuthBridge {
+  clientConfig?: () => Promise<unknown>
+}
+interface AppBridge {
+  openExternal?: (url: string) => Promise<unknown>
+}
 interface HostApi {
   updater?: UpdaterBridge
+  auth?: AuthBridge
+  app?: AppBridge
   on?: {
     updaterStatus?: (cb: (status: UpdateStatus | null) => void) => unknown
     updaterConfirmInstall?: (cb: (request: UpdateInstallConfirmation) => void) => unknown
     updaterConfirmInstallCancelled?: (cb: (event: { requestId?: string }) => void) => unknown
+    klausAuthUpdated?: (cb: (payload: { user: unknown }) => void) => unknown
+    appPreferencesChanged?: (cb: (payload: { key?: string }) => void) => unknown
   }
 }
 /** The toast and translation helpers are window globals, not bridge members. */
@@ -63,9 +91,16 @@ function translate(key: string): string {
   return notices().tt?.(key) ?? key
 }
 
+const CLIENT_CONFIG_REFRESH_MS = 15 * 60 * 1000
+const STALE_TIMER_SLICE_MS = 30 * 60 * 1000
+
 const listeners = new Set<Listener>()
 let status: UpdateStatus | null = null
 let dismissedRecord: DismissRecord | null = null
+let clientConfig: ParsedClientConfigNotice | null = null
+let dismissedAnnouncementId: string | null = null
+let dismissedSoftMinVersion: DismissRecord | null = null
+let acknowledgedStaleVersion: string | null = null
 let downloadRequested = false
 let installRequested = false
 let pendingConfirmation: UpdateInstallConfirmation | null = null
@@ -77,6 +112,12 @@ let snapshot: UpdateSnapshot = {
   downloadRequested: false,
   installRequested: false,
   pendingConfirmation: null,
+  clientConfig: null,
+  minVersion: { kind: 'none' },
+  minVersionSoftVisible: false,
+  minVersionHardVisible: false,
+  announcement: null,
+  staleReadyReminder: false,
 }
 
 function storage(): Storage | null {
@@ -93,17 +134,72 @@ function writeDismiss(record: DismissRecord | null): void {
   } catch { /* Blocked storage only costs the quiet window, never the transfer. */ }
 }
 
+function writeSoftMinVersionDismiss(record: DismissRecord | null): void {
+  dismissedSoftMinVersion = record
+  const store = storage()
+  if (!store) return
+  try {
+    if (record) store.setItem(MIN_VERSION_SOFT_DISMISSED_KEY, JSON.stringify(record))
+    else store.removeItem(MIN_VERSION_SOFT_DISMISSED_KEY)
+  } catch { /* Blocked storage only costs the quiet window. */ }
+}
+
+function writeDismissedAnnouncement(id: string | null): void {
+  dismissedAnnouncementId = id
+  const store = storage()
+  if (!store) return
+  try {
+    if (id) store.setItem(ANNOUNCEMENT_DISMISSED_KEY, id)
+    else store.removeItem(ANNOUNCEMENT_DISMISSED_KEY)
+  } catch { /* Blocked storage only costs the dismissal record. */ }
+}
+
+function writeAcknowledgedStaleVersion(version: string | null): void {
+  acknowledgedStaleVersion = version
+  const store = storage()
+  if (!store) return
+  try {
+    if (version) store.setItem(STALE_REMINDER_STORAGE_KEY, version)
+    else store.removeItem(STALE_REMINDER_STORAGE_KEY)
+  } catch { /* Blocked storage only costs the dedup record. */ }
+}
+
 function dismissedNow(): boolean {
   return isDismissed(dismissedRecord, status?.availableVersion, Date.now())
 }
 
 function rebuild(): void {
+  const now = Date.now()
+  const surfaces = surfacesFor({ status, dismissed: dismissedNow(), installRequested })
+  const minVersion = evaluateMinVersion(status?.currentVersion, clientConfig)
+  const minVersionHardVisible = minVersion.kind === 'hard' && !surfaces.installingOverlay
+  const minVersionSoftVisible = minVersion.kind === 'soft'
+    && !minVersionHardVisible
+    && !surfaces.installingOverlay
+    && !isSoftMinVersionDismissed(dismissedSoftMinVersion, minVersion.minVersion, now)
+  const rawAnnouncement = clientConfig?.announcement ?? null
+  const announcement = rawAnnouncement && rawAnnouncement.id !== dismissedAnnouncementId
+    ? rawAnnouncement
+    : null
+  const staleReadyReminder = shouldShowStaleDownloadedReminder({
+    status,
+    now,
+    acknowledgedVersion: acknowledgedStaleVersion,
+    installRequested,
+    hardBlockActive: minVersionHardVisible,
+  })
   snapshot = {
     status,
-    surfaces: surfacesFor({ status, dismissed: dismissedNow(), installRequested }),
+    surfaces,
     downloadRequested,
     installRequested,
     pendingConfirmation,
+    clientConfig,
+    minVersion,
+    minVersionSoftVisible,
+    minVersionHardVisible,
+    announcement,
+    staleReadyReminder,
   }
 }
 
@@ -154,7 +250,59 @@ export function applyUpdateStatus(next: UpdateStatus | null): void {
   }
   const notice = noticeFor(next ?? {}, noticeState)
   emit()
+  scheduleStaleReminderTimer()
   if (notice) showNotice(notice)
+}
+
+export function applyClientConfig(raw: unknown): void {
+  const parsed = parseClientConfigNotice(raw)
+  if (!parsed) return
+  clientConfig = parsed
+  emit()
+}
+
+export async function refreshClientConfig(): Promise<ParsedClientConfigNotice | null> {
+  const fetcher = host().auth?.clientConfig
+  if (!fetcher) return null
+  try {
+    const raw = await fetcher()
+    const parsed = parseClientConfigNotice(raw)
+    if (parsed) {
+      clientConfig = parsed
+      emit()
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function dismissAnnouncement(): void {
+  const id = clientConfig?.announcement?.id
+  if (!id) return
+  writeDismissedAnnouncement(id)
+  emit()
+}
+
+export function dismissSoftMinVersion(): void {
+  if (snapshot.minVersion.kind !== 'soft') return
+  writeSoftMinVersionDismiss({ version: snapshot.minVersion.minVersion, timestamp: Date.now() })
+  emit()
+}
+
+export function dismissStaleReadyReminder(): void {
+  const version = status?.availableVersion
+  if (!version) return
+  writeAcknowledgedStaleVersion(version)
+  clearStaleReminderTimer()
+  emit()
+}
+
+export function openExternalNoticeUrl(url: string): void {
+  const opener = host().app?.openExternal
+  if (opener) {
+    void opener(url).catch(() => {})
+  }
 }
 
 export function updateSnapshot(): UpdateSnapshot { return snapshot }
@@ -276,18 +424,55 @@ export function respondInstallConfirmation(confirmed: boolean): void {
 
 let started = false
 let unsubscribeHost: Array<() => void> = []
+let clientConfigTimer: ReturnType<typeof setInterval> | null = null
+let staleReminderTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearStaleReminderTimer(): void {
+  if (staleReminderTimer !== null) {
+    clearTimeout(staleReminderTimer)
+    staleReminderTimer = null
+  }
+}
+
+function scheduleStaleReminderTimer(): void {
+  clearStaleReminderTimer()
+  if (typeof window === 'undefined' || !started) return
+  if (!status || status.supported === false || status.state !== 'downloaded') return
+  const available = status.availableVersion
+  const downloadedAt = status.downloadedAt
+  if (!available || acknowledgedStaleVersion === available) return
+  if (typeof downloadedAt !== 'number' || !Number.isFinite(downloadedAt) || downloadedAt <= 0) return
+  const remaining = downloadedAt + STALE_DOWNLOAD_REMINDER_DELAY_MS - Date.now()
+  if (remaining <= 0) return
+  const delay = Math.min(remaining + 250, STALE_TIMER_SLICE_MS)
+  staleReminderTimer = setTimeout(() => {
+    staleReminderTimer = null
+    emit()
+    scheduleStaleReminderTimer()
+  }, delay)
+}
 
 /** Boot once per renderer: read the current status, then follow host pushes. */
 export function startUpdateNotices(): void {
   if (started || typeof window === 'undefined') return
   started = true
-  dismissedRecord = parseDismissRecord(storage()?.getItem(DISMISS_STORAGE_KEY))
+  const store = storage()
+  dismissedRecord = parseDismissRecord(store?.getItem(DISMISS_STORAGE_KEY))
+  dismissedSoftMinVersion = parseDismissRecord(store?.getItem(MIN_VERSION_SOFT_DISMISSED_KEY))
+  dismissedAnnouncementId = store?.getItem(ANNOUNCEMENT_DISMISSED_KEY) || null
+  acknowledgedStaleVersion = store?.getItem(STALE_REMINDER_STORAGE_KEY) || null
   const api = host()
   void api.updater?.status?.().then(next => applyUpdateStatus(next ?? null)).catch(() => {})
+  void refreshClientConfig()
+  clientConfigTimer = setInterval(() => { void refreshClientConfig() }, CLIENT_CONFIG_REFRESH_MS)
   const pushSubs = [
     api.on?.updaterStatus?.(next => applyUpdateStatus(next ?? null)),
     api.on?.updaterConfirmInstall?.(request => presentInstallConfirmation(request ?? null)),
     api.on?.updaterConfirmInstallCancelled?.(event => dismissInstallConfirmation(event?.requestId)),
+    api.on?.klausAuthUpdated?.(() => { void refreshClientConfig() }),
+    api.on?.appPreferencesChanged?.(payload => {
+      if (payload?.key === 'server_region') void refreshClientConfig()
+    }),
   ]
   unsubscribeHost = pushSubs.filter((sub): sub is () => void => typeof sub === 'function')
 }
@@ -296,9 +481,18 @@ export function startUpdateNotices(): void {
 export function resetUpdateNotices(): void {
   for (const unsubscribe of unsubscribeHost) unsubscribe()
   unsubscribeHost = []
+  if (clientConfigTimer !== null) {
+    clearInterval(clientConfigTimer)
+    clientConfigTimer = null
+  }
+  clearStaleReminderTimer()
   started = false
   status = null
   dismissedRecord = null
+  clientConfig = null
+  dismissedAnnouncementId = null
+  dismissedSoftMinVersion = null
+  acknowledgedStaleVersion = null
   downloadRequested = false
   installRequested = false
   pendingConfirmation = null

@@ -34,6 +34,8 @@ const RELAY_CLOSE_DESKTOP_REPLACED = 4000;
 /** Cooldown floor when a duplicate desktop claims the same bridge, avoiding rapid slot ping-pong. */
 const RELAY_REPLACED_BACKOFF_INITIAL_MS = 60_000;
 const RELAY_REPLACED_BACKOFF_CAP_MS = 300_000;
+/** Upper bound on waiting for a graceful WebSocket close handshake during an endpoint switch. */
+const RELAY_ENDPOINT_SWITCH_CLOSE_TIMEOUT_MS = 2_000;
 const RETRYABLE_LOOPBACK_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CLOSED']);
 const LOOPBACK_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 
@@ -114,6 +116,13 @@ function stableStringify(value: unknown): string {
   return '{' + entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(',') + '}';
 }
 
+function normalizeRelayTarget(value: string): string {
+  const normalized = relayURL(value);
+  const parsed = new URL(normalized);
+  const path = parsed.pathname.replace(/\/+$/u, '');
+  return path ? `${parsed.origin}${path}` : parsed.origin;
+}
+
 type RelayPowerPhase = 'connecting' | 'connected' | 'disconnected' | 'error';
 interface RelayDeps {
   connectionChanged?: () => void;
@@ -171,6 +180,11 @@ export class MobileRelay {
   private queuedOutboundCount = 0;
   private outboundPumping = false;
   private socket?: WebSocket;
+  private activeRelayTarget?: string;
+  private lastDialedRelayTarget?: string;
+  private switchingSocket?: WebSocket;
+  private backoffWake?: AbortController;
+  private endpointSwitchPending = false;
   private readonly requests = new Set<string>();
   private readonly connections = new Set<Promise<void>>();
   private connected = false;
@@ -215,6 +229,58 @@ export class MobileRelay {
     this.initialPowerTimer = setTimeout(() => { if (!this.connected) { this.enableFailed = true; this.deps.connectionChanged?.(); } }, 5000);
     this.initialPowerTimer.unref();
     this.track(this.supervise());
+  }
+  /** Smoothly switch the active `/desktop` relay tunnel when the resolved relay origin changes. */
+  refreshRelayEndpoint(): boolean {
+    if (!this.live()) return false;
+    let nextTarget: string;
+    try {
+      nextTarget = normalizeRelayTarget(this.resolveRelayOrigin());
+    } catch {
+      return false;
+    }
+    const socket = this.socket;
+    if (!socket) {
+      if (this.backoffWake && this.lastDialedRelayTarget !== undefined && this.lastDialedRelayTarget !== nextTarget) {
+        this.deps.log?.('relay_endpoint_switch', {
+          from: this.lastDialedRelayTarget,
+          to: nextTarget,
+          whileDisconnected: true,
+        });
+        this.endpointSwitchPending = true;
+        this.backoffWake.abort();
+        return true;
+      }
+      return false;
+    }
+    if (this.activeRelayTarget === nextTarget || this.switchingSocket === socket) {
+      return false;
+    }
+    if (socket.readyState === WebSocket.CLOSED) {
+      return false;
+    }
+    this.switchingSocket = socket;
+    this.deps.log?.('relay_endpoint_switch', {
+      from: this.activeRelayTarget ?? '',
+      to: nextTarget,
+    });
+    if (socket.readyState === WebSocket.OPEN) {
+      const closeGuard = setTimeout(() => {
+        if (this.switchingSocket === socket && socket.readyState !== WebSocket.CLOSED) {
+          socket.terminate();
+        }
+      }, RELAY_ENDPOINT_SWITCH_CLOSE_TIMEOUT_MS);
+      closeGuard.unref();
+      socket.once('close', () => clearTimeout(closeGuard));
+      try {
+        socket.close(1000, 'relay endpoint changed');
+      } catch {
+        socket.terminate();
+      }
+    } else if (socket.readyState === WebSocket.CONNECTING) {
+      socket.terminate();
+    }
+    return true;
   }
   resetDiagnostics(): void {
     for (const local of this.locals.values()) {
@@ -452,6 +518,9 @@ export class MobileRelay {
   private stop(): void {
     const hadFriendTransport = this.friendReady;
     this.stopped = true; this.connected = false; this.friendReady = false; this.abort.abort();
+    this.activeRelayTarget = undefined;
+    this.switchingSocket = undefined;
+    this.endpointSwitchPending = false;
     if (this.initialPowerTimer) clearTimeout(this.initialPowerTimer);
     this.powerChanged('disconnected');
     if (hadFriendTransport) this.connectionEvent('friends_disconnected', this.deps.friendDisconnected);
@@ -482,11 +551,23 @@ export class MobileRelay {
   private sleep(ms: number, signal: AbortSignal): Promise<void> {
     return this.deps.sleep ? this.deps.sleep(ms, signal) : delay(ms, undefined, { signal });
   }
+  private async sleepBackoff(ms: number): Promise<void> {
+    if (!this.live()) return;
+    const wake = new AbortController();
+    this.backoffWake = wake;
+    const signal = AbortSignal.any([this.abort.signal, wake.signal]);
+    try {
+      await delay(ms, undefined, { signal }).catch(() => {});
+    } finally {
+      if (this.backoffWake === wake) this.backoffWake = undefined;
+    }
+  }
   private async supervise(): Promise<void> {
     let attempt = 0;
     let enrollPolls = 0;
     let replacedAttempts = 0;
     while (this.live()) {
+      this.endpointSwitchPending = false;
       if (this.retryAt && this.retryAt > this.now()) {
         const wait = this.retryAt - this.now() + Math.floor(this.random() * RETRY_AFTER_JITTER_MS);
         await this.sleep(Math.min(wait, 2_147_483_647), this.abort.signal).catch(() => {});
@@ -495,6 +576,7 @@ export class MobileRelay {
       this.retryAt = undefined;
       let opened = false;
       let replaced = false;
+      let endpointSwitched = false;
       // Enrolment and transport failures wait differently: enrolment waits for the
       // account to become ready, a transport failure backs off.
       let phase: 'enroll' | 'connection' = 'enroll';
@@ -506,6 +588,7 @@ export class MobileRelay {
           const outcome = await this.connection();
           opened = outcome.stable;
           replaced = outcome.replaced;
+          endpointSwitched = outcome.endpointSwitched;
         }
         else if (this.live()) this.powerChanged('error');
       } catch { if (this.live()) { this.error = 'Relay registration failed'; this.powerChanged('error'); } }
@@ -521,15 +604,22 @@ export class MobileRelay {
         await delay(wait * (0.75 + Math.random() * 0.25), undefined, { signal: this.abort.signal }).catch(() => {});
         continue;
       }
+      if (endpointSwitched) {
+        attempt = 0;
+        enrollPolls = 0;
+        replacedAttempts = 0;
+        continue;
+      }
       if (this.deps.retryDelaysMs?.length) {
         // An explicit schedule keeps its order; only the tail repeats.
-        await delay(this.deps.retryDelaysMs[Math.min(attempt++, this.deps.retryDelaysMs.length - 1)] ?? RECONNECT_BACKOFF_CAP_MS,
-          undefined, { signal: this.abort.signal }).catch(() => {});
+        await this.sleepBackoff(this.deps.retryDelaysMs[Math.min(attempt++, this.deps.retryDelaysMs.length - 1)] ?? RECONNECT_BACKOFF_CAP_MS);
+        if (this.endpointSwitchPending) { attempt = 0; enrollPolls = 0; }
         continue;
       }
       if (phase === 'enroll' && enrollPolls++ < ENROLL_FAST_POLLS) {
         // The account may still be settling; this is a readiness poll, not a backoff.
-        await delay(this.deps.accountReadyRetryMs ?? ACCOUNT_READY_RETRY_MS, undefined, { signal: this.abort.signal }).catch(() => {});
+        await this.sleepBackoff(this.deps.accountReadyRetryMs ?? ACCOUNT_READY_RETRY_MS);
+        if (this.endpointSwitchPending) { attempt = 0; enrollPolls = 0; }
         continue;
       }
       // An enrolment the server keeps refusing joins the same ladder as a transport
@@ -537,7 +627,8 @@ export class MobileRelay {
       const backoff = Math.min(RECONNECT_BACKOFF_CAP_MS, RECONNECT_BACKOFF_INITIAL_MS * 2 ** Math.min(attempt, 10));
       attempt++;
       // Spread the retry so a fleet that lost the same relay does not return in lockstep.
-      await delay(backoff * (0.5 + Math.random() * 0.5), undefined, { signal: this.abort.signal }).catch(() => {});
+      await this.sleepBackoff(backoff * (0.5 + Math.random() * 0.5));
+      if (this.endpointSwitchPending) { attempt = 0; enrollPolls = 0; }
     }
   }
   private resolveRelayOrigin(): string {
@@ -554,13 +645,18 @@ export class MobileRelay {
     }
     return this.resolveRelayOrigin();
   }
-  private connection(): Promise<{ stable: boolean; replaced: boolean }> {
+  private connection(): Promise<{ stable: boolean; replaced: boolean; endpointSwitched: boolean }> {
     return new Promise(resolve => {
-      if (!this.live() || !this.identity) { resolve({ stable: false, replaced: false }); return; }
-      const url = new URL(this.resolveRelayOrigin() + '/api/mobile/relay/' + encodeURIComponent(this.config.relayId) + '/desktop');
+      if (!this.live() || !this.identity) { resolve({ stable: false, replaced: false, endpointSwitched: false }); return; }
+      const relayOrigin = this.resolveRelayOrigin();
+      const relayTarget = normalizeRelayTarget(relayOrigin);
+      const url = new URL(relayOrigin + '/api/mobile/relay/' + encodeURIComponent(this.config.relayId) + '/desktop');
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(url, { headers: { authorization: 'Bearer ' + this.identity.account.token, 'x-klaus-device-id': this.identity.deviceId }, maxPayload: FRAME_LIMIT, perMessageDeflate: false, followRedirects: false, handshakeTimeout: this.deps.requestTimeoutMs ?? 30_000 });
-      this.socket = socket; let openedAt: number | undefined;
+      this.socket = socket;
+      this.activeRelayTarget = relayTarget;
+      this.lastDialedRelayTarget = relayTarget;
+      let openedAt: number | undefined;
       let pingTimer: NodeJS.Timeout | undefined, pongTimer: NodeJS.Timeout | undefined, pingPayload: string | undefined;
       const connectionAbort = new AbortController(), relayAbort = (): void => connectionAbort.abort();
       this.abort.signal.addEventListener('abort', relayAbort, { once: true });
@@ -575,7 +671,7 @@ export class MobileRelay {
         } else socket.terminate();
       });
       socket.once('open', () => {
-        if (!this.live()) { socket.terminate(); return; }
+        if (!this.live() || this.switchingSocket === socket) { socket.terminate(); return; }
         openedAt = Date.now(); this.connected = true; this.error = null;
         this.powerChanged('connected');
         this.deps.log?.('relay_open', {});
@@ -601,21 +697,24 @@ export class MobileRelay {
         let message: JsonObject; try { message = object(JSON.parse(bytes.toString())); } catch { return; }
         this.message(message, socket, connectionAbort.signal);
       });
-      socket.on('error', () => { if (this.live()) { this.error = 'Relay disconnected'; this.powerChanged('error'); } });
+      socket.on('error', () => { if (this.live() && this.switchingSocket !== socket) { this.error = 'Relay disconnected'; this.powerChanged('error'); } });
       socket.once('close', code => {
         if (pingTimer) clearInterval(pingTimer); if (pongTimer) clearTimeout(pongTimer);
-        this.deps.log?.('relay_closed', { code, connectedMs: openedAt === undefined ? 0 : Date.now() - openedAt });
+        const endpointSwitched = this.switchingSocket === socket;
+        if (endpointSwitched) this.switchingSocket = undefined;
+        this.deps.log?.('relay_closed', { code, connectedMs: openedAt === undefined ? 0 : Date.now() - openedAt, ...(endpointSwitched ? { endpointSwitched: true } : {}) });
         connectionAbort.abort(); this.abort.signal.removeEventListener('abort', relayAbort);
         if (this.socket === socket) {
           const hadFriendTransport = this.friendReady;
-          this.socket = undefined; this.connected = false; this.friendReady = false; if (!this.stopped) this.error = 'Relay disconnected';
-          this.powerChanged(this.stopped ? 'disconnected' : 'error');
+          this.socket = undefined; this.activeRelayTarget = undefined; this.connected = false; this.friendReady = false;
+          if (!this.stopped && !endpointSwitched) this.error = 'Relay disconnected';
+          this.powerChanged(this.stopped ? 'disconnected' : endpointSwitched ? 'connecting' : 'error');
           if (hadFriendTransport) this.connectionEvent('friends_disconnected', this.deps.friendDisconnected);
           this.clearAllRelayOutbound();
           for (const local of this.locals.values()) { local.diagnostics.close(); this.trackConnection(stopSocket(local.socket)); } this.locals.clear();
         }
         const replaced = code === RELAY_CLOSE_DESKTOP_REPLACED;
-        resolve({ stable: !replaced && openedAt !== undefined && Date.now() - openedAt >= 60_000, replaced });
+        resolve({ stable: !replaced && openedAt !== undefined && Date.now() - openedAt >= 60_000, replaced, endpointSwitched });
       });
       if (!this.live()) socket.terminate();
     });

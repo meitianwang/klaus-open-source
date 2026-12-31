@@ -382,7 +382,8 @@ export interface DesktopRuntime {
   openDeepLink(url: string): void;
   openSystemPaths(paths: readonly string[]): void;
   prepareUpdate(): Promise<void>;
-  shutdown(): Promise<void>;
+  shutdown(options?: { deferUpdaterDispose?: boolean }): Promise<void>;
+  finishDeferredUpdaterQuit(options?: { install?: boolean }): Promise<void>;
 }
 
 import { buildLoginItemSettings, shouldStartHidden } from './login-item';
@@ -1602,6 +1603,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info) ?? false,
+    onBotThreadContinued: (botId, info) => bots?.recordWorkerContinued(botId, info) ?? false,
+    isChineseLocale: () => nativeMenuUsesChinese(kvGet('language', configRoot), edition.defaultLanguage, app.getLocale()),
     authorizeBotUnattendedFollowUp: (botId, callerId, targetId) =>
       bots ? bots.authorizeUnattendedWorkerFollowUp(botId, callerId, targetId) : { allowed: false },
     remote: {
@@ -3021,6 +3024,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const account = registerAuthHandlers(registry, {
     homeDir: options.externalAuthHomeDir,
     configRoot, request, push: emit, appVersion: app.getVersion(),
+    clientConfigCacheTtlMs: 30_000,
     locale: () => app.getLocale(),
     subscriptionCredentials: credentials, subscriptionFetch,
     checkSourceEgress: source => networkProxy.ensureSourceEgressAllowed(source),
@@ -3119,6 +3123,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     serverUrl: () => account.serverUrl,
     push: features => emit('feature-gates:updated', { features }),
     onChanged: () => teamCollaboration?.refreshGate(),
+    onRelayUrlChanged: () => {
+      if (!closing) mobile?.refreshRelayEndpoint();
+    },
     log: message => log.write('feature-gates', message),
   });
   early.add(() => { featureGates?.close(); });
@@ -6331,7 +6338,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   syncTrayStateRef = syncTrayState;
   menusInitialized = true;
   refreshMenus();
-  const drainForQuit = (): Promise<void> => drainPromise ??= (async () => {
+  let updaterDisposeDeferred = false;
+  const drainForQuit = (deferUpdaterDispose = false): Promise<void> => drainPromise ??= (async () => {
     await prototype.prepareToClose();
     await videoEditing.prepareToClose();
     await ppt.prepareToClose();
@@ -6397,7 +6405,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }),
         // The accepted update awaits this drain. Disposing its owner here would
         // wait for the same install operation and prevent either from finishing.
-        ...(preparingUpdate ? [] : [updater.dispose()]),
+        // For normal quit with a verified download ready, pause background checks
+        // and defer disposal until after the single-instance lock closes so
+        // quit-time auto-install can hand off without holding open file locks.
+        ...(preparingUpdate
+          ? []
+          : deferUpdaterDispose && !restarting && updater.hasPendingUpdateForQuit()
+            ? [(() => { updaterDisposeDeferred = true; return updater.pauseForQuitInstall(); })()]
+            : [updater.dispose()]),
         ssh.shutdown().then(result => { if (!result.complete) throw new Error('SSH resources did not finish before the shutdown deadline'); }),
         clipboardFiles.close(), quickClosing.then(result => { if (!result.complete) throw new Error('Quick input resources did not finish before the shutdown deadline'); }),
         voiceClosing.then(result => { if (!result.complete) throw new Error('Voice resources did not finish before the shutdown deadline'); }),
@@ -6608,11 +6623,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       throw error;
     });
   };
-  const shutdown = (): Promise<void> => shutdownPromise ??= (async () => {
+  const shutdown = (shutdownOptions?: { deferUpdaterDispose?: boolean }): Promise<void> => shutdownPromise ??= (async () => {
     const errors: unknown[] = [];
-    try { await drainForQuit(); } catch (error) { if (!closing) { shutdownPromise = undefined; throw error; } errors.push(error); }
+    const deferUpdater = shutdownOptions?.deferUpdaterDispose === true;
+    try { await drainForQuit(deferUpdater); } catch (error) { if (!closing) { shutdownPromise = undefined; throw error; } errors.push(error); }
     const finalizers = [
-        () => updater.dispose(),
+        () => (updaterDisposeDeferred ? Promise.resolve() : updater.dispose()),
         () => displayMetrics.dispose(),
         () => delivery.close(), () => ipcMain.removeListener(HOST_CHANNELS.deliveryAck, acknowledge),
         () => subscriptions.close(), () => ipcMain.removeListener(HOST_CHANNELS.listenerState, listenerState),
@@ -6627,6 +6643,17 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       for (const finish of finalizers) { try { await finish(); } catch (error) { errors.push(error); } }
     if (errors.length) throw new AggregateError(errors, 'Application cleanup did not complete');
   })();
+  const finishDeferredUpdaterQuit = async (quitOptions?: { install?: boolean }): Promise<void> => {
+    if (!updaterDisposeDeferred) return;
+    updaterDisposeDeferred = false;
+    try {
+      if (quitOptions?.install !== false && !restarting) {
+        await updater.installOnQuit();
+      }
+    } finally {
+      await updater.dispose();
+    }
+  };
   fullShutdown = shutdown;
   await mobile.startFromSettings();
   await browserPreferences.initialize();
@@ -6769,7 +6796,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       else sendToMainWindow(focusedMainWindow(), action.kind === 'new' ? 'tray:new-chat' : 'tray:open-settings');
     },
     openSystemPaths: systemPathOpener.open,
-    shutdown, prepareUpdate,
+    shutdown, prepareUpdate, finishDeferredUpdaterQuit,
   };
   } catch (error) {
     invokeLease.close();

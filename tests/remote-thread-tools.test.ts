@@ -936,6 +936,145 @@ h.test('create_thread preserves prototype receiver `this` on sessions.newSession
   assert.deepEqual(remoteSessions.leasedPaths[0], [remoteRepo]);
 });
 
+h.test('continue_thread resumes locally and remotely without user bubbles, formats lightweight notices, re-arms Bot tracking, and enforces cross-model approval', async () => {
+  const localContinuedCalls: Array<{ targetId: string; request: JsonObject }> = [];
+  const remoteContinuedCalls: Array<{ targetId: string; request: JsonObject }> = [];
+  const botContinuedCalls: Array<{ botId: string; info: JsonObject }> = [];
+  const authChecks: Array<JsonObject> = [];
+  let blockCrossModel = false;
+
+  const makeContinueSessions = (log: Array<{ targetId: string; request: JsonObject }>) => ({
+    request: async () => ({ thread: { id: 'worker-1', turns: [] } }),
+    listSessions: async () => [],
+    listArchivedSessions: async () => [],
+    deliverDelegation: async () => {
+      throw new Error('continue_thread must never call deliverDelegation');
+    },
+    continueDelegation: async (targetId: string, request: Record<string, unknown>) => {
+      log.push({ targetId, request: request as unknown as JsonObject });
+      const onAdmitted = request.onAdmitted as ((aliases?: readonly string[]) => void) | undefined;
+      if (typeof onAdmitted === 'function') {
+        onAdmitted(['turn-resumed-1']);
+      }
+      return { ok: true as const, route: 'continued' as const, overridesApplied: Boolean(request.model || request.thinkingLevel), archived: false };
+    },
+    newSession: async () => ({ id: 'unused' }),
+    forkSession: async () => ({ id: 'unused' }),
+    rename: async () => null,
+    setPinned: async () => ({ ok: true }),
+    setArchived: async () => ({ ok: true }),
+    directory: async () => '/tmp/worker-repo',
+  });
+
+  const remoteService = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    isChineseLocale: () => true,
+    sessions: makeContinueSessions(remoteContinuedCalls) as never,
+  });
+  services.push(remoteService);
+
+  const localService = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    isChineseLocale: () => true,
+    sessions: makeContinueSessions(localContinuedCalls) as never,
+    botAttribution: caller => caller === 'bot-home'
+      ? { botId: 'bot-media', botName: '内容与自媒体 Bot', botTone: 'emerald', botGlyph: 'sparkles' }
+      : null,
+    authorizeBotModelOverride: info => {
+      authChecks.push(info as unknown as JsonObject);
+      if (blockCrossModel) throw new Error('Safety floor blocked (continue_thread): approval required');
+    },
+    onBotThreadContinued: (botId, info) => {
+      botContinuedCalls.push({ botId, info: info as unknown as JsonObject });
+      return true;
+    },
+    remote: {
+      discover: async () => ({
+        localHostId: 'device-mac',
+        hosts: [{ id: 'device-win', name: 'HomeWindows', status: 'online', features: { threadCommunication: 1 } }],
+      }),
+      request: async (hostId, operation, args, callerThreadId, signal) => {
+        assert.equal(hostId, 'device-win');
+        return remoteService.receiveRemote(operation, {
+          caller: { hostId: 'device-mac', threadId: callerThreadId },
+          requestId: 'fixed-continue-req-1',
+          arguments: clone(args),
+        }, { accountId: 'acct-cont', localHostId: 'device-win', signal, assertCurrent: () => {} });
+      },
+    },
+  });
+  services.push(localService);
+
+  // 1. Local model-switch continuation formats zh notice, never calls deliverDelegation, and arms Bot wakeup.
+  const localModelRes = body(await localService.execute('continue_thread', {
+    threadId: 'worker-local-1',
+    model: 'antigravity:gemini-4-neon-xhigh',
+    thinking: 'high',
+  }, context({ sessionId: 'bot-home' })));
+  assert.equal(localModelRes.ok, true);
+  assert.equal(localModelRes.continued, true);
+  assert.equal(localModelRes.overridesApplied, true);
+  assert.equal(localModelRes.transcriptNotice, '已由内容与自媒体 Bot切换为 antigravity:gemini-4-neon-xhigh 并继续');
+  assert.equal(localContinuedCalls.length, 1);
+  assert.equal(localContinuedCalls[0]!.request.model, 'antigravity:gemini-4-neon-xhigh');
+  assert.equal(localContinuedCalls[0]!.request.transcriptNotice, '已由内容与自媒体 Bot切换为 antigravity:gemini-4-neon-xhigh 并继续');
+  assert.equal(authChecks.length, 1);
+  assert.equal(authChecks[0]!.toolName, 'continue_thread');
+  assert.equal(botContinuedCalls.length, 1);
+  assert.equal(botContinuedCalls[0]!.botId, 'bot-media');
+
+  // 2. Local retry continuation without model change omits model override and writes retry notice.
+  const retryRes = body(await localService.execute('continue_thread', {
+    threadId: 'worker-local-1',
+  }, context({ sessionId: 'bot-home' })));
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.transcriptNotice, '已由内容与自媒体 Bot重试继续');
+  assert.equal(localContinuedCalls[1]!.request.model, undefined);
+
+  // 3. Cross-model safety floor blocks unauthorized local AND remote model switches on continue_thread.
+  blockCrossModel = true;
+  const blockedLocal = await localService.execute('continue_thread', {
+    threadId: 'worker-local-1',
+    model: 'codex:gpt-5.4',
+  }, context({ sessionId: 'bot-home' }));
+  assert.equal(object(blockedLocal).success, false);
+  const blockedRemote = await localService.execute('continue_thread', {
+    threadId: 'worker-remote-1',
+    hostId: 'device-win',
+    model: 'codex:gpt-5.4',
+  }, context({ sessionId: 'bot-home' }));
+  assert.equal(object(blockedRemote).success, false);
+  assert.equal(remoteContinuedCalls.length, 0);
+
+  // 4. Approved remote continue_thread succeeds, formats notice with senderName, and deduplicates by requestId.
+  blockCrossModel = false;
+  const remoteContRes = body(await localService.execute('continue_thread', {
+    threadId: 'worker-remote-1',
+    hostId: 'device-win',
+    model: 'antigravity:gemini-4-neon-xhigh',
+  }, context({ sessionId: 'bot-home' })));
+  assert.equal(remoteContRes.ok, true);
+  assert.equal(remoteContRes.continued, true);
+  assert.equal(remoteContRes.hostId, 'device-win');
+  assert.equal(remoteContRes.transcriptNotice, '已由内容与自媒体 Bot切换为 antigravity:gemini-4-neon-xhigh 并继续');
+  assert.equal(remoteContinuedCalls.length, 1);
+
+  // Same requestId replay returns cached response without executing a second continuation.
+  const replayRes = await remoteService.receiveRemote('continue_thread', {
+    caller: { hostId: 'device-mac', threadId: 'bot-home' },
+    requestId: 'fixed-continue-req-1',
+    arguments: {
+      threadId: 'worker-remote-1',
+      model: 'antigravity:gemini-4-neon-xhigh',
+      senderName: '内容与自媒体 Bot',
+    },
+  }, { accountId: 'acct-cont', localHostId: 'device-win', signal: new AbortController().signal, assertCurrent: () => {} });
+  assert.equal(replayRes.ok, true);
+  assert.equal(remoteContinuedCalls.length, 1, 'idempotency cache prevents duplicate remote continuation');
+});
+
 void h.finish(join(root, 'result.json'), 'remote-thread-tools').then(async code => {
   process.exitCode = 1;
   try { await Promise.all(services.map(service => service.close())); }
