@@ -174,10 +174,13 @@ function jsonText(value: Json): string {
  */
 export function failureKind(error: Json): string {
   const diagnostics = providerErrorDetails(error);
+  const status = diagnostics?.status;
   for (const kind of [diagnostics?.kind, diagnostics?.providerError?.kind]) {
     switch (kind) {
-      case 'rate_limit':
       case 'overloaded':
+        return status === 502 ? 'bad_gateway' : 'overloaded';
+      case 'bad_gateway':
+      case 'rate_limit':
       case 'network':
       case 'quota':
       case 'invalid_request':
@@ -191,11 +194,11 @@ export function failureKind(error: Json): string {
         break;
     }
   }
-  const status = diagnostics?.status;
   if (typeof status === 'number' && Number.isInteger(status)) {
     if (status === 429) return 'rate_limit';
     if (status === 401 || status === 403) return 'auth';
     if (status === 413) return /context[- ]window|prompt is too long|input length and.*max_tokens.*exceed context limit/i.test(diagnostics?.message ?? '') ? 'prompt_too_long' : 'request_too_large';
+    if (status === 502) return 'bad_gateway';
     if (status >= 500 && status <= 599) return 'overloaded';
     return 'unknown';
   }
@@ -866,7 +869,13 @@ function providerDecisionChatEvents(params: Json, maxRetries: number): JsonRecor
   switch (str(decision, 'kind')) {
     case 'request_started':
       return eventInference(params) ? [{ type: 'stream_mode', sessionId, mode: 'requesting' }] : [];
-    case 'retry_scheduled':
+    case 'retry_scheduled': {
+      const debug = obj(field(decision, 'debug'));
+      const rawKind = orNull(debug.errorKind);
+      const status = numOpt(debug, 'status');
+      const kind = status === 502 && (rawKind === null || rawKind === 'overloaded' || rawKind === 'unknown')
+        ? 'bad_gateway'
+        : rawKind;
       return [
         {
           type: 'api_retry',
@@ -876,12 +885,12 @@ function providerDecisionChatEvents(params: Json, maxRetries: number): JsonRecor
           // decision; fall back to the session setting for older engines.
           maxRetries: numOpt(decision, 'maxAttempts') ?? maxRetries,
           phase: orNull(field(decision, 'phase')),
-          // The engine's own normalized kind (rate_limit / overloaded / …) so the renderer
-          // can say "queued" instead of a bare counter when the attempt number runs past
-          // maxRetries (congestion hold).
-          kind: orNull(field(field(decision, 'debug'), 'errorKind')),
+          // The engine's own normalized kind (rate_limit / overloaded / bad_gateway / …)
+          // so the renderer can display the accurate retry reason.
+          kind,
         },
       ];
+    }
     case 'model_fallback': {
       const from = str(decision, 'model');
       const to = strOpt(decision, 'nextModel') ?? 'unknown model';
@@ -889,11 +898,16 @@ function providerDecisionChatEvents(params: Json, maxRetries: number): JsonRecor
     }
     case 'request_failed': {
       const debug = obj(field(decision, 'debug'));
+      const rawKind = orNull(debug.errorKind);
+      const status = numOpt(debug, 'status');
+      const kind = status === 502 && (rawKind === null || rawKind === 'overloaded' || rawKind === 'unknown')
+        ? 'bad_gateway'
+        : rawKind;
       return [
         {
           type: 'provider_status',
           sessionId,
-          kind: orNull(debug.errorKind),
+          kind,
           retryable: orNull(debug.retryable),
           status: orNull(debug.status),
           attempt: orNull(field(decision, 'attempt')),

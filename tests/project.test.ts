@@ -713,6 +713,25 @@ h.test('a throttled provider reports its retry instead of spinning silently', ()
     ],
     'a failed request surfaces the normalized kind',
   );
+  assertDeepEqual(
+    projectEngineEvent(
+      wrap({ kind: 'retry_scheduled', attempt: 1, maxAttempts: 3, phase: 'connection', debug: { errorKind: 'bad_gateway', status: 502 } } as unknown as Json),
+      { maxRetries: 3 },
+    ),
+    [
+      { type: 'api_retry', sessionId: 's', attempt: 1, maxRetries: 3, phase: 'connection', kind: 'bad_gateway' },
+    ],
+    'HTTP 502 retries surface bad_gateway instead of overloaded',
+  );
+  assertDeepEqual(
+    projectEngineEvent(
+      wrap({ kind: 'request_failed', attempt: 1, debug: { errorKind: 'overloaded', retryable: true, status: 502 } } as unknown as Json),
+    ),
+    [
+      { type: 'provider_status', sessionId: 's', kind: 'bad_gateway', retryable: true, status: 502, attempt: 1 },
+    ],
+    'legacy overloaded status 502 is normalized to bad_gateway',
+  );
   // request_started / request_completed are silent: the turn lifecycle covers them.
   assertDeepEqual(projectEngineEvent(wrap({ kind: 'request_started' } as unknown as Json)), [], 'a started request is silent');
 });

@@ -1973,17 +1973,31 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
         liveUnits: prev.liveUnits.filter(unit => !(unit.type === 'live-notice' && unit.noticeId === event.noticeId)),
       }))
       break
-    case 'api_retry':
-      patchSession(sessionId, prev => ({
-        liveUnits: [...sealTail(prev.liveUnits), { type: 'live-retry', key: nextKey('rt'), attempt: event.attempt, maxRetries: event.maxRetries, phase: typeof event.phase === 'string' ? event.phase : undefined }],
-      }))
+    case 'api_retry': {
+      const rawKind = typeof event.kind === 'string' ? event.kind.trim() : ''
+      const noticeKind = normalizeRetryNoticeKind(rawKind, event.status)
+      patchSession(sessionId, prev => {
+        const withRetry: LiveUnit[] = [
+          ...sealTail(prev.liveUnits),
+          { type: 'live-retry', key: nextKey('rt'), attempt: event.attempt, maxRetries: event.maxRetries, phase: typeof event.phase === 'string' ? event.phase : undefined },
+        ]
+        return {
+          liveUnits: rawKind || noticeKind
+            ? upsertCurrentTurnCongestion(withRetry, prev.activeTurnId, noticeKind)
+            : withRetry,
+        }
+      })
       break
+    }
     case 'provider_status': {
-      const kind = String(event.kind ?? '')
-      if (event.retryable === true && (kind === 'rate_limit' || kind === 'overloaded')) {
-        patchSession(sessionId, prev => ({
-          liveUnits: [...sealTail(prev.liveUnits), { type: 'live-congestion', key: nextKey('cg'), kind }],
-        }))
+      if (event.retryable === true) {
+        const rawKind = typeof event.kind === 'string' ? event.kind.trim() : ''
+        const noticeKind = normalizeRetryNoticeKind(rawKind, event.status)
+        if (rawKind || noticeKind) {
+          patchSession(sessionId, prev => ({
+            liveUnits: upsertCurrentTurnCongestion(sealTail(prev.liveUnits), prev.activeTurnId, noticeKind),
+          }))
+        }
       }
       break
     }
@@ -2196,6 +2210,47 @@ function sameLiveErrorSignature(
 ): boolean {
   const a = liveErrorSignature(left)
   return a !== '|' && a === liveErrorSignature(right)
+}
+
+function normalizeRetryNoticeKind(
+  kind: unknown,
+  status?: unknown,
+): 'rate_limit' | 'overloaded' | 'bad_gateway' | null {
+  const normalized = typeof kind === 'string' ? kind.trim().toLowerCase() : ''
+  if (status === 502 && (!normalized || normalized === 'overloaded' || normalized === 'unknown' || normalized === 'bad_gateway')) {
+    return 'bad_gateway'
+  }
+  if (normalized === 'bad_gateway' || normalized === 'rate_limit' || normalized === 'overloaded') {
+    return normalized
+  }
+  return null
+}
+
+function upsertCurrentTurnCongestion(
+  units: LiveUnit[],
+  turnId: string | null,
+  kind: 'rate_limit' | 'overloaded' | 'bad_gateway' | null,
+): LiveUnit[] {
+  let existingIndex = -1
+  for (let i = units.length - 1; i >= 0; i--) {
+    const unit = units[i]
+    if (unit.type === 'live-congestion' && (!turnId || !unit.turnId || unit.turnId === turnId)) {
+      existingIndex = i
+      break
+    }
+    if (turnId && unit.turnId && unit.turnId !== turnId) break
+  }
+  if (!kind) {
+    return existingIndex >= 0
+      ? units.filter((_, index) => index !== existingIndex)
+      : units
+  }
+  if (existingIndex >= 0) {
+    const existing = units[existingIndex] as Extract<LiveUnit, { type: 'live-congestion' }>
+    if (existing.kind === kind) return units
+    return units.map((unit, index) => (index === existingIndex ? { ...existing, kind } : unit))
+  }
+  return [...units, { type: 'live-congestion', key: nextKey('cg'), kind }]
 }
 
 function appendOrReplaceLiveError(

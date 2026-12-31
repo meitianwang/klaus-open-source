@@ -42,6 +42,8 @@ const RATE_LIMIT_FAILURE =
   /\b(?:rate[_ ]limit(?:ed|[_ ]exceeded)?|too[_ ]many[_ ]requests|too many requests|http[ :]+429)\b/i
 const OVERLOADED_FAILURE =
   /\b(?:overloaded[_ ]error|service[_ ]unavailable|http[ :]+(?:503|529))\b/i
+const BAD_GATEWAY_FAILURE =
+  /\b(?:bad[_ ]gateway|http[ :]+502)\b/i
 const TIMEOUT_FAILURE =
   /\b(?:request timed out|timed out waiting|gateway timeout|deadline[_ ]exceeded|http[ :]+(?:408|504)|stream[_ ]idle[_ ]timeout|stream[_ ]total[_ ]timeout)\b/i
 const NETWORK_CONNECTION_FAILURE =
@@ -82,6 +84,10 @@ export function isOverloadedFailureText(text: string): boolean {
   return OVERLOADED_FAILURE.test(text)
 }
 
+export function isBadGatewayFailureText(text: string): boolean {
+  return BAD_GATEWAY_FAILURE.test(text)
+}
+
 export function isTimeoutFailureText(text: string): boolean {
   return TIMEOUT_FAILURE.test(text)
 }
@@ -115,6 +121,7 @@ export function friendlyErrorText(raw: string, t: (key: string) => string): stri
   if (AUTH_STATUS_FAILURE.test(detail)) return t('provider_auth')
   if (QUOTA_FAILURE.test(detail)) return t('provider_quota')
   if (RATE_LIMIT_FAILURE.test(detail)) return t('provider_rate_limited')
+  if (BAD_GATEWAY_FAILURE.test(detail)) return t('provider_bad_gateway_failed')
   if (OVERLOADED_FAILURE.test(detail)) return t('provider_overloaded_failed')
   if (TIMEOUT_FAILURE.test(detail)) return t('provider_timeout')
   if (NETWORK_FAILURE.test(detail)) return t('error_network_unreachable')

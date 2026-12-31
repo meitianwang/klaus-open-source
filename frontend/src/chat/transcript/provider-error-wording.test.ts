@@ -319,6 +319,7 @@ for (const language of ['en', 'zh'] as const) {
       'provider_no_model',
       'provider_rate_limited',
       'provider_overloaded_failed',
+      'provider_bad_gateway_failed',
       'provider_quota',
       'provider_network',
       'provider_auth',
@@ -344,6 +345,10 @@ for (const language of ['en', 'zh'] as const) {
     expect(providerErrorText('', 'overloaded', translate)).toBe(translate('provider_overloaded_failed'))
     expect(providerErrorText('upstream unavailable', 'overloaded', translate)).toBe(translate('provider_overloaded_failed'))
     expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 503 })).toBe(translate('provider_overloaded_failed'))
+    expect(providerErrorText('upstream failed', 'bad_gateway', translate)).toBe(translate('provider_bad_gateway_failed'))
+    expect(providerErrorText('upstream failed', 'overloaded', translate, { message: 'upstream failed', status: 502 })).toBe(translate('provider_bad_gateway_failed'))
+    expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 502 })).toBe(translate('provider_bad_gateway_failed'))
+    expect(providerErrorText('HTTP 502 Bad Gateway', 'unknown', translate)).toBe(translate('provider_bad_gateway_failed'))
     expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 401 })).toBe(translate('provider_auth'))
     expect(providerErrorText('upstream failed', 'unknown', translate, { message: 'upstream failed', status: 504 })).toBe(translate('provider_timeout'))
 

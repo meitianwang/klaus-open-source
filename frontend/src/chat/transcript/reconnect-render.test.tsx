@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import vectors from '../../../../contracts/vectors/reconnect-render-vectors.json'
+import { I18N } from '../../i18n/messages'
 import type { LiveUnit, SessionStreamState } from '../stream-store'
 
 let transcript: typeof import('./TranscriptView')
@@ -99,5 +100,50 @@ describe('reconnect render contract', () => {
     expect(projectedRetryUnits(units)).toHaveLength(1)
     expect(stream.getSessionStream(sessionId).liveUnits).toBe(units)
     expect(stream.getSessionStream(sessionId).running).toBe(true)
+  })
+
+  test('HTTP 502 retries show bad-gateway copy and update promptly when the retry reason changes mid-turn', () => {
+    const noticeRows = (html: string) =>
+      [...html.matchAll(/<div class="msg [^"]*">([^<]+)<\/div>/g)].map(([, text]) => text)
+
+    for (const language of ['zh', 'en'] as const) {
+      const sessionId = `retry-reason-transitions-${language}`
+      stream.ingestChatEvent({ type: 'session_runtime_status', sessionId, status: 'active', turnId: 'turn-1' })
+      stream.ingestChatEvent({ type: 'stream_mode', sessionId, mode: 'requesting', turnId: 'turn-1' })
+
+      // 1. Establishment retry on HTTP 502 surfaces bad-gateway copy immediately.
+      stream.ingestChatEvent({ type: 'api_retry', sessionId, attempt: 1, maxRetries: 3, phase: 'connection', kind: 'bad_gateway' })
+      let html = render(stream.getSessionStream(sessionId).liveUnits, language)
+      expect(noticeRows(html)).toEqual([I18N[language].provider_bad_gateway])
+      expect(html).not.toContain(I18N[language].provider_overloaded)
+      expect(html).not.toContain(I18N[language].provider_network)
+
+      // 2. Reason switches from 502 to 429 rate_limit in the same turn.
+      stream.ingestChatEvent({ type: 'api_retry', sessionId, attempt: 2, maxRetries: 3, phase: 'connection', kind: 'rate_limit' })
+      html = render(stream.getSessionStream(sessionId).liveUnits, language)
+      expect(noticeRows(html)).toEqual([I18N[language].provider_rate_limit])
+
+      // 3. Reason switches to true 503 overloaded via provider_status.
+      stream.ingestChatEvent({ type: 'provider_status', sessionId, kind: 'overloaded', retryable: true, status: 503, attempt: 1 })
+      html = render(stream.getSessionStream(sessionId).liveUnits, language)
+      expect(noticeRows(html)).toEqual([I18N[language].provider_overloaded])
+
+      // 4. Reason switches back to 502 even if an older engine tagged it overloaded with status 502.
+      stream.ingestChatEvent({ type: 'provider_status', sessionId, kind: 'overloaded', retryable: true, status: 502, attempt: 2 })
+      html = render(stream.getSessionStream(sessionId).liveUnits, language)
+      expect(noticeRows(html)).toEqual([I18N[language].provider_bad_gateway])
+
+      // 5. Subsequent timeout retry clears the stale bad-gateway notice.
+      stream.ingestChatEvent({ type: 'api_retry', sessionId, attempt: 3, maxRetries: 5, phase: 'stream', kind: 'timeout' })
+      html = render(stream.getSessionStream(sessionId).liveUnits, language)
+      expect(noticeRows(html)).toEqual([])
+    }
+
+    // Direct projection coalesces multiple congestion notices in one turn to the latest reason.
+    const coalescedHtml = render([
+      { type: 'live-congestion', key: 'cg-1', kind: 'bad_gateway', turnId: 'turn-coalesce' },
+      { type: 'live-congestion', key: 'cg-2', kind: 'rate_limit', turnId: 'turn-coalesce' },
+    ], 'zh')
+    expect(noticeRows(coalescedHtml)).toEqual([I18N.zh.provider_rate_limit])
   })
 })

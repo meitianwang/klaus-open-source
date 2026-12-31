@@ -8,6 +8,7 @@ import {
   isNetworkConnectionFailureText,
   isNoModelFailureText,
   isOverloadedFailureText,
+  isBadGatewayFailureText,
   isQuotaFailureText,
   isRateLimitFailureText,
   isTimeoutFailureText,
@@ -3269,6 +3270,7 @@ const PROVIDER_KIND_MESSAGE_KEYS: Record<string, string> = {
   auth: 'provider_auth',
   timeout: 'provider_timeout',
   overloaded: 'provider_overloaded_failed',
+  bad_gateway: 'provider_bad_gateway_failed',
 }
 
 const NO_MODEL_ERROR_CODES = new Set([
@@ -3282,16 +3284,20 @@ const NO_MODEL_ERROR_CODES = new Set([
 const SYNTHETIC_ENGINE_ERROR = /^Engine error \(([^)]+)\)$/i
 
 function inferFailureKind(kind: string | undefined, details?: ProviderErrorDetails): string | undefined {
+  const status = details?.status ?? details?.providerError?.status
   for (const candidate of [kind, details?.kind, details?.providerError?.kind]) {
     const normalized = candidate?.trim().toLowerCase()
-    if (normalized && normalized !== 'unknown') return normalized
+    if (normalized && normalized !== 'unknown') {
+      if (status === 502 && normalized === 'overloaded') return 'bad_gateway'
+      return normalized
+    }
   }
-  const status = details?.status ?? details?.providerError?.status
   if (typeof status === 'number') {
     if (status === 401 || status === 403) return 'auth'
     if (status === 402) return 'quota'
     if (status === 429) return 'rate_limit'
     if (status === 408 || status === 504) return 'timeout'
+    if (status === 502) return 'bad_gateway'
     if (status >= 500 && status <= 599) return 'overloaded'
   }
   const code = (details?.providerCode ?? details?.providerError?.code ?? details?.providerType ?? details?.code ?? '').trim().toLowerCase()
@@ -3303,6 +3309,8 @@ function inferFailureKind(kind: string | undefined, details?: ProviderErrorDetai
     case 'insufficient_quota':
     case 'quota_exceeded':
       return 'quota'
+    case 'bad_gateway':
+      return 'bad_gateway'
     case 'overloaded':
     case 'overloaded_error':
     case 'service_unavailable':
@@ -3338,6 +3346,8 @@ function syntheticEngineErrorKey(code: string): string {
     case 'rate_limit':
     case 'rate_limit_exceeded':
       return 'provider_rate_limited'
+    case 'bad_gateway':
+      return 'provider_bad_gateway_failed'
     case 'overloaded':
     case 'service_unavailable':
       return 'provider_overloaded_failed'
@@ -3457,6 +3467,7 @@ export function providerErrorText(raw: string, kind: string | undefined, t: (key
     if (isAuthStatusFailureText(cleaned)) return t('provider_auth')
     if (isQuotaFailureText(cleaned)) return t('provider_quota')
     if (isRateLimitFailureText(cleaned)) return t('provider_rate_limited')
+    if (isBadGatewayFailureText(cleaned)) return t('provider_bad_gateway_failed')
     if (isOverloadedFailureText(cleaned)) return t('provider_overloaded_failed')
     if (isTimeoutFailureText(cleaned)) return t('provider_timeout')
     if (isNetworkConnectionFailureText(cleaned)) return t('provider_network')
@@ -5591,7 +5602,11 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
     )
   }
   if (unit.type === 'live-congestion') {
-    const key = unit.kind === 'rate_limit' ? 'provider_rate_limit' : 'provider_overloaded'
+    const key = unit.kind === 'rate_limit'
+      ? 'provider_rate_limit'
+      : unit.kind === 'bad_gateway'
+        ? 'provider_bad_gateway'
+        : 'provider_overloaded'
     return (
       <div className={`msg-group ${styles['notice']}`}>
         <div className={`msg ${styles['notice']}`}>{t(key)}</div>
@@ -5600,7 +5615,7 @@ const LiveUnitView = memo(function LiveUnitView({ unit, tools, sessionId, unitPr
   }
   if (unit.type === 'live-error') {
     const recovery = unit.submissionUuid ? pendingSubmissionRecovery(unit.submissionUuid) : undefined
-    const overload = (unit.kind === 'rate_limit' || unit.kind === 'overloaded') && typeof unit.retryAfterMs === 'number'
+    const overload = (unit.kind === 'rate_limit' || unit.kind === 'overloaded' || unit.kind === 'bad_gateway') && typeof unit.retryAfterMs === 'number'
     const canResumeGoal = !overload && !recovery && !unitProps.readOnly && !unitProps.archived
     return (
       <TranscriptErrorNotice raw={unit.text} kind={unit.kind} details={unit.errorDetails}>
@@ -5734,11 +5749,21 @@ function projectLiveTurn(
   const retries = liveUnits.filter(unit => unit.type === 'live-retry')
   const reconnect = retries.find(unit => unit.phase === 'networkWait') || retries.at(-1)
   let reconnectShown = false
+  const congestions = liveUnits.filter(unit => unit.type === 'live-congestion')
+  const latestCongestion = congestions.at(-1)
+  let congestionShown = false
   liveUnits = liveUnits.flatMap<LiveUnit>(unit => {
-    if (unit.type !== 'live-retry') return [unit]
-    if (reconnectShown || !reconnect) return []
-    reconnectShown = true
-    return [{ ...reconnect, key: unit.key }]
+    if (unit.type === 'live-retry') {
+      if (reconnectShown || !reconnect) return []
+      reconnectShown = true
+      return [{ ...reconnect, key: unit.key }]
+    }
+    if (unit.type === 'live-congestion') {
+      if (congestionShown || !latestCongestion) return []
+      congestionShown = true
+      return [{ ...latestCongestion, key: unit.key }]
+    }
+    return [unit]
   })
   // The explicit markers (turnTail / final_answer) are the engine's word on the
   // final reply. A turn that already received its terminal event but whose
