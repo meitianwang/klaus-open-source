@@ -1,3 +1,4 @@
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 import { BrowserWindow, screen, shell } from 'electron';
 import type { ComputerUseDiagnosticsSnapshot } from '../services/computer-use/diagnostics-trace';
 
@@ -26,7 +27,19 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function diagnosticsHudHtml(snapshot: ComputerUseDiagnosticsSnapshot, language: 'zh' | 'en' = 'en'): string {
+function yieldLabel(state: string, zh: boolean): string {
+  if (!zh) return state;
+  switch (state) {
+    case 'idle': return '待机';
+    case 'yielding:pointer': return '正在让行（指针移动）';
+    case 'yielding:click': return '正在让行（点击）';
+    case 'yielding:keyboard': return '正在让行（键盘）';
+    case 'yielding:input': return '正在让行（用户输入）';
+    default: return state;
+  }
+}
+
+function diagnosticsLabels(snapshot: ComputerUseDiagnosticsSnapshot, language: 'zh' | 'en') {
   const zh = language === 'zh';
   const fgLabel = snapshot.foregroundApp
     ? `${snapshot.foregroundApp}${snapshot.foregroundWindowId ? ` (#${snapshot.foregroundWindowId})` : ''}`
@@ -47,6 +60,11 @@ export function diagnosticsHudHtml(snapshot: ComputerUseDiagnosticsSnapshot, lan
     ? (zh ? '活跃 (盲打直达岛)' : 'Active (Routed)')
     : (zh ? '待机' : 'Standby');
 
+  return { zh, fgLabel, boundsLabel, secureLabel, frameGateLabel, guideLabel, virtualInputLabel };
+}
+
+export function diagnosticsHudHtml(snapshot: ComputerUseDiagnosticsSnapshot, language: 'zh' | 'en' = 'en'): string {
+  const { zh, fgLabel, boundsLabel, secureLabel, frameGateLabel, guideLabel, virtualInputLabel } = diagnosticsLabels(snapshot, language);
   return `<!DOCTYPE html>
 <html lang="${zh ? 'zh-CN' : 'en'}">
 <head>
@@ -90,7 +108,7 @@ export function diagnosticsHudHtml(snapshot: ComputerUseDiagnosticsSnapshot, lan
     <div class="row"><span class="k">Secure Input</span><span class="v${snapshot.secureInputActive || snapshot.secureDesktopActive ? ' warn' : ''}" id="diag-secure">${escapeHtml(secureLabel)}</span></div>
     <div class="row"><span class="k">${zh ? '虚拟输入路由' : 'Virtual Input'}</span><span class="v${snapshot.virtualInputRoutingActive ? ' ok' : ''}" id="diag-virtual-input">${escapeHtml(virtualInputLabel)}</span></div>
     <div class="row"><span class="k">${zh ? '帧门控跳过' : 'Frame Gate'}</span><span class="v" id="diag-frame">${escapeHtml(frameGateLabel)}</span></div>
-    <div class="row"><span class="k">${zh ? '让权状态' : 'Yield'}</span><span class="v" id="diag-yield">${escapeHtml(snapshot.softYieldState)}</span></div>
+    <div class="row"><span class="k">${zh ? '让权状态' : 'Yield'}</span><span class="v" id="diag-yield">${escapeHtml(yieldLabel(snapshot.softYieldState, zh))}</span></div>
     <div class="row"><span class="k">${zh ? '绘图追踪' : 'Draw Trace'}</span><span class="v" id="diag-trace">${escapeHtml(snapshot.drawingTraceEnabled ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off'))}</span></div>
     <div class="row"><span class="k">${zh ? '最近标注' : 'Guide'}</span><span class="v" id="diag-guide">${escapeHtml(guideLabel)}</span></div>
   </div>
@@ -129,13 +147,34 @@ export class ComputerUseDiagnosticsHud {
   private hoverPoller: NodeJS.Timeout | undefined;
   private mouseInteractive = false;
 
-  constructor(private readonly deps: { language(): 'zh' | 'en'; log?(message: string): void; onOpenDrawingLogs?: () => void }) {}
+  private nativeVisible = false;
+  private readonly unsubscribe?: () => void;
+  constructor(private readonly deps: { nativeOverlay?: NativeOverlayBridge; language(): 'zh' | 'en'; log?(message: string): void; onOpenDrawingLogs?: () => void }) {
+    this.unsubscribe = deps.nativeOverlay?.onAction(event => {
+      if (!this.nativeVisible || event.surface !== 'diagnostics' || event.action !== 'logs') return;
+      if (deps.onOpenDrawingLogs) deps.onOpenDrawingLogs();
+      else if (this.lastDiagnosticsDir) void shell.openPath(this.lastDiagnosticsDir).catch(() => {});
+    });
+  }
 
   update(snapshot: ComputerUseDiagnosticsSnapshot): void {
     if (this.destroyed) return;
     this.lastDiagnosticsDir = snapshot.diagnosticsDir;
     if (!snapshot.hudEnabled) {
       this.hide();
+      return;
+    }
+    if (process.platform === 'darwin') {
+      if (!this.deps.nativeOverlay?.available) {
+        this.deps.log?.('Native diagnostics panel unavailable');
+        return;
+      }
+      const language = this.deps.language();
+      this.nativeVisible = true;
+      void this.deps.nativeOverlay.utility('diagnostics', true, {
+        ...diagnosticsLabels(snapshot, language), language, softYield: yieldLabel(snapshot.softYieldState, language === 'zh'),
+        trace: snapshot.drawingTraceEnabled, warning: snapshot.secureInputActive || snapshot.secureDesktopActive,
+      });
       return;
     }
     const win = this.ensureWindow();
@@ -177,7 +216,7 @@ export class ComputerUseDiagnosticsHud {
           : (zh ? '待机' : 'Standby'),
         virtualInputActive: Boolean(snapshot.virtualInputRoutingActive),
         frameGateLabel: `${snapshot.frameGate.skippedFrames}/${snapshot.frameGate.totalFrames} (${snapshot.frameGate.hitRatePct}%)`,
-        softYieldState: snapshot.softYieldState,
+        softYieldState: yieldLabel(snapshot.softYieldState, zh),
         traceLabel: snapshot.drawingTraceEnabled ? (zh ? '已开启' : 'On') : (zh ? '关闭' : 'Off'),
         guideLabel: snapshot.latestGuideMapping
           ? `${snapshot.latestGuideMapping.kind}: ${snapshot.latestGuideMapping.summary}`
@@ -198,15 +237,14 @@ export class ComputerUseDiagnosticsHud {
       try { this.window.destroy(); } catch { /* ignore */ }
     }
     this.window = undefined;
+    if (this.nativeVisible) void this.deps.nativeOverlay?.utility('diagnostics', false);
+    this.nativeVisible = false;
   }
 
   destroy(): void {
     this.destroyed = true;
-    this.stopHoverPoller();
-    if (this.window && !this.window.isDestroyed()) {
-      try { this.window.destroy(); } catch { /* ignore */ }
-    }
-    this.window = undefined;
+    this.unsubscribe?.();
+    this.hide();
   }
 
   private startHoverPoller(): void {

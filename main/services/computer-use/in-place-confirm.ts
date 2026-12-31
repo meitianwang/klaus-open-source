@@ -278,6 +278,7 @@ export interface InPlaceConfirmCoordinatorDependencies {
   present(card: InPlaceConfirmCardPresentation): void;
   dismiss(requestId: string): void;
   onStateChange?(pending: boolean): void;
+  voicePromptVisible?(requestId: string): boolean;
   now?(): number;
 }
 
@@ -297,6 +298,31 @@ interface PendingConfirm {
  */
 export class InPlaceConfirmCoordinator {
   private active?: PendingConfirm;
+  private voiceInput?: { sessionId: string; requestId?: string; itemId?: string };
+
+  // Bind the first input fragment to the prompt already visible at that time.
+  // A late final transcript cannot authorize a replacement prompt.
+  beginVoiceInput(sessionId: string, itemId?: string): void {
+    const prior = this.voiceInput;
+    if (prior?.sessionId === sessionId && (!itemId || !prior.itemId || prior.itemId === itemId)) {
+      prior.itemId ??= itemId;
+      return;
+    }
+    const prompt = this.active;
+    const ready = prompt?.sessionId === sessionId && this.deps.voicePromptVisible?.(prompt.requestId) !== false;
+    this.voiceInput = { sessionId, itemId, requestId: ready ? prompt.requestId : undefined };
+  }
+
+  finishVoiceInput(sessionId: string, transcript: string, itemId?: string): boolean {
+    const input = this.voiceInput;
+    if (input?.sessionId !== sessionId || (input.itemId && itemId !== input.itemId)) return false;
+    this.voiceInput = undefined;
+    if (!input.requestId || input.requestId !== this.active?.requestId) return false;
+    const answer = transcript.trim().replace(/[。.!！]+$/u, '').trim();
+    if (/^(确认|允许一次|确认执行|confirm|approve|allow once)$/iu.test(answer)) return this.resolveByVoice('allow', sessionId);
+    if (/^(取消|拒绝|不要点|取消操作|cancel|deny|reject)$/iu.test(answer)) return this.resolveByVoice('deny', sessionId);
+    return false;
+  }
 
   constructor(private readonly deps: InPlaceConfirmCoordinatorDependencies) {}
 
@@ -404,7 +430,7 @@ export class InPlaceConfirmCoordinator {
   /** Resolve the active confirmation card from UI click, Tab confirm, Escape, or blur. */
   respond(requestId: string, decision: InPlaceConfirmDecision, method: InPlaceConfirmMethod): boolean {
     if (!this.active || this.active.requestId !== requestId) return false;
-    this.settle(requestId, decision, method);
+    this.settle(requestId, method === 'timeout' ? this.active.timeoutDecision : decision, method);
     return true;
   }
 
@@ -412,6 +438,7 @@ export class InPlaceConfirmCoordinator {
   resolveByVoice(decision: InPlaceConfirmDecision, sessionId?: string): boolean {
     if (!this.active) return false;
     if (sessionId && this.active.sessionId !== sessionId) return false;
+    if (this.deps.voicePromptVisible?.(this.active.requestId) === false) return false;
     this.settle(this.active.requestId, decision, 'voice');
     return true;
   }

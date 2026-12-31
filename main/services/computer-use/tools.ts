@@ -1390,7 +1390,7 @@ export const COMPUTER_USE_TOOLS = [
 ] as const;
 
 /**
- * Ultra-compact 5-tool schema set for Screen Companion sessions (<= 2 KB serialized)
+ * Compact six-tool schema set for Screen Companion sessions
  * to eliminate per-turn prompt bloat while preserving full desktop control, app/URL launch,
  * batched mixed-key execution, and on-screen annotations.
  */
@@ -1401,6 +1401,8 @@ export const COMPANION_CORE_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        display_id: { type: 'number' },
+        force_screenshot: { type: 'boolean' },
         image_detail: { type: 'string', enum: ['fast', 'standard', 'original'] },
         view_mode: { type: 'string', enum: ['active_display', 'all_displays'] },
         include_ax_tree: { type: 'boolean' },
@@ -1479,6 +1481,17 @@ export const COMPANION_CORE_TOOLS = [
       properties: {
         clear: { type: 'boolean' },
         annotations: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  },
+  {
+    name: 'inspect',
+    description: 'Read desktop state without taking a screenshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['all', 'foreground', 'displays', 'ax', 'history'] },
+        max_ax_nodes: { type: 'integer', minimum: 1, maximum: 100, default: 40 },
       },
     },
   },

@@ -6,7 +6,7 @@ export const COMPANION_TOP_OFFSET_PT = 12;
 
 export type QuickInputHorizontalAnchor = 'left' | 'center' | 'right';
 
-export type QuickInputGlassForm = 'orb' | 'collapsed' | 'expanded';
+export type QuickInputGlassForm = 'collapsed' | 'expanded';
 
 export type QuickInputPositionOffset = {
   /** Horizontal offset ratio relative to available workArea slack (0 = left edge, 0.5 = centered, 1 = right edge). */
@@ -76,9 +76,6 @@ export function computeQuickInputFormSize(options: {
   hasNotice?: boolean;
   hasReceipt?: boolean;
 }): { width: number; height: number } {
-  if (options.form === 'orb') {
-    return { width: 68, height: 68 };
-  }
   if (options.form === 'collapsed') {
     const baseHeight = 56;
     const noticeHeight = options.hasNotice ? 42 : 0;
@@ -201,11 +198,12 @@ export type QuickInputSurface = 'quick-input' | 'companion';
 export interface NativeCompanionVoiceTelemetry {
   phase: 'inactive' | 'connecting' | 'active' | 'dictating' | 'error';
   muted: boolean;
-  activity?: 'idle' | 'listening' | 'speaking';
+  activity?: 'idle' | 'listening' | 'speaking' | 'thinking';
   audioLevel?: number;
   bars?: number[];
   transcript?: string;
   dictationText?: string;
+  slowConnection?: boolean;
   error?: string;
 }
 
@@ -221,15 +219,22 @@ export interface NativeCompanionPanelAdapter {
     language?: 'zh' | 'en';
     audioLevel?: number;
     bars?: number[];
+    meterOnly?: boolean;
+    answerOnly?: boolean;
+    spoken?: boolean;
+    connecting?: boolean;
+    slowConnection?: boolean;
     animate?: boolean;
     voiceActive?: boolean;
     muted?: boolean;
+    companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
     canPause?: boolean;
     canStop?: boolean;
     canUndo?: boolean;
     placeholder?: string;
     draftText?: string;
     replyText?: string;
+    dockFlight?: boolean;
     submitPulse?: boolean;
     focusInput?: boolean;
     xRatio?: number;
@@ -290,11 +295,13 @@ export interface QuickInputDependencies {
   /** Invoked when the user hides the companion bar while `keepActiveOnHide === false`. */
   onHidePauseRequested?(sessionId: string): void;
   /** Invoked when the island is summoned (used to pre-warm a standby companion session). */
-  onShow?(): void;
+  onShow?(explicitCompanionOpen?: boolean): void;
   /** Invoked when a quick-input owner window hides or closes (used to release active realtime calls). */
   onHide?(ownerId: number): void;
   /** Invoked when the macOS native companion capsule hides (releases active companion voice and stale buffers). */
   onNativeHide?(): void;
+  onNativeInputStart?(): void;
+  interruptSpeech?(): void;
   /** Invoked whenever the island window transitions between visible and hidden so secondary banners stay suppressed or re-arm safely. */
   onVisibilityChange?(visible: boolean): void;
   /** Invoked whenever the set of visible macOS host overlay CGWindowIDs changes for SCContentFilter exclusion. */
@@ -303,6 +310,8 @@ export interface QuickInputDependencies {
   isVoiceActive?(): boolean;
   /** Returns true when microphone input is currently muted for the companion voice session. */
   isVoiceMuted?(): boolean;
+  isSpeakerEnabled?(): boolean;
+  autoStartCall?(): boolean;
   /** Optional native non-activating glass panel adapter (used on macOS to eliminate the auxiliary Electron renderer). */
   nativePanel?: NativeCompanionPanelAdapter;
   log(message: string): void;
@@ -348,7 +357,8 @@ const MODEL_MISSING_PATTERN =
   /no (?:active )?(?:model|provider)|model (?:is )?not configured|select a model|no model source/i;
 
 export function formatNativeReplyPreview(text: string, maxChars = 260): string {
-  const normalized = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1').trim();
   if (!normalized) return '';
   if (normalized.length <= maxChars) return normalized;
   return `${normalized.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
@@ -476,6 +486,9 @@ export class QuickInputRuntime {
   private activeSurface: QuickInputSurface = 'quick-input';
   private nativeDraftText = '';
   private nativeReplyText = '';
+  private clearedTranscript?: string;
+  private connectionTimer?: NodeJS.Timeout;
+  private slowConnection = false;
   private nativeVoiceTelemetry: NativeCompanionVoiceTelemetry | undefined;
   private nativeSubmitting = false;
   private nativeSubmitAbort: AbortController | undefined;
@@ -502,11 +515,15 @@ export class QuickInputRuntime {
   isUsingNativePanel(surface?: QuickInputSurface): boolean {
     return this.isNativePanelAvailable() && (surface ?? this.activeSurface) === 'companion';
   }
+  isNativePanelVisible(): boolean {
+    return this.nativeVisible && this.isNativePanelAvailable();
+  }
   isNativeComposerExpanded(): boolean {
     return this.isNativePanelAvailable() && this.nativeVisible && this.currentForm === 'expanded';
   }
   private buildNativeSyncArgs(options?: {
     visible?: boolean;
+    dockFlight?: boolean;
     submitPulse?: boolean;
     clearDraft?: boolean;
     focusInput?: boolean;
@@ -515,7 +532,7 @@ export class QuickInputRuntime {
   }): Parameters<NativeCompanionPanelAdapter['sync']>[0] {
     const visible = options?.visible ?? this.nativeVisible;
     if (!visible) {
-      return { visible: false };
+      return options?.dockFlight ? { visible: false, dockFlight: true } : { visible: false };
     }
     const lang = this.language();
     const companion = this.deps.companionState?.();
@@ -527,12 +544,14 @@ export class QuickInputRuntime {
     const muted = voiceTel ? Boolean(voiceTel.muted) : (this.deps.isVoiceMuted?.() === true);
     const voiceSpeaking = voiceTel?.activity === 'speaking';
     const voiceListening = voiceActive && !muted && !voiceSpeaking;
+    // A reserved voice session stays in control mode even between actions.
+    const working = isControl && (!voiceActive || Boolean(companion?.activeStepLabel));
     const phase: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused' = options?.overridePhase
       ?? (companion?.status === 'paused'
         ? 'paused'
-        : this.nativeSubmitting
+        : this.nativeSubmitting || voiceTel?.activity === 'thinking'
           ? 'thinking'
-          : isControl
+          : working
             ? 'controlling'
             : voiceSpeaking
               ? 'thinking'
@@ -556,9 +575,8 @@ export class QuickInputRuntime {
                 : (lang === 'zh' ? '屏幕协作' : 'Screen Companion'));
     const receiptSummary = companion?.lastReceipt?.summaryText?.trim() || '';
     const liveTranscript = voiceActive && voiceTel?.transcript?.trim() ? voiceTel.transcript.trim() : '';
-    const replyText = this.nativeReplyText || liveTranscript || receiptSummary;
-    const mode: 'new-conversation' | 'control-companion' = isControl ? 'control-companion' : 'new-conversation';
-    const savedOffset = this.deps.readPositionOffset?.(mode);
+    const replyText = this.nativeReplyText || (liveTranscript === this.clearedTranscript ? '' : liveTranscript)
+      || (voiceActive ? '' : receiptSummary);
     const audioLevel = typeof voiceTel?.audioLevel === 'number' && Number.isFinite(voiceTel.audioLevel) && voiceActive
       ? Math.max(0, Math.min(1, voiceTel.audioLevel))
       : phase === 'listening'
@@ -570,6 +588,9 @@ export class QuickInputRuntime {
     return {
       visible: true,
       form: this.currentForm,
+      connecting: voiceTel?.phase === 'connecting',
+      slowConnection: this.slowConnection || voiceTel?.slowConnection === true,
+      spoken: this.deps.isSpeakerEnabled?.() === true,
       phase,
       label,
       language: lang,
@@ -578,23 +599,20 @@ export class QuickInputRuntime {
       animate: phase === 'listening' || phase === 'thinking' || phase === 'controlling',
       voiceActive,
       muted,
+      companionModelSpeed: companion?.companionModelSpeed,
       canPause: isControl,
       canStop: isControl || voiceActive || this.nativeSubmitting,
       canUndo: Boolean(companion?.lastReceipt?.canUndo),
-      placeholder: lang === 'zh' ? '输入指令并回车发送…' : 'Type a command and press Enter…',
       ...(options?.clearDraft ? { draftText: '' } : (this.nativeDraftText ? { draftText: this.nativeDraftText } : {})),
       replyText,
+      dockFlight: options?.dockFlight === true,
       submitPulse: options?.submitPulse === true,
       ...(options?.focusInput ? { focusInput: true } : {}),
-      ...(savedOffset ? {
-        xRatio: savedOffset.xRatio,
-        yRatio: savedOffset.yRatio,
-        ...(savedOffset.anchor ? { anchor: savedOffset.anchor } : {}),
-      } : {}),
     };
   }
   private pushNativeSync(options?: {
     visible?: boolean;
+    dockFlight?: boolean;
     submitPulse?: boolean;
     clearDraft?: boolean;
     focusInput?: boolean;
@@ -696,8 +714,8 @@ export class QuickInputRuntime {
       this.deps.onFocusChange?.(false);
       // AppKit may deliver the previous hide's blur after show/focus has completed.
       if (owner.destroyed || owner.focusing || !window.isVisible() || window.isFocused()) return;
-      // Keep top-docked orb / collapsed activity capsule pinned while working in other apps.
-      if (this.currentForm === 'orb' || this.currentForm === 'collapsed') return;
+      // Keep top-docked collapsed activity capsule pinned while working in other apps.
+      if (this.currentForm === 'collapsed') return;
       const companion = this.deps.companionState?.();
       if (companion?.mode === 'control-companion' || this.hasReceipt || this.deps.isVoiceActive?.()) {
         this.currentForm = 'collapsed';
@@ -826,12 +844,14 @@ export class QuickInputRuntime {
       const companion = this.deps.companionState?.();
       const isCompanion = companion?.mode === 'control-companion';
       this.lastMode = isCompanion ? 'control-companion' : 'new-conversation';
-      this.currentForm = options?.inactive === true ? 'collapsed' : 'expanded';
+      this.currentForm = options?.inactive === true || (options?.focusInput !== true && this.deps.autoStartCall?.())
+        ? 'collapsed' : 'expanded';
       this.nativeVisible = true;
-      try { this.deps.onShow?.(); } catch { /* ignore best-effort prewarm */ }
+      try { this.deps.onShow?.(!options?.inactive); } catch { /* ignore best-effort prewarm */ }
       try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
       return this.pushNativeSync({
         visible: true,
+        dockFlight: !options?.inactive,
         focusInput: options?.focusInput === true,
       }).then(() => ({ ok: true }));
     }
@@ -859,13 +879,13 @@ export class QuickInputRuntime {
     this.settingBounds = true;
     try { owner.window.setBounds(bounds); } finally { this.settingBounds = false; }
   }
-  /** Resize and re-anchor the floating island when switching between orb / collapsed / expanded forms. */
+  /** Resize and re-anchor the floating island when switching between collapsed / expanded forms. */
   setForm(
     ownerId: number,
     payload: { form?: unknown; hasNotice?: unknown; hasReceipt?: unknown },
   ): { ok: true; form: QuickInputGlassForm } {
     const owner = this.requireOwner(ownerId, false);
-    if (payload.form === 'orb' || payload.form === 'collapsed' || payload.form === 'expanded') {
+    if (payload.form === 'collapsed' || payload.form === 'expanded') {
       this.currentForm = payload.form;
     }
     if (typeof payload.hasNotice === 'boolean') this.hasNotice = payload.hasNotice;
@@ -1021,7 +1041,10 @@ export class QuickInputRuntime {
       this.nativeDraftText = '';
       this.nativeReplyText = '';
       this.nativeVoiceTelemetry = undefined;
-      await this.pushNativeSync({ visible: false });
+      clearTimeout(this.connectionTimer);
+      this.slowConnection = false;
+      this.clearedTranscript = undefined;
+      await this.pushNativeSync({ visible: false, dockFlight: !this.closing });
       try { this.deps.onNativeHide?.(); } catch { /* ignore */ }
       try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       return { ok: true, complete: true };
@@ -1156,28 +1179,68 @@ export class QuickInputRuntime {
     }
   }
   setNativeVoiceTelemetry(telemetry: NativeCompanionVoiceTelemetry): void {
+    const previous = this.nativeVoiceTelemetry;
     this.nativeVoiceTelemetry = telemetry;
+    if (previous?.phase !== telemetry.phase) {
+      clearTimeout(this.connectionTimer);
+      this.slowConnection = false;
+      if (telemetry.phase === 'connecting') {
+        this.connectionTimer = setTimeout(() => {
+          if (!this.nativeVisible || this.closing || this.nativeVoiceTelemetry?.phase !== 'connecting') return;
+          this.slowConnection = true;
+          void this.pushNativeSync({ visible: true });
+        }, 4000);
+        this.connectionTimer.unref?.();
+      }
+    }
     if (telemetry.error && !this.nativeReplyText) {
       this.nativeReplyText = formatNativeReplyPreview(telemetry.error);
     }
-    if (this.nativeVisible && this.isNativePanelAvailable() && !this.closing) {
-      void this.pushNativeSync({ visible: true });
+    if (!this.nativeVisible || this.closing || !this.deps.nativePanel?.available) return;
+    // Meter packets cannot open or reconfigure a window. Keep policy, locale
+    // and geometry reads off the 50 ms audio path.
+    if (previous && (telemetry.phase === 'active' || telemetry.phase === 'dictating')
+      && previous.phase === telemetry.phase && previous.muted === telemetry.muted
+      && previous.activity === telemetry.activity && previous.slowConnection === telemetry.slowConnection
+      && previous.dictationText === telemetry.dictationText && !telemetry.error && !previous.error) {
+      if (this.currentForm === 'collapsed' && previous.transcript !== telemetry.transcript) {
+        if (!this.nativeReplyText) {
+          const text = telemetry.transcript?.trim();
+          this.pushNativeAnswer(text && text !== this.clearedTranscript ? text : '');
+        }
+        return;
+      }
+      if (previous.transcript === telemetry.transcript && telemetry.bars?.length === 12 && Number.isFinite(telemetry.audioLevel)) {
+        this.track(Promise.resolve(this.deps.nativePanel.sync({
+          visible: true, meterOnly: true, audioLevel: telemetry.audioLevel, bars: telemetry.bars,
+        })).catch(error => this.deps.log(errorText(error))));
+        return;
+      }
     }
+    if (this.isNativePanelAvailable()) void this.pushNativeSync({ visible: true });
   }
   nativeVoiceSnapshot(): NativeCompanionVoiceTelemetry | undefined {
     return this.nativeVoiceTelemetry;
   }
-  handleNativeMoved(offset: QuickInputPositionOffset): void {
-    if (!Number.isFinite(offset.xRatio) || !Number.isFinite(offset.yRatio)) return;
-    this.deps.savePositionOffset?.(this.lastMode, {
-      xRatio: Math.max(0, Math.min(1, offset.xRatio)),
-      yRatio: Math.max(0, Math.min(1, offset.yRatio)),
-      ...(offset.anchor === 'left' || offset.anchor === 'center' || offset.anchor === 'right' ? { anchor: offset.anchor } : {}),
-    });
+  beginNativeInput(): void {
+    this.clearedTranscript = this.nativeVoiceTelemetry?.transcript?.trim();
+    this.nativeReplyText = '';
+    this.deps.onNativeInputStart?.();
+    if (this.nativeVisible && !this.closing) void this.pushNativeSync({ visible: true });
+  }
+  private pushNativeAnswer(replyText: string): void {
+    if (!this.deps.nativePanel?.available) return;
+    this.track(Promise.resolve(this.deps.nativePanel.sync({ visible: true, answerOnly: true, replyText }))
+      .catch(error => this.deps.log(errorText(error))));
   }
   setNativeReplyText(text: string): void {
-    this.nativeReplyText = formatNativeReplyPreview(text);
-    if (this.isNativePanelAvailable() && this.nativeVisible && !this.closing) {
+    const next = formatNativeReplyPreview(text);
+    if (next === this.nativeReplyText) return;
+    this.nativeReplyText = next;
+    if (!this.nativeVisible || this.closing || !this.deps.nativePanel?.available) return;
+    if (this.currentForm === 'collapsed') {
+      this.pushNativeAnswer(next);
+    } else if (this.isNativePanelAvailable()) {
       void this.pushNativeSync({ visible: true });
     }
   }
@@ -1186,6 +1249,8 @@ export class QuickInputRuntime {
     if (!text) return Promise.resolve({ ok: false, error: 'empty' });
     if (text.length > 8000) return Promise.resolve({ ok: false, error: 'too-long' });
     if (this.nativeSubmitting) return Promise.resolve({ ok: false, error: 'quick-input-submit-busy' });
+    this.deps.interruptSpeech?.();
+    this.beginNativeInput();
     const id = this.nativeRetry?.text === text ? this.nativeRetry.id : randomUUID();
     const abort = new AbortController();
     this.nativeRetry = { text, id };
@@ -1223,6 +1288,7 @@ export class QuickInputRuntime {
         const launched = await this.deps.submitCompanionBackground({ text, submissionId: id }, abort.signal);
         if (abort.signal.aborted) throw new Error('quick-input-cancelled');
         this.nativeRetry = undefined;
+        if (!this.nativeDraftText) this.currentForm = 'collapsed';
         if (launched.feedback) this.nativeReplyText = launched.feedback;
         return {
           ok: true,

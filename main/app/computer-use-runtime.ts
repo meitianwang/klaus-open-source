@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { petAppshot } from '../pets/appshot';
+import type { RealtimeVideoFrame } from '../pets/realtime';
 import type { Json } from '../ipc/contract';
 import type { ChannelRegistry } from '../ipc/registry';
 import { registerComputerUseSettingsHandlers } from '../ipc/handlers/computer-use';
@@ -49,7 +50,7 @@ import { ScreenGuideService } from '../services/computer-use/screen-guide';
 import { InPlaceConfirmCoordinator } from '../services/computer-use/in-place-confirm';
 import { SoftYieldController } from '../services/computer-use/soft-yield';
 import { ComputerUseUserYieldWatcher } from '../services/computer-use/user-yield-watch';
-import { storeBytes } from '../services/media';
+import { storeBytes, storeScreenshotCopy } from '../services/media';
 import { HostMcpServer, type HostMcpCallContext } from '../services/mcp/host-server';
 import { RecordingConnector, RECORDING_TOOLS } from '../services/recording/connector';
 import type { RecordingCommand } from '../services/recording/helper';
@@ -79,6 +80,7 @@ import type { QuickInputTurnReceipt } from './quick-input';
 export interface ComputerUseRuntimeDependencies {
   configRoot: string;
   command?: ComputerUseHelperCommand;
+  backgroundHostExecutable?: string;
   recordingCommand?: RecordingCommand;
   currentTurn(sessionId: string): string | undefined;
   pip(): PipService | undefined;
@@ -102,6 +104,8 @@ export interface ComputerUseRuntimeDependencies {
   isSelfCompanionFocused?(): boolean;
   /** Returns true when the top-center Screen Companion island is visible and owns the single active-control status and stop affordance. */
   isCompanionIslandVisible?(): boolean;
+  isCompanionVoiceBusy?(): boolean;
+  canConfirmByVoice?(sessionId: string): boolean;
   /** Returns true when the macOS native glass companion panel is owning the Screen Companion UI (0 auxiliary Electron renderers). */
   isNativeCompanionPanelActive?(): boolean;
   /** Returns true when the native glass companion panel's inline composer is currently expanded for virtual typing. */
@@ -161,7 +165,7 @@ export interface ComputerUseRuntimeDependencies {
     label?: string;
   }): void;
   /** Invoked when the standalone native hotkey daemon delivers a live or cold-start wakeup trigger. */
-  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void;
+  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void | Promise<void>;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -169,6 +173,7 @@ const object = (value: unknown): Record<string, unknown> => value && typeof valu
 /** Read-only toolset exposed when Screen Companion is enabled without full Computer Use control. */
 const COMPANION_READONLY_TOOLS = new Set([
   'get_desktop_screenshot',
+  'inspect',
   'show_screen_guide',
   'clear_screen_guide',
   'write_task_note',
@@ -208,6 +213,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const native: NativeComputerUse = new NativeComputerUse({
     command: deps.command,
     autoUnlockEnabled: (): boolean => policy.autoUnlockEnabled(),
+    canStartPermissionGuide: (): boolean => !closing && !overlayOwner && !yieldBarOwner
+      && !activeCompanionSessionId && !turns.size && !background.size && !dslOwners.size
+      && !deltaStreamStartFlight && !deltaFrameStream.isActive() && !foregroundWatchRequested
+      && !deps.isCompanionVoiceBusy?.() && !deps.isCompanionIslandVisible?.()
+      && ![...owners.keys()].some(id => deps.currentTurn(id) || connector.activeControlSummary(id)?.paused),
     onVirtualKey: event => { deps.onVirtualKey?.(event); },
     onCompanionGesture: event => { deps.onCompanionGesture?.(event); },
     onOverlayAction: event => { nativeOverlayRef?.dispatchAction(event); },
@@ -239,6 +249,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const deltaFrameStream = new DeltaFrameStreamController(backend);
   deltaFrameStreamRef = deltaFrameStream;
   let deltaStreamStartFlight: Promise<void> | undefined;
+  let nativeVideoSession: string | undefined;
   const startCompanionDeltaStream = (sessionId: string): Promise<void> => {
     if (closing || process.platform !== 'darwin' || !backend.availability().available) {
       return Promise.resolve();
@@ -254,8 +265,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (deltaStreamStartFlight) return deltaStreamStartFlight;
     const flight = deltaFrameStream.start({
       streamId: `companion:${sessionId}`,
-      activeFps: 30,
-      includeImage: true,
+      // This stream primes a still or feeds a 2 Hz video subscriber. Action
+      // observations use their own capture path and configured refresh rate.
+      activeFps: Math.min(6, policy.get().companionCaptureFps ?? 30),
+      maxWidth: 1024,
+      includeImage: nativeVideoSession !== sessionId,
+      nativeVideo: nativeVideoSession === sessionId,
     }).then(() => {
       deps.log('delta-frame-stream', `started streamId=companion:${sessionId}`);
     }).catch(err => {
@@ -274,6 +289,104 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }).catch(err => {
       deps.log('delta-frame-stream', `stop failed: ${String(err)}`);
     });
+  };
+  // The call, not a single delegated task, owns this subscription. Keep a
+  // single pending wakeup and read the newest frame only when ready to send.
+  let videoSessionId: string | undefined;
+  const subscribeCompanionVideo = (sessionId: string, send: (frame: RealtimeVideoFrame) => Promise<void>): (() => void) => {
+    videoSessionId = sessionId;
+    const streamId = randomUUID();
+    let seq = 0;
+    let disposed = false;
+    let sending = false;
+    let pending = false;
+    let nextSend = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const allowed = (): boolean => !disposed && !closing && videoSessionId === sessionId
+      && !deps.computerUseRefusal?.(sessionId) && !yieldBarOwner && policy.get().companionEnabled
+      && (screen?.getAllDisplays?.().length ?? 1) <= 1;
+    const flush = async (): Promise<void> => {
+      nextSend = performance.now() + 500;
+      const frame = deltaFrameStream.getFreshFrame();
+      if (!frame?.imageBase64 || frame.mimeType !== 'image/jpeg' || frame.imageBase64.length > 512 * 1024
+        || frame.streamId !== 'companion:' + sessionId || !allowed()) return;
+      const foreground = await connector.captureForegroundContext(frame);
+      const latest = deltaFrameStream.getFreshFrame();
+      if (!foreground || !latest || !allowed() || latest.streamId !== frame.streamId
+        || latest.foregroundPid !== frame.foregroundPid || latest.windowId !== frame.windowId
+        || latest.displayId !== frame.displayId || Date.now() - frame.capturedAtMs > 1500) return;
+      await send({
+        streamId,
+        seq: ++seq,
+        capturedAtMs: Math.trunc(frame.capturedAtMs),
+        imageBase64: frame.imageBase64,
+        keyframe: frame.isKeyframe,
+      });
+    };
+    const schedule = (): void => {
+      if (disposed || timer) return;
+      if (sending) { pending = true; return; }
+      timer = setTimeout(() => {
+        timer = undefined;
+        sending = true;
+        void flush().catch(() => {
+          if (!disposed) deps.log('delta-frame-stream', 'Realtime frame delivery failed');
+        }).finally(() => {
+          sending = false;
+          if (pending) { pending = false; schedule(); }
+        });
+      }, Math.max(0, nextSend - performance.now()));
+    };
+    const unsubscribe = deltaFrameStream.subscribe(schedule);
+    void startCompanionDeltaStream(sessionId).then(schedule);
+    return () => {
+      disposed = true;
+      if (videoSessionId === sessionId) videoSessionId = undefined;
+      if (timer) clearTimeout(timer);
+      unsubscribe();
+    };
+  };
+  // The host sees only a one-use handle. The pixels stay in the capture process.
+  const canStreamScreen = (sessionId: string) => !closing && nativeVideoSession === sessionId
+    && !deps.computerUseRefusal?.(sessionId) && !yieldBarOwner && policy.get().companionEnabled
+    && policy.isCompanionSession(sessionId);
+  const subscribeScreenVideo = (sessionId: string, send: (ticket: string) => Promise<boolean>): (() => void) => {
+    let disposed = false;
+    let flushing = false;
+    let pending = false;
+    const allowed = () => !disposed && canStreamScreen(sessionId);
+    const flush = async (): Promise<void> => {
+      if (flushing) { pending = true; return; }
+      flushing = true;
+      try {
+        const frame = deltaFrameStream.getFreshFrame(1500, true);
+        if (!frame?.videoTicket || frame.windowId || frame.streamId !== 'companion:' + sessionId || !allowed()) return;
+        const display = screen?.getAllDisplays?.().find(item => item.id === frame.displayId);
+        if (!display || !await connector.captureForegroundContext(frame)) return;
+        if (!allowed() || deltaFrameStream.getFreshFrame(1500, true) !== frame) return;
+        if (await send(frame.videoTicket) && allowed()) connector.primeCompanionFrame(sessionId, frame, display.bounds);
+      } catch {
+        if (!disposed) deps.log('delta-frame-stream', 'Screen frame delivery failed');
+      } finally {
+        flushing = false;
+        if (pending && !disposed) { pending = false; void flush(); }
+      }
+    };
+    nativeVideoSession = sessionId;
+    const unsubscribe = deltaFrameStream.subscribe(() => { void flush(); });
+    void stopCompanionDeltaStream().then(async () => {
+      if (!allowed()) return;
+      await startCompanionDeltaStream(sessionId);
+      if (allowed()) await flush();
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unsubscribe();
+      if (nativeVideoSession === sessionId) {
+        nativeVideoSession = undefined;
+        void stopCompanionDeltaStream();
+      }
+    };
   };
   const dslOwners = new Map<string, string>();
   const streamingDslExecutor = new StreamingDslExecutor({
@@ -318,7 +431,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         riskCategory: 'explicit',
         targetPoint: { x: typeof p.x === 'number' ? p.x : 480, y: typeof p.y === 'number' ? p.y : 320 },
         timeoutMs: typeof p.timeoutMs === 'number' ? p.timeoutMs : 5000,
-        mode: envelope.action.kind === 'confirm' ? 'pacing' : 'confirm',
+        mode: envelope.action.kind === 'confirm' && p.review !== true ? 'pacing' : 'confirm',
         autoApproveOnTimeout: false,
         signal,
       });
@@ -330,6 +443,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
   });
   let hotkeyDaemonSupervisor: HotkeyDaemonSupervisor | undefined;
+  let hotkeyChange = Promise.resolve();
+  function serializeHotkeyChange<T>(change: () => Promise<T>): Promise<T> {
+    const next = hotkeyChange.then(change);
+    hotkeyChange = next.then(() => {}, () => {});
+    return next;
+  }
   const owners = new Map<string, Owner>(), turns = new Map<string, string>(), background = new Set<Promise<unknown>>();
   const lastCompanionSteerAt = new Map<string, number>();
   const lastReceiptsBySession = new Map<string, QuickInputTurnReceipt>();
@@ -527,6 +646,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           args: op === 'borrow' ? { symbolicId } : { symbolicId, enabled: enabled !== false },
         }, AbortSignal.timeout(1500));
         const row = res && typeof res === 'object' ? res as Record<string, unknown> : {};
+        if (row.ok !== true) deps.log('symbolic-hotkey', 'Native ' + op + ' failed: ' + String(row.cgError ?? 'unavailable'));
         return {
           ok: row.ok === true,
           wasEnabled: typeof row.wasEnabled === 'boolean' ? row.wasEnabled : undefined,
@@ -534,6 +654,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           ...(row.ok !== true ? { error: `Native symbolic hotkey ${op} failed (${String(row.backend ?? row.cgError ?? 'unknown')})` } : {}),
         };
       } catch (error) {
+        deps.log('symbolic-hotkey', String(error));
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
     });
@@ -541,6 +662,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }
   const diagnostics = new ComputerUseDiagnosticsCollector(deps.configRoot);
   const diagnosticsHud = new ComputerUseDiagnosticsHud({
+    nativeOverlay,
     language: () => resolvedLanguage(),
     log: message => deps.log('computer-use-diagnostics-hud', message),
   });
@@ -572,10 +694,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     policy.markCompanionSession(id);
   }
   const desktopCanvases = new DesktopCanvasWindowManager({
+    nativeOverlay,
     log: message => deps.log('desktop-canvas-windows', message),
     allowCapture: () => policy.get().companionAllowModelSeeUi,
   });
   const companionNotesWindow = new CompanionNotesWindow({
+    nativeOverlay,
     log: message => deps.log('companion-notes-window', message),
     getState: () => {
       const current = policy.get();
@@ -634,8 +758,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     return typeof lang === 'string' && lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   };
   let cursorDepartedTurn: string | undefined;
-  let virtualInputRoutingActive = false;
-  let virtualInputRoutingSeq = 0;
   const resolveIslandOrigin = (): { x: number; y: number } => {
     try {
       const displays = screenGuideOverlay.displays();
@@ -648,39 +770,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       }
     } catch { /* headless fallback */ }
     return { x: 720, y: 38 };
-  };
-  const setVirtualInputRoutingNative = (enabled: boolean): void => {
-    if (process.platform !== 'darwin' || !backend.availability().available) {
-      virtualInputRoutingActive = false;
-      diagnostics.recordVirtualInputRouting(false);
-      return;
-    }
-    if (virtualInputRoutingActive === enabled) return;
-    virtualInputRoutingActive = enabled;
-    diagnostics.recordVirtualInputRouting(enabled);
-    const seq = ++virtualInputRoutingSeq;
-    void native.request({
-      resourceId: 'virtual-input-router',
-      operationId: randomUUID(),
-      generation: 1,
-      sequence: seq,
-      method: 'setVirtualInputRouting',
-      args: { enabled },
-    }, AbortSignal.timeout(1500)).catch(err => {
-      deps.log('virtual-input-router', `setVirtualInputRouting(${enabled}) failed: ${String(err)}`);
-    });
-  };
-  const syncVirtualInputRouting = (): void => {
-    const controlFocusLock = Boolean(overlayOwner)
-      && !yieldBarOwner
-      && Boolean(overlayOwner && policy.isCompanionSession(overlayOwner))
-      && policy.get().companionFocusLock === true;
-    // When the macOS native non-activating NSPanel is available, focus isolation is
-    // enforced natively by NSWindowStyleMaskNonactivatingPanel and inline typing uses
-    // hybrid-focus NSTextInputClient; never arm the global kCGHIDEventTap VirtualInputRouter
-    // on top of it so neither other apps nor the native IME view ever have keystrokes swallowed.
-    const want = !closing && !nativeOverlay.available && controlFocusLock;
-    setVirtualInputRoutingNative(want);
   };
   const syncWorkspaceSettings = (): void => {
     const current = policy.get();
@@ -860,6 +949,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     language: () => deps.language?.(),
     log: message => deps.log('computer-use-confirm-card', message),
     isVoiceConfirmSurfaceFocused: () => deps.isSelfCompanionFocused?.() === true,
+    canConfirmByVoice: deps.canConfirmByVoice,
     nativeOverlay,
     onDecision: (requestId, decision, method) => {
       confirmCoordinator.respond(requestId, decision, method);
@@ -873,6 +963,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       confirmCard.dismiss(requestId);
     },
     displays: () => confirmCard.displays(),
+    voicePromptVisible: requestId => !nativeOverlay?.available || confirmCard.voicePromptVisible(requestId),
     convertPoint: (point, space) => confirmCard.convertPoint(point, space),
     onStateChange: () => { deps.onControlStateChange?.(); },
   });
@@ -918,6 +1009,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   const audio = new ComputerUseAudioRecorder({ command: deps.command, root: join(deps.configRoot, 'computer-use-audio'),
     available: () => native.audioAvailable(), log: message => deps.log('computer-use-audio', message) });
   syncWorkspaceSettings();
+  let pendingScreenshots = Promise.resolve();
   const connector = new ComputerUseConnector({ policy, backend,
     onActionStarted: deps.onActionStarted,
     screenGuide,
@@ -972,6 +1064,13 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     openUrl: async url => {
       await shell.openExternal(url);
     },
+    inspectDisplays: () => {
+      const primary = screen.getPrimaryDisplay().id;
+      const pointer = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id;
+      return screen.getAllDisplays().map(({ id, bounds }) => ({
+        display_id: id >>> 0, bounds, primary: id === primary, pointer: id === pointer,
+      }));
+    },
     onLedgerEntry: entry => { actionLedger.record(entry); },
     taskNotes,
     sessionArchive,
@@ -986,6 +1085,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     refusal: sessionId => deps.computerUseRefusal?.(sessionId),
     saveScreenshot: (data, mime) => storeBytes(Buffer.from(data, 'base64'), mime, deps.configRoot),
+    queueCompanionScreenshot: (data, mime) => {
+      pendingScreenshots = pendingScreenshots
+        .then(() => storeScreenshotCopy(Buffer.from(data, 'base64'), mime, deps.configRoot))
+        .catch(error => deps.log('computer-use-screenshot', String(error)));
+    },
     audio: { start: (id, ms, signal) => audio.start(id, ms, signal), stop: (id, signal) => audio.stop(id, signal) },
     beginOperation: id => deps.pip()?.beginOperation(id),
     approvedWindow: async (id, epoch, surface, signal) => {
@@ -998,7 +1102,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
   });
   connectorRef = connector;
-  const overlay = new ComputerUseOverlay({ language: () => deps.language?.(), log: message => deps.log('computer-use-overlay', message) });
+  const overlay = new ComputerUseOverlay({ nativeOverlay, language: () => deps.language?.(), log: message => deps.log('computer-use-overlay', message) });
   // The banner belongs to the session whose call armed it, independent of whether the
   // escape watch itself could arm; that session's turn end or release hides it.
   let lastShownReceiptKey = '';
@@ -1012,37 +1116,34 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const state = currentControlState();
     const isControl = state.mode === 'control-companion';
     const active = isControl || voicePhase === 'listening' || voicePhase === 'speaking';
-    if (quickInputOpen) {
-      // When the native AppKit glass panel owns the companion island, QuickInputRuntime
-      // manages islandPanel directly (never hide it out from under itself). When the legacy
-      // Electron quick-input popover is open, hide the collapsed native island to avoid overlap.
-      if (!nativePanelActive) {
-        void nativeOverlay.companionIsland({ visible: false });
-      }
+    const receipt = state.lastReceipt;
+    const expanded = deps.isNativeCompanionComposerActive?.() === true;
+    if (quickInputOpen && !nativePanelActive) {
+      void nativeOverlay.companionIsland({ visible: false });
       return;
     }
-    if (!active) {
-      if (deps.syncNativeCompanionIsland) {
-        deps.syncNativeCompanionIsland({ visible: false });
-      } else {
-        void nativeOverlay.companionIsland({ visible: false });
-      }
-      if (state.lastReceipt) {
-        const receiptKey = `${state.lastReceipt.completedAt}:${state.lastReceipt.stepCount}:${state.lastReceipt.summaryText}`;
-        if (receiptKey !== lastShownReceiptKey) {
-          lastShownReceiptKey = receiptKey;
+    if (!quickInputOpen && !active) {
+      if (deps.syncNativeCompanionIsland) deps.syncNativeCompanionIsland({ visible: false });
+      else void nativeOverlay.companionIsland({ visible: false });
+    }
+    if (receipt && receipt.stepCount > 0 && policy.isCompanionSession(receipt.sessionId)) {
+      const key = JSON.stringify([receipt.sessionId, receipt.completedAt, receipt.stepCount]);
+      if (key !== lastShownReceiptKey) {
+        lastShownReceiptKey = key;
+        if (!expanded && !deps.isCompanionVoiceBusy?.()) {
           void nativeOverlay.receiptCard({
             visible: true,
-            title: `${state.lastReceipt.stepCount} steps · ${(state.lastReceipt.totalDurationMs / 1000).toFixed(1)}s`,
-            summary: state.lastReceipt.summaryText || state.lastReceipt.appName || 'Completed',
-            foldProgress: 1,
-            animate: true,
-            autoDismissMs: 5000,
+            title: resolvedLanguage() === 'zh'
+              ? `${receipt.stepCount} 步 · ${(receipt.totalDurationMs / 1000).toFixed(1)} 秒`
+              : `${receipt.stepCount} ${receipt.stepCount === 1 ? 'step' : 'steps'} · ${(receipt.totalDurationMs / 1000).toFixed(1)}s`,
+            summary: receipt.summaryText || receipt.appName || (resolvedLanguage() === 'zh' ? '已完成' : 'Completed'),
+            foldProgress: 1, animate: true, autoDismissMs: 5000,
           });
         }
       }
       return;
     }
+    if (quickInputOpen || !active) return;
     const phase = state.status === 'paused'
       ? 'paused'
       : voicePhase === 'listening'
@@ -1062,6 +1163,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         form: 'collapsed',
         phase,
         label,
+        companionModelSpeed: state.companionModelSpeed,
         audioLevel: voicePhase === 'listening' ? 0.65 : voicePhase === 'speaking' ? 0.52 : 0.28,
         animate: phase === 'listening' || phase === 'thinking',
       });
@@ -1069,7 +1171,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   };
   const syncControlBannerVisibility = (): void => {
     const islandVisible = deps.isCompanionIslandVisible?.() === true;
-    syncVirtualInputRouting();
     if (nativeOverlay.available) {
       // On macOS with the native AppKit/Metal overlay active, never spawn overlapping
       // transparent Electron BrowserWindows for yieldBar or control banner; route both
@@ -1124,7 +1225,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }
     if (yieldBarOwner?.sessionId === id) { yieldBarOwner = undefined; yieldBar.hide(); changed = true; }
     if (changed) {
-      syncVirtualInputRouting();
       deps.onControlStateChange?.();
       scheduleIdleOverlayDisposal();
     }
@@ -1151,7 +1251,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     confirmCoordinator.cancelSession(sessionId, 'cancel');
     cursorDepartedTurn = undefined;
     aiCursorOverlay.returnToIsland(resolveIslandOrigin());
-    setVirtualInputRoutingNative(false);
     void userYieldWatcher.stop();
     if (deltaFrameStream.isActive()) {
       void deltaFrameStream.pause().catch(() => {});
@@ -1529,7 +1628,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       case 'confirm_allow':
       case 'confirm_deny': {
         const allow = matched.kind === 'confirm_allow';
-        const resolved = confirmCoordinator.resolveByVoice(allow ? 'allow' : 'deny');
+        const owner = payload.sessionId ?? targetSessionId;
+        const resolved = !isPretranscription && owner && confirmCoordinator.resolveByVoice(allow ? 'allow' : 'deny', owner);
         if (!resolved) return { handled: false, action: matched.kind, reason: 'no-target' };
         recordPretranscriptionIfNeeded(true);
         return {
@@ -1565,6 +1665,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     }
   };
   const yieldBar = new ComputerUseYieldBar({
+    nativeOverlay,
     language: () => deps.language?.(),
     log: message => deps.log('computer-use-yield-bar', message),
     onResume: () => { resumeActiveControl(); },
@@ -1587,7 +1688,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
-      setVirtualInputRoutingNative(false);
       void escapeWatcher.stop();
       void userYieldWatcher.stop();
       deps.onControlStateChange?.();
@@ -1610,7 +1710,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       connector.stopTurn(sessionId, turnId, relocked ? LOCK_PAUSE_MESSAGES.relocked : LOCK_PAUSE_MESSAGES.relockFailed);
       overlayOwner = undefined; overlayTurn = undefined; yieldBarOwner = undefined;
       overlay.hide(); yieldBar.hide();
-      setVirtualInputRoutingNative(false);
       void lockedUseWatcher.stop();
       void userYieldWatcher.stop();
       deps.onControlStateChange?.();
@@ -1681,7 +1780,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         throw error;
       } finally {
         const row = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {};
-        telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.toolCalled, toolName: name,
+        if (name !== 'inspect') telemetry.record({ event: COMPUTER_USE_TELEMETRY_EVENTS.toolCalled, toolName: name,
           durationMs: Math.round(performance.now() - started), terminalStatus,
           errorPresent: terminalStatus !== 'completed', sessionId: context.sessionId, turnId: context.turnId,
           ...(typeof row.app === 'string' ? { app: row.app } : {}) });
@@ -1707,7 +1806,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     // Read-only screen guide overlays never inject input and must not trigger
     // the active-control banner. Any already-armed Escape watch still clears
     // them immediately through onEscape and connector.stopTurn.
-    if (name === 'show_screen_guide' || name === 'clear_screen_guide' || name === 'write_task_note' || name === 'read_task_notes') {
+    if (name === 'inspect' || name === 'show_screen_guide' || name === 'clear_screen_guide' || name === 'write_task_note' || name === 'read_task_notes') {
       return connector.call(name, args, context);
     }
     // The in-use banner and physical watchers share the turn's lifetime; an
@@ -1924,14 +2023,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }
   nativeOverlay.onAction(ev => {
     if (ev.surface === 'receiptCard' && (ev.action === 'dismiss' || ev.action === 'autoDismiss')) {
-      const latest = currentControlState().lastReceipt;
-      if (latest) {
-        lastShownReceiptKey = `${latest.completedAt}:${latest.stepCount}:${latest.summaryText}`;
-      }
+      deps.onControlStateChange?.();
       return;
     }
     if (ev.surface !== 'companionIsland') return;
-    if (ev.action === 'stop') {
+    if (ev.action === 'setSpeed' && ev.companionModelSpeed && !closing) {
+      report((async () => {
+        await policy.setWorkspaceOptions({ companionModelSpeed: ev.companionModelSpeed });
+        if (!closing) deps.onControlStateChange?.();
+      })());
+    } else if (ev.action === 'stop') {
       stopActiveControl();
     } else if (ev.action === 'pause') {
       const sid = resolveActiveControlSession();
@@ -1943,10 +2044,28 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   });
   return {
     policy, recording, actionLedger, taskNotes, sessionArchive, diagnostics, quotaGuard, fastTrack, nativeOverlay,
+    openVoiceChannel: native.openVoiceChannel.bind(native),
     syncNativeCompanionIsland(options?: { voicePhase?: 'idle' | 'listening' | 'speaking' }): void {
       syncNativeIslandInternal(options);
     },
+    clearCompanionReceipt(sessionId?: string): void {
+      if (sessionId) lastReceiptsBySession.delete(sessionId);
+      if (latestReceipt) lastReceiptsBySession.delete(latestReceipt.sessionId);
+      latestReceipt = undefined;
+      if (nativeOverlay.available) void nativeOverlay.receiptCard({ visible: false });
+    },
+    releaseCompanionCapture(): void {
+      void stopCompanionDeltaStream();
+      native.invalidateCapture();
+    },
     controlState: currentControlState,
+    hasVoiceReview(sessionId: string): boolean { return confirmCoordinator.activeSessionId === sessionId; },
+    beginVoiceInput(sessionId: string, itemId?: string): void {
+      if (deps.canConfirmByVoice?.(sessionId)) confirmCoordinator.beginVoiceInput(sessionId, itemId);
+    },
+    finishVoiceInput(sessionId: string, transcript: string, itemId?: string): boolean {
+      return confirmCoordinator.finishVoiceInput(sessionId, deps.canConfirmByVoice?.(sessionId) ? transcript : '', itemId);
+    },
     fastCommand: dispatchFastCommand,
     pauseTurn(requestedSessionId?: string): boolean {
       const targetSessionId = resolveActiveControlSession(requestedSessionId);
@@ -2023,9 +2142,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     setUserBusy(next: { composing?: boolean; menuOpen?: boolean }): void {
       softYield.setUserBusy(next);
     },
-    setVirtualInputRouting(enabled: boolean): void {
-      setVirtualInputRoutingNative(enabled);
-    },
     preemptPendingActions(
       sessionId: string,
       turnId?: string,
@@ -2041,6 +2157,12 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return connector.preemptBatch(sessionId, turnId) || cancelledDsl > 0;
     },
     deltaFrameStream,
+    subscribeCompanionVideo,
+    subscribeScreenVideo,
+    async refreshScreenVideo(sessionId: string): Promise<void> {
+      if (!canStreamScreen(sessionId) || !deltaFrameStream.isActive() || deltaFrameStream.isPaused()) return;
+      await deltaFrameStream.update({ forceKeyframe: true });
+    },
     ensureCompanionDeltaStream(sessionId: string): Promise<void> {
       return startCompanionDeltaStream(sessionId);
     },
@@ -2085,18 +2207,26 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return handled;
     },
     async startHotkeyDaemon(options?: { stateDir?: string; hotkey?: string }): Promise<HotkeyDaemonStatus | null> {
-      if (process.platform !== 'darwin' || !deps.command?.executable) return null;
-      if (!hotkeyDaemonSupervisor) {
-        hotkeyDaemonSupervisor = new HotkeyDaemonSupervisor({
-          helperExecutable: deps.command.executable,
+      const helperExecutable = deps.command?.executable;
+      if (process.platform !== 'darwin' || !helperExecutable) return null;
+      return serializeHotkeyChange(async () => {
+        if (closing) return null;
+        const hotkey = options?.hotkey ?? 'Alt+Space';
+        const language = resolvedLanguage();
+        if (hotkeyDaemonSupervisor?.matches(hotkey, language)) return hotkeyDaemonSupervisor.status();
+        await hotkeyDaemonSupervisor?.stop();
+        hotkeyDaemonSupervisor = undefined;
+        const supervisor = new HotkeyDaemonSupervisor({
+          helperExecutable, hostExecutable: deps.backgroundHostExecutable,
           stateDir: options?.stateDir ?? join(deps.configRoot, 'hotkey-daemon'),
-          hotkey: options?.hotkey ?? 'Alt+Space',
-          onHotkeyTriggered: event => {
+          hotkey, language,
+          onHotkeyTriggered: async event => {
+            if (closing) return;
             deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart}`);
             if (deps.onCompanionHotkeyTriggered) {
-              deps.onCompanionHotkeyTriggered(event);
+              await deps.onCompanionHotkeyTriggered(event);
             } else {
-              void deps.openCompanion?.().catch(() => {});
+              await deps.openCompanion?.();
             }
           },
           onBorrowedRecoveryNeeded: async () => {
@@ -2104,19 +2234,30 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           },
           log: deps.log,
         });
-      }
-      await hotkeyDaemonSupervisor.start();
-      return hotkeyDaemonSupervisor.status();
+        await supervisor.start();
+        hotkeyDaemonSupervisor = supervisor;
+        return supervisor.status();
+      });
     },
     async stopHotkeyDaemon(): Promise<void> {
-      if (!hotkeyDaemonSupervisor) return;
-      await hotkeyDaemonSupervisor.stop();
-      hotkeyDaemonSupervisor = undefined;
+      await serializeHotkeyChange(async () => {
+        if (hotkeyDaemonSupervisor) {
+          await hotkeyDaemonSupervisor.stop();
+          hotkeyDaemonSupervisor = undefined;
+        } else if (deps.backgroundHostExecutable && deps.command?.executable) {
+          // A policy or shortcut can change while the app is closed.
+          await new HotkeyDaemonSupervisor({
+            helperExecutable: deps.command.executable, hostExecutable: deps.backgroundHostExecutable,
+            stateDir: join(deps.configRoot, 'hotkey-daemon'),
+          }).stopParked();
+        }
+      });
     },
     hotkeyDaemonStatus(): HotkeyDaemonStatus | null {
       return hotkeyDaemonSupervisor?.status() ?? null;
     },
     recordVoiceSoftYield(sessionId: string, turnId?: string, quietMs = 1800): boolean {
+      if (confirmCoordinator.activeSessionId === sessionId) return false;
       const target = resolveActiveControlSession(sessionId);
       if (!target) return false;
       const state = currentControlState(target);
@@ -2180,7 +2321,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       windowTitle?: string;
     } | undefined> {
       const fresh = deltaFrameStream.getFreshFrame(1500);
-      if (fresh && fresh.imageBase64) {
+      // A single delta stream has no overview strip. Request a composite on multi-display desktops.
+      if (fresh && fresh.imageBase64 && (screen?.getAllDisplays?.().length ?? 1) <= 1) {
         // Re-read policy and full foreground identity at use time, even when
         // the stream has not produced another frame since a policy change.
         const foreground = await connector.captureForegroundContext(fresh);
@@ -2306,6 +2448,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         if (event.type === 'stream_mode' && event.mode === 'requesting' && turn) {
           if (prior && prior !== turn) mcp.cancelTurn(id, prior); turns.set(id, turn);
           if (policy.isCompanionSession(id)) {
+            if (nativeOverlay.available) void nativeOverlay.receiptCard({ visible: false });
             companionReplyBuffers.set(id, '');
             lastReceiptsBySession.delete(id);
             latestReceipt = undefined;
@@ -2319,7 +2462,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           activeStepLabels.delete(id);
           const wasCompanion = activeCompanionSessionId === id || policy.isCompanionSession(id);
           if (activeCompanionSessionId === id) activeCompanionSessionId = undefined;
-          if (wasCompanion) {
+          if (wasCompanion && !videoSessionId) {
             void stopCompanionDeltaStream();
           }
           quotaGuard.stopSession(id);
@@ -2336,7 +2479,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             const rawReply = stripCompanionActionDsl(companionReplyBuffers.get(id) ?? '').replace(/\s+/g, ' ').trim();
             companionReplyBuffers.delete(id);
             const summaryText = rawReply ? rawReply.slice(0, 240) : undefined;
-            const rawReceipt = actionLedger.summarizeTurnReceipt(id, turn);
+            const rawReceipt = actionLedger.summarizeTurnReceipt(id, turn, wasCompanion);
             const ledgerRows = actionLedger.list({ sessionId: id, limit: 1 });
             const canUndo = Boolean(ledgerRows[0] && ledgerRows[0].undoHint !== 'none');
             const receipt: QuickInputTurnReceipt | undefined = rawReceipt
@@ -2376,6 +2519,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           void sessionArchive.stopVideoSegment(id);
           escapeWatcher.stopFor(id); lockedUseWatcher.stopFor(id); userYieldWatcher.stopFor(id); hideOverlayFor(id);
           deps.onControlStateChange?.();
+          if (wasCompanion && event.type === 'done') syncNativeIslandInternal();
         }
       }
     },
@@ -2390,7 +2534,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         }
       } catch { /* ignore */ }
       setNativeSymbolicHotKeyHandler(null);
-      setVirtualInputRoutingNative(false);
       if (occlusionPollTimer) { clearInterval(occlusionPollTimer); occlusionPollTimer = undefined; }
       foregroundWatchActive = false;
       foregroundListeners.clear();
@@ -2400,13 +2543,15 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
+        await pendingScreenshots;
         if (idleOverlayDisposeTimer) { clearTimeout(idleOverlayDisposeTimer); idleOverlayDisposeTimer = undefined; }
         await deltaFrameStream.stop().catch(() => {});
         streamingDslExecutor.cancelAll('shutdown');
         if (activeCompanionSessionId) {
           void deps.onCancelStreamingDsl?.(activeCompanionSessionId, 'shutdown');
         }
-        await hotkeyDaemonSupervisor?.stop().catch(() => {});
+        await hotkeyChange;
+        await hotkeyDaemonSupervisor?.park().catch(error => deps.log('hotkey-daemon', String(error)));
         hotkeyDaemonSupervisor = undefined;
         await sessionArchive.stopVideoSegment().catch(() => {});
         taskLedger.close();

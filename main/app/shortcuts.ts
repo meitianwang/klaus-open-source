@@ -121,16 +121,6 @@ export function setNativeSymbolicHotKeyHandler(handler: NativeSymbolicHotKeyHand
   nativeSymbolicHotKeyHandler = handler;
 }
 
-function notifySymbolicHotKeysChanged(): void {
-  try {
-    execFileSync('/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings', ['-u'], {
-      timeout: 500,
-      stdio: 'ignore',
-    });
-  } catch {
-    // Best-effort notification for fallback plist updates.
-  }
-}
 
 /**
  * Temporarily borrow a conflicting macOS launcher hotkey while Screen Companion
@@ -149,7 +139,8 @@ export async function borrowConflictingShortcut(
   if (!target) return { ok: false, error: `Unknown shortcut source: ${source}` };
   let previousValue: string | null = null;
   if (!options?.dryRun) {
-    if (source === 'spotlight' && nativeSymbolicHotKeyHandler) {
+    if (source === 'spotlight') {
+      if (!nativeSymbolicHotKeyHandler) return { ok: false, error: 'Native symbolic hotkeys are unavailable.' };
       let nativeRes: NativeSymbolicHotKeyResult;
       try {
         nativeRes = await nativeSymbolicHotKeyHandler('borrow', target.symbolicId ?? 64);
@@ -171,13 +162,7 @@ export async function borrowConflictingShortcut(
         previousValue = null;
       }
       try {
-        if (source === 'spotlight') {
-          execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled false', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
-            timeout: 400,
-            stdio: 'ignore',
-          });
-          notifySymbolicHotKeysChanged();
-        } else if (target.disableArgs.length > 0) {
+        if (target.disableArgs.length > 0) {
           execFileSync('defaults', ['write', target.domain, target.key, ...target.disableArgs], {
             timeout: 400,
             stdio: 'ignore',
@@ -212,28 +197,12 @@ async function restoreSingleRecord(
     return { ok: true };
   }
   try {
-    if (rec.source === 'spotlight' && (rec.previousValue === 'cgs:true' || rec.previousValue === 'cgs:false')) {
-      const restoreEnabled = rec.previousValue === 'cgs:true';
-      if (nativeSymbolicHotKeyHandler) {
-        const res = await nativeSymbolicHotKeyHandler('restore', rec.symbolicId ?? 64, restoreEnabled);
-        if (!res || res.ok !== true) {
-          return { ok: false, error: res?.error || 'Native symbolic hotkey restore failed.' };
-        }
-        return { ok: true };
-      }
-      execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :AppleSymbolicHotKeys:64:enabled ${restoreEnabled ? 'true' : 'false'}`, `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
-        timeout: 400,
-        stdio: 'ignore',
-      });
-      notifySymbolicHotKeysChanged();
-      return { ok: true };
-    }
     if (rec.source === 'spotlight') {
-      execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Set :AppleSymbolicHotKeys:64:enabled true', `${process.env.HOME ?? ''}/Library/Preferences/com.apple.symbolichotkeys.plist`], {
-        timeout: 400,
-        stdio: 'ignore',
-      });
-      notifySymbolicHotKeysChanged();
+      if (!nativeSymbolicHotKeyHandler) return { ok: false, error: 'Native symbolic hotkeys are unavailable.' };
+      // Legacy records were written only for an enabled shortcut.
+      const result = await nativeSymbolicHotKeyHandler('restore', rec.symbolicId ?? 64, rec.previousValue !== 'cgs:false');
+      if (!result?.ok) return { ok: false, error: result?.error || 'Native symbolic hotkey restore failed.' };
+      return { ok: true };
     } else if (rec.previousValue !== null) {
       execFileSync('defaults', ['write', rec.domain, rec.key, '-string', rec.previousValue], {
         timeout: 400,

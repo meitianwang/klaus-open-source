@@ -638,6 +638,7 @@ export function ScreenCompanionSettingsTab() {
   )
 
   const isZh = t('screen_companion_title') === '屏幕协作'
+  const autoListen = companionDefaultInput === 'voice' && companionAutoVoice
 
   return <SettingsPage title={t('screen_companion_title')} subtitle={t('screen_companion_desc')}>
     <section aria-labelledby="screen-companion-enable-title" className={styles.section}>
@@ -692,6 +693,27 @@ export function ScreenCompanionSettingsTab() {
             aria-checked={keepActiveOnHide}
             disabled={!loaded || error || workspaceSaving}
             onClick={() => void updateWorkspaceOptions({ keepActiveOnHide: !keepActiveOnHide })}
+          >
+            <span className={styles.switchThumb} aria-hidden="true" />
+          </button>
+        </div>
+        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-top-level-control="auto-voice">
+          <div className={styles.speedCopy}>
+            <h2 id="screen-companion-auto-voice-title">{t('screen_companion_auto_voice_title')}</h2>
+            <p className={styles.speedDesc}>{t('screen_companion_auto_voice_desc')}</p>
+          </div>
+          <button
+            type="button"
+            id="screen-companion-auto-voice"
+            role="switch"
+            className={styles.switch}
+            aria-labelledby="screen-companion-auto-voice-title"
+            aria-checked={autoListen}
+            disabled={!loaded || error || workspaceSaving}
+            onClick={() => void updateWorkspaceOptions({
+              companionDefaultInput: autoListen ? 'text' : 'voice',
+              companionAutoVoice: !autoListen,
+            })}
           >
             <span className={styles.switchThumb} aria-hidden="true" />
           </button>
@@ -813,151 +835,119 @@ export function ScreenCompanionSettingsTab() {
       </div>
     </section>
 
-    <section aria-labelledby="screen-companion-realtime-title" className={styles.section}>
-      <div className={styles.card} data-screen-companion-realtime-card="true">
-        <div className={styles.speedRow}>
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-realtime-title">{t('screen_companion_realtime_title')}</h2>
-            <p className={styles.speedDesc}>{t('screen_companion_realtime_desc')}</p>
-          </div>
-          <StorageButton onClick={openVoiceSettings}>
-            {t('screen_companion_realtime_open_voice_settings')}
-          </StorageButton>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-companion-realtime-status={realtimeAvailability?.available ? 'ready' : 'fallback'}>
-          <div className={styles.speedCopy}>
-            <strong id="screen-companion-realtime-status">
-              {realtimeAvailability?.available
-                ? t('screen_companion_realtime_status_ready').replace('{source}', formatRealtimeSourceLabel(realtimeAvailability.sourceId, t))
-                : t('screen_companion_realtime_status_fallback')}
-            </strong>
-            {!realtimeAvailability?.available && (
-              <p className={styles.speedDesc}>{t('screen_companion_realtime_status_fallback_desc')}</p>
+    <details className={styles.advancedDetails} data-screen-companion-options="true">
+      <summary className={styles.advancedSummary}>
+        <strong>{isZh ? '语音、指针与权限' : 'Voice, pointer and permissions'}</strong>
+        <span className={styles.advancedChevron} aria-hidden="true">▸</span>
+      </summary>
+      <div className={styles.advancedBody}>
+        <section aria-labelledby="screen-companion-realtime-title" className={styles.section}>
+          <div className={styles.card} data-screen-companion-realtime-card="true">
+            <div className={styles.speedRow}>
+              <div className={styles.speedCopy}>
+                <h2 id="screen-companion-realtime-title">{t('screen_companion_realtime_title')}</h2>
+                <p className={styles.speedDesc}>{t('screen_companion_realtime_desc')}</p>
+              </div>
+              <StorageButton onClick={openVoiceSettings}>
+                {t('screen_companion_realtime_open_voice_settings')}
+              </StorageButton>
+            </div>
+            <div className={`${styles.speedRow} ${styles.prefDivider}`} data-companion-realtime-status={realtimeAvailability?.available ? 'ready' : 'fallback'}>
+              <div className={styles.speedCopy}>
+                <strong id="screen-companion-realtime-status">
+                  {realtimeAvailability?.available
+                    ? t('screen_companion_realtime_status_ready').replace('{source}', formatRealtimeSourceLabel(realtimeAvailability.sourceId, t))
+                    : t('screen_companion_realtime_status_fallback')}
+                </strong>
+                {!realtimeAvailability?.available && (
+                  <p className={styles.speedDesc}>{t('screen_companion_realtime_status_fallback_desc')}</p>
+                )}
+              </div>
+            </div>
+            {realtimeAvailability?.available && (realtimeAvailability.voices?.length ?? 0) > 0 && (
+              <div className={`${styles.voicePickerRow} ${styles.prefDivider}`}>
+                <span className={styles.voicePickerLabel}>{t('screen_companion_realtime_voice_label')}</span>
+                <div
+                  id="screen-companion-realtime-voice"
+                  className={styles.voicePickerGroup}
+                  role="radiogroup"
+                  aria-label={t('screen_companion_realtime_voice_label')}
+                >
+                  {(realtimeAvailability.voices ?? []).map(voiceOption => {
+                    const selectedVoice = realtimeAvailability.voice || realtimeAvailability.defaultVoice || realtimeAvailability.voices?.[0] || ''
+                    return (
+                      <button
+                        key={voiceOption}
+                        type="button"
+                        role="radio"
+                        data-realtime-voice={voiceOption}
+                        aria-checked={selectedVoice === voiceOption}
+                        className={styles.speedOption}
+                        disabled={realtimeVoiceSaving}
+                        onClick={() => void updateRealtimeVoice(voiceOption)}
+                      >
+                        {voiceOption}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
             )}
           </div>
-        </div>
-        {realtimeAvailability?.available && (realtimeAvailability.voices?.length ?? 0) > 0 && (
-          <div className={`${styles.voicePickerRow} ${styles.prefDivider}`}>
-            <span className={styles.voicePickerLabel}>{t('screen_companion_realtime_voice_label')}</span>
-            <div
-              id="screen-companion-realtime-voice"
-              className={styles.voicePickerGroup}
-              role="radiogroup"
-              aria-label={t('screen_companion_realtime_voice_label')}
-            >
-              {(realtimeAvailability.voices ?? []).map(voiceOption => {
-                const selectedVoice = realtimeAvailability.voice || realtimeAvailability.defaultVoice || realtimeAvailability.voices?.[0] || ''
-                return (
+        </section>
+
+        <section aria-labelledby="screen-companion-pointer-speed-title" className={styles.section}>
+          <div className={styles.card}>
+            <div className={styles.speedRow}>
+              <div className={styles.speedCopy}>
+                <h2 id="screen-companion-pointer-speed-title">{t('computer_use_pointer_speed_title')}</h2>
+                <p className={styles.speedDesc}>{t('computer_use_pointer_speed_desc')}</p>
+              </div>
+              <div className={styles.speedGroup} role="radiogroup" aria-labelledby="screen-companion-pointer-speed-title">
+                {POINTER_SPEEDS.map(option => (
                   <button
-                    key={voiceOption}
+                    key={option}
                     type="button"
                     role="radio"
-                    data-realtime-voice={voiceOption}
-                    aria-checked={selectedVoice === voiceOption}
                     className={styles.speedOption}
-                    disabled={realtimeVoiceSaving}
-                    onClick={() => void updateRealtimeVoice(voiceOption)}
+                    data-pointer-speed={option}
+                    aria-checked={pointerSpeed === option}
+                    disabled={!loaded || error || speedSaving}
+                    onClick={() => void updatePointerSpeed(option)}
                   >
-                    {voiceOption}
+                    {t(`computer_use_pointer_speed_${option}`)}
                   </button>
-                )
-              })}
+                ))}
+              </div>
+            </div>
+            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
+              <div className={styles.speedCopy}>
+                <h2 id="screen-companion-onboarding-title">{isZh ? '交互引导与系统权限' : 'Interactive Practice & Permissions'}</h2>
+                <p className={styles.speedDesc}>{isZh ? '4 步上手练习或重置系统屏幕录制与辅助功能授权。' : 'Walk through the 4-step practice flow or reset onboarding permissions.'}</p>
+              </div>
+              <div className={styles.queueActions}>
+                <StorageButton id="screen-companion-launch-onboarding" onClick={() => setOnboardingOpen(true)}>
+                  {companionOnboardingCompleted
+                    ? (isZh ? '复练 4 步交互教程' : 'Replay 4-Step Practice')
+                    : (isZh ? '开始 4 步交互练习' : 'Launch 4-Step Practice')}
+                </StorageButton>
+                <StorageButton
+                  id="screen-companion-reset-tcc"
+                  disabled={workspaceSaving}
+                  onClick={async () => {
+                    await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
+                    setCompanionOnboardingCompleted(false)
+                    setOnboardingOpen(true)
+                  }}
+                >
+                  {isZh ? '重置引导与系统权限' : 'Reset Onboarding & TCC'}
+                </StorageButton>
+              </div>
             </div>
           </div>
-        )}
+        </section>
       </div>
-    </section>
-
-    <section aria-labelledby="screen-companion-pointer-speed-title" className={styles.section}>
-      <div className={styles.card}>
-        <div className={styles.speedRow} data-top-level-control="pointer-speed">
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-pointer-speed-title">{t('computer_use_pointer_speed_title')}</h2>
-            <p className={styles.speedDesc}>{t('computer_use_pointer_speed_desc')}</p>
-          </div>
-          <div className={styles.speedGroup} role="radiogroup" aria-labelledby="screen-companion-pointer-speed-title">
-            {POINTER_SPEEDS.map(option => (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                className={styles.speedOption}
-                data-pointer-speed={option}
-                aria-checked={pointerSpeed === option}
-                disabled={!loaded || error || speedSaving}
-                onClick={() => void updatePointerSpeed(option)}
-              >
-                {t(`computer_use_pointer_speed_${option}`)}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-top-level-control="default-input">
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-default-input-title">{t('screen_companion_default_input_title')}</h2>
-            <p className={styles.speedDesc}>{t('screen_companion_default_input_desc')}</p>
-          </div>
-          <div className={styles.speedGroup} role="radiogroup" aria-labelledby="screen-companion-default-input-title">
-            {DEFAULT_INPUTS.map(option => (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                className={styles.speedOption}
-                data-companion-default-input={option}
-                aria-checked={companionDefaultInput === option}
-                disabled={!loaded || error || workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionDefaultInput: option })}
-              >
-                {t(`screen_companion_default_input_${option}`)}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-top-level-control="auto-voice">
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-auto-voice-title">{t('screen_companion_auto_voice_title')}</h2>
-            <p className={styles.speedDesc}>{t('screen_companion_auto_voice_desc')}</p>
-          </div>
-          <button
-            type="button"
-            id="screen-companion-auto-voice"
-            role="switch"
-            className={styles.switch}
-            aria-labelledby="screen-companion-auto-voice-title"
-            aria-checked={companionAutoVoice}
-            disabled={!loaded || error || workspaceSaving}
-            onClick={() => void updateWorkspaceOptions({ companionAutoVoice: !companionAutoVoice })}
-          >
-            <span className={styles.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-top-level-control="onboarding">
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-onboarding-title">{isZh ? '交互引导与系统权限' : 'Interactive Practice & Permissions'}</h2>
-            <p className={styles.speedDesc}>{isZh ? '4 步上手练习或重置系统屏幕录制与辅助功能授权。' : 'Walk through the 4-step practice flow or reset onboarding permissions.'}</p>
-          </div>
-          <div className={styles.queueActions}>
-            <StorageButton id="screen-companion-launch-onboarding" onClick={() => setOnboardingOpen(true)}>
-              {companionOnboardingCompleted
-                ? (isZh ? '复练 4 步交互教程' : 'Replay 4-Step Practice')
-                : (isZh ? '开始 4 步交互练习' : 'Launch 4-Step Practice')}
-            </StorageButton>
-            <StorageButton
-              id="screen-companion-reset-tcc"
-              disabled={workspaceSaving}
-              onClick={async () => {
-                await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
-                setCompanionOnboardingCompleted(false)
-                setOnboardingOpen(true)
-              }}
-            >
-              {isZh ? '重置引导与系统权限' : 'Reset Onboarding & TCC'}
-            </StorageButton>
-          </div>
-        </div>
-      </div>
-    </section>
+    </details>
 
     <details
       className={styles.advancedDetails}

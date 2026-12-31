@@ -1238,7 +1238,7 @@ export const coreZh: Record<string, string> = {
   screen_companion_default_input_voice: '语音优先',
   screen_companion_default_input_text: '文字优先',
   screen_companion_auto_voice_title: '呼出时自动开麦',
-  screen_companion_auto_voice_desc: '语音优先模式下，打开屏幕协作悬浮条后自动开始免手点语音聆听。',
+  screen_companion_auto_voice_desc: '打开屏幕协作后可以直接说话。关闭后可打字或点麦克风说话。',
   screen_companion_sound_cue_title: '语音提示音',
   screen_companion_sound_cue_desc: '开始或结束语音聆听时播放轻柔提示音。',
   screen_companion_tts_summary_title: '完成语音播报',

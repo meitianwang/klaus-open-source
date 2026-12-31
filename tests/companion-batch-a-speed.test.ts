@@ -1,6 +1,6 @@
 import { strict } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -58,16 +58,21 @@ function makeDesktopSnapshot(overrides: Record<string, unknown> = {}) {
 }
 
 describe('Screen Companion fast execution & compact surface', () => {
-  it('reduces Companion core tool schema by >90% to <= 2 KB (5 tools)', () => {
+  it('bounds the six-tool catalog including state queries and display targeting', () => {
     const fullBytes = Buffer.byteLength(JSON.stringify(COMPUTER_USE_TOOLS), 'utf8');
     const coreBytes = Buffer.byteLength(JSON.stringify(COMPANION_CORE_TOOLS), 'utf8');
-    strict.equal(COMPANION_CORE_TOOLS.length, 5);
+    strict.equal(COMPANION_CORE_TOOLS.length, 6);
+    const contract = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/companion-observation-vectors.json'), 'utf8'));
+    for (const tool of COMPANION_CORE_TOOLS) {
+      for (const key of contract.tools[tool.name]) strict.ok(key in tool.inputSchema.properties, key);
+    }
+    strict.match(SCREEN_COMPANION_BASE_PROMPT, /redacted.*[Nn]ever.*drag/);
     strict.ok(fullBytes > 30_000, `Expected full catalog >30 KB, got ${fullBytes}`);
-    strict.ok(coreBytes <= 2_048, `Expected compact core catalog <= 2048 B, got ${coreBytes}`);
-    strict.ok(coreBytes / fullBytes < 0.06, `Expected >94% reduction, got ${coreBytes}/${fullBytes}`);
+    strict.ok(coreBytes <= 2_350, `Expected compact core catalog <= 2350 B, got ${coreBytes}`);
+    strict.ok(coreBytes / fullBytes < 0.075, `Expected core catalog <7.5% of full, got ${coreBytes}/${fullBytes}`);
     strict.deepEqual(
       COMPANION_CORE_TOOLS.map(t => t.name),
-      ['get_desktop_screenshot', 'batch_actions', 'open_app', 'open_url', 'show_screen_guide'],
+      ['get_desktop_screenshot', 'batch_actions', 'open_app', 'open_url', 'show_screen_guide', 'inspect'],
     );
   });
 
@@ -90,6 +95,8 @@ describe('Screen Companion fast execution & compact surface', () => {
 
       const sent: NativeRequest[] = [];
       let diskWrites = 0;
+      const queuedFrames: string[] = [];
+      let partial: 'error' | 'display' | undefined;
       const backend: ComputerUseBackend = {
         availability: () => ({ available: true }),
         request: async req => {
@@ -97,7 +104,8 @@ describe('Screen Companion fast execution & compact surface', () => {
           if (req.method === 'desktopState') return makeDesktopSnapshot();
           if (req.method === 'batchExecute') {
             return {
-              executedCount: 5,
+              executedCount: partial ? 1 : 5,
+              displayChanged: partial === 'display',
               postState: makeDesktopSnapshot(),
               eventDrivenWaitMs: 6,
               settledEarly: true,
@@ -113,6 +121,7 @@ describe('Screen Companion fast execution & compact surface', () => {
         backend,
         desktopAvailable: true,
         screenGuideCoordinateSpace: 'logical',
+        queueCompanionScreenshot: data => { queuedFrames.push(data); },
         saveScreenshot: () => {
           diskWrites += 1;
           return '/tmp/should-not-write.jpg';
@@ -124,6 +133,10 @@ describe('Screen Companion fast execution & compact surface', () => {
       const shot = await connector.call('get_desktop_screenshot', {}, makeCtx('s-comp', 't1'));
       strict.equal(diskWrites, 0, 'companion get_desktop_screenshot must not write to disk');
       strict.ok(shot.content.some(c => c.type === 'image'), 'inline image returned');
+      strict.equal(queuedFrames.length, 1);
+      strict.deepEqual(queuedFrames, shot.content.filter(c => c.type === 'image').map(c => c.data));
+      strict.equal(shot.structuredContent?.saved, false);
+      strict.equal(shot.structuredContent?.path, undefined);
 
       // Turn 2: fresh frame automatically passes desktop turn gate without redundant screenshot round.
       const batch = await connector.call('batch_actions', {
@@ -139,6 +152,7 @@ describe('Screen Companion fast execution & compact surface', () => {
 
       strict.equal(diskWrites, 0, 'companion batch_actions must not write tail frame to disk');
       strict.ok(batch.content.some(c => c.type === 'image'), 'tail frame returned inline');
+      strict.equal(queuedFrames.length, 2);
 
       const batchReq = sent.find(r => r.method === 'batchExecute');
       strict.ok(batchReq, 'mixed Return/Tab batch must execute natively in batchExecute without JS downgrade');
@@ -147,6 +161,16 @@ describe('Screen Companion fast execution & compact surface', () => {
       strict.equal(batchReq.args.eventDrivenCapMs, 120);
       strict.equal(batchReq.args.captureFps, 30);
       strict.equal(sent.filter(r => r.method === 'desktopAction').length, 0, 'no JS step-by-step downgrade');
+      for (const failure of ['error', 'display'] as const) {
+        partial = failure;
+        const ctx = makeCtx('s-comp', 'partial-' + failure);
+        await connector.call('get_desktop_screenshot', { force_screenshot: true }, ctx);
+        const result = await connector.call('batch_actions', {
+          mode: 'desktop', steps: [{ action: 'desktop_click', x: 10, y: 20 }, { action: 'desktop_move', x: 25, y: 40 }],
+        }, ctx);
+        const expected = failure === 'display' ? 'Continue the unfinished tasks silently using the new picture. Earlier commands may already have taken effect; do not repeat them blindly.' : 'Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly.';
+        strict.ok(JSON.stringify(result.content).includes(expected));
+      }
 
       await connector.close();
     } finally {
@@ -230,7 +254,7 @@ describe('Screen Companion fast execution & compact surface', () => {
     }
   });
 
-  it('end-to-end executes all 5 COMPANION_CORE_TOOLS through HostMcpServer -> connector.call() with 0 schema/prompt mismatches', async () => {
+  it('end-to-end executes all 6 COMPANION_CORE_TOOLS through HostMcpServer -> connector.call() with 0 schema/prompt mismatches', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'klaus-core5-e2e-'));
     try {
       // Prompt must never reference removed standalone press_key tool.
@@ -248,10 +272,32 @@ describe('Screen Companion fast execution & compact surface', () => {
       const openedUrls: string[] = [];
       let guideShownCount = 0;
       let guideClearedCount = 0;
+      const observed: string[] = [];
+      let secure: boolean | undefined = false;
+      let windowChanged = false;
+      let failObservation = false;
+      const monitors = [
+        { id: 9, bounds: { x: 0, y: 0, width: 1440, height: 900 } },
+        { id: 2, bounds: { x: -1280, y: -20, width: 1280, height: 800 } },
+      ];
       const backend: ComputerUseBackend = {
         availability: () => ({ available: true }),
         request: async req => {
-          if (req.method === 'desktopState') return makeDesktopSnapshot();
+          observed.push(req.method);
+          if (req.method === 'foregroundWindow') return { pid: 555, windowId: 1, appName: 'Notes', windowTitle: 'Private title', secureInputActive: secure };
+          if (req.method === 'axState') {
+            strict.equal(req.args.inspectWindowId, 1);
+            return windowChanged ? { redacted: true } : { pid: 555, elements: [{ role: 'AXButton', title: 'Save' }, { role: 'AXTextField' }] };
+          }
+          if (req.method === 'desktopState' && failObservation) throw new Error('Capture unavailable');
+          if (req.method === 'desktopState') return makeDesktopSnapshot({
+            ...(req.args.requireFreshWindow ? {
+              app: { input: 'Notes', name: 'Notes', bundleId: 'com.apple.Notes', path: '/System/Applications/Notes.app', pid: 555 },
+            } : {}),
+            displays: monitors.map(({ id, bounds }) => ({ id, bounds, width: bounds.width, height: bounds.height })).reverse(),
+            thumbnailDisplays: monitors.map(({ id, bounds }, i) => ({ displayId: id, desktopBounds: bounds,
+              thumbnailPixelRect: { x: 900 + i * 150, y: 600, width: 144, height: 80 } })),
+          });
           if (req.method === 'batchExecute') {
             return { executedCount: (req.args.steps as unknown[]).length, postState: makeDesktopSnapshot(), eventDrivenWaitMs: 3, settledEarly: true };
           }
@@ -268,7 +314,8 @@ describe('Screen Companion fast execution & compact surface', () => {
         backend,
         desktopAvailable: true,
         screenGuideCoordinateSpace: 'logical',
-        saveScreenshot: () => '/tmp/unused.jpg',
+        inspectDisplays: () => monitors.map(({ id, bounds }) => ({ display_id: id, bounds, primary: id === 9, pointer: id === 9 })),
+        saveScreenshot: () => { throw new Error('Unexpected synchronous image save'); },
         openUrl: async url => { openedUrls.push(url); },
         screenGuide: {
           show: () => { guideShownCount += 1; return { ids: ['g-1'], count: 1, expiresAtMs: Date.now() + 10_000, clipped: false, text: 'Shown 1 guide.' }; },
@@ -325,11 +372,38 @@ describe('Screen Companion fast execution & compact surface', () => {
         const listed = await rpc('tools/list');
         strict.deepEqual(
           listed.result?.tools?.map(t => t.name),
-          ['get_desktop_screenshot', 'batch_actions', 'open_app', 'open_url', 'show_screen_guide'],
+          ['get_desktop_screenshot', 'batch_actions', 'open_app', 'open_url', 'show_screen_guide', 'inspect'],
         );
 
-        // 1. get_desktop_screenshot
-        const r1 = await rpc('tools/call', { name: 'get_desktop_screenshot', arguments: { image_detail: 'fast' } });
+        const inspect = async () => {
+          const res = await rpc('tools/call', { name: 'inspect', arguments: { max_ax_nodes: 1 } });
+          strict.deepEqual(res.result?.content?.map(c => c.type), ['text']);
+          return JSON.parse(res.result!.content![0]!.text!);
+        };
+        const report = await inspect();
+        strict.equal(report.displays.length, 2);
+        strict.equal(report.ax.length, 1);
+        strict.deepEqual(observed, ['foregroundWindow', 'axState', 'foregroundWindow']);
+        secure = true;
+        const hidden = await inspect();
+        strict.equal(hidden.redacted, true);
+        strict.equal(hidden.ax, undefined);
+        strict.ok(!JSON.stringify(hidden).includes('Private title'));
+        strict.equal(observed.length, 4);
+        secure = undefined;
+        strict.equal((await inspect()).redacted, true);
+        strict.equal(observed.length, 5);
+        secure = false;
+        windowChanged = true;
+        const switched = await inspect();
+        strict.equal(switched.redacted, true);
+        strict.equal(switched.ax, undefined);
+        strict.ok(!JSON.stringify(switched).includes('Private title'));
+        windowChanged = false;
+        const r1 = await rpc('tools/call', { name: 'get_desktop_screenshot', arguments: { image_detail: 'fast', display_id: 9, force_screenshot: true } });
+        const contract = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/companion-observation-vectors.json'), 'utf8'));
+        strict.ok(r1.result?.content?.[0]?.text?.includes(contract.order));
+        strict.ok((await connector.captureFastCompanionFirstFrame('s-core5'))?.summary.includes(contract.order));
         strict.notEqual(r1.result?.isError, true, `get_desktop_screenshot failed: ${JSON.stringify(r1)}`);
 
         // 2. batch_actions using exact compact schema: NO mode field, short action names, ms field for wait
@@ -351,6 +425,16 @@ describe('Screen Companion fast execution & compact surface', () => {
         const r3 = await rpc('tools/call', { name: 'open_app', arguments: { app: 'Notes' } });
         strict.notEqual(r3.result?.isError, true, `open_app failed: ${JSON.stringify(r3)}`);
 
+        strict.ok(r3.result?.content?.some(row => row.type === 'image'), 'activation returns a fresh Notes observation');
+
+        failObservation = true;
+        const previousActivations = observed.filter(method => method === 'activate').length;
+        const noImage = await rpc('tools/call', { name: 'open_app', arguments: { app: 'Notes' } });
+        strict.equal(observed.filter(method => method === 'activate').length, previousActivations + 1);
+        strict.equal(noImage.result?.content?.some(row => row.type === 'image'), false);
+        strict.match(noImage.result?.content?.[0]?.text ?? '', /No new screen image.*fresh desktop screenshot/);
+        failObservation = false;
+
         // 4. open_url (valid https succeeds; unsafe file:/javascript: rejected)
         const r4 = await rpc('tools/call', { name: 'open_url', arguments: { url: 'https://example.invalid/search?q=test' } });
         strict.notEqual(r4.result?.isError, true, `open_url failed: ${JSON.stringify(r4)}`);
@@ -358,10 +442,13 @@ describe('Screen Companion fast execution & compact surface', () => {
         const r4Bad = await rpc('tools/call', { name: 'open_url', arguments: { url: 'file:///etc/passwd' } });
         strict.equal(r4Bad.result?.isError, true, 'file:// URL must be rejected');
 
+        // The browser has replaced Notes. Anchor the guide to a new observation.
+        const browser = await rpc('tools/call', { name: 'get_desktop_screenshot', arguments: { force_screenshot: true } });
+        strict.notEqual(browser.result?.isError, true, 'observe the browser before annotating it');
         // 5. show_screen_guide (both annotations and clear:true)
         const r5Show = await rpc('tools/call', {
           name: 'show_screen_guide',
-          arguments: { annotations: [{ kind: 'ring', x: 200, y: 120, label: 'Here' }] },
+          arguments: { annotations: [{ shape: 'circle', x: 200, y: 120, label: 'Here' }] },
         });
         strict.notEqual(r5Show.result?.isError, true, `show_screen_guide show failed: ${JSON.stringify(r5Show)}`);
         strict.equal(guideShownCount, 1);

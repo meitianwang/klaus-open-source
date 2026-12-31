@@ -1,0 +1,34 @@
+{
+  "_why": "Keep companion observation parameters aligned with the display and privacy instructions, including state-only queries.",
+  "tools": {
+    "get_desktop_screenshot": [
+      "display_id",
+      "force_screenshot",
+      "include_ax_tree",
+      "image_detail",
+      "view_mode"
+    ],
+    "batch_actions": [
+      "include_ax_tree",
+      "mode",
+      "app",
+      "steps",
+      "observe_after"
+    ],
+    "open_app": [
+      "app"
+    ],
+    "open_url": [
+      "url"
+    ],
+    "show_screen_guide": [
+      "annotations",
+      "clear"
+    ],
+    "inspect": [
+      "scope",
+      "max_ax_nodes"
+    ]
+  },
+  "order": "Display IDs in thumbnail order (left,top,right,bottom in desktop points): [9(0,0,1440,900), 2(-1280,-20,0,780)]"
+}

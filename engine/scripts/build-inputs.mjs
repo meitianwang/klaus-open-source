@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto'
 export const ENGINE_BUILD_INPUTS = Object.freeze([
   'KLAUS_ANTIGRAVITY_OAUTH_CLIENT_ID',
   'KLAUS_ANTIGRAVITY_OAUTH_CLIENT_SECRET',
+  'KLAUS_CODEX_SCREEN_SESSION_TYPE',
 ])
 
 const DOMAIN = 'klaus-engine-build-input-v1'

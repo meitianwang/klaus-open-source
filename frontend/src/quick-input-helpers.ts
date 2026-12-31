@@ -308,7 +308,7 @@ export function resolveAutoVoiceFallback(options: {
   };
 }
 
-export type IslandGlassForm = 'orb' | 'collapsed' | 'expanded';
+export type IslandGlassForm = 'collapsed' | 'expanded';
 export type CompanionInputMode = 'text' | 'voice' | 'voiceWithEditor';
 
 const INPUT_MODE_KEY = 'klaus:screen-companion-input-mode:v1';

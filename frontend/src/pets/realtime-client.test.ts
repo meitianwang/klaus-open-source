@@ -148,6 +148,18 @@ describe('realtime voice resource ownership', () => {
     await rejects(row.client.stop(), /hangup failed/); expect(row.client.snapshot().phase).toBe('stopping'); expect(row.track.enabled).toBe(false); expect(row.calls.closed).toBe(1);
     await row.client.stop(); expect(attempts).toBe(2); expect(row.calls.media).toBe(1); expect(row.calls.stopped).toBe(1); expect(row.client.snapshot().phase).toBe('inactive');
   });
+  test('a single restart finishes a pending end and negotiates a fresh connection', async () => {
+    const row = fixture();
+    await row.client.start();
+    await row.connect();
+    const end = row.options.transport.end;
+    row.options.transport.end = async () => { throw new Error('transport closed'); };
+    await rejects(row.client.stop(true), /transport closed/);
+    row.options.transport.end = end;
+    await row.client.start();
+    expect(row.calls.offers).toHaveLength(2);
+    await row.client.dispose();
+  });
   test('microphone replacement keeps the live peer and honors the muted state', async () => {
     const row = fixture(); await row.client.start(); await row.connect(); await row.client.microphone(true); let replaced = 0, stopped = 0;
     const track = { enabled: true, onended: null, stop: () => { stopped++; } };

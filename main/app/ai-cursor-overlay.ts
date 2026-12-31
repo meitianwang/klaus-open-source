@@ -1,3 +1,4 @@
+import { createOverlayWindow } from './computer-use-overlay';
 import { BrowserWindow, screen } from 'electron';
 import type { Bounds } from '../services/computer-use/types';
 import { applyOverlayCaptureProtection, configureClickThroughOverlay } from './computer-use-overlay';
@@ -669,7 +670,7 @@ export class AiCursorOverlay {
       }
     })();
     this.displayBounds = { ...bounds };
-    const win = new BrowserWindow({
+    const win = createOverlayWindow(this.deps.nativeOverlay, {
       title: AI_CURSOR_WINDOW_TITLE,
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),

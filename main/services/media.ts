@@ -23,6 +23,7 @@ import { antigravityMediaExtension } from './antigravity-input';
 // source-specific media uses its explicit storage adapter below.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -132,7 +133,7 @@ export function storeAntigravityMediaBytes(bytes: Buffer, mime: string | undefin
   return storeBytesWithType(bytes, mime, configRoot, value => extensionForMime(value) ?? antigravityMediaExtension(value, extensionForMime));
 }
 
-function storeBytesWithType(bytes: Buffer, mime: string | undefined, configRoot: string, extensionForType: (mime: string) => string | undefined): string {
+function mediaDestination(bytes: Buffer, mime: string | undefined, configRoot: string, extensionForType: (mime: string) => string | undefined): string {
   if (bytes.length === 0) throw new Error('empty media payload');
 
   const trimmed = mime?.trim();
@@ -150,9 +151,27 @@ function storeBytesWithType(bytes: Buffer, mime: string | undefined, configRoot:
 
   const digest = createHash('sha256').update(bytes).digest();
   const name = `${hex16(digest)}.${extension}`;
+  return join(poolDir(configRoot), name);
+}
+
+/** Persist an audit copy independently of the inline tool result. */
+export async function storeScreenshotCopy(bytes: Buffer, mime: string, configRoot: string): Promise<void> {
+  const path = mediaDestination(bytes, mime, configRoot, extensionForMime);
+  const dir = poolDir(configRoot);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temporary = join(dir, '.' + randomUUID() + '.tmp');
+  try {
+    await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx', flush: true });
+    await rename(temporary, path);
+  } finally {
+    await unlink(temporary).catch(() => {});
+  }
+}
+
+function storeBytesWithType(bytes: Buffer, mime: string | undefined, configRoot: string, extensionForType: (mime: string) => string | undefined): string {
+  const path = mediaDestination(bytes, mime, configRoot, extensionForType);
   const dir = poolDir(configRoot);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, name);
   if (!existsSync(path)) {
     const temporary = join(dir, '.' + randomUUID() + '.tmp');
     try {

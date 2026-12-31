@@ -1,3 +1,4 @@
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 import { BrowserWindow, screen } from 'electron';
 import { applyOverlayCaptureProtection } from './computer-use-overlay';
 
@@ -25,6 +26,7 @@ export interface CompanionNotesState {
 }
 
 export interface CompanionNotesWindowDependencies {
+  nativeOverlay?: NativeOverlayBridge;
   log(message: string): void;
   getState(): CompanionNotesState;
   onAddNote(text: string): void;
@@ -218,10 +220,26 @@ export class CompanionNotesWindow {
   private window?: BrowserWindow;
   private disposed = false;
 
-  constructor(private readonly deps: CompanionNotesWindowDependencies) {}
+  private nativeVisible = false;
+  private readonly unsubscribe?: () => void;
+
+  constructor(private readonly deps: CompanionNotesWindowDependencies) {
+    this.unsubscribe = deps.nativeOverlay?.onAction(event => {
+      if (!this.nativeVisible || event.surface !== 'notes') return;
+      switch (event.action) {
+        case 'close': this.hide(); break;
+        case 'add': if (event.text) deps.onAddNote(event.text); break;
+        case 'rules': if (event.text !== undefined) deps.onSaveCustomRules(event.text); break;
+        case 'toggle': if (event.requestId) deps.onToggleNote(event.requestId); break;
+        case 'delete': if (event.requestId) deps.onDeleteNote(event.requestId); break;
+        case 'pin': deps.onToggleAlwaysOnTop(!deps.getState().alwaysOnTop); break;
+        case 'clear-done': deps.onClearCompleted(); break;
+      }
+    });
+  }
 
   get visible(): boolean {
-    return Boolean(this.window && !this.window.isDestroyed() && this.window.isVisible());
+    return this.nativeVisible || Boolean(this.window && !this.window.isDestroyed() && this.window.isVisible());
   }
 
   toggle(): boolean {
@@ -230,11 +248,21 @@ export class CompanionNotesWindow {
       return false;
     }
     this.show();
-    return true;
+    return this.visible;
   }
 
   show(): void {
-    if (this.disposed || !BrowserWindow || !screen) return;
+    if (this.disposed) return;
+    if (process.platform === 'darwin') {
+      if (!this.deps.nativeOverlay?.available) {
+        this.deps.log?.('Native notes panel unavailable');
+        return;
+      }
+      this.nativeVisible = true;
+      this.refresh();
+      return;
+    }
+    if (!BrowserWindow || !screen) return;
     const state = this.deps.getState();
     const win = this.ensureWindow(state.alwaysOnTop);
     win.setAlwaysOnTop(state.alwaysOnTop, 'floating');
@@ -244,6 +272,12 @@ export class CompanionNotesWindow {
   }
 
   refresh(): void {
+    if (this.nativeVisible) {
+      void this.deps.nativeOverlay?.utility('notes', true, { ...this.deps.getState() }).then(result => {
+        if (!result) this.nativeVisible = false;
+      });
+      return;
+    }
     if (this.disposed || !this.window || this.window.isDestroyed() || !this.window.isVisible()) return;
     const state = this.deps.getState();
     this.window.setAlwaysOnTop(state.alwaysOnTop, 'floating');
@@ -255,14 +289,14 @@ export class CompanionNotesWindow {
       try { this.window.destroy(); } catch { /* ignore */ }
     }
     this.window = undefined;
+    if (this.nativeVisible) void this.deps.nativeOverlay?.utility('notes', false);
+    this.nativeVisible = false;
   }
 
   destroy(): void {
     this.disposed = true;
-    if (this.window && !this.window.isDestroyed()) {
-      try { this.window.destroy(); } catch { /* ignore */ }
-    }
-    this.window = undefined;
+    this.unsubscribe?.();
+    this.hide();
   }
 
   private ensureWindow(alwaysOnTop: boolean): BrowserWindow {

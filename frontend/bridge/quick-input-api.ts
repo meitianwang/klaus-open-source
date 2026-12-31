@@ -8,10 +8,12 @@
 // name, not per window.
 import { call, subscribe, expose } from './ipc.js'
 
+type QuickInputForm = 'collapsed' | 'expanded'
+
 expose('klausQuickInput', {
   submit: (text: string) => call('quick-input:submit', { text }),
   hide: (activationId?: string) => call('quick-input:hide', { activationId }),
-  setForm: (payload: { form?: 'orb' | 'collapsed' | 'expanded'; hasNotice?: boolean; hasReceipt?: boolean }) => call('quick-input:set-form', payload),
+  setForm: (payload: { form?: QuickInputForm; hasNotice?: boolean; hasReceipt?: boolean }) => call('quick-input:set-form', payload),
   getLanguage: () => call('quick-input:language'),
   fastCommand: (text: string, sessionId?: string) => call('computer-use:fast-command', { text, ...(sessionId ? { sessionId } : {}) }),
   resumeTurn: (sessionId?: string) => call('computer-use:resume-turn', sessionId ? { sessionId } : {}),
@@ -36,7 +38,7 @@ expose('klausQuickInput', {
     companionFocusLock?: boolean;
     summonShortcut?: string;
     stopShortcut?: string;
-    preferredForm?: 'orb' | 'collapsed' | 'expanded';
+    preferredForm?: QuickInputForm;
     notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
     lastReceipt?: {
       sessionId: string;
@@ -67,7 +69,7 @@ expose('klausQuickInput', {
       companionFocusLock?: boolean;
       summonShortcut?: string;
       stopShortcut?: string;
-      preferredForm?: 'orb' | 'collapsed' | 'expanded';
+      preferredForm?: QuickInputForm;
       notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
       lastReceipt?: {
         sessionId: string;
@@ -103,7 +105,7 @@ expose('klausQuickInput', {
       companionFocusLock?: boolean;
       summonShortcut?: string;
       stopShortcut?: string;
-      preferredForm?: 'orb' | 'collapsed' | 'expanded';
+      preferredForm?: QuickInputForm;
       notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
       lastReceipt?: {
         sessionId: string;
@@ -139,7 +141,7 @@ expose('klausQuickInput', {
         companionFocusLock?: boolean;
         summonShortcut?: string;
         stopShortcut?: string;
-        preferredForm?: 'orb' | 'collapsed' | 'expanded';
+        preferredForm?: QuickInputForm;
         notes?: Array<{ id: string; title: string; preview: string; updatedAt: string }>;
         lastReceipt?: {
           sessionId: string;

@@ -5,7 +5,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:">
   <title>Klaus Screen Companion</title>
   <style>
-    /* Top-center three-state floating glass island (orb / collapsed / expanded)
+    /* Top-center two-state floating glass island (collapsed / expanded)
        plus detached non-blocking notice pill and completion receipt slide-out.
        Uses high-opacity frosted surfaces so background window text never bleeds through. */
     :root {
@@ -62,7 +62,7 @@
       user-select: none;
     }
 
-    /* Root stage controlling orb / collapsed / expanded transitions */
+    /* Root stage controlling collapsed / expanded transitions */
     .qi-stage {
       width: 100%;
       display: flex;
@@ -70,72 +70,6 @@
       align-items: center;
       gap: 6px;
     }
-
-    /* 1. ORB FORM: luminous fluid glass sphere visible on both light & dark wallpapers */
-    .qi-orb {
-      width: 52px;
-      height: 52px;
-      border-radius: 999px;
-      border: 1.5px solid rgba(255, 255, 255, 0.42);
-      background: radial-gradient(circle at 34% 28%, #38bdf8 0%, #2563eb 46%, #1e1b4b 100%);
-      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.34), 0 0 0 1px rgba(15, 23, 42, 0.14), inset 0 1.5px 2px rgba(255, 255, 255, 0.65);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      color: #ffffff;
-      position: relative;
-      overflow: hidden;
-      transition: transform 0.18s ease, box-shadow 0.18s ease;
-      -webkit-app-region: no-drag;
-    }
-    .qi-orb:hover { transform: scale(1.06); box-shadow: 0 12px 30px rgba(37, 99, 235, 0.42), 0 0 0 1.5px rgba(255, 255, 255, 0.55), inset 0 1.5px 3px rgba(255, 255, 255, 0.75); }
-    .qi-orb[data-status="controlling"] {
-      background: radial-gradient(circle at 34% 28%, #34d399 0%, #059669 48%, #064e3b 100%);
-      box-shadow: 0 10px 26px rgba(5, 150, 105, 0.38), 0 0 0 1px rgba(6, 78, 59, 0.2), inset 0 1.5px 2px rgba(255, 255, 255, 0.65);
-    }
-    .qi-orb[data-status="paused"] {
-      background: radial-gradient(circle at 34% 28%, #fbbf24 0%, #d97706 50%, #78350f 100%);
-      box-shadow: 0 10px 26px rgba(217, 119, 6, 0.38), 0 0 0 1px rgba(120, 53, 15, 0.2), inset 0 1.5px 2px rgba(255, 255, 255, 0.65);
-    }
-    .qi-orb[data-voice="recording"] {
-      background: radial-gradient(circle at 34% 28%, #60a5fa 0%, #2563eb 52%, #1e1b4b 100%);
-      box-shadow: 0 10px 26px rgba(37, 99, 235, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.48), inset 0 1.5px 2px rgba(255, 255, 255, 0.72);
-    }
-    .qi-orb[data-voice="realtime-listening"] {
-      border-color: rgba(255, 255, 255, 0.56);
-      background: radial-gradient(circle at 34% 28%, #38bdf8 0%, #2563eb 48%, #312e81 100%);
-      box-shadow: 0 10px 28px rgba(37, 99, 235, 0.44), 0 0 0 1px rgba(147, 197, 253, 0.35), inset 0 1.5px 2.5px rgba(255, 255, 255, 0.72);
-    }
-    .qi-orb[data-voice="realtime-speaking"] {
-      border-color: rgba(167, 243, 208, 0.62);
-      background: radial-gradient(circle at 34% 28%, #34d399 0%, #0ea5e9 52%, #1e3a8a 100%);
-      box-shadow: 0 10px 28px rgba(16, 185, 129, 0.42), 0 0 0 1px rgba(110, 231, 183, 0.35), inset 0 1.5px 2.5px rgba(255, 255, 255, 0.72);
-    }
-    .qi-orb[data-voice="realtime-muted"] {
-      border-color: rgba(255, 255, 255, 0.35);
-      background: radial-gradient(circle at 34% 28%, #94a3b8 0%, #475569 52%, #1e293b 100%);
-      box-shadow: 0 8px 20px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(148, 163, 184, 0.25), inset 0 1px 2px rgba(255, 255, 255, 0.52);
-    }
-    .qi-orb-canvas {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      pointer-events: none;
-      border-radius: 999px;
-    }
-    .qi-orb-ring {
-      position: absolute;
-      inset: 3px;
-      border-radius: 999px;
-      background: radial-gradient(circle at 30% 24%, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.14) 36%, transparent 66%);
-      animation: qi-breathe 2.6s ease-in-out infinite;
-      pointer-events: none;
-    }
-    .qi-stage[data-form="orb"] .qi-orb { display: inline-flex; }
-    .qi-stage[data-form="orb"] .qi-pill,
-    .qi-stage[data-form="orb"] .qi-card { display: none; }
 
     /* 2. COLLAPSED FORM: compact top-center activity capsule */
     .qi-pill {
@@ -763,12 +697,6 @@
 </head>
 <body>
   <div id="qi-stage" class="qi-stage" data-form="expanded">
-    <!-- 1. Orb form -->
-    <button id="qi-orb" class="qi-orb" type="button" data-status="idle" data-voice="idle" aria-label="Expand Screen Companion">
-      <canvas id="qi-orb-canvas" class="qi-orb-canvas" width="104" height="104" aria-hidden="true"></canvas>
-      <span class="qi-orb-ring" aria-hidden="true"></span>
-    </button>
-
     <!-- 2. Collapsed top activity capsule -->
     <div id="qi-pill" class="qi-pill" data-status="idle" data-voice="idle">
       <button id="qi-pill-expand" class="qi-pill-main" type="button">
@@ -786,9 +714,6 @@
           <svg viewBox="0 0 256 256" fill="currentColor" aria-hidden="true"><path d="M231.88,175.08A56.26,56.26,0,0,1,176,224C96.6,224,32,159.4,32,80A56.26,56.26,0,0,1,80.92,24.12a16,16,0,0,1,16.62,9.52l21.12,47.15,0,.12A16,16,0,0,1,117.39,96c-.18.27-.37.52-.57.77L96,121.45c7.49,15.22,23.41,31,38.83,38.51l24.34-20.71a8.12,8.12,0,0,1,.75-.56,16,16,0,0,1,15.17-1.4l.13.06,47.11,21.11A16,16,0,0,1,231.88,175.08Z"/></svg>
         </button>
         <button id="qi-pill-stop" class="qi-pill-stop" type="button" hidden>Stop</button>
-        <button id="qi-pill-orb" class="qi-icon-btn" type="button" aria-label="Minimize to orb">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10.5h9"/><circle cx="8" cy="6" r="2.2"/></svg>
-        </button>
         <button id="qi-pill-close" class="qi-icon-btn qi-hover-close" type="button" aria-label="Close">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
         </button>
@@ -814,9 +739,6 @@
           </button>
           <button id="qi-btn-collapse" class="qi-icon-btn" type="button" aria-label="Collapse to capsule">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 9.5L8 5.5l4 4"/></svg>
-          </button>
-          <button id="qi-btn-orb" class="qi-icon-btn" type="button" aria-label="Minimize to orb">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10.5h9"/><circle cx="8" cy="6" r="2.2"/></svg>
           </button>
           <button id="qi-btn-close" class="qi-icon-btn qi-hover-close" type="button" aria-label="Close">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>

@@ -18,7 +18,8 @@ import {
 import { isSpecialWindowsPath } from './windows-file-target';
 import { inspectPdfHeader, parseCsvTsvBuffer, parseOfficeBuffer, parsePdfBuffer, writeOfficeBuffer } from './office';
 import { createHash } from 'node:crypto';
-import { constants, watch } from 'node:fs';
+import { constants } from 'node:fs';
+import { watchDirectory } from './directory-watch';
 import { copyFile, lstat, mkdir, open, opendir, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
@@ -1194,7 +1195,7 @@ export class FileService {
     }
     while (scope.size >= 32) this.stopPreviewDir(scope, scope.keys().next().value!)
     try {
-      const create = this.deps.createWatcher ?? ((root: string, listener: (kind: string, file: string | Buffer | null) => void) => watch(root, { persistent: false }, listener))
+      const create = this.deps.createWatcher ?? ((root: string, listener: (kind: string, file: string | Buffer | null) => void) => watchDirectory(root, false, listener))
       let owned: PreviewWatchEntry | undefined
       const watcher = create(dir, (_kind, file) => {
         const self = owned
@@ -1659,7 +1660,7 @@ export class FileService {
     try {
       const patterns = [...BASE_WORKSPACE_EXCLUDES, ...this.patterns()];
       let owned: WatchEntry | undefined;
-      const create = this.deps.createWatcher ?? ((root, listener) => watch(root, { recursive: true, persistent: false }, listener));
+      const create = this.deps.createWatcher ?? ((root, listener) => watchDirectory(root, true, listener));
       const watcher = create(root, (kind, file) => {
         if (this.closed || !owned || this.watchers.get(key) !== owned) return;
         if (file && /(?:^|[\\/])(?:node_modules|\.git|dist|target|build|\.next|\.turbo|__pycache__)(?:[\\/]|$)/.test(String(file))) return;

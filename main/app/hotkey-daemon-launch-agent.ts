@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -9,6 +9,7 @@ export const DEFAULT_HOTKEY_DAEMON_LABEL = 'ai.klaus.desktop.hotkey-daemon';
 
 export interface HotkeyDaemonLaunchAgentOptions {
   label?: string;
+  hostExecutable?: string;
   helperExecutable: string;
   socketPath: string;
   tokenFilePath: string;
@@ -72,6 +73,7 @@ export function generateHotkeyDaemonLaunchAgentPlist(options: HotkeyDaemonLaunch
     options.stateDir,
     '--hotkey',
     hotkey,
+    ...(options.hostExecutable ? ['--host-executable', options.hostExecutable] : []),
   ];
   const argsXml = programArgs.map(arg => `    <string>${escapeXml(arg)}</string>`).join('\n');
   const runAtLoad = options.runAtLoad !== false ? '<true/>' : '<false/>';
@@ -215,6 +217,9 @@ export function uninstallHotkeyDaemonLaunchAgent(
 
 export interface HotkeyDaemonSupervisorOptions {
   helperExecutable: string;
+  /** Only the installed app supplies a background launch target. */
+  hostExecutable?: string;
+  language?: 'zh' | 'en';
   stateDir: string;
   socketPath?: string;
   hotkey?: string;
@@ -226,7 +231,7 @@ export interface HotkeyDaemonSupervisorOptions {
   restartWindowMs?: number;
   /** Maximum automatic restarts permitted within `restartWindowMs` before tripping circuit breaker (default 5). */
   maxRestartsInWindow?: number;
-  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void;
+  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void | Promise<void>;
   onRecoveredFromCrash?(info: { previousPid: number | null; newPid: number | null; restartCount: number; backoffMs: number }): void;
   onCircuitBreakerTripped?(info: { restartCount: number; windowRestarts: number; reason: string }): void;
   onBorrowedRecoveryNeeded?(): Promise<void> | void;
@@ -250,6 +255,7 @@ export class HotkeyDaemonSupervisor {
   readonly socketPath: string;
   readonly tokenFilePath: string;
   private token = '';
+  private compatible = true;
   private child: ChildProcess | null = null;
   private socket: Socket | null = null;
   private buffer = '';
@@ -314,23 +320,74 @@ export class HotkeyDaemonSupervisor {
     this.lastStatus.degradedReason = '';
   }
 
+  matches(hotkey: string, language: string): boolean {
+    return this.options.hotkey === hotkey && this.options.language === language;
+  }
+
+  private async reconnect(attach: boolean) {
+    if (!this.options.hostExecutable) return;
+    const socket = lstatSync(this.socketPath, { throwIfNoEntry: false });
+    if (!socket) return;
+    const token = lstatSync(this.tokenFilePath);
+    if (!socket.isSocket() || !token.isFile() || token.nlink !== 1 || [socket, token].some(file =>
+      file.uid !== process.getuid?.() || (file.mode & 0o077) !== 0)) throw new Error('Unsafe hotkey daemon credentials');
+    this.token = readFileSync(this.tokenFilePath, 'utf8').trim();
+    try {
+      const hello = await this.connectAuthenticated(attach);
+      this.markConnected(hello);
+      return hello;
+    } catch (error) {
+      // Authentication failures and timeouts must leave a live daemon intact.
+      if (!['ECONNREFUSED', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      return undefined;
+    }
+  }
+
+  async stopParked(): Promise<void> {
+    this.stopping = true;
+    if (await this.reconnect(false)) await this.stop();
+  }
+
+  private rotateToken(): void {
+    this.token = randomBytes(32).toString('hex');
+    const temporary = this.tokenFilePath + '.' + randomUUID();
+    writeFileSync(temporary, this.token + '\n', { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, this.tokenFilePath);
+  }
+
   async start(): Promise<{ pid: number; pendingWakeups: HotkeyWakeupIntent[]; secureInputActive: boolean }> {
+    if (this.socket && !this.socket.destroyed) return { pid: this.currentPid!, pendingWakeups: [], secureInputActive: this.lastStatus.secureInputActive };
     this.stopping = false;
     this.circuitBreakerTripped = false;
     this.degradedReason = '';
     this.lastStatus.circuitBreakerTripped = false;
     this.lastStatus.degradedReason = '';
     mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
-    try { chmodSync(this.stateDir, 0o700); } catch { /* best effort */ }
     mkdirSync(dirname(this.socketPath), { recursive: true, mode: 0o700 });
-    try { chmodSync(dirname(this.socketPath), 0o700); } catch { /* best effort */ }
-    this.token = randomBytes(32).toString('hex');
-    writeFileSync(this.tokenFilePath, `${this.token}\n`, { encoding: 'utf8', mode: 0o600 });
-    try { chmodSync(this.tokenFilePath, 0o600); } catch { /* best effort */ }
+    for (const path of new Set([this.stateDir, dirname(this.socketPath)])) {
+      const stat = lstatSync(path);
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.()) throw new Error('Unsafe hotkey daemon directory');
+      if ((stat.mode & 0o077) !== 0) throw new Error('Hotkey daemon directory must be private');
+    }
+    const hello = await this.reconnect(true);
+    if (hello) {
+      if (this.compatible) {
+        this.startHeartbeat();
+        return hello;
+      }
+      await this.stop();
+      this.stopping = false;
+    }
+    this.rotateToken();
 
-    const handshake = await this.spawnAndConnect();
-    this.startHeartbeat();
-    return handshake;
+    try {
+      const handshake = await this.spawnAndConnect();
+      this.startHeartbeat();
+      return handshake;
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
   }
 
   private async spawnAndConnect(): Promise<{ pid: number; pendingWakeups: HotkeyWakeupIntent[]; secureInputActive: boolean }> {
@@ -351,21 +408,26 @@ export class HotkeyDaemonSupervisor {
       this.stateDir,
       '--hotkey',
       this.options.hotkey ?? 'Alt+Space',
+      '--language', this.options.language ?? 'en',
+      ...(this.options.hostExecutable ? ['--host-executable', this.options.hostExecutable] : []),
     ];
     const child = spawn(this.options.helperExecutable, args, {
-      stdio: ['ignore', 'ignore', 'pipe'],
+      detached: !!this.options.hostExecutable,
+      stdio: 'ignore',
       windowsHide: true,
     });
     this.child = child;
     const spawnedPid = child.pid ?? 0;
 
+    child.once('error', error => this.options.log?.('hotkey-daemon', error.message));
     child.once('exit', (code, signal) => {
-      if (this.child === child) this.child = null;
+      if (this.child !== child) return;
+      this.child = null;
       this.teardownSocket(new Error(`Hotkey daemon exited (code=${code}, signal=${signal})`));
       this.lastStatus.running = false;
       this.lastStatus.authenticated = false;
       this.lastStatus.hostAttached = false;
-      if (!this.stopping && this.options.autoRestart !== false) {
+      if (this.lastStatus.pid === spawnedPid && !this.stopping && this.options.autoRestart !== false) {
         void this.recoverFromCrash(spawnedPid || null);
       }
     });
@@ -384,13 +446,17 @@ export class HotkeyDaemonSupervisor {
     }
 
     const handshake = await this.connectAuthenticated(true);
+    this.markConnected(handshake);
+    return handshake;
+  }
+
+  private markConnected(handshake: { pid: number; secureInputActive: boolean }): void {
     this.lastStatus.running = true;
     this.lastStatus.authenticated = true;
     this.lastStatus.pid = handshake.pid;
     this.lastStatus.hostAttached = true;
     this.lastStatus.secureInputActive = handshake.secureInputActive;
     this.lastStatus.secureInputDegraded = handshake.secureInputActive;
-    return handshake;
   }
 
   private async recoverFromCrash(previousPid: number | null): Promise<void> {
@@ -453,9 +519,7 @@ export class HotkeyDaemonSupervisor {
           if (!st.isSymbolicLink() && st.isSocket()) unlinkSync(this.socketPath);
         } catch { /* best effort */ }
       }
-      this.token = randomBytes(32).toString('hex');
-      writeFileSync(this.tokenFilePath, `${this.token}\n`, { encoding: 'utf8', mode: 0o600 });
-      try { chmodSync(this.tokenFilePath, 0o600); } catch { /* best effort */ }
+      this.rotateToken();
       this.restartCount += 1;
       const handshake = await this.spawnAndConnect();
       this.options.onRecoveredFromCrash?.({
@@ -542,6 +606,9 @@ export class HotkeyDaemonSupervisor {
               reject(new Error(typeof parsed.error === 'string' ? parsed.error : 'Hotkey daemon authentication failed'));
               return;
             }
+            this.compatible = parsed.hotkey === (this.options.hotkey ?? 'Alt+Space')
+              && parsed.hostExecutable === (this.options.hostExecutable ?? '')
+              && parsed.language === (this.options.language ?? 'en');
             this.socket = sock;
             const pendingWakeups = Array.isArray(parsed.pendingWakeups)
               ? (parsed.pendingWakeups as HotkeyWakeupIntent[])
@@ -555,21 +622,27 @@ export class HotkeyDaemonSupervisor {
               pendingWakeups,
               secureInputActive: parsed.secureInputActive === true,
             });
+            if (!attachHost || !this.compatible) continue;
             for (const intent of pendingWakeups) {
-              this.options.onHotkeyTriggered?.({
-                hotkey: intent.hotkey,
-                atMs: intent.atMs,
-                coldStart: true,
-              });
+              if (!this.options.onHotkeyTriggered || parsed.secureInputActive || Date.now() - intent.atMs > 15000) {
+                void this.send('panelReady').catch(() => {});
+                continue;
+              }
+              void Promise.resolve().then(() => this.options.onHotkeyTriggered?.({
+                hotkey: intent.hotkey, atMs: intent.atMs, coldStart: true,
+              })).finally(() => {
+                if (this.socket === sock) return this.send('panelReady');
+                return undefined;
+              }).catch(error => this.options.log?.('hotkey-handoff', String(error)));
             }
             continue;
           }
           if (parsed.event === 'hotkeyTriggered' && typeof parsed.hotkey === 'string') {
-            this.options.onHotkeyTriggered?.({
+            void Promise.resolve(this.options.onHotkeyTriggered?.({
               hotkey: parsed.hotkey,
               atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
-              coldStart: parsed.coldStart === true,
-            });
+              coldStart: false,
+            })).catch(error => this.options.log?.('hotkey-trigger', String(error)));
             continue;
           }
           if (typeof parsed.id === 'string') {
@@ -585,8 +658,13 @@ export class HotkeyDaemonSupervisor {
       });
 
       sock.once('close', () => {
-        if (this.socket === sock) this.socket = null;
+        if (this.socket !== sock) return;
+        this.socket = null;
         this.rejectAllPending(new Error('Hotkey daemon socket closed'));
+        if (!this.child && !this.stopping && this.options.autoRestart !== false) {
+          this.lastStatus.running = false;
+          void this.recoverFromCrash(this.lastStatus.pid);
+        }
       });
 
       sock.once('connect', () => {
@@ -679,6 +757,18 @@ export class HotkeyDaemonSupervisor {
     });
   }
 
+  /** Keep only an explicitly configured packaged listener alive across host exit. */
+  async park(): Promise<void> {
+    if (!this.options.hostExecutable || !this.socket || !this.lastStatus.listenerActive) return this.stop();
+    this.stopping = true;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    try { await this.detachHost(); } catch { return this.stop(); }
+    this.lastStatus.authenticated = false;
+    this.teardownSocket(new Error('Host detached'));
+    this.child?.unref();
+    this.child = null;
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.recoveryTimer) {
@@ -714,6 +804,13 @@ export class HotkeyDaemonSupervisor {
       });
     }
     this.child = null;
+    if (!child && this.lastStatus.authenticated) {
+      // An adopted process is not our child. Wait for its own unlink before
+      // a new listener can claim the path.
+      const until = Date.now() + 1500;
+      while (existsSync(this.socketPath) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 20));
+      if (existsSync(this.socketPath)) throw new Error('Background listener did not finish shutdown');
+    }
     try {
       if (existsSync(this.socketPath) && lstatSync(this.socketPath).isSocket()) {
         unlinkSync(this.socketPath);

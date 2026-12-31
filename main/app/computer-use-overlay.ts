@@ -21,7 +21,13 @@ export const COMPUTER_USE_OVERLAY_COPY = {
 
 export type ComputerUseOverlayLanguage = keyof typeof COMPUTER_USE_OVERLAY_COPY;
 
+export function createOverlayWindow(native: { available: boolean } | undefined, options: Electron.BrowserWindowConstructorOptions): BrowserWindow {
+  if (process.platform === 'darwin' && native?.available) throw new Error('Native overlay owns this surface');
+  return new BrowserWindow(options);
+}
+
 export interface ComputerUseOverlayDependencies {
+  nativeOverlay?: { available: boolean };
   /** Resolved UI language; anything with a `zh` prefix reads the zh copy. */
   language(): string | undefined;
   log(message: string): void;
@@ -205,6 +211,7 @@ export class ComputerUseOverlay {
 
   /** Show the banner for the current turn; a visible banner stays where it is. Never throws. */
   show(): void {
+    if (process.platform === 'darwin' && this.deps.nativeOverlay?.available) return;
     if (this.destroyed) return;
     try {
       const window = this.ensureWindow();
@@ -255,7 +262,7 @@ export class ComputerUseOverlay {
     let window = this.window;
     if (window && window.isDestroyed()) { window = undefined; this.window = undefined; this.loadedLanguage = undefined; }
     if (!window) {
-      window = new BrowserWindow(bannerWindowOptions());
+      window = createOverlayWindow(this.deps.nativeOverlay, bannerWindowOptions());
       configureBanner(window, message => this.deps.log(message));
       window.on('closed', () => { if (this.window === window) { this.window = undefined; this.loadedLanguage = undefined; } });
       this.window = window;
@@ -279,6 +286,7 @@ export class ComputerUseOverlay {
 
   /** One banner per display other than the cursor's; the pool is turn-scoped. */
   private layoutExtras(): void {
+    if (this.deps.nativeOverlay?.available) return;
     try {
       const language = resolveLanguage(this.deps.language());
       const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
@@ -301,7 +309,7 @@ export class ComputerUseOverlay {
   }
 
   private createBanner(language: ComputerUseOverlayLanguage): BrowserWindow {
-    const window = new BrowserWindow(bannerWindowOptions());
+    const window = createOverlayWindow(this.deps.nativeOverlay, bannerWindowOptions());
     configureBanner(window, message => this.deps.log(message));
     void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(computerUseOverlayHtml(language))}`);
     return window;

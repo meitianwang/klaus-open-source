@@ -55,6 +55,7 @@ import { appIdentity, deadline, number, object, sameApp, string, type AppIdentit
 export { COMPUTER_USE_TOOLS } from './tools';
 
 interface Owner {
+  history?: Array<{ action: string; status: string; timestamp: string }>;
   resourceId: string; generation: number; sequence: number; closing: boolean;
   controllers: Set<AbortController>; pending: Set<Promise<unknown>>;
   states: Map<string, { turnId: string; snapshot: AppSnapshot }>;
@@ -148,7 +149,9 @@ export interface ComputerUsePointerActivity {
 }
 export interface ComputerUseDependencies {
   policy: ComputerUsePolicyService; backend: ComputerUseBackend;
+  inspectDisplays?(): Array<{ display_id: number; bounds: Bounds; primary: boolean; pointer: boolean }>;
   saveScreenshot(data: string, mimeType: string): string;
+  queueCompanionScreenshot?(data: string, mimeType: string): void;
   /** Read-only click-through screen guide service; undefined disables guide rendering. */
   screenGuide?: ScreenGuideConnectorBridge;
   /** Coordinate space of window captures for screen guide anchoring. */
@@ -469,6 +472,7 @@ export function shouldCaptureCompanionFirstFrame(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (PURE_FOREGROUND_RE.test(trimmed)) return false;
+  if (/(?:定位服务|定位权限|定位开关|打开定位|location services|location permissions)/i.test(trimmed)) return true;
   if (!COMPOUND_ACTION_RE.test(trimmed) && (PURE_APP_LAUNCH_ZH_RE.test(trimmed) || PURE_APP_LAUNCH_EN_RE.test(trimmed))) {
     return false;
   }
@@ -698,12 +702,22 @@ function cropFractionFromPrevious(
   return { x: fx, y: fy, width: fw, height: fh };
 }
 
+const DISPLAY_RESUME = 'Continue the unfinished tasks silently using the new picture. Earlier commands may already have taken effect; do not repeat them blindly.';
+
+function thumbnailOrder(displays: DesktopSnapshot['thumbnailDisplays']): string {
+  if (!displays?.length) return '';
+  const items = displays.map(({ displayId, desktopBounds: b }) =>
+    `${displayId}(${b.x},${b.y},${b.x + b.width},${b.y + b.height})`);
+  return `\nDisplay IDs in thumbnail order (left,top,right,bottom in desktop points): [${items.join(', ')}]`;
+}
+
 /**
  * Build a compact per-frame telemetry header attached to desktop observations
  * so the model tracks real wall-clock time, monotonic elapsed ms, capture/RTT
  * latency, held modifiers, and confirmed command count across turns.
  */
 export function buildDesktopFrameTelemetryHeader(options: {
+  thumbnailDisplays?: DesktopSnapshot['thumbnailDisplays'];
   capturedAtMs: number;
   monotonicMs: number;
   frameDurationMs: number;
@@ -722,7 +736,7 @@ export function buildDesktopFrameTelemetryHeader(options: {
   const displayPart = options.activeDisplayId !== undefined || options.pointerDisplayId !== undefined
     ? ` | ActiveDisplay: ${options.activeDisplayId ?? 'auto'} | PointerDisplay: ${options.pointerDisplayId ?? 'auto'}`
     : '';
-  return `[frame_telemetry] Date/Time: ${iso} | Monotonic: ${mono} | FrameTime: ${frame} | RTT: ${rtt} | HeldModifiers: ${mods} | ConfirmedCommands: ${confirmed}${displayPart}`;
+  return `[frame_telemetry] Date/Time: ${iso} | Monotonic: ${mono} | FrameTime: ${frame} | RTT: ${rtt} | HeldModifiers: ${mods} | ConfirmedCommands: ${confirmed}${displayPart}${thumbnailOrder(options.thumbnailDisplays)}`;
 }
 
 export function desktopSnapshot(value: unknown): DesktopSnapshot {
@@ -784,6 +798,21 @@ export function desktopSnapshot(value: unknown): DesktopSnapshot {
     screenshot: { data, mimeType: 'image/jpeg', width, height, ...(imageBounds ? { bounds: imageBounds } : {}), ...(lumaGrid ? { lumaGrid } : {}) },
     virtualBounds,
     displays,
+    ...(Array.isArray(row.thumbnailDisplays) && row.thumbnailDisplays.length > 1 ? {
+      thumbnailDisplays: row.thumbnailDisplays.slice(0, displays.length).map(entry => {
+        const thumb = object(entry);
+        const displayId = number(thumb.displayId, 'displayId', 0, 0xffffffff, true);
+        const desktopBounds = bounds(thumb.desktopBounds);
+        const thumbnailPixelRect = bounds(thumb.thumbnailPixelRect);
+        const target = row.multiDisplayCompositedInFrame === false && row.thumbnailStrip ? object(row.thumbnailStrip) : { width, height };
+        if (!displays.some(d => d.id === displayId) || thumbnailPixelRect.x < 0 || thumbnailPixelRect.y < 0
+          || thumbnailPixelRect.x + thumbnailPixelRect.width > Number(target.width)
+          || thumbnailPixelRect.y + thumbnailPixelRect.height > Number(target.height)) {
+          throw new Error('Invalid display thumbnail');
+        }
+        return { displayId, desktopBounds, thumbnailPixelRect };
+      }),
+    } : {}),
     ...(typeof row.activeDisplayId === 'number' && Number.isSafeInteger(row.activeDisplayId) ? { activeDisplayId: row.activeDisplayId } : {}),
     ...(typeof row.pointerDisplayId === 'number' && Number.isSafeInteger(row.pointerDisplayId) ? { pointerDisplayId: row.pointerDisplayId } : {}),
     ...(typeof row.pointerDisplayIndex === 'number' && Number.isSafeInteger(row.pointerDisplayIndex) ? { pointerDisplayIndex: row.pointerDisplayIndex } : {}),
@@ -973,6 +1002,8 @@ export class ComputerUseConnector {
   }
   private persistScreenshotIfNeeded(sessionId: string, data: string, mimeType: string): string {
     if (this.deps.policy.isCompanionSession(sessionId)) {
+      // Return pixels inline. The audit copy has no usable path until publication.
+      this.deps.queueCompanionScreenshot?.(data, mimeType);
       return '';
     }
     return this.deps.saveScreenshot(data, mimeType);
@@ -1047,8 +1078,15 @@ export class ComputerUseConnector {
     } = {
       ...(typeof args.app === 'string' && args.app.trim() ? { appSelector: args.app.trim() } : {}),
     };
+    const remember = (action: string, status: string) => {
+      const history = owner.history ??= [];
+      history.unshift({ action, status, timestamp: new Date().toISOString() });
+      if (history.length > 5) history.pop();
+    };
     const emitLedger = (status: 'completed' | 'error' | 'cancelled' | 'paused'): void => {
-      if (!this.deps.onLedgerEntry || ledgerMeta.skipParentLedger) return;
+      if (name === 'inspect' || ledgerMeta.skipParentLedger) return;
+      remember(name, status);
+      if (!this.deps.onLedgerEntry) return;
       const hasPreviousFocus = Boolean(ledgerMeta.previousFocusApp);
       const classified = classifyToolAction(name, hasPreviousFocus);
       let targetSummary = ledgerMeta.targetSummary;
@@ -1122,6 +1160,55 @@ export class ComputerUseConnector {
         throw new Error(owner.yieldPaused.message);
       }
       if (restricted) this.deps.policy.guardSession(context.sessionId);
+      if (name === 'inspect') {
+        if (restricted || !this.deps.policy.isCompanionSession(context.sessionId)) throw new Error('Companion session required');
+        this.deps.policy.guardCompanionSession(context.sessionId);
+        const scope = enumValue(args.scope, 'scope', ['all', 'foreground', 'displays', 'ax', 'history'], 'all');
+        const limit = args.max_ax_nodes === undefined ? 40 : number(args.max_ax_nodes, 'max_ax_nodes', 1, 100, true);
+        const now = new Date();
+        const report: Row = {
+          localTime: now.toLocaleString('sv-SE'), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        };
+        if (scope === 'all' || scope === 'displays') report.displays = this.deps.inspectDisplays?.() ?? [];
+        if (scope === 'all' || scope === 'history') report.history = owner.history ?? [];
+        const readFocus = async () => {
+          const row = object(await invoke('foregroundWindow', { contextOnly: true }));
+          const name = typeof row.appName === 'string' ? row.appName : '';
+          const app = {
+            input: name, name, bundleId: typeof row.bundleId === 'string' ? row.bundleId : undefined,
+            windowTitle: typeof row.windowTitle === 'string' ? row.windowTitle : undefined,
+            path: typeof row.path === 'string' ? row.path : undefined,
+          };
+          report.secureInputActive = row.secureInputActive ?? null;
+          if (report.secureInputActive !== false || !name || typeof row.pid !== 'number' || !this.deps.policy.canShareForeground(app)) return;
+          return { name, pid: row.pid, windowId: row.windowId, windowTitle: app.windowTitle, bundleId: app.bundleId };
+        };
+        let focus = await readFocus().catch(() => undefined);
+        if (focus && (scope === 'all' || scope === 'ax')) {
+          const ax = await invoke('axState', { pid: focus.pid, inspectWindowId: focus.windowId, inspectLimit: limit }).catch(() => undefined);
+          const after = await readFocus().catch(() => undefined);
+          if (!after || after.pid !== focus.pid || after.windowId !== focus.windowId || after.windowTitle !== focus.windowTitle) {
+            focus = undefined;
+          } else if (ax) {
+            const tree = object(ax);
+            if (tree.redacted === true) {
+              focus = undefined;
+            } else if (tree.pid === focus.pid && Array.isArray(tree.elements)) {
+              report.ax = tree.elements.slice(0, limit).map(item => {
+                const node = object(item);
+                return { role: node.role, label: String(node.title || node.label || '').slice(0, 100), bounds: node.bounds };
+              });
+            }
+          }
+        }
+        current();
+        this.deps.policy.guardCompanionSession(context.sessionId);
+        report.redacted = !focus;
+        if (scope === 'all' || scope === 'foreground') {
+          report.foreground = focus ? { ...focus, windowTitle: focus.windowTitle?.slice(0, 160) } : { redacted: true };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(report) }], structuredContent: report };
+      }
       if (noteTools.has(name)) {
         const store = this.deps.taskNotes;
         if (!store) throw new Error('Task shared notes are unavailable');
@@ -1302,7 +1389,7 @@ export class ComputerUseConnector {
           const includeCursor = args.include_cursor !== false;
           const imageDetail = parseImageDetail(args.image_detail);
           const cropRegion = parseCropRegion(args.crop_region);
-          const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0x7fffffff, true);
+          const displayId = args.display_id === undefined ? undefined : number(args.display_id, 'display_id', 0, 0xffffffff, true);
           const rawViewMode = args.view_mode === undefined
             ? undefined
             : enumValue(args.view_mode, 'view_mode', ['active_display', 'all_displays', 'active_window', 'full'], 'all_displays');
@@ -1326,6 +1413,7 @@ export class ComputerUseConnector {
             ...(imageDetail !== 'standard' ? { imageDetail } : {}),
             ...(cropFraction ? { cropFraction } : {}),
             ...(effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
+            ...(args.force_screenshot === true ? { requireNewFrame: true } : {}),
             ...(viewMode ? { viewMode } : {}),
             ...(settings.companionAllowModelSeeUi ? { includeHostUi: true } : {}),
             ...(nextThumbEpoch === 1 || nextThumbEpoch % 2 === 1 ? { includeThumbnailStrip: true } : {}),
@@ -1469,7 +1557,7 @@ export class ComputerUseConnector {
               previous: owner.desktopFrameGate,
               current: fingerprint,
               turnId,
-              forceScreenshot: args.force_screenshot === true || Boolean(cropRegion) || imageDetail === 'original',
+              forceScreenshot: args.force_screenshot === true || displayId !== undefined || Boolean(cropRegion) || imageDetail === 'original',
             });
             owner.desktopFrameGate = gate.nextState;
             this.deps.diagnostics?.recordFrameGate(gate.skipImage);
@@ -1514,8 +1602,8 @@ export class ComputerUseConnector {
             const selectedTextNotice = state.selectedText
               ? `\n[selected_text] ${state.selectedText}`
               : '';
-            const displaySwitchResumeNotice = state.displayChanged === true
-              ? '\n[display_switch_resume] Display changed; re-verify target coordinates from this fresh observation before continuing and do not replay prior clicks.'
+            const displaySwitchResumeNotice = state.displayChanged === true || displaySwitchNotice
+              ? '\n[display_switch_resume] ' + DISPLAY_RESUME
               : '';
             let visualFastTrackResult: VisualScreeningResult | undefined;
             let visualFastTrackPrefix = '';
@@ -1573,6 +1661,7 @@ export class ComputerUseConnector {
               confirmedCommands: owner.confirmedCommandCount ?? 0,
               activeDisplayId: state.activeDisplayId,
               pointerDisplayId: state.pointerDisplayId,
+              thumbnailDisplays: state.thumbnailDisplays,
             });
             owner.lastDesktopRttMs = frameDurationMs;
             if (prevPointerDisplayId !== undefined && state.pointerDisplayId !== undefined && prevPointerDisplayId !== state.pointerDisplayId) {
@@ -1617,9 +1706,9 @@ export class ComputerUseConnector {
             return {
               content,
               structuredContent: {
-                path,
+                ...(path ? { path } : {}),
                 mimeType: state.screenshot.mimeType,
-                saved: true,
+                saved: Boolean(path),
                 ...(omitImage ? { imageOmitted: true } : {}),
                 ...(visionFallback ? { visionFallback: true } : {}),
                 ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
@@ -1715,7 +1804,7 @@ export class ComputerUseConnector {
                 signal: lease.signal,
               });
               if (decision.decision !== 'allow') {
-                throw new Error(`In-place confirmation denied (${decision.method}): ${desktopRisk.reason}. No input was sent.`);
+                throw new Error(`In-place confirmation denied (${decision.method}): ${desktopRisk.reason}. No input was sent. This local review did not trigger a system authorization dialog.`);
               }
               check();
               await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
@@ -1869,6 +1958,7 @@ export class ComputerUseConnector {
           redactedInput: boolean,
           appSelector?: string,
         ): void => {
+          remember(stepAction, stepStatus);
           if (!this.deps.onLedgerEntry) return;
           const classified = classifyToolAction(stepAction === 'wait' ? 'fast_command' : stepAction, false);
           this.deps.onLedgerEntry({
@@ -1896,11 +1986,17 @@ export class ComputerUseConnector {
           stoppedAtIndex: number | undefined,
           executed: BatchStepSummary[],
           extraNotice?: string,
+          displayChanged = false,
         ): string => {
           const lines = [
             `Batch ${batchId} (${mode}): ${completedCount}/${totalCount} steps executed (stop_reason=${stopReason}${stoppedAtIndex !== undefined ? `, stopped_at=${stoppedAtIndex}` : ''}).`,
           ];
           if (extraNotice) lines.push(extraNotice);
+          if (displayChanged) {
+            lines.push(DISPLAY_RESUME);
+          } else if (stopReason !== 'completed' && completedCount < totalCount) {
+            lines.push('Earlier commands may already have taken effect. Use this picture to decide what to do next. Do not repeat those actions blindly.');
+          }
           for (const step of executed) {
             lines.push(`  [${step.index}] ${step.action} -> ${step.status}${step.summary ? ` (${step.summary})` : ''}${step.stopReason ? ` [${step.stopReason}]` : ''}`);
           }
@@ -1947,6 +2043,7 @@ export class ComputerUseConnector {
           let stopReason: BatchStopReason = 'completed';
           let stoppedAtIndex: number | undefined;
           let extraNotice: string | undefined;
+          let displayChanged = false;
           let enteredAny = false;
           try {
             const check = () => { current(); this.deps.policy.assertCurrent(lease); };
@@ -1990,7 +2087,7 @@ export class ComputerUseConnector {
                     signal: lease.signal,
                   });
                   if (decision.decision !== 'allow') {
-                    throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
+                    throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent. This local review did not trigger a system authorization dialog.`);
                   }
                   batchConfirmedAtMs = Date.now();
                   owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
@@ -2098,6 +2195,7 @@ export class ComputerUseConnector {
                         executed.push({ index: i, action: step.action, status: 'completed', summary: summarized.summary, durationMs: avgDur });
                         emitStepLedger(step.action, i, 'completed', avgDur, summarized.summary, summarized.redactedInput, appSelector);
                       } else if (batchResult.displayChanged === true) {
+                        displayChanged = true;
                         stopReason = 'focus_changed';
                         stoppedAtIndex = i;
                         extraNotice = `${typeof batchResult.notice === 'string' && batchResult.notice
@@ -2377,7 +2475,7 @@ export class ComputerUseConnector {
               }
 
               const completedCount = executed.filter(s => s.status === 'completed').length;
-              const header = formatBatchHeader(completedCount, steps.length, stopReason, stoppedAtIndex, executed, extraNotice);
+              const header = formatBatchHeader(completedCount, steps.length, stopReason, stoppedAtIndex, executed, extraNotice, displayChanged);
               const canObserve = observeAfter
                 && stopReason !== 'esc_stopped'
                 && stopReason !== 'yield_paused'
@@ -2489,7 +2587,7 @@ export class ComputerUseConnector {
                   }
                 } catch { /* non-fatal when helper lacks axState */ }
               }
-              const textBody = `${header}${focusNote}${pointerNote}${batchAxNotice}${this.savedImageNotice(shotPath, 'leading')}`;
+              const textBody = `${header}${thumbnailOrder(postState.thumbnailDisplays)}${focusNote}${pointerNote}${batchAxNotice}${this.savedImageNotice(shotPath, 'leading')}`;
               return {
                 content: omitImage
                   ? [{ type: 'text', text: textBody }]
@@ -2504,9 +2602,9 @@ export class ComputerUseConnector {
                   executed,
                   focusChangedAfterBatch: !sameFocus,
                   desktopSynced: canSyncSnapshot,
-                  path: shotPath,
+                  ...(shotPath ? { path: shotPath } : {}),
                   mimeType: postState.screenshot.mimeType,
-                  saved: true,
+                  saved: Boolean(shotPath),
                   ...(postState.pointer ? { pointer: postState.pointer } : {}),
                   ...(batchAxPayload ? { axState: batchAxPayload } : {}),
                   ...(omitImage ? { imageOmitted: true } : {}),
@@ -2599,7 +2697,7 @@ export class ComputerUseConnector {
                   signal: lease.signal,
                 });
                 if (decision.decision !== 'allow') {
-                  throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent.`);
+                  throw new Error(`In-place confirmation denied (${decision.method}) for batch step [${idx}] ${candidate.action}: ${stepRisk.reason}. No input was sent. This local review did not trigger a system authorization dialog.`);
                 }
                 axBatchConfirmedAtMs = Date.now();
                 owner.confirmedCommandCount = (owner.confirmedCommandCount ?? 0) + 1;
@@ -2927,9 +3025,9 @@ export class ComputerUseConnector {
                 ...(stoppedAtIndex !== undefined ? { stoppedAtIndex } : {}),
                 stopReason,
                 executed,
-                path: shotPath,
+                ...(shotPath ? { path: shotPath } : {}),
                 mimeType: postState.screenshot.mimeType,
-                saved: true,
+                saved: Boolean(shotPath),
                 ...(omitImage ? { imageOmitted: true } : {}),
               },
               _meta: {
@@ -3016,7 +3114,11 @@ export class ComputerUseConnector {
           throw new Error('External URL opener is unavailable on this host');
         }
         const done = this.deps.onActionStarted?.(context.sessionId, false);
-        try { await this.deps.openUrl(safeUrl); } finally { done?.(); }
+        try {
+          await this.deps.openUrl(safeUrl);
+          owner.desktop = undefined;
+          owner.pendingPreFrame = undefined;
+        } finally { done?.(); }
         ledgerMeta.targetSummary = `open_url ${safeUrl.slice(0, 100)}`;
         return {
           content: [{ type: 'text', text: `Opened ${safeUrl} in the default browser.` }],
@@ -3060,8 +3162,13 @@ export class ComputerUseConnector {
             const previousCandidate = prevForeground
               ? (prevForeground.bundleId ? `bundle:${prevForeground.bundleId}` : prevForeground.appName)
               : (owner.lastFocusedAppSelector ?? this.lastCapturedForegroundSelector);
-            const activateResult = await invoke('activate', { app: resolved, inputAction: false }, lease.signal);
+            const activateResult = await invoke('activate', {
+              app: resolved, inputAction: false,
+              observeWindow: observeAfter && this.deps.desktopAvailable && !restricted && !owner.desktopClosed,
+            }, lease.signal);
             check();
+            owner.desktop = undefined;
+            owner.pendingPreFrame = undefined;
             if (object(activateResult).autoUnlocked === true) this.deps.onAutoUnlocked?.(context.sessionId, turnId);
             const active = appIdentity(activateResult);
             if (!sameApp(resolved, active)) throw new Error('Computer Use activated application identity changed');
@@ -3078,6 +3185,9 @@ export class ComputerUseConnector {
               ...(active.bundleId ? { bundleId: active.bundleId } : {}),
             });
             const summaryLine = `Opened and focused ${active.name}${active.bundleId ? ` (${active.bundleId})` : ''}.`;
+            if (object(activateResult).windowReady === false) {
+              return text('Application activated, but no stable window is visible yet. Read fresh desktop state before interacting.');
+            }
             if (!observeAfter || !this.deps.desktopAvailable || restricted || owner.desktopClosed) {
               return text(summaryLine);
             }
@@ -3086,6 +3196,8 @@ export class ComputerUseConnector {
             let postState: DesktopSnapshot | undefined;
             try {
               const rawState = await invoke('desktopState', {
+                waitTimestampMs: Date.now(),
+                requireFreshWindow: true,
                 imageDetail: openImageDetail,
                 captureFps: this.deps.policy.get().companionCaptureFps,
                 includeCursor,
@@ -3094,7 +3206,7 @@ export class ComputerUseConnector {
               postState = desktopSnapshot(rawState);
             } catch (captureErr) {
               if (lease.signal.aborted || controller.signal.aborted || owner.closing) throw captureErr;
-              return text(summaryLine);
+              return text(`${summaryLine} No new screen image was available. Request a fresh desktop screenshot before interacting. Do not repeat the launch.`);
             }
             if (postState.secureDesktopActive) {
               return text(`${summaryLine}\n[security_notice] Secure desktop is active; observation image omitted.`);
@@ -3104,6 +3216,9 @@ export class ComputerUseConnector {
               : undefined;
             if (postPrivacy) {
               return text(`${summaryLine}\n[privacy_notice] ${postPrivacy.reason}`);
+            }
+            if (postState.app && (!sameApp(active, postState.app) || !this.deps.policy.canShareForeground(postState.app))) {
+              return text('The requested application is not available for observation. Check the foreground again before sending input.');
             }
             const observedApp = postState.app ?? active;
             const image = postState.screenshot.bounds ?? postState.virtualBounds;
@@ -3168,7 +3283,7 @@ export class ComputerUseConnector {
             const pointerNote = postState.pointer && postState.pointer.pixelX !== undefined && postState.pointer.pixelY !== undefined
               ? `\nMouse cursor is at screenshot pixel (${postState.pointer.pixelX}, ${postState.pointer.pixelY})${postState.pointer.composited ? ' (rendered on image)' : ''}.`
               : '';
-            const bodyText = `${summaryLine} Desktop observation synced (${postState.screenshot.width}x${postState.screenshot.height}); ready for batch_actions or input.${pointerNote}${this.savedImageNotice(shotPath, 'leading')}`;
+            const bodyText = `${summaryLine} Desktop observation synced (${postState.screenshot.width}x${postState.screenshot.height}); ready for batch_actions or input.${thumbnailOrder(postState.thumbnailDisplays)}${pointerNote}${this.savedImageNotice(shotPath, 'leading')}`;
             return {
               content: visionFallback
                 ? [{ type: 'text', text: bodyText }]
@@ -3177,9 +3292,9 @@ export class ComputerUseConnector {
                 app: observedApp,
                 observed: true,
                 desktopSynced: true,
-                path: shotPath,
+                ...(shotPath ? { path: shotPath } : {}),
                 mimeType: postState.screenshot.mimeType,
-                saved: true,
+                saved: Boolean(shotPath),
                 ...(postState.pointer ? { pointer: postState.pointer } : {}),
                 ...(visionFallback ? { imageOmitted: true } : {}),
               },
@@ -3301,7 +3416,7 @@ export class ComputerUseConnector {
                 signal: lease.signal,
               });
               if (decision.decision !== 'allow') {
-                throw new Error(`In-place confirmation denied (${decision.method}): ${axRisk.reason}. No input was sent.`);
+                throw new Error(`In-place confirmation denied (${decision.method}): ${axRisk.reason}. No input was sent. This local review did not trigger a system authorization dialog.`);
               }
               check();
               await this.deps.guardInteraction?.(context.sessionId, lease.signal); check();
@@ -3571,9 +3686,9 @@ export class ComputerUseConnector {
           return {
             content,
             structuredContent: {
-              path,
+              ...(path ? { path } : {}),
               mimeType: state.screenshot.mimeType,
-              saved: true,
+              saved: Boolean(path),
               ...(omitImage ? { imageOmitted: true } : {}),
               ...(visionFallback ? { visionFallback: true } : {}),
               ...(gate.skipImage ? { unchanged: true, diffRatio: gate.diffRatio } : {}),
@@ -4075,7 +4190,7 @@ export class ComputerUseConnector {
         };
       }
       const focusSummary = result.app ? `foreground=${result.app.name}` : 'no_foreground_app';
-      const summary = `Pre-captured active display frame (${result.screenshot.width}x${result.screenshot.height} JPEG, mapped to ${Math.round(image.width)}x${Math.round(image.height)} at (${Math.round(image.x)},${Math.round(image.y)}), ${focusSummary}). Desktop observation is already primed for this turn.`;
+      const summary = `Pre-captured active display frame (${result.screenshot.width}x${result.screenshot.height} JPEG, mapped to ${Math.round(image.width)}x${Math.round(image.height)} at (${Math.round(image.x)},${Math.round(image.y)}), ${focusSummary}). Desktop observation is already primed for this turn.${thumbnailOrder(result.thumbnailDisplays)}`;
       return {
         path: '',
         mimeType: result.screenshot.mimeType,

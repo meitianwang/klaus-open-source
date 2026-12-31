@@ -43,6 +43,38 @@ static inline float sdRoundedRect(float2 p, float2 halfSize, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// An animated petal height field on a shallow convex lens. Both the normal
+// and the refracted colour come from the same surface in capsule coordinates.
+static inline float petalHeight(float2 p, float t) {
+    float r = length(p);
+    float a = atan2(p.y, p.x + 0.00001);
+    float ridge = 0.5 + 0.5 * cos(5.0 * a + 2.8 * r - t);
+    return 0.45 * (1.0 - dot(p,p)) + 0.62 * ridge * r * exp(-1.9 * r * r);
+}
+
+static inline float3 BlossomSurface(float2 p, float t, float3 tint) {
+    float z = petalHeight(p, t);
+    float2 slopes = float2(petalHeight(p + float2(.015,0), t) - z,
+                           petalHeight(p + float2(0,.015), t) - z) / .015;
+    float3 n = normalize(float3(-slopes, 1.0));
+    float3 light = normalize(float3(.55 * sin(t), -.72, 1.0));
+    float diffuse = saturate(dot(n, light));
+    float highlight = pow(saturate(dot(n, normalize(light + float3(0,0,1)))), 18.0);
+    return tint * (.25 + .62 * diffuse) + .38 * highlight;
+}
+
+// Advect a widening front from the submit point, leaving a fading ink wash.
+static inline float SubmittedInk(float2 px, float2 size, float progress) {
+    if (progress <= 0.0 || progress >= 1.0) return 0.0;
+    float2 p = px - float2(size.x - 34.0, min(70.0, size.y * .5));
+    float radius = length(p) + 5.0 * sin(p.y * .12 + progress * 8.0) * sin(p.x * .05);
+    float front = length(size) * (1.0 - pow(1.0 - progress, 1.6));
+    float width = 8.0 + progress * 45.0;
+    float delta = (radius - front) / width;
+    return (.62 * exp(-delta * delta) + .28 * (1.0 - smoothstep(-2.0, 0.0, delta)))
+        * (1.0 - smoothstep(.25, 1.0, progress));
+}
+
 fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [[buffer(0)]]) {
     float2 px = in.uv * u.resolution;
     float2 center = u.resolution * 0.5;
@@ -91,13 +123,7 @@ fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [
     float orbCore = smoothstep(orbRadius + 1.0, orbRadius - 1.5, orbDist);
     float orbHalo = exp(-max(0.0, orbDist - orbRadius) * 0.24) * (0.42 + 0.34 * u.audioLevel);
 
-    // Optional submit-ink radial ripple propagating smoothly across the capsule.
-    float inkWave = 0.0;
-    if (u.submitPulse > 0.005 && u.submitPulse < 0.995) {
-        float waveR = u.submitPulse * max(u.resolution.x, 120.0);
-        float ring = exp(-abs(orbDist - waveR) * 0.045);
-        inkWave = ring * (1.0 - u.submitPulse) * 0.48 * edgeMask;
-    }
+    float inkWave = u.reducedMotion > .5 ? 0.0 : SubmittedInk(px, u.resolution, u.submitPulse) * edgeMask;
 
     // Audio waveform bars rendered directly in Metal on the header band.
     float waveAlpha = 0.0;
@@ -125,6 +151,8 @@ fragment float4 haloFragment(QuadOut in [[stage_in]], constant HaloUniforms &u [
     float alpha = stripMode ? 0.0 : clamp((baseAlpha + innerBorder * 0.18) * edgeMask, 0.0, 0.96);
 
     if (!stripMode) {
+        float3 surface = BlossomSurface(rel / center, animPhase, rimColor);
+        col = mix(col, surface, .55);
         col = mix(col, rimColor, clamp(rim * 0.72, 0.0, 0.82));
         alpha = clamp(alpha + rim * 0.26 * edgeMask, 0.0, 0.97);
     }

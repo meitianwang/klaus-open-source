@@ -204,7 +204,7 @@ export function browserImportSourceFingerprint(repo, platform) {
 
 export function computerUseSourceFingerprint(sourceRoot, platform = 'darwin') {
   computerUseArtifactName(platform);
-  const files = platform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
+  const files = platform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'voice-peer.m', 'voice-info.plist', 'helper-info.plist', 'build.mjs'];
   return sha256(Buffer.concat(files.map(file => readFileSync(join(sourceRoot, file)))));
 }
 
@@ -221,6 +221,18 @@ export function validateComputerUse(directory, { platform, arch, sourceRoot }) {
   if (sha256(bytes) !== manifest.sha256) throw new Error('Computer Use helper SHA-256 mismatch');
   validateBinaryTarget(bytes, platform, arch);
   if (platform === 'darwin' && process.platform !== 'win32' && (statSync(file).mode & 0o111) === 0) throw new Error('Computer Use helper is not executable');
+  if (platform === 'darwin') {
+    const files = ['klaus-voice-peer', 'libKlausRTC.dylib', 'WebRTC-LICENSE.txt'];
+    if (Object.keys(manifest.voiceArtifacts ?? {}).length !== files.length) throw new Error('Incomplete native voice manifest');
+    for (const name of files) {
+      const path = join(directory, name);
+      if (!lstatSync(path).isFile()) throw new Error('Native voice artifacts must be regular files');
+      const content = readFileSync(path);
+      if (sha256(content) !== manifest.voiceArtifacts[name]) throw new Error('Native voice SHA-256 mismatch for ' + name);
+      if (name !== 'WebRTC-LICENSE.txt') validateBinaryTarget(content, platform, arch);
+      if (name === 'klaus-voice-peer' && process.platform !== 'win32' && !(statSync(path).mode & 0o111)) throw new Error('Native voice peer is not executable');
+    }
+  } else if (manifest.voiceArtifacts !== undefined) throw new Error('Unexpected native voice artifacts');
   return manifest;
 }
 

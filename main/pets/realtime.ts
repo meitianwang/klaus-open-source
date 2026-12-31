@@ -4,6 +4,13 @@ import type { Json } from '../ipc/contract';
 import { ChannelRegistry, IpcHandlerError } from '../ipc/registry';
 
 export type PetRealtimeAvailability = Pick<PetRealtimeOptions, 'available' | 'reason'> & Partial<PetRealtimeOptions> & { voice?: string };
+export interface RealtimeVideoFrame {
+  streamId: string;
+  seq: number;
+  capturedAtMs: number;
+  imageBase64: string;
+  keyframe: boolean;
+}
 export interface PreparedPetRealtime {
   sessionId: string; engineId: string; modelProviderId?: string; authMode?: string;
   protocol?: PetRealtimeProtocol; transcriptSource?: PetTranscriptSource; voice?: string;
@@ -63,6 +70,7 @@ export interface PetRealtimeDependencies {
   emit(ownerId: number, event: PetVoiceEvent): void;
   onEngineEvent?(event: { kind: string; sessionId?: string; turnId?: string; handoffId?: string; text?: string; payload?: Record<string, unknown> }): void;
   onInterrupt?(sessionId?: string): void;
+  onMicrophoneChange?(message: 'Audio input active.' | 'Audio input inactive.'): void;
   onPhaseChange?(phase: PetLiveVoiceState['phase']): void;
   onAfterStopPrewarm?(info: { authMode?: string; modelProviderId?: string }): void;
   onAudioChunk?(chunk: { sessionId: string; pcm16Base64: string; sampleRate: number; channels: number; direction: 'uplink' | 'downlink' }): void;
@@ -70,11 +78,12 @@ export interface PetRealtimeDependencies {
 }
 interface Call {
   ownerId: number; requestId: string; generation: number; abort: AbortController;
+  connectTimings?: { sdpPostMs: number; sidebandConnectMs: number };
   offerSignature: string;
   finalTranscriptIds: Set<string>;
   tasks: Map<string, { turnId: string; owned: boolean }>;
   speechInterruptEligibleUntil?: number;
-  sessionId?: string; engineId?: string; authMode?: string; modelProviderId?: string; ready: boolean; engineReady: boolean; websocket: boolean; starting?: Promise<PetRealtimeAnswer>;
+  sessionId?: string; engineId?: string; authMode?: string; modelProviderId?: string; ready: boolean; engineReady: boolean; websocket: boolean; video?: boolean; starting?: Promise<PetRealtimeAnswer>;
   engineFailure?: Error;
   engineReadyPromise: Promise<void>;
   resolveEngineReady(): void;
@@ -147,6 +156,10 @@ export class DesktopPetRealtime {
   private lastPublishedPhase: PetLiveVoiceState['phase'] = 'inactive';
   private postStopPrewarms = 0;
   constructor(private readonly deps: PetRealtimeDependencies) {}
+  connectionTimingsFor(ownerId: number, requestId: string) {
+    const call = this.call;
+    return call && call.ownerId === ownerId && call.requestId === requestId ? call.connectTimings : undefined;
+  }
   snapshot(): PetLiveVoiceState { return structuredClone(this.value); }
   reserved(): boolean { return this.value.phase !== 'inactive'; }
   activeOwnerId(): number | undefined { return this.call?.ownerId; }
@@ -169,7 +182,7 @@ export class DesktopPetRealtime {
   private applyAvailability(value: PetRealtimeAvailability): void {
     this.value.available = value.available; this.value.unavailableReason = value.reason;
     this.value.sourceId = value.sourceId; this.value.protocol = value.protocol;
-    this.value.transport = value.protocol === 'qoder' ? 'websocket' : 'webrtc';
+    this.value.transport = value.protocol === 'qoder' || value.protocol === 'multimodal' ? 'websocket' : 'webrtc';
     this.value.transcriptSource = value.transcriptSource; this.value.voices = value.voices;
     this.value.defaultVoice = value.defaultVoice; this.value.voice = value.voice;
     this.value.targetSessionId = value.targetSessionId;
@@ -226,7 +239,7 @@ export class DesktopPetRealtime {
       if (!availability.available) { this.value.available = false; this.value.unavailableReason = availability.reason; throw new IpcHandlerError('REALTIME_UNAVAILABLE', availability.reason || 'The configured source does not support realtime voice'); }
       const prepared = await this.deps.prepare(call.ownerId, offer.targetSessionId, call.abort.signal, availability); this.current(call);
       call.sessionId = prepared.sessionId; call.engineId = prepared.engineId; call.authMode = prepared.authMode; call.modelProviderId = prepared.modelProviderId; this.value.sessionId = call.sessionId;
-      const websocket = availability.protocol === 'qoder';
+      const websocket = this.value.transport === 'websocket';
       call.websocket = websocket; this.value.transport = websocket ? 'websocket' : 'webrtc';
       if (!websocket && !offer.offerSdp) throw new IpcHandlerError('BAD_REQUEST', 'The selected realtime source requires a WebRTC offer');
       const result = object(await this.deps.request('session/realtimeStart', { sessionId: call.engineId, requestId: call.requestId, ...(websocket ? {} : { offerSdp: offer.offerSdp! }), flushTranscriptTailOnSessionEnd: true, ...(prepared.modelProviderId ? { modelProviderId: prepared.modelProviderId } : {}), ...(prepared.authMode ? { authMode: prepared.authMode } : {}), ...(prepared.protocol ? { protocol: prepared.protocol } : {}), ...(prepared.voice ? { voice: prepared.voice } : {}), ...(prepared.instructions ? { instructions: prepared.instructions } : {}) }, call.abort.signal));
@@ -236,7 +249,7 @@ export class DesktopPetRealtime {
       }
       this.current(call);
       if (!text(result.callId) || !websocket && !text(result.answerSdp).startsWith('v=0')) throw new Error('The engine returned an invalid realtime answer');
-      this.value.protocol = ['v1', 'frameless', 'public', 'qoder'].includes(text(result.protocol)) ? result.protocol as PetRealtimeProtocol : prepared.protocol ?? availability.protocol ?? 'public';
+      this.value.protocol = ['v1', 'frameless', 'public', 'qoder', 'multimodal'].includes(text(result.protocol)) ? result.protocol as PetRealtimeProtocol : prepared.protocol ?? availability.protocol ?? 'public';
       this.value.transcriptSource = ['engine', 'peer'].includes(text(result.transcriptSource)) ? result.transcriptSource as PetTranscriptSource : prepared.transcriptSource ?? availability.transcriptSource ?? 'peer';
       call.ready = true; this.value.available = true; delete this.value.unavailableReason; this.publish();
       return { requestId: call.requestId, sessionId: call.sessionId!, ...(websocket ? {} : { answerSdp: text(result.answerSdp) }), generation: call.generation, protocol: this.value.protocol, transcriptSource: this.value.transcriptSource };
@@ -264,14 +277,19 @@ export class DesktopPetRealtime {
     }
     else if (value.action === 'microphone' || value.action === 'speaker') {
       if (typeof value.muted !== 'boolean') throw new IpcHandlerError('BAD_REQUEST', 'A mute state is required');
-      if (value.action === 'microphone') { this.value.microphoneMuted = value.muted; this.value.activity = call.tasks.size ? 'thinking' : value.muted ? 'muted' : 'listening'; }
+      if (value.action === 'microphone') {
+        const changed = this.value.microphoneMuted !== value.muted;
+        this.value.microphoneMuted = value.muted;
+        this.value.activity = call.tasks.size ? 'thinking' : value.muted ? 'muted' : 'listening';
+        if (changed) this.deps.onMicrophoneChange?.(value.muted ? 'Audio input inactive.' : 'Audio input active.');
+      }
       else this.value.speakerMuted = value.muted;
     } else if (value.action === 'interrupt') {
       this.deps.onInterrupt?.(call.sessionId);
       const hasOwnedTask = [...call.tasks.values()].some(task => task.owned);
       const recentlySpeaking = call.speechInterruptEligibleUntil !== undefined && Date.now() <= call.speechInterruptEligibleUntil;
       const canInterruptSpeech = (this.value.activity === 'speaking' || recentlySpeaking) && call.tasks.size === 0;
-      if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && !hasOwnedTask && !canInterruptSpeech) {
+      if (this.value.protocol !== 'public' && !call.websocket && !hasOwnedTask && !canInterruptSpeech) {
         throw new IpcHandlerError('VOICE_TASK_UNAVAILABLE', 'No task owned by this voice call is available to stop');
       }
       call.speechInterruptEligibleUntil = undefined;
@@ -294,6 +312,18 @@ export class DesktopPetRealtime {
     }
     await this.deps.request('session/realtimeAppendAudio', { sessionId: call.engineId!, requestId: call.requestId, audioBase64: value.audio });
     return null;
+  }
+  acceptsVideo(sessionId: string): boolean {
+    const call = this.call;
+    return !!call?.video && call.sessionId === sessionId && this.value.phase === 'active'
+      && !call.abort.signal.aborted && this.deps.owns(call.ownerId) && this.deps.visible(call.ownerId);
+  }
+  async appendVideo(sessionId: string, frame: RealtimeVideoFrame): Promise<void> {
+    const call = this.call;
+    if (!call?.engineId || !this.acceptsVideo(sessionId)) return;
+    await this.deps.request('session/realtimeAppendVideo', {
+      ...frame, sessionId: call.engineId, requestId: call.requestId,
+    }, call.abort.signal);
   }
   /** Push live session instructions or voice speed updates mid-call without reconnecting. */
   async updateSession(sessionPatch: Record<string, unknown>): Promise<boolean> {
@@ -349,8 +379,28 @@ export class DesktopPetRealtime {
     if (event.type !== 'productEvent' || event.method !== 'session/realtimeEvent') return;
     const envelope = object(event.params);
     if (envelope.sessionId !== call.engineId || envelope.requestId !== call.requestId) return;
-    const data = object(envelope.event), kind = text(data.type), item = object(data.item), previousActivity = this.value.activity, previousCanInterrupt = this.value.canInterrupt;
-    if (kind === 'started') { call.engineReady = true; call.resolveEngineReady(); return; }
+    this.receive(call, object(envelope.event));
+  }
+  observePeer(ownerId: number, requestId: string, data: Record<string, unknown>): void {
+    const call = this.call;
+    if (!call || call.ownerId !== ownerId || call.requestId !== requestId || call.abort.signal.aborted
+      || this.value.transcriptSource !== 'peer' || call.websocket) return;
+    // Only media and transcript events may originate from the remote data channel.
+    if (!/^(?:input_audio_buffer\.speech_(?:started|stopped)|response\.(?:created|done|(?:audio|output_audio|audio_transcript|output_audio_transcript|text|output_text)\.(?:delta|done))|conversation\.item\.input_audio_transcription\.(?:delta|completed))$/.test(text(data.type))) return;
+    this.receive(call, data, true);
+  }
+  private receive(call: Call, data: Record<string, unknown>, peer = false): void {
+    const kind = text(data.type), item = object(data.item), previousActivity = this.value.activity, previousCanInterrupt = this.value.canInterrupt;
+    if (kind === 'started') {
+      const timings = object(data.connectTimings);
+      if (typeof timings.sdpPostMs === 'number' && typeof timings.sidebandConnectMs === 'number') {
+        call.connectTimings = { sdpPostMs: timings.sdpPostMs, sidebandConnectMs: timings.sidebandConnectMs };
+      }
+      call.video = this.value.protocol === 'multimodal' && call.websocket && data.videoCodec === 'jpeg-splice-v1';
+      call.engineReady = true;
+      call.resolveEngineReady();
+      return;
+    }
     if (kind) {
       const eventText = text(data.transcript) || text(data.text) || undefined;
       try {
@@ -379,7 +429,7 @@ export class DesktopPetRealtime {
       call.speechInterruptEligibleUntil = undefined;
       this.value.activity = call.tasks.size ? 'thinking' : this.value.microphoneMuted ? 'muted' : 'listening';
     }
-    if (call.websocket && kind === 'response.audio.delta') {
+    if (call.websocket && !this.value.speakerMuted && (kind === 'response.audio.delta' || kind === 'response.output_audio.delta')) {
       const audio = text(data.delta);
       if (audio) {
         if (call.sessionId) {
@@ -421,7 +471,7 @@ export class DesktopPetRealtime {
     } else if ((userDelta || userFinal) && this.value.activity === 'speaking' && !call.tasks.size) {
       this.value.activity = this.value.microphoneMuted ? 'muted' : 'listening';
     }
-    if (this.value.transcriptSource === 'engine' && (userDelta || assistantDelta)) {
+    if ((peer || this.value.transcriptSource === 'engine') && (userDelta || assistantDelta)) {
       const id = text(data.item_id) || text(item.id), delta = text(data.delta);
       const previous = this.value.transcript.find(entry => entry.id === id);
       if (id && delta && !previous?.final) changed = this.transcript({ id, role: userDelta ? 'user' : 'assistant', text: (previous?.text ?? '') + delta, final: false });
@@ -458,7 +508,7 @@ export class DesktopPetRealtime {
     if (call) await this.stopInternal(call, true); else await this.stopping;
     return this.snapshot();
   }
-  private stopInternal(call: Call, allowResume = false): Promise<void> {
+  private stopInternal(call: Call, allowResume = false, retryOwnerRelease = false): Promise<void> {
     if (this.call !== call) return this.stopping ?? Promise.resolve();
     if (this.stopping) return this.stopping;
     const previousPhase = this.value.phase, previousActivity = this.value.activity;
@@ -483,6 +533,14 @@ export class DesktopPetRealtime {
           if (resumable) {
             this.value.phase = previousPhase;
             this.value.activity = previousActivity;
+          } else if (retryOwnerRelease && this.deps.resumeOnStopFailure && this.deps.owns(call.ownerId)) {
+            // A live chat owner can retry the failed close, but never resume capture.
+            // Bound the hold even if the owner disappears without another release.
+            setTimeout(() => {
+              if (this.call === call && !this.stopping) {
+                void this.stopInternal(call).catch(error => this.deps.log?.(failure(error)));
+              }
+            }, 250).unref();
           } else if (!allowResume) {
             // Forced teardown (window close, owner unregister, engine crash)
             // must always release the audio lease so future calls never hit VOICE_BUSY.
@@ -525,7 +583,11 @@ export class DesktopPetRealtime {
       return false;
     }
   }
-  async release(ownerId: number): Promise<void> { const call = this.call; if (call?.ownerId === ownerId) await this.stopInternal(call); else await this.stopping; }
+  async release(ownerId: number): Promise<void> {
+    const call = this.call;
+    if (call?.ownerId === ownerId) await this.stopInternal(call, false, !call.abort.signal.aborted);
+    else await this.stopping;
+  }
   async releaseActive(): Promise<void> { const call = this.call; if (call) await this.stopInternal(call); else await this.stopping; }
   async releaseSession(sessionId: string): Promise<void> { const call = this.call; if (call?.sessionId === sessionId) await this.stopInternal(call); }
   async close(): Promise<void> { if (this.closed) return; const call = this.call; if (call) await this.stopInternal(call); else await this.stopping; this.closed = true; }

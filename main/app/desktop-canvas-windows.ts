@@ -1,3 +1,4 @@
+import type { NativeOverlayBridge } from './native-overlay-bridge';
 import { BrowserWindow, screen } from 'electron';
 import type { Bounds } from '../services/computer-use/types';
 import type { ScreenGuideAnnotation, ScreenGuideInkTool } from '../services/computer-use/screen-guide';
@@ -22,6 +23,7 @@ export interface DesktopCanvasSpec {
 }
 
 export interface DesktopCanvasManagerDependencies {
+  nativeOverlay?: NativeOverlayBridge;
   log(message: string): void;
   onCanvasClosed?(canvasId: string): void;
   allowCapture?: () => boolean;
@@ -64,7 +66,7 @@ function resolveColor(color: string): string {
   }
 }
 
-export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
+function canvasDrawing(spec: DesktopCanvasSpec) {
   const w = Math.max(120, Math.round(spec.bounds.width));
   const h = Math.max(90, Math.round(spec.bounds.height));
   const svgParts: string[] = [];
@@ -146,6 +148,11 @@ export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
     }
   }
 
+  return { w, h, svgParts, rasterInkCommands };
+}
+
+export function desktopCanvasHtml(spec: DesktopCanvasSpec): string {
+  const { w, h, svgParts, rasterInkCommands } = canvasDrawing(spec);
   // Translucent frosted frame instead of an opaque white block so underlying desktop content stays legible.
   const frostedBg = spec.frosted !== false
     ? `background:${spec.tint ?? 'rgba(15, 23, 42, 0.16)'};backdrop-filter:blur(12px) saturate(145%);-webkit-backdrop-filter:blur(12px) saturate(145%);border:1px solid rgba(255,255,255,0.34);box-shadow:0 16px 40px rgba(15,23,42,0.28), inset 0 1px 0 rgba(255,255,255,0.28);`
@@ -273,10 +280,17 @@ export class DesktopCanvasWindowManager {
   private readonly specs = new Map<string, DesktopCanvasSpec>();
   private disposed = false;
 
-  constructor(private readonly deps: DesktopCanvasManagerDependencies) {}
+  private readonly unsubscribe?: () => void;
+  constructor(private readonly deps: DesktopCanvasManagerDependencies) {
+    this.unsubscribe = deps.nativeOverlay?.onAction(event => {
+      if (event.surface === 'canvas' && event.action === 'close' && event.requestId && this.closeCanvas(event.requestId)) {
+        deps.onCanvasClosed?.(event.requestId);
+      }
+    });
+  }
 
   get count(): number {
-    return this.windows.size;
+    return this.specs.size;
   }
 
   listIds(): string[] {
@@ -284,13 +298,31 @@ export class DesktopCanvasWindowManager {
   }
 
   upsert(spec: DesktopCanvasSpec): void {
-    if (this.disposed || !BrowserWindow || !screen) return;
-    if (!this.windows.has(spec.id) && this.windows.size >= DESKTOP_CANVAS_MAX_WINDOWS) {
-      const oldest = this.windows.keys().next().value;
+    if (this.disposed || (!this.deps.nativeOverlay?.available && (!BrowserWindow || !screen))) return;
+    if (!this.specs.has(spec.id) && this.specs.size >= DESKTOP_CANVAS_MAX_WINDOWS) {
+      const oldest = this.specs.keys().next().value;
       if (oldest) this.closeCanvas(oldest);
     }
-    this.specs.set(spec.id, spec);
+    if (process.platform !== 'darwin') this.specs.set(spec.id, spec);
     const clamped = this.clampToDisplays(spec.bounds);
+    if (process.platform === 'darwin') {
+      if (!this.deps.nativeOverlay?.available) {
+        this.deps.log?.('Native canvas panel unavailable');
+        return;
+      }
+      this.specs.set(spec.id, spec);
+      const { w, h, rasterInkCommands } = canvasDrawing({ ...spec, bounds: clamped });
+      const shapes = spec.annotations.filter(a => a.shape !== 'ink').map(a => ({
+        shape: a.shape, color: resolveColor(a.color), label: a.label, width: a.width, height: a.height, radius: a.radius,
+        x: a.x - clamped.x, y: a.y - clamped.y, toX: (a.toX ?? a.x) - clamped.x, toY: (a.toY ?? a.y) - clamped.y,
+      }));
+      void this.deps.nativeOverlay.utility('canvas', true, {
+        id: spec.id, title: spec.title, x: clamped.x, y: clamped.y, width: w, height: h, shapes,
+        frosted: spec.frosted !== false, tint: spec.tint && resolveColor(spec.tint), ink: rasterInkCommands,
+        captureVisible: this.deps.allowCapture?.() === true,
+      }).then(result => { if (!result && this.specs.get(spec.id) === spec) this.specs.delete(spec.id); });
+      return;
+    }
     let win = this.windows.get(spec.id);
     if (!win || win.isDestroyed()) {
       win = new BrowserWindow({
@@ -312,7 +344,6 @@ export class DesktopCanvasWindowManager {
         focusable: false,
         alwaysOnTop: true,
         backgroundColor: '#00000000',
-        ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
         webPreferences: {
           javascript: true,
           contextIsolation: true,
@@ -334,7 +365,10 @@ export class DesktopCanvasWindowManager {
         this.deps.onCanvasClosed?.(id);
       });
       win.on('closed', () => {
-        if (this.windows.get(spec.id) === win) this.windows.delete(spec.id);
+        if (this.windows.get(spec.id) === win) {
+          this.windows.delete(spec.id);
+          this.specs.delete(spec.id);
+        }
       });
       this.windows.set(spec.id, win);
     } else {
@@ -351,7 +385,11 @@ export class DesktopCanvasWindowManager {
   }
 
   closeCanvas(canvasId: string): boolean {
-    this.specs.delete(canvasId);
+    const existed = this.specs.delete(canvasId);
+    if (existed && this.deps.nativeOverlay?.available) {
+      void this.deps.nativeOverlay.utility('canvas', false, { id: canvasId });
+      return true;
+    }
     const win = this.windows.get(canvasId);
     if (!win) return false;
     this.windows.delete(canvasId);
@@ -362,7 +400,7 @@ export class DesktopCanvasWindowManager {
   }
 
   clearAll(): void {
-    this.specs.clear();
+    for (const id of this.specs.keys()) this.closeCanvas(id);
     for (const win of this.windows.values()) {
       if (!win.isDestroyed()) {
         try { win.destroy(); } catch { /* already gone */ }
@@ -373,6 +411,7 @@ export class DesktopCanvasWindowManager {
 
   destroy(): void {
     this.disposed = true;
+    this.unsubscribe?.();
     this.clearAll();
   }
 

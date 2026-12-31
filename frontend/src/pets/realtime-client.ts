@@ -17,6 +17,10 @@ export interface RealtimeConnectTimings {
   connectedControlMs: number;
   totalMs: number;
   usedReservedPeer?: boolean;
+  prepareOfferMs: number;
+  iceConnectMs: number;
+  reusedReservedPeer: boolean;
+  reusedOffer: boolean;
 }
 export interface RealtimeVoiceOptions {
   transport: RealtimeVoiceTransport;
@@ -29,6 +33,7 @@ export interface RealtimeVoiceOptions {
   outputBins?(bins: Uint8Array): void;
   /** Live WebRTC uplink/downlink PCM16 chunks (16 kHz mono base64) for dual-track review recording. */
   onReviewAudioChunk?(chunk: { pcm16Base64: string; sampleRate: number; channels: number; direction: 'uplink' | 'downlink' }): void;
+  acceptBargeIn?(): boolean;
   onSpeechStarted?(): void;
   onTimings?(timings: RealtimeConnectTimings): void;
   prepare?(requestId: string, targetSessionId?: string): Promise<void>;
@@ -81,6 +86,8 @@ interface Call {
   startedAtMs: number;
   getUserMediaMs: number;
   negotiateMs: number;
+  prepareOfferMs?: number;
+  reusedOffer?: boolean;
   webrtcWaitStartedAtMs?: number;
   webrtcConnectMs: number;
 }
@@ -126,7 +133,7 @@ export class PetRealtimeClient {
   private starting: Promise<PetLiveVoiceState> | undefined;
   private pendingEnd: { requestId: string; generation?: number } | undefined;
   private latestTimings: RealtimeConnectTimings | undefined;
-  private reservedPeer: { peer: RTCPeerConnection; channel: RTCDataChannel; createdAtMs: number; warmSender?: RTCRtpSender; preWarmedIce?: boolean } | undefined;
+  private reservedPeer: { peer: RTCPeerConnection; channel: RTCDataChannel; createdAtMs: number; warmSender?: RTCRtpSender; offerReady?: Promise<void> } | undefined;
   private reservedPeerTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly finalizedTranscriptIds = new Set<string>();
   private readonly authoritativeTranscriptIds = new Set<string>();
@@ -150,7 +157,7 @@ export class PetRealtimeClient {
       if (!peer) return false;
       const channel = peer.createDataChannel('oai-events');
       let warmSender: RTCRtpSender | undefined;
-      let preWarmedIce = false;
+      let offerReady: Promise<void> | undefined;
       if (typeof peer.addTransceiver === 'function') {
         try {
           const transceiver = peer.addTransceiver('audio', { direction: 'sendrecv' });
@@ -158,10 +165,9 @@ export class PetRealtimeClient {
           // Kick off local SDP/ICE gathering in the background so STUN/host candidates
           // are already warm before the user triggers the next call.
           if (typeof peer.createOffer === 'function' && typeof peer.setLocalDescription === 'function') {
-            preWarmedIce = true;
-            void peer.createOffer()
+            offerReady = peer.createOffer()
               .then(offer => {
-                if (this.reservedPeer?.peer === peer && offer?.sdp && peer.signalingState === 'stable') {
+                if ((this.reservedPeer?.peer === peer || this.call?.peer === peer) && offer?.sdp && peer.signalingState === 'stable') {
                   return peer.setLocalDescription(offer);
                 }
               })
@@ -169,7 +175,7 @@ export class PetRealtimeClient {
           }
         } catch { /* minimal mock RTCPeerConnection without full transceiver support */ }
       }
-      this.reservedPeer = { peer, channel, createdAtMs: Date.now(), warmSender, preWarmedIce };
+      this.reservedPeer = { peer, channel, createdAtMs: Date.now(), warmSender, offerReady };
       if (this.reservedPeerTimer) clearTimeout(this.reservedPeerTimer);
       this.reservedPeerTimer = setTimeout(() => {
         this.reservedPeerTimer = undefined;
@@ -183,7 +189,7 @@ export class PetRealtimeClient {
       return false;
     }
   }
-  private consumeReservedPeer(): { peer: RTCPeerConnection; channel: RTCDataChannel; warmSender?: RTCRtpSender } | undefined {
+  private consumeReservedPeer() {
     if (!this.hasReservedPeer() || !this.reservedPeer) return undefined;
     const entry = this.reservedPeer;
     this.reservedPeer = undefined;
@@ -191,7 +197,7 @@ export class PetRealtimeClient {
       clearTimeout(this.reservedPeerTimer);
       this.reservedPeerTimer = undefined;
     }
-    return { peer: entry.peer, channel: entry.channel, warmSender: entry.warmSender };
+    return entry;
   }
   private clearReservedPeer(): void {
     if (this.reservedPeerTimer) {
@@ -234,6 +240,7 @@ export class PetRealtimeClient {
     if (generation !== undefined && call.generation !== undefined && generation !== call.generation) return;
     const wasSpeaking = this.value.activity === 'speaking' || (call.playbackSources?.size ?? 0) > 0;
     if (wasSpeaking) {
+      if (this.options.acceptBargeIn?.() === false) return;
       this.flushPlayback(call);
     }
     this.options.onSpeechStarted?.();
@@ -242,6 +249,9 @@ export class PetRealtimeClient {
   start(targetSessionId?: string, preflight?: PetLiveVoiceState): Promise<PetLiveVoiceState> {
     if (this.starting) return this.starting;
     if (this.call) return Promise.resolve(this.snapshot());
+    // Retry a failed end before allocating the next revision. Retrying inside begin()
+    // would invalidate the very start request waiting for that end.
+    if (this.pendingEnd && !this.stopping) void this.stop().catch(() => {});
     const revision = ++this.revision;
     const starting = this.begin(targetSessionId, revision, preflight).finally(() => { if (this.starting === starting) this.starting = undefined; });
     this.starting = starting; return starting;
@@ -250,7 +260,6 @@ export class PetRealtimeClient {
     if (this.disposed) throw new Error('The voice client is closed');
     if (this.call) return this.snapshot();
     await this.stopping;
-    if (this.pendingEnd) await this.stop();
     if (this.disposed || this.revision !== revision) return this.snapshot();
     const available = preflight ?? await this.options.transport.state();
     if (this.disposed || this.revision !== revision) return this.snapshot();
@@ -306,6 +315,7 @@ export class PetRealtimeClient {
         await this.connectedNow(call);
         this.publish(); return this.snapshot();
       }
+      const prepareStarted = Date.now();
       const reserved = this.consumeReservedPeer();
       const peer = reserved?.peer ?? this.options.peer?.() ?? new RTCPeerConnection(); call.peer = peer;
       call.usedReservedPeer = Boolean(reserved);
@@ -331,6 +341,8 @@ export class PetRealtimeClient {
         else if (peer.connectionState === 'failed' || peer.connectionState === 'closed') this.fail(call, new Error('The voice connection failed'));
         else if (peer.connectionState === 'disconnected' && !call.disconnectTimer) call.disconnectTimer = setTimeout(() => this.fail(call, new Error('The voice connection was lost')), 5000);
       };
+      await reserved?.offerReady;
+      if (!this.current(call)) return this.snapshot();
       const audioTracks = stream.getAudioTracks();
       if (reserved?.warmSender && typeof reserved.warmSender.replaceTrack === 'function' && audioTracks[0]) {
         await reserved.warmSender.replaceTrack(audioTracks[0]);
@@ -345,10 +357,18 @@ export class PetRealtimeClient {
         const changed = () => { void signature().then(async value => { if (!this.current(call) || call.deviceSignature === value) return; call.deviceSignature = value; await this.refreshInput(call); }).catch(failure => this.inputFailure(call, error(failure))); };
         devices.addEventListener('devicechange', changed); call.detachDevices = () => devices.removeEventListener('devicechange', changed);
       }
+      if (!this.current(call)) return this.snapshot();
+      const local = peer.localDescription;
+      const reuse = reserved?.warmSender && call.sender === reserved.warmSender && audioTracks.length === 1
+        && peer.signalingState === 'have-local-offer' && local?.type === 'offer' && local.sdp;
+      const offer = reuse ? local : await peer.createOffer();
+      if (!this.current(call)) return this.snapshot();
+      if (!offer?.sdp) throw new Error('The voice connection produced no offer');
+      if (!reuse) await peer.setLocalDescription(offer);
+      if (!this.current(call)) return this.snapshot();
+      call.reusedOffer = Boolean(reuse);
       const negotiateStarted = Date.now();
-      const offer = await peer.createOffer(); if (!this.current(call)) return this.snapshot();
-      if (!offer.sdp) throw new Error('The voice connection produced no offer');
-      await peer.setLocalDescription(offer); if (!this.current(call)) return this.snapshot();
+      call.prepareOfferMs = Math.max(0, negotiateStarted - prepareStarted);
       const answer = await this.options.transport.negotiate({ requestId: call.requestId, offerSdp: offer.sdp, ...(targetSessionId ? { targetSessionId } : {}), microphoneMuted: this.value.microphoneMuted, speakerMuted: this.value.speakerMuted });
       if (!this.current(call)) { await this.options.transport.end({ requestId: call.requestId, generation: answer.generation }).catch(() => {}); return this.snapshot(); }
       if (answer.requestId !== call.requestId || !answer.sessionId || !answer.answerSdp || !Number.isSafeInteger(answer.generation)) throw new Error('The voice source returned an invalid session answer');
@@ -373,6 +393,10 @@ export class PetRealtimeClient {
       requestId: call.requestId,
       transport: call.transportMode,
       getUserMediaMs: call.getUserMediaMs,
+      prepareOfferMs: call.prepareOfferMs ?? 0,
+      iceConnectMs: call.webrtcConnectMs,
+      reusedReservedPeer: call.usedReservedPeer === true,
+      reusedOffer: call.reusedOffer === true,
       negotiateMs: call.negotiateMs,
       webrtcConnectMs: call.webrtcConnectMs,
       connectedControlMs,
@@ -730,6 +754,7 @@ export class PetRealtimeClient {
     let changed = false;
     if (type === 'input_audio_buffer.speech_started') {
       const wasSpeaking = previousActivity === 'speaking' || (call.playbackSources?.size ?? 0) > 0;
+      if (wasSpeaking && this.options.acceptBargeIn?.() === false) return;
       this.value.activity = 'listening';
       if (wasSpeaking) this.flushPlayback(call);
       this.options.onSpeechStarted?.();
@@ -771,9 +796,9 @@ export class PetRealtimeClient {
     catch (failure) { if (this.current(call)) { this.value.speakerMuted = previous; this.applyMute(call); this.publish(); } throw failure; }
     return this.snapshot();
   }
-  async interrupt(): Promise<void> {
+  async interrupt(confirmedSpeech = false): Promise<void> {
     const call = this.call; if (!call || call.generation === undefined) return;
-    if (this.value.protocol !== 'public' && this.value.protocol !== 'qoder' && !this.value.canInterrupt && this.value.activity !== 'speaking') return;
+    if (this.value.protocol !== 'public' && this.value.transport !== 'websocket' && !confirmedSpeech && !this.value.canInterrupt && this.value.activity !== 'speaking') return;
     if (call.channel?.readyState === 'open' && this.value.protocol === 'public') {
       try { call.channel.send(JSON.stringify({ type: 'output_audio_buffer.clear' })); } catch { /* channel closing */ }
     }
@@ -828,7 +853,15 @@ export class PetRealtimeClient {
       if (call.playbackGain) call.playbackGain.gain.value = 0;
       this.flushPlayback(call);
       clearTimeout(call.timer); clearTimeout(call.disconnectTimer);
-      if (terminate) this.release(call);
+      if (terminate && this.options.enablePeerReservation && call.peer && call.released) {
+        // Stop capture immediately. Give the sideband a chance to close before
+        // closing the peer, which can otherwise reset the remote session.
+        for (const track of call.stream?.getTracks() ?? []) {
+          track.onended = null;
+          track.stop();
+        }
+        call.disconnectTimer = setTimeout(() => this.release(call), 700);
+      } else if (terminate) this.release(call);
     }
     this.publish();
     let timer: ReturnType<typeof setTimeout>;

@@ -7,7 +7,29 @@ import {
   type ScreenCompanionVoiceBridge,
 } from './screen-companion-voice-host';
 
-function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: boolean }) {
+test('barge-in requires sustained microphone energy and can qualify after speech onset', async () => {
+  let now = 1000;
+  const h = createHarness({ now: () => now });
+  await h.host.handleCommand({ action: 'start' });
+  const hooks = h.getRealtimeHooks()!;
+  expect(hooks.enablePeerReservation).toBe(true);
+  hooks.level!(0.1);
+  now += 50;
+  hooks.level!(0.02);
+  expect(hooks.acceptBargeIn!()).toBe(false);
+  for (let i = 0; i < 3; i++) {
+    now += 60;
+    hooks.level!(0.035);
+  }
+  expect(h.realtimeCalls).not.toContain('interrupt');
+  now += 60;
+  hooks.level!(0.035);
+  hooks.level!(0.04);
+  expect(h.realtimeCalls.filter(c => c === 'interrupt')).toHaveLength(1);
+  await h.host.dispose();
+});
+
+function createHarness(options?: { now?: () => number; tier1Available?: boolean; tier1FailStart?: boolean }) {
   let realtimeEventCb: ((event: PetVoiceEvent) => void) | undefined;
   let sessionUpdateCb: ((payload: Record<string, unknown>) => void) | undefined;
   let commandCb: ((cmd: CompanionVoiceCommand) => void) | undefined;
@@ -27,6 +49,8 @@ function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: bo
     state: (s: PetLiveVoiceState) => void;
     level?: (v: number) => void;
     inputBins?: (b: Uint8Array) => void;
+    acceptBargeIn?(): boolean;
+    enablePeerReservation?: boolean;
     error: (e: Error) => void;
   } | undefined;
   let dictationHooks: {
@@ -63,6 +87,7 @@ function createHarness(options?: { tier1Available?: boolean; tier1FailStart?: bo
     requestMediaStream: async () => ({
       getTracks: () => [{ stop: () => { trackStopped += 1; } }],
     }) as unknown as MediaStream,
+    now: options?.now,
     createRealtimeClient: opts => {
       createdRealtimeCount += 1;
       realtimeHooks = opts;
@@ -135,9 +160,24 @@ describe('ScreenCompanionVoiceHost (D2-FIX-01)', () => {
     expect(h.realtimeCalls).toEqual(['reserve']);
     expect(h.getCounts().createdDictationCount).toBe(0);
     await h.host.handleCommand({ action: 'stop' });
+    await new Promise(resolve => setTimeout(resolve, 320));
     expect(h.realtimeCalls).toEqual(['reserve', 'stop:true']);
     await h.host.handleCommand({ action: 'start', sessionId: 'after-hide' });
     expect(h.realtimeCalls).toContain('start:after-hide');
+    await h.host.dispose();
+  });
+
+  test('only the call owner rewarms after hangup and a later hide cancels pending rewarm', async () => {
+    const h = createHarness({ tier1Available: true });
+    await h.host.handleCommand({ action: 'start' });
+    await h.host.handleCommand({ action: 'stop', reserveAfterStop: true });
+    await new Promise(resolve => setTimeout(resolve, 320));
+    expect(h.realtimeCalls.at(-1)).toBe('reserve');
+    await h.host.handleCommand({ action: 'start' });
+    await h.host.handleCommand({ action: 'stop', reserveAfterStop: true });
+    await h.host.handleCommand({ action: 'stop' });
+    await new Promise(resolve => setTimeout(resolve, 320));
+    expect(h.realtimeCalls.filter(name => name === 'reserve')).toHaveLength(1);
     await h.host.dispose();
   });
 

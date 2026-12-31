@@ -10,6 +10,25 @@ import { verifyRecordingResource, verifyComputerUseResource, verifyPackage, veri
 import { desktopEdition } from './desktop-edition.mjs';
 import { stagePolicyNotices } from '../engine/scripts/policy-notices.mjs';
 
+test('panel onboarding includes silent HD recordings of both controls in both appearances', () => {
+  for (const kind of ['welcome', 'stop']) {
+    for (const theme of ['light', 'dark']) {
+      const name = 'companion-' + kind + '-' + theme + '.mp4';
+      const movie = readFileSync(new URL('../frontend/public/companion-onboarding/' + name, import.meta.url));
+      assert.equal(movie.toString('ascii', 4, 8), 'ftyp', name);
+      const metadata = movie.subarray(0, movie.indexOf('mdat'));
+      const track = metadata.indexOf('tkhd');
+      const samples = metadata.indexOf('stsz');
+      assert.ok(track > 4 && samples > 4 && metadata.includes('avc1') && !metadata.includes('soun'), name);
+      // Track headers end in two 16.16 fixed-point dimensions.
+      const end = track - 4 + metadata.readUInt32BE(track - 4);
+      assert.ok(metadata.readUInt32BE(end - 8) >= 1280 * 65536, name);
+      assert.ok(metadata.readUInt32BE(end - 4) >= 640 * 65536, name);
+      assert.ok(metadata.readUInt32BE(samples + 12) >= 120, name);
+    }
+  }
+});
+
 function fixture(run) {
   const root = mkdtempSync(join(tmpdir(), 'klaus-package-test-'));
   try { return run(root); } finally { rmSync(root, { recursive: true, force: true }); }
@@ -184,7 +203,7 @@ test('macOS recording validation rejects foreign targets, stale sources and modi
 test('macOS signing plan permits engine V8 JIT while keeping ordinary helper permissions minimal', () => fixture(root => {
   const app = join(root, 'Klaus.app');
   const options = macSigningOptions({ app, arch: 'arm64', identity: 'Developer ID Application: Fixture (ABCDEFGHIJ)', electronVersion: '44.2.0' });
-  assert.equal(options.identityValidation, true); assert.equal(options.binaries.length, 7);
+  assert.equal(options.identityValidation, true); assert.equal(options.binaries.length, 9);
   assert(options.optionsForFile(app).entitlements.includes('com.apple.security.device.audio-input'));
   for (const file of [app, join(app, 'Contents/MacOS/Klaus')]) {
     assert(options.optionsForFile(file).entitlements.includes('com.apple.security.personal-information.photos-library'));
@@ -200,7 +219,9 @@ test('macOS signing plan permits engine V8 JIT while keeping ordinary helper per
   assert(options.binaries.includes(join(app, 'Contents/Resources/pip/darwin-arm64/klaus-pip-producer')));
   assert(options.binaries.includes(join(app, 'Contents/Resources/computer-use/darwin-arm64/klaus-computer-use-helper')));
   assert(options.binaries.includes(join(app, 'Contents/Resources/bin/darwin-arm64/antigravity-egress')));
-  for (const file of options.binaries.filter(file => file !== speech && file !== engine)) assert.deepEqual(options.optionsForFile(file), { hardenedRuntime: true, entitlements: [] });
+  const peer = options.binaries.find(file => file.endsWith('klaus-voice-peer'));
+  assert.deepEqual(options.optionsForFile(peer), options.optionsForFile(speech));
+  for (const file of options.binaries.filter(file => file !== speech && file !== engine && file !== peer)) assert.deepEqual(options.optionsForFile(file), { hardenedRuntime: true, entitlements: [] });
   assert.throws(() => macSigningOptions({ app, arch: 'x64', identity: 'Developer ID Application: Fixture (ABCDEFGHIJ)', electronVersion: '44.2.0' }), /Unsupported desktop target/);
   assert.deepEqual(options.optionsForFile(join(app, 'Contents/Frameworks/Klaus Helper (Renderer).app')), { hardenedRuntime: true });
   assert.throws(() => options.optionsForFile(join(root, 'foreign-helper')), /outside/);
@@ -300,12 +321,19 @@ test('Windows recording accepts a PE without POSIX execute bits and verifies the
 
 function computerUseFixture(root, targetPlatform = platform, targetArch = arch) {
   const sourceRoot = join(root, 'source'); mkdirSync(sourceRoot);
-  const sources = targetPlatform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs'];
+  const sources = targetPlatform === 'win32' ? ['windows-helper.cpp', 'windows-key-cleanup.h', 'windows-helper.manifest', 'build-windows.mjs'] : ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'voice-peer.m', 'voice-info.plist', 'helper-info.plist', 'build.mjs'];
   for (const name of sources) writeFileSync(join(sourceRoot, name), name);
   const directory = join(root, 'resources/computer-use', `${targetPlatform}-${targetArch}`); mkdirSync(directory, { recursive: true });
   const binary = join(directory, computerUseArtifactName(targetPlatform)), bytes = targetPlatform === 'win32' ? pe() : macho();
   writeFileSync(binary, bytes, { mode: 0o755 });
-  const manifest = { platform: targetPlatform, arch: targetArch, sourceCommit: commit, sourceTreeDirty: false, sourceSha256: computerUseSourceFingerprint(sourceRoot, targetPlatform), compiler: targetPlatform === 'win32' ? 'MSVC fixture' : 'Apple clang fixture', sha256: sha256(bytes) };
+  const voiceArtifacts = {};
+  if (targetPlatform === 'darwin') {
+    for (const name of ['klaus-voice-peer', 'libKlausRTC.dylib', 'WebRTC-LICENSE.txt']) {
+      writeFileSync(join(directory, name), bytes, { mode: 0o755 });
+      voiceArtifacts[name] = sha256(bytes);
+    }
+  }
+  const manifest = { ...(targetPlatform === 'darwin' ? { voiceArtifacts } : {}), platform: targetPlatform, arch: targetArch, sourceCommit: commit, sourceTreeDirty: false, sourceSha256: computerUseSourceFingerprint(sourceRoot, targetPlatform), compiler: targetPlatform === 'win32' ? 'MSVC fixture' : 'Apple clang fixture', sha256: sha256(bytes) };
   const save = value => writeFileSync(`${binary}.json`, JSON.stringify(value));
   save(manifest);
   return { directory, sourceRoot, binary, bytes, manifest, save };
@@ -321,7 +349,7 @@ test('Computer Use validation requires clean complete source proof, executable b
   }
   save({ ...manifest, arch: 'x64' }); assert.throws(validate, /target mismatch/);
   save(manifest);
-  for (const name of ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'helper-info.plist', 'build.mjs']) {
+  for (const name of ['klaus-computer-use-helper.m', 'companion-overlay.m', 'companion-overlay.h', 'companion-shaders.metal', 'lockscreen.m', 'lockscreen.h', 'voice-peer.m', 'voice-info.plist', 'helper-info.plist', 'build.mjs']) {
     writeFileSync(join(sourceRoot, name), 'changed'); assert.throws(validate, /source fingerprint/);
     writeFileSync(join(sourceRoot, name), name);
   }
@@ -336,11 +364,14 @@ test('Computer Use validation requires clean complete source proof, executable b
   rmSync(`${binary}.json`); assert.throws(validate, /ENOENT/);
 }));
 
-test('Computer Use resources require their exact target and two files, and reject foreign platform presence', () => fixture(root => {
+test('Computer Use resources require their exact target and native components, and reject foreign platform presence', () => fixture(root => {
   const { binary, directory, manifest } = computerUseFixture(root), resources = join(root, 'resources');
   const identity = { platform, arch, computerUse: manifest };
   assert.deepEqual(verifyComputerUseResource(resources, identity), manifest);
   assert.throws(() => verifyComputerUseResource(resources, { ...identity, computerUse: { ...manifest, sourceCommit: 'b'.repeat(40) } }), /resource identity/);
+  writeFileSync(join(directory, 'libKlausRTC.dylib'), 'changed');
+  assert.throws(() => verifyComputerUseResource(resources, identity), /Native voice SHA-256/);
+  writeFileSync(join(directory, 'libKlausRTC.dylib'), macho());
   writeFileSync(join(directory, 'diagnostic.log'), 'fixture');
   assert.throws(() => verifyComputerUseResource(resources, identity), /resource identity/);
   rmSync(join(directory, 'diagnostic.log'));

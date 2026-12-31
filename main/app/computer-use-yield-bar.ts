@@ -1,3 +1,4 @@
+import { createOverlayWindow } from './computer-use-overlay';
 import { BrowserWindow, screen } from 'electron';
 import { applyOverlayCaptureProtection, type ComputerUseOverlayLanguage } from './computer-use-overlay';
 
@@ -28,6 +29,7 @@ export const YIELD_BAR_RESUME_URL = 'https://klaus-yield.invalid/resume';
 export const YIELD_BAR_STOP_URL = 'https://klaus-yield.invalid/stop';
 
 export interface ComputerUseYieldBarDependencies {
+  nativeOverlay?: { available: boolean };
   language(): string | undefined;
   log(message: string): void;
   onResume(): void;
@@ -150,6 +152,7 @@ export class ComputerUseYieldBar {
   }
 
   show(): void {
+    if (process.platform === 'darwin' && this.deps.nativeOverlay?.available) return;
     if (this.destroyed) return;
     this.visible = true;
     const language = resolveLanguage(this.deps.language());
@@ -192,7 +195,7 @@ export class ComputerUseYieldBar {
 
   private ensureWindow(language: ComputerUseOverlayLanguage): BrowserWindow | undefined {
     if (!this.window || this.window.isDestroyed()) {
-      const win = new BrowserWindow({
+      const win = createOverlayWindow(this.deps.nativeOverlay, {
         title: 'Klaus Computer Use Yield',
         width: BAR_WIDTH,
         height: BAR_HEIGHT,

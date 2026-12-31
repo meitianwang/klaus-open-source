@@ -168,6 +168,9 @@ h.test('P1-5: actionLedger.clearCompleted protects active sessions and summarize
   strict.ok(receipt);
   strict.equal(receipt!.stepCount, 2);
   strict.equal(receipt!.totalDurationMs, 200);
+  const actionReceipt = ledger.summarizeTurnReceipt('sess-run', 't1', true);
+  strict.equal(actionReceipt?.stepCount, 1);
+  strict.equal(actionReceipt?.steps[0]?.toolName, 'click');
   strict.equal(receipt!.appName, 'bundle:com.apple.Safari');
 
   const cleared = ledger.clearCompleted(new Set(['sess-run']));
@@ -353,6 +356,10 @@ h.test('P2-3: diagnostics collector tracks foreground, Secure Input, frame-gate 
   strict.equal(snap.softYieldState, 'yielding:pointer');
 
   const html = diagnosticsHudHtml(snap, 'zh');
+  strict.match(html, /正在让行（指针移动）/);
+  const idle = { ...snap, softYieldState: 'idle' };
+  strict.match(diagnosticsHudHtml(idle, 'zh'), /id="diag-yield">待机</);
+  strict.match(diagnosticsHudHtml(idle, 'en'), /id="diag-yield">idle</);
   strict.match(html, /Safari/);
   strict.match(html, /50%/);
   strict.match(html, /已锁定 \(PID 888\)/);
@@ -828,6 +835,9 @@ h.test('Round 4 P0-2/P1-1/P1-4/P1-5: open_app resolves localized alias, batch_ac
   strict.equal(policy.get().companionFocusLock, false);
 
   let desktopPrivate = false;
+  let staleWindow = false;
+  let ready = true;
+  let observedAt = 0;
   let desktopClickCount = 0;
   let resolveQueries: string[] = [];
   const validJpeg = '/9j/4AAQSkZJRgABAgAAAQABAAD/2wBDABALChAYKDM9DAwOExo6PDcODRAYKDlFOA4RFh0zV1A+EhYlOERtZ00YIzdAUWhxXDFATldneXhlSFxfYnBkZ2P/wAALCAABAAEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ACv/2Q==';
@@ -847,7 +857,7 @@ h.test('Round 4 P0-2/P1-1/P1-4/P1-5: open_app resolves localized alias, batch_ac
         throw new Error(`Application not found: ${q}`);
       }
       if (req.method === 'activate') {
-        return (req.args as any)?.app ?? {};
+        return { ...(req.args as any)?.app, windowReady: ready };
       }
       if (req.method === 'foregroundWindow') {
         return desktopPrivate
@@ -855,10 +865,12 @@ h.test('Round 4 P0-2/P1-1/P1-4/P1-5: open_app resolves localized alias, batch_ac
           : { appName: 'Safari', bundleId: 'com.apple.Safari', windowTitle: 'Docs', secureInputActive: false };
       }
       if (req.method === 'desktopState') {
+        observedAt = Number(req.args.waitTimestampMs);
         return {
           app: desktopPrivate
             ? { input: '1Password', name: '1Password', path: '/Applications/1Password.app', bundleId: 'com.1password.1password', pid: 901, windowTitle: 'Vault' }
-            : { input: 'Safari', name: 'Safari', path: '/Applications/Safari.app', bundleId: 'com.apple.Safari', pid: 310, windowTitle: 'Docs' },
+            : staleWindow ? { input: 'Safari', name: 'Safari', path: '/Applications/Safari.app', bundleId: 'com.apple.Safari', pid: 310, windowTitle: 'Docs' }
+              : { input: 'WeChat', name: 'WeChat', path: '/Applications/WeChat.app', bundleId: 'com.tencent.xinWeChat', pid: 902 },
           screenshot: { data: validJpeg, mimeType: 'image/jpeg', width: 1, height: 1 },
           virtualBounds: { x: 0, y: 0, width: 1440, height: 900 },
           displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, width: 1440, height: 900, scaleFactor: 2, isPrimary: true }],
@@ -895,6 +907,17 @@ h.test('Round 4 P0-2/P1-1/P1-4/P1-5: open_app resolves localized alias, batch_ac
   strict.match(String(openRes.content[0]?.text ?? ''), /Opened and focused WeChat/i);
   strict.equal(elicitCalls, 0);
   strict.ok(resolveQueries.includes('WeChat'));
+  strict.ok(observedAt > 0);
+  staleWindow = true;
+  const stale = await connector.call('open_app', { app: '微信' }, compCtx);
+  strict.match(String(stale.content[0]?.text), /not available for observation/);
+  strict.equal(stale.content.some(item => item.type === 'image'), false);
+  ready = false;
+  observedAt = 0;
+  const opening = await connector.call('open_app', { app: '微信' }, compCtx);
+  strict.match(String(opening.content[0]?.text), /no stable window/);
+  strict.equal(observedAt, 0);
+  ready = true;
 
   // P0-2 negative: companion session STILL refuses privacy-protected apps like 1Password!
   await strict.rejects(() => connector.call('open_app', { app: '1Password' }, compCtx), /password|privacy|protected/i);
@@ -936,7 +959,6 @@ h.test('Round 4 P0-2/P1-1/P1-4/P1-5: open_app resolves localized alias, batch_ac
   strict.equal(desktopClickCount, 1);
 
   // P0-3 & P0-4: compact island sizes and zero default Alt+Space collision between screenCompanion and desktopPet
-  strict.deepEqual(computeQuickInputFormSize({ form: 'orb' }), { width: 68, height: 68 });
   strict.equal(computeQuickInputFormSize({ form: 'collapsed' }).width, 452);
   const compCmd = KLAUS_COMMANDS.find(c => c.id === 'toggleScreenCompanion');
   const petCmd = KLAUS_COMMANDS.find(c => c.id === 'toggleDesktopPet');

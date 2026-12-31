@@ -45,6 +45,7 @@ export interface DesktopSnapshot {
   /** Virtual rectangle spanned by all visible displays. */
   virtualBounds: Bounds;
   displays: DesktopDisplayInfo[];
+  thumbnailDisplays?: Array<{ displayId: number; desktopBounds: Bounds; thumbnailPixelRect: Bounds }>;
   activeDisplayId?: number;
   pointerDisplayId?: number;
   pointerDisplayIndex?: number;
@@ -99,6 +100,7 @@ export interface NativeRequest {
     | 'systemSettingsWindowBounds'
     | 'foregroundWindow'
     | 'evaluatePrivacyRedaction'
+    | 'invalidateCapture'
     | 'setExcludedWindowIds'
     | 'overlayStatus'
     | 'overlayCompanionIsland'
@@ -107,6 +109,7 @@ export interface NativeRequest {
     | 'overlayGuide'
     | 'overlayConfirmPill'
     | 'overlayPermissionGuide'
+    | 'overlayUtility'
     | 'overlaySnapshot'
     | 'overlayCloseAll';
   args: Row;

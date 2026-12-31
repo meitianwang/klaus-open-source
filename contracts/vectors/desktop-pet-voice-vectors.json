@@ -1,5 +1,12 @@
 {
   "reason": "Realtime voice uses an independently configured source for both new and existing conversations. Its entry stays visible without provider capability; startup reports missing configuration before creating an empty conversation.",
+  "screenVideo": {
+    "reason": "Send only authorized changes for the active companion after the engine confirms a video codec on an explicitly configured socket.",
+    "protocol": "multimodal",
+    "transport": "websocket",
+    "codec": "jpeg-splice-v1",
+    "method": "session/realtimeAppendVideo"
+  },
   "targets": [
     {
       "explicit": "requested",

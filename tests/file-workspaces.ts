@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
-import { readFileSync, watch } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { watchDirectory } from '../main/services/directory-watch';
 import { basename, join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { ChannelRegistry, IpcHandlerError } from '../main/ipc/registry';
@@ -739,7 +740,7 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
     const f = await fixture(freshRoot(), { watch: true, watchDebounceMs: 10,
       createWatcher: (root, listener) => {
         trace.push({ at: Date.now() - started, start: root });
-        return watch(root, { recursive: true, persistent: false }, (kind, file) => {
+        return watchDirectory(root, true, (kind, file) => {
           trace.push({ at: Date.now() - started, kind, file });
           if (String(file) === marker) { observedMarker = true; return; }
           if (armed) listener(kind, file);
@@ -1038,7 +1039,7 @@ export function registerFileWorkspaceTests(h: Harness, freshRoot: () => string):
       watchDebounceMs: 25,
       authorizePreviewPath: (path, sessionId) => { authorized.add(`${sessionId}:${path}`); },
       producedBySession: (path, sessionId) => authorized.has(`${sessionId}:${path}`),
-      createWatcher: (dir, listener) => watch(dir, { persistent: false }, (kind, file) => {
+      createWatcher: (dir, listener) => watchDirectory(dir, false, (kind, file) => {
         if (file != null && basename(String(file)) === readyMarker) { observedReady = true; return; }
         listener(kind, file);
       }),

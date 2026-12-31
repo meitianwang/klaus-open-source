@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   NativeComputerUse,
   parseForegroundChangedLine,
+  parseOverlayActionLine,
   type ForegroundChangedEvent,
 } from '../main/native/computer-use';
 import {
@@ -30,6 +31,9 @@ import {
   SCREEN_COMPANION_BASE_PROMPT,
   buildCompanionRealtimeInstructions,
 } from '../main/services/session-init';
+import { ScreenCommands } from '../main/app/screen-commands';
+import { ScreenRtc } from '../main/app/screen-rtc';
+import { VoiceReview } from '../main/app/screen-voice-review';
 import { QuickInputRuntime } from '../main/app/quick-input';
 import { createComputerUseRuntime } from '../main/app/computer-use-runtime';
 import { ChannelRegistry } from '../main/ipc/registry';
@@ -436,6 +440,9 @@ h.test('SP-03: local clock queries skip first-frame capture and companion prompt
   assertEqual(shouldCaptureCompanionFirstFrame('打开微信'), false, 'pure app launch skips preframe');
   assertEqual(shouldCaptureCompanionFirstFrame('当前窗口是什么？'), false, 'foreground identity needs no screenshot');
 
+  for (const instruction of ['打开定位服务', '帮我打开定位', 'Open Location Services']) {
+    assertEqual(shouldCaptureCompanionFirstFrame(instruction), true, 'system switches need visual verification');
+  }
   // Visual questions STILL capture preframe
   assertEqual(shouldCaptureCompanionFirstFrame('帮我看屏幕右上角的日期'), true, 'visual date question keeps preframe');
   assertEqual(shouldCaptureCompanionFirstFrame('what is on my screen right now?'), true, 'visual question keeps preframe');
@@ -449,6 +456,9 @@ h.test('SP-03: local clock queries skip first-frame capture and companion prompt
   assert(SCREEN_COMPANION_BASE_PROMPT.includes('<screen_context local_time'), 'base prompt must specify local_time zero-tool rule');
 
   const rtInstructions = buildCompanionRealtimeInstructions({ appName: 'Safari', windowTitle: 'Docs', language: 'zh' });
+  const captions = buildCompanionRealtimeInstructions({ textReplies: true, language: 'zh', voiceSpeed: 2 });
+  assert(captions.includes('plain text') && !captions.includes('Speak at a brisk'), 'screen labels omit speech pacing');
+  assert(captions.includes('irreversible actions') && captions.includes('取消'), 'screen labels retain the action review rules');
   assert(rtInstructions.includes('ZERO delegation'), 'realtime instructions must enforce zero-delegation for local clock/foreground');
 });
 
@@ -609,6 +619,29 @@ h.test('SP-05 & PF-05: cached foreground skips serial foregroundWindow RPC in op
 });
 
 if (process.platform === 'darwin' && existsSync(HELPER_PATH)) {
+  h.test('native speed controls persist the selected model setting and refresh the island', async () => {
+    let refresh = () => {};
+    const runtime = await createComputerUseRuntime(new ChannelRegistry(), {
+      configRoot: mkdtempSync(join(tmpdir(), 'companion-speed-')),
+      command: { executable: HELPER_PATH },
+      onControlStateChange: () => refresh(),
+      currentTurn: () => undefined, enabledChanged: async () => {}, pip: () => undefined,
+      createRecorderWindow: () => { throw new Error('unused'); },
+      registerRecorderOwner: () => {}, unregisterRecorderOwner: () => {},
+      recordingEnded: async () => {}, log: () => {},
+    });
+    try {
+      for (const companionModelSpeed of ['balanced', 'deliberate', 'fast'] as const) {
+        const action = parseOverlayActionLine(JSON.stringify({ event: 'overlayAction', surface: 'companionIsland', action: 'setSpeed', companionModelSpeed }));
+        if (!action) throw new Error('native speed action was dropped');
+        const updated = new Promise<void>(resolve => { refresh = resolve; });
+        runtime.nativeOverlay.dispatchAction(action);
+        await updated;
+        assertEqual(runtime.policy.get().companionModelSpeed, companionModelSpeed, 'next session uses the selected speed');
+      }
+    } finally { await runtime.shutdown(); }
+  });
+
   h.test('Secure input withholds both initial and requested foreground context in the live runtime', async () => {
     const runtime = await createComputerUseRuntime(new ChannelRegistry(), {
       configRoot: mkdtempSync(join(tmpdir(), 'companion-private-')),
@@ -938,6 +971,370 @@ h.test('Round-3 tail note: quick-input hide calls pass explicit quick-input targ
     "hide(..., 'companion') must emit visible=false to nativePanel",
   );
   await qi.shutdown();
+});
+
+h.test('Screen commands display incremental text and only act on unique complete updates', async () => {
+  const labels: string[] = [];
+  const actions: string[] = [];
+  const receipts: string[] = [];
+  const commands = new ScreenCommands({
+    label: (text, final) => labels.push(text + (final ? '!' : '')),
+    execute: async action => {
+      actions.push([action.kind, action.payload.x, action.payload.y].join('/'));
+      return true;
+    },
+    send: row => {
+      const [result] = row.results as Array<{ command_id: string; status: string }>;
+      assert(result !== undefined, 'Receipt must have a result');
+      receipts.push(result.command_id + '/' + result.status);
+    },
+    hangup: () => commands.close(),
+  });
+  const updates = [
+    { command_id: 'a', op: 'begin', command_type: 'computer.label', preview: { text: '4' } },
+    { command_id: 'a', op: 'delta', append: '4' },
+    { command_id: 'a', op: 'ready' },
+    { command_id: 'b', op: 'ready', command: { type: 'computer.move', x: { absolute: 510 }, y: { absolute: 315 } } },
+    { command_id: 'c', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+  ];
+  for (const batch_seq of [1, 1, 2]) commands.handle({ type: 'computer.commands', batch_seq, updates });
+  await sleep(0);
+  assertEqual(labels.join(','), '4,44,44!', 'Incremental labels and final text');
+  assertEqual(actions.join(','), 'move/510/315,click/510/315', 'Only two unique actions may execute');
+  assertEqual(receipts.join(','), 'a/succeeded,b/succeeded,c/succeeded', 'One receipt per completed command');
+  commands.beginInput();
+  commands.handle({ type: 'computer.commands', batch_seq: 3, updates: [{ ...updates[4], command_id: 'd' }] });
+  await sleep(0);
+  assertEqual(receipts.at(-1), 'd/skipped', 'No implicit click across turns');
+  assertEqual(actions.length, 2, 'Missing target cannot execute');
+  commands.close();
+});
+
+h.test('Only approved reviews return a continuation to the screen service', async () => {
+  for (const approved of [true, false]) {
+    const results: Array<Record<string, unknown>> = [];
+    const commands = new ScreenCommands({
+      label: () => {}, hangup: () => {},
+      execute: async action => {
+        if (action.kind === 'confirm') return approved;
+        return action.kind === 'click' && action.payload.x === 12 && action.payload.y === 34;
+      },
+      send: row => results.push(...row.results as Array<Record<string, unknown>>),
+    });
+    commands.handle({ type: 'computer.commands', batch_seq: 1, updates: [
+      { command_id: 'review', op: 'ready', command: { type: 'computer.confirm', action: 'Proceed?', at: [12, 34] } },
+      { command_id: 'next', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+    ] });
+    await sleep(0);
+    assertEqual(results.length, 2, 'Both commands receive a result');
+    assertEqual(JSON.stringify(results[0]), JSON.stringify(approved
+      ? { command_id: 'review', status: 'succeeded', output: { review: 'continued' } }
+      : { command_id: 'review', status: 'skipped', code: 'cancelled' }), 'Review receipt');
+    assertEqual(results[1]?.status, approved ? 'succeeded' : 'skipped', 'Review gates subsequent actions');
+    assertEqual(results[1]?.output, undefined, 'Ordinary actions never return a review decision');
+    commands.close();
+  }
+});
+
+h.test('Cancelled or denied screen review cannot release the next input', async () => {
+  for (const cancel of [false, true]) {
+    const actions: string[] = [];
+    const commands = new ScreenCommands({
+      label: () => {}, send: () => {}, hangup: () => commands.close(),
+      execute: async (action, signal) => {
+        actions.push(action.kind);
+        assert(action.requiresConfirmation, 'Review must pass through confirmation');
+        if (cancel) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        return cancel;
+      },
+    });
+    commands.handle({ type: 'computer.commands', batch_seq: 1, updates: [
+      { command_id: 'a', op: 'ready', command: { type: 'computer.confirm', action: 'Continue?', ms: 10000, at: [12, 20] } },
+      { command_id: 'b', op: 'ready', command: { type: 'computer.text', text: 'no' } },
+    ] });
+    await sleep(0);
+    if (cancel) commands.handle({ type: 'computer.commands', batch_seq: 2, updates: [{ command_id: 'a', op: 'cancelled' }] });
+    await sleep(0);
+    assertEqual(actions.join(','), 'confirm', 'Refusal must block the next command');
+    commands.close();
+  }
+});
+
+h.test('Withdrawing a draft review blocks subsequent actions before the card opens', async () => {
+  for (const cancellation of [
+    { command_id: 'review', op: 'cancelled' },
+    { command_id: 'stop', op: 'ready', command: { type: 'computer.cancel_confirmation' } },
+  ]) {
+    const actions: string[] = [];
+    const commands = new ScreenCommands({
+      label: () => {}, send: () => {}, hangup: () => commands.close(),
+      execute: async action => { actions.push(action.kind); return true; },
+    });
+    commands.handle({ type: 'computer.commands', batch_seq: 1, updates: [
+      { command_id: 'review', op: 'begin', command_type: 'computer.confirm' },
+      cancellation,
+      { command_id: 'next', op: 'ready', command: { type: 'computer.click', at: [42, 35] } },
+    ] });
+    await sleep(0);
+    assertEqual(actions.length, 0, 'Withdrawing the prompt cannot authorize a follow-up click');
+    commands.close();
+  }
+});
+
+h.test('Screen reservation recovers once and typed input waits for video without starting audio', async () => {
+  const offers: boolean[] = [];
+  const order: string[] = [];
+  const replies: string[] = [];
+  const sentInputs: Record<string, unknown>[] = [];
+  let sent = 0;
+  let packets = 0;
+  let frames = 0;
+  let captures = 0;
+  let inputs = 0;
+  let microphone = 0;
+  let deliver: (value: Record<string, unknown>) => void = () => {};
+  const rtc = new ScreenRtc({
+    openChannel(receive, fail) {
+      deliver = receive;
+      return { close() {}, send(message) {
+        switch (message.action) {
+          case 'prepare': receive({ type: 'offer', sdp: 'fixture' }); break;
+          case 'answer':
+            if (offers.length === 1) { fail(new Error('Expired reservation')); break; }
+            receive({ type: 'connected' });
+            receive({ type: 'peer', payload: { type: 'session.created' } });
+            break;
+          case 'statistics': receive({ type: 'statistics', videoPackets: packets, videoFrames: frames }); break;
+          case 'video': order.push('picture'); sent++; receive({ type: 'frame', accepted: true }); break;
+          case 'microphone': microphone++; break;
+          case 'send': {
+            const data = message.payload as Record<string, unknown>;
+            if (data.type === 'input.text.append') {
+              inputs++;
+              order.push('question');
+              sentInputs.push(data);
+              if (inputs === 1) deliver({ type: 'peer', payload: { type: 'input.accepted', client_event_id: data.event_id } });
+            }
+            receive({ type: 'submitted' });
+            break;
+          }
+        }
+      } };
+    },
+    negotiate: async (_id, _offer, reserve) => { offers.push(reserve); return 'answer'; },
+    review: () => new VoiceReview('', 'zh-CN', () => false, () => {}, () => {}),
+    subscribe: (_id, send) => { captures++; void send('fixture'); return () => { captures--; }; },
+    microphone: async () => { microphone++; return false; },
+    current: () => true, telemetry: () => {}, label: text => replies.push(text), trace: () => {}, execute: async () => false,
+  });
+  try {
+    rtc.reserve('s');
+    await rtc.command('s', { action: 'prewarm' });
+    assertEqual(offers.join(','), 'true,false', 'Exactly one ordinary retry');
+    assertEqual(captures, 0, 'Passive activation does not share the screen');
+    const entry = rtc.command('s', { action: 'prewarm', primeFrame: true });
+    await sleep(60);
+    assertEqual(sent, 1, 'Explicit entry starts a protected frame');
+    assertEqual(inputs, 0, 'Entry shares no typed input');
+    packets++;
+    await sleep(60);
+    assertEqual(captures, 1, 'RTP padding cannot finish the entry capture');
+    frames++;
+    await entry;
+    assertEqual(captures, 0, 'First frame releases capture immediately');
+    assertEqual(microphone, 0, 'Screen entry never starts the microphone');
+    const submission = rtc.submit('s', 'question', new AbortController().signal);
+    await sleep(60);
+    assertEqual(sent, 2, 'A new input requires a current frame after idle');
+    assertEqual(inputs, 0, 'No input before outbound video');
+    packets++;
+    await sleep(60);
+    assertEqual(inputs, 0, 'Padding after an earlier frame cannot release another question');
+    frames++;
+    await submission;
+    assertEqual(inputs, 1, 'Send input only once');
+    assertEqual(microphone, 0, 'No microphone for typed input');
+    deliver({ type: 'peer', payload: { type: 'computer.commands', batch_seq: 1, updates: [
+      { command_id: 'label', op: 'ready', command: { type: 'computer.label', text: 'answer' } },
+    ] } });
+    assertEqual(captures, 0, 'Final label releases the screen');
+    order.length = 0;
+    const repeat = rtc.submit('s', 'question', new AbortController().signal);
+    await sleep(60);
+    assertEqual(order.join(','), 'question,picture', 'Queue the follow-up before showing another picture to the old context');
+    const [first, second] = sentInputs;
+    assert(first && second && first.submission_id !== second.submission_id, 'Identical text still makes distinct inputs');
+    const accept = (id: unknown) => deliver({ type: 'peer', payload: { type: 'input.accepted', client_event_id: id } });
+    const label = (seq: number, text: string) => deliver({ type: 'peer', payload: {
+      type: 'computer.commands', batch_seq: seq, updates: [{ op: 'ready', command_id: String(seq),
+        input_video_capture_ntp_ms: Date.now() + 2_208_988_800_000, command: { type: 'computer.label', text } }],
+    } });
+    accept(first.event_id);
+    label(2, 'old receipt');
+    accept(second.event_id);
+    label(3, 'before fresh video');
+    packets++;
+    frames++;
+    await repeat;
+    label(4, 'second answer');
+    label(5, 'second answer');
+    assertEqual(replies.join(','), 'answer,second answer', 'No stale, premature or duplicate output');
+    assertEqual(captures, 0, 'Follow-up releases its own capture');
+    assertEqual(inputs, 2, 'No resubmission on a valid answer');
+  } finally { rtc.stop(); }
+});
+
+h.test('A superseded picture and an unfinished draft cannot complete a later screen input', async () => {
+  const labels: string[] = [];
+  const results: Record<string, unknown>[] = [];
+  const actions: string[] = [];
+  const commands = new ScreenCommands({
+    label: text => labels.push(text), hangup: () => {},
+    execute: async action => { actions.push(action.kind); return true; },
+    send: row => results.push(...row.results as Record<string, unknown>[]),
+  });
+  const label = { type: 'computer.label', text: 'previous' };
+  commands.handle({ type: 'computer.commands', batch_seq: 1, updates: [
+    { command_id: 'draft', op: 'begin', command_type: 'computer.label' },
+  ] });
+  const boundary = {
+    submissionId: 'second', eventId: 'event', afterNtpMs: 2000, accepted: true,
+    requirePicture: true, pictureReady: true, labelsOnly: false, onProgress() {},
+  };
+  commands.beginInput(boundary);
+  const updates = [
+    { command_id: 'draft', op: 'ready', command: label },
+    { command_id: 'old', op: 'ready', input_video_capture_ntp_ms: 1999, command: label },
+    { command_id: 'first', op: 'ready', submission_id: 'first', command: label },
+    { command_id: 'move', op: 'ready', input_video_capture_ntp_ms: 1998, command: { type: 'computer.move', at: [8, 9] } },
+    { command_id: 'unattributed', op: 'ready', command: label },
+    { command_id: 'fresh', op: 'ready', input_video_capture_ntp_ms: 2001, command: { ...label, text: 'current' } },
+  ];
+  for (const batch_seq of [2, 2, 3]) commands.handle({ type: 'computer.commands', batch_seq, updates });
+  await sleep(0);
+  assertEqual(labels.join(','), 'current', 'Only the answer for the new input can render');
+  assertEqual(actions.length, 0, 'No input for retired pictures');
+  assertEqual(results.length, 6, 'Even stale commands get one terminal receipt');
+  assert(results.slice(0, 5).every(r => r.status === 'skipped' && r.code === 'stale_context'), 'Report stale context');
+  commands.close();
+});
+
+h.test('Voice entry recovers from denied access and refreshes a still display only during speech', async () => {
+  let grant = false, denied = 0, frames = 0, active = 0, meter = 0;
+  let refreshes = 0;
+  let deliver: (row: Record<string, unknown>) => void = () => {};
+  const mic: boolean[] = [];
+  const rtc = new ScreenRtc({
+    openChannel(receive) {
+      deliver = receive;
+      return { close() {}, send(message) {
+        switch (message.action) {
+          case 'prepare': receive({ type: 'offer', sdp: 'test' }); break;
+          case 'answer':
+            receive({ type: 'connected' });
+            receive({ type: 'peer', payload: { type: 'session.created' } });
+            break;
+          case 'statistics': receive({ type: 'statistics', videoFrames: frames, videoPackets: frames }); break;
+          case 'video': frames++; receive({ type: 'frame', accepted: true }); break;
+          case 'microphone':
+            mic.push(message.enabled === true);
+            receive({ type: 'microphone', enabled: message.enabled });
+            break;
+        }
+      } };
+    },
+    negotiate: async () => 'answer', current: () => true,
+    review: () => new VoiceReview('', 'zh-CN', () => false, () => {}, () => {}),
+    subscribe: (_id, send) => { active++; void send('new'); return () => { active--; }; },
+    refreshVideo: async () => { refreshes++; },
+    microphone: async () => grant, microphoneUnavailable: () => { denied++; },
+    telemetry: entry => { meter = Math.max(meter, entry.audioLevel ?? 0); },
+    trace: () => {}, label: () => {}, execute: async () => false,
+  });
+  const audio = (value: number) => deliver({ type: 'audio', direction: 'uplink', audio: Buffer.alloc(4800, value).toString('base64') });
+  try {
+    await rtc.command('s', { action: 'start' });
+    assertEqual(denied, 1, 'Access failure gives actionable feedback');
+    assert(rtc.busy && !frames && !mic.length, 'The text channel stays usable without opening media');
+    grant = true;
+    await rtc.command('s', { action: 'toggleMute' });
+    assertEqual(mic.join(','), 'true', 'One click retries microphone access');
+    assertEqual(frames, 1, 'Start with an authorized picture');
+    await sleep(800);
+    audio(0);
+    assertEqual(frames, 1, 'No idle refresh');
+    assertEqual(refreshes, 0, 'Silence never requests extra pictures');
+    await sleep(120);
+    audio(8);
+    audio(8);
+    assert(meter > 0, 'Microphone energy reaches the docked input');
+    assertEqual(refreshes, 1, 'Speech requests one fresh sample in the existing stream');
+    assertEqual(frames, 1, 'A pending sample does not restart capture');
+    await sleep(800);
+    audio(8);
+    assertEqual(frames, 2, 'A missing sample falls back to fresh authorized capture');
+    assertEqual(active, 1, 'A refresh replaces the previous subscription');
+    await rtc.command('s', { action: 'toggleMute' });
+    assertEqual(mic.join(','), 'true,false', 'Mute detaches the input');
+    assertEqual(active, 0, 'Mute releases the screen even during the speech tail');
+    audio(8);
+    assertEqual(frames, 2, 'Late audio cannot restart capture');
+    rtc.stop();
+    await rtc.command('s', { action: 'setMuted', muted: true });
+    assert(!rtc.busy && !active && mic.length === 2, 'A stale mute menu item cannot reconnect a closed call');
+  } finally { rtc.stop(); }
+});
+
+h.test('A silent acknowledged input can recover once without replaying a desktop action', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const replies: string[] = [];
+  const channels: Array<(row: Record<string, unknown>) => void> = [];
+  let closed = 0, captures = 0, actions = 0, frames = 0;
+  const rtc = new ScreenRtc({
+    openChannel(receive) {
+      const deliver = (payload: Record<string, unknown>) => receive({ type: 'peer', payload });
+      channels.push(deliver);
+      return { close() { closed++; }, send(message) {
+        switch (message.action) {
+          case 'prepare': receive({ type: 'offer', sdp: 'test' }); break;
+          case 'answer': receive({ type: 'connected' }); deliver({ type: 'session.created' }); break;
+          case 'statistics': receive({ type: 'statistics', videoFrames: frames, videoPackets: frames }); break;
+          case 'video': frames++; receive({ type: 'frame', accepted: true }); break;
+          case 'send': {
+            const data = message.payload as Record<string, unknown>;
+            sent.push(data);
+            receive({ type: 'submitted' });
+            if (data.type === 'input.text.append') deliver({ type: 'input.accepted', client_event_id: data.event_id });
+            break;
+          }
+        }
+      } };
+    },
+    negotiate: async () => 'test', review: () => new VoiceReview('', 'zh-CN', () => false, () => {}, () => {}),
+    subscribe: (_id, send) => { captures++; void send('test'); return () => { captures--; }; },
+    current: () => true, microphone: async () => false, trace: () => {}, telemetry: () => {},
+    label: text => replies.push(text), execute: async () => { actions++; return true; },
+  });
+  try {
+    await rtc.submit('s', 'request', new AbortController().signal, 'typed');
+    const deadline = Date.now() + 9000;
+    while (sent.length < 2 && Date.now() < deadline) await sleep(50);
+    assertEqual(closed, 1, 'Old peer retired before the new input');
+    assertEqual(sent.length, 2, 'One recovery only');
+    assert(sent[0] && sent[1] && channels[0] && channels[1], 'Expected an input on each peer');
+    assertEqual(sent[1].submission_id, 'typed', 'Stable submission across negotiation');
+    assert(sent[0].event_id !== sent[1].event_id, 'Fresh event ID for the new peer');
+    const batch = (text: string) => ({ type: 'computer.commands', batch_seq: 1, updates: [
+      { op: 'ready', command_id: 'click', command: { type: 'computer.click', at: [2, 5] } },
+      { op: 'ready', command_id: 'label', command: { type: 'computer.label', text } },
+    ] });
+    channels[0](batch('retired'));
+    channels[1](batch('recovered'));
+    await sleep(0);
+    assertEqual(actions, 0, 'No desktop action replay after replacement');
+    assertEqual(replies.join(','), 'recovered', 'Late packets cannot replace current labels');
+    assertEqual(captures, 0, 'Both subscriptions released');
+  } finally { rtc.stop(); }
 });
 
 void h.finish(join(__dirname, 'companion-batch-d3-results.json'), 'companion-batch-d3').then(code => {

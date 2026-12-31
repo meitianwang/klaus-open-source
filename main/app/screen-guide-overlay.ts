@@ -1,3 +1,4 @@
+import { createOverlayWindow } from './computer-use-overlay';
 import { BrowserWindow, screen } from 'electron';
 import {
   annotationVisualBounds,
@@ -996,7 +997,7 @@ export class ScreenGuideOverlay {
       window = undefined;
     }
     if (!window) {
-      window = new BrowserWindow(guideWindowOptions(display.bounds));
+      window = createOverlayWindow(this.deps.nativeOverlay, guideWindowOptions(display.bounds));
       configureClickThroughOverlay(window, message => this.deps.log(message));
       applyOverlayCaptureProtection(window, message => this.deps.log(message));
       window.webContents.on('will-navigate', (event, url) => {
@@ -1035,7 +1036,7 @@ export class ScreenGuideOverlay {
       win = undefined;
     }
     if (!win) {
-      win = new BrowserWindow(guideWindowOptions(bounds));
+      win = createOverlayWindow(this.deps.nativeOverlay, guideWindowOptions(bounds));
       try { win.setAlwaysOnTop(true, 'screen-saver'); } catch { /* fallback */ }
       try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* best-effort */ }
       applyOverlayCaptureProtection(win, message => this.deps.log(message));

@@ -5,7 +5,6 @@ import { VOICE_AUDIO_MAX_MS, isVoiceInputSource, type VoiceInputSource } from '.
 import { installTabFocusPolicy } from './app/tab-focus-policy'
 import { PetRealtimeClient } from './pets/realtime-client'
 import type { PetLiveVoiceState, PetVoiceEvent } from '../../contracts/desktop-pet-voice'
-import { CompanionOrbController } from './companion-orb'
 import startCueUrl from '../assets/companion-audio/start.m4a'
 import endCueUrl from '../assets/companion-audio/end.m4a'
 import confirmCueUrl from '../assets/companion-audio/confirm.m4a'
@@ -63,7 +62,6 @@ const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform
 // Vite inlines this page and its narrow bridge into quick-input.html.
 const api = (window as any).klausQuickInput
 const stageEl = document.getElementById('qi-stage') as HTMLElement | null
-const orbBtn = document.getElementById('qi-orb') as HTMLButtonElement | null
 const pillEl = document.getElementById('qi-pill') as HTMLElement | null
 const pillExpandBtn = document.getElementById('qi-pill-expand') as HTMLButtonElement | null
 const pillWaveformEl = document.getElementById('qi-pill-waveform') as HTMLElement | null
@@ -72,13 +70,11 @@ const pillLabelEl = document.getElementById('qi-pill-label') as HTMLElement | nu
 const pillMuteBtn = document.getElementById('qi-pill-mute') as HTMLButtonElement | null
 const pillHangupBtn = document.getElementById('qi-pill-hangup') as HTMLButtonElement | null
 const pillStopBtn = document.getElementById('qi-pill-stop') as HTMLButtonElement | null
-const pillOrbBtn = document.getElementById('qi-pill-orb') as HTMLButtonElement | null
 const pillCloseBtn = document.getElementById('qi-pill-close') as HTMLButtonElement | null
 const voiceStatusEl = document.getElementById('qi-voice-status') as HTMLElement | null
 const voiceStatusTextEl = document.getElementById('qi-voice-status-text') as HTMLElement | null
 const btnHangup = document.getElementById('qi-btn-hangup') as HTMLButtonElement | null
 const btnCollapse = document.getElementById('qi-btn-collapse') as HTMLButtonElement | null
-const btnOrb = document.getElementById('qi-btn-orb') as HTMLButtonElement | null
 const btnClose = document.getElementById('qi-btn-close') as HTMLButtonElement | null
 const input = document.getElementById('qi-input') as HTMLInputElement
 const logoEl = document.getElementById('qi-logo') as HTMLElement | null
@@ -103,7 +99,6 @@ const receiptUndoBtn = document.getElementById('qi-receipt-undo') as HTMLButtonE
 const receiptNotesBtn = document.getElementById('qi-receipt-notes') as HTMLButtonElement | null
 const receiptToggleBtn = document.getElementById('qi-receipt-toggle') as HTMLButtonElement | null
 const receiptDismissBtn = document.getElementById('qi-receipt-dismiss') as HTMLButtonElement | null
-const orbCanvas = document.getElementById('qi-orb-canvas') as HTMLCanvasElement | null
 const liveText = document.getElementById('qi-live-text')
 const noticeEl = document.getElementById('qi-notice') as HTMLElement | null
 const companionBar = document.getElementById('qi-companion-bar') as HTMLElement | null
@@ -122,7 +117,7 @@ let spokenReceiptKey: string | undefined
 let receiptExpanded = false
 let receiptNotesOpen = false
 let receiptHovered = false
-let orbAudioEnergy = 0
+let waveformEnergy = 0
 let realtimeMicLevel = 0
 let realtimeOutputLevel = 0
 let realtimeOutputBands: number[] = [0, 0, 0, 0]
@@ -306,7 +301,6 @@ function setIslandForm(next: IslandGlassForm, options?: { focusInput?: boolean }
   islandForm = next
   if (stageEl) stageEl.dataset.form = next
   syncWindowGeometry()
-  ensureOrbAnimation()
   if (next === 'expanded' && options?.focusInput !== false) {
     requestAnimationFrame(() => input.focus())
   }
@@ -386,7 +380,7 @@ function updateLiveWaveforms(): void {
   const active = isAnyContinuousVoiceActive()
   if (pillWaveBars.length) {
     const levels = formatPillWaveformLevels(
-      realtimeState.microphoneMuted ? 0 : Math.max(realtimeMicLevel, orbAudioEnergy),
+      realtimeState.microphoneMuted ? 0 : Math.max(realtimeMicLevel, waveformEnergy),
       realtimeState.speakerMuted ? 0 : realtimeOutputLevel,
       realtimeOutputBands,
       pillWaveBars.length,
@@ -425,22 +419,6 @@ function updateLiveWaveforms(): void {
     waveformEl.dataset.voice = 'recording'
   }
 }
-
-const orbController = orbCanvas
-  ? new CompanionOrbController(orbCanvas, () => ({
-      microphone: realtimeState.microphoneMuted ? 0 : Math.max(realtimeMicLevel, orbAudioEnergy),
-      output: realtimeState.speakerMuted ? 0 : realtimeOutputLevel,
-      outputBands: realtimeOutputBands,
-      activity: isRealtimeActive()
-        ? realtimeState.activity
-        : state === 'recording'
-          ? 'listening'
-          : 'inactive',
-      status: companionState.mode === 'control-companion' ? (companionState.status ?? 'controlling') : 'idle',
-      muted: realtimeState.microphoneMuted,
-      reducedMotion: typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true,
-    }))
-  : undefined
 
 const reconnectController = new RealtimeReconnectController()
 let realtimeUserEnded = false
@@ -622,16 +600,6 @@ function renderCompanion() {
     logoEl.dataset.status = status
     logoEl.dataset.voice = voiceHeaderState
   }
-  if (orbBtn) {
-    orbBtn.dataset.status = status
-    orbBtn.dataset.voice = realtimeLive
-      ? (realtimeState.microphoneMuted
-        ? 'realtime-muted'
-        : realtimeState.activity === 'speaking'
-          ? 'realtime-speaking'
-          : 'realtime-listening')
-      : state
-  }
   if (pillEl) {
     pillEl.dataset.status = status
     pillEl.dataset.voice = realtimeLive
@@ -662,16 +630,6 @@ function renderCompanion() {
     const tip = lang === 'zh' ? '收起为顶部胶囊' : 'Collapse to top bar'
     btnCollapse.title = tip
     btnCollapse.setAttribute('aria-label', tip)
-  }
-  if (btnOrb) {
-    const tip = lang === 'zh' ? '最小化为悬浮球' : 'Minimize to floating orb'
-    btnOrb.title = tip
-    btnOrb.setAttribute('aria-label', tip)
-  }
-  if (pillOrbBtn) {
-    const tip = lang === 'zh' ? '最小化为悬浮球' : 'Minimize to floating orb'
-    pillOrbBtn.title = tip
-    pillOrbBtn.setAttribute('aria-label', tip)
   }
   if (btnClose) {
     const tip = lang === 'zh' ? '关闭屏幕协作' : 'Close Screen Companion'
@@ -1017,7 +975,7 @@ function startWaveform(
             energySum += pct
             waveBars[i]!.style.height = `${Math.max(3, Math.round(pct * 18))}px`
           }
-          orbAudioEnergy = energySum / waveBars.length
+          waveformEnergy = energySum / waveBars.length
           updateLiveWaveforms()
         }
         const decision = vad.sample(samples, performance.now(), options?.hasTranscript?.() === true)
@@ -1036,7 +994,7 @@ function startWaveform(
     if (rafId) cancelAnimationFrame(rafId)
     if (ctx) void ctx.close().catch(() => {})
     if (waveformEl) waveformEl.hidden = true
-    orbAudioEnergy = 0
+    waveformEnergy = 0
     for (const bar of waveBars) bar.style.height = '4px'
   }
 }
@@ -1047,7 +1005,6 @@ function setVoiceState(next: VoiceState) {
     micBtn.dataset.voiceState = next
     micBtn.disabled = next === 'transcribing' || next === 'starting'
   }
-  if (orbBtn) orbBtn.dataset.voice = next
   if (muteCueBtn) muteCueBtn.hidden = next !== 'recording'
   renderCompanion()
 }
@@ -1215,16 +1172,6 @@ function applyCompanionPayload(next: CompanionState | undefined) {
     setIslandForm(companionState.preferredForm, { focusInput: false })
   }
   renderCompanion()
-  ensureOrbAnimation()
-}
-
-function ensureOrbAnimation() {
-  if (!orbController) return
-  if (islandForm === 'orb') {
-    orbController.start()
-  } else {
-    orbController.stop()
-  }
 }
 
 api?.onState?.((statePayload: CompanionState) => {
@@ -1634,22 +1581,12 @@ muteCueBtn?.addEventListener('click', () => {
   renderCompanion()
 })
 
-orbBtn?.addEventListener('click', () => {
-  setIslandForm('expanded', { focusInput: true })
-})
 pillExpandBtn?.addEventListener('click', () => {
   setIslandForm('expanded', { focusInput: true })
-})
-pillOrbBtn?.addEventListener('click', () => {
-  setIslandForm('orb', { focusInput: false })
 })
 btnCollapse?.addEventListener('click', () => {
   if (!isRealtimeActive()) cancelVoice()
   setIslandForm('collapsed', { focusInput: false })
-})
-btnOrb?.addEventListener('click', () => {
-  if (!isRealtimeActive()) cancelVoice()
-  setIslandForm('orb', { focusInput: false })
 })
 pillMuteBtn?.addEventListener('click', () => {
   if (!isRealtimeActive()) return
@@ -2161,7 +2098,6 @@ window.addEventListener('pagehide', () => {
   pageGeneration++;
   islandVisible = false;
   cancelAllVoice({ dispose: true });
-  orbController?.dispose();
 })
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && shouldHideOnBlur({

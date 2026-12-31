@@ -18,7 +18,7 @@ const desktopPetApi = (): Pick<DesktopPetApi, 'realtimeOptions'> | undefined => 
 };
 const NO_OPTIONS: PetRealtimeOptions = { available: false, sourceId: '', protocol: 'public', transcriptSource: 'peer', voices: [] };
 const REALTIME_OPTIONS_TIMEOUT_MS = 20_000;
-const REALTIME_PROTOCOLS = new Set<PetRealtimeProtocol>(['v1', 'frameless', 'public', 'qoder']);
+const REALTIME_PROTOCOLS = new Set<PetRealtimeProtocol>(['v1', 'frameless', 'public', 'qoder', 'multimodal']);
 /** Per-subscription voice preference key; the historical Codex key keeps its name. */
 const realtimeVoiceKey = (sourceId: string) => `desktop_pet.realtime_voice.${sourceId.startsWith('subscription:') ? sourceId.slice('subscription:'.length) : 'codex'}`;
 

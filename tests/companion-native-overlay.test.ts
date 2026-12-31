@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NativeComputerUse } from '../main/native/computer-use';
+import { createOverlayWindow } from '../main/app/computer-use-overlay';
 import { NativeOverlayBridge } from '../main/app/native-overlay-bridge';
 import { AiCursorOverlay } from '../main/app/ai-cursor-overlay';
 import { ComputerUseConfirmCard } from '../main/app/computer-use-confirm-card';
@@ -96,11 +97,16 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(typeof islandRes.ok, 'boolean', 'overlayCompanionIsland.ok is strict boolean');
     assertEqual(islandRes.ok, true, 'overlayCompanionIsland succeeded');
     assertEqual(islandRes.visible, true, 'overlayCompanionIsland visible');
-    assertEqual(islandRes.sharingNone, true, 'island sharingNone === true');
+    assertEqual(islandRes.sharingNone, false, 'The user can capture the input panel');
     assertEqual(islandRes.nonActivating, true, 'island nonActivating === true');
 
     const islandStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assert((islandStatus.rssBytes as number) <= RSS_LIMIT_BYTES, `active CompanionIsland RSS <= 45 MB (got ${((islandStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`);
+
+    let guarded = false;
+    try { createOverlayWindow({ available: true }, { show: false }); }
+    catch (error) { guarded = String(error).includes('Native overlay owns this surface'); }
+    assert(guarded, 'all fallback windows must refuse construction when the native surface is available');
 
     // 3. Receipt Card with autoDismissMs
     const receiptRes = await native.request(req('overlayReceiptCard', {
@@ -204,6 +210,7 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
       theme: 'dark',
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(pillRes.ok, true, 'overlayConfirmPill succeeded');
+    assertEqual(pillRes.visible, true, 'the host requires a strict visibility acknowledgement');
     assertEqual(pillRes.label, 'Send Message', 'confirmPill echoes label');
     assertEqual(pillRes.timeoutMs, 3000, 'confirmPill echoes timeoutMs');
     assertEqual(pillRes.autoCountdown, false, 'confirmPill echoes strict boolean autoCountdown');
@@ -324,13 +331,46 @@ h.test('Batch B-Fix: real compiled darwin helper enforces active RSS <= 45 MB, s
     assertEqual(badSnap.ok, false, 'overlaySnapshot rejects missing outputPath');
     assert(typeof badSnap.error === 'string' && badSnap.error.length > 0, 'overlaySnapshot returns descriptive error');
 
+    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
+    const hiddenRouting = await native.request(req('setVirtualInputRouting', { enabled: true }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(hiddenRouting.nativeOverlayActive, false, 'panel must already be hidden');
+    assertEqual(hiddenRouting.enabled, false, 'a stale activation cannot start global text capture');
+    assertEqual(hiddenRouting.tapActive, false, 'the hidden panel installs no keyboard tap');
+    assertEqual(hiddenRouting.swallowsExternalKeys, false, 'other apps keep physical keys');
     const vrRes = await native.request(req('setVirtualInputRouting', { enabled: false }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(typeof vrRes.enabled, 'boolean', 'setVirtualInputRouting.enabled is strict boolean');
-    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
   } finally {
     await native.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+h.test('native utility panels share a process, protect capture and defer recycling until the last close', async () => {
+  if (process.platform !== 'darwin') return;
+  const native = new NativeComputerUse({ command: { executable: HELPER_PATH }, canStartPermissionGuide: () => true });
+  const bridge = new NativeOverlayBridge(native, () => native.supportsNativeOverlay(), () => {});
+  try {
+    await native.initialize();
+    const panels = [
+      await bridge.utility('notes', true, { language: 'zh', taskNotes: [{ id: 'a', text: 'Read schedule' }] }),
+      await bridge.utility('diagnostics', true, { fgLabel: 'Calendar' }),
+      await bridge.utility('canvas', true, { id: 'one', width: 300, height: 180, ink: [], shapes: [] }),
+      await bridge.utility('canvas', true, { id: 'two', width: 220, height: 100, ink: [], shapes: [] }),
+    ];
+    assert(panels.every(p => p?.visible === true && p.sharingNone === true), 'all utility panels protected');
+    assertEqual(new Set(panels.map(p => p?.windowNumber)).size, 4, 'distinct native windows');
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const status = await bridge.status();
+    console.log('Utility panel RSS bytes', status?.rssBytes);
+    assert(Number(status?.rssBytes) <= RSS_LIMIT_BYTES, 'utility panels stay within budget');
+    await bridge.utility('notes', false);
+    await bridge.utility('diagnostics', false);
+    await bridge.utility('canvas', false, { id: 'one' });
+    assertEqual(await bridge.permissionGuide({ visible: true }), null, 'last canvas still owns its process');
+    assertEqual((await bridge.status())?.pid, status?.pid, 'last window survives');
+    await bridge.utility('canvas', false, { id: 'two' });
+    assertEqual((await bridge.permissionGuide({ visible: true }))?.visible, true, 'idle grant flow starts');
+  } finally { await native.close(); }
 });
 
 h.test('native overlay 10-round panel reuse + permissionGuide stress test stays <= 45 MB RSS without monotonic leak', async () => {
@@ -338,7 +378,9 @@ h.test('native overlay 10-round panel reuse + permissionGuide stress test stays 
     return;
   }
   const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  let busy = true;
   const native = new NativeComputerUse({
+    canStartPermissionGuide: () => !busy,
     command: { executable: HELPER_PATH, args: [] },
     platform: 'darwin',
   });
@@ -414,7 +456,15 @@ h.test('native overlay 10-round panel reuse + permissionGuide stress test stays 
     const settledRss = settledSt.rssBytes as number;
     assert(settledRss <= RSS_LIMIT_BYTES, `post-1.5s settled RSS <= 45 MB (got ${(settledRss / 1048576).toFixed(2)} MB)`);
 
-    // Overlay PermissionGuide on the same reused session after 10 cycles and confirm RSS stays <= 45 MB.
+    let deferred = false;
+    try {
+      await native.request(req('overlayPermissionGuide', { visible: true }, seq++), AbortSignal.timeout(5000));
+    } catch (error) { deferred = String(error).includes('deferred'); }
+    assert(deferred, 'active work defers permission onboarding');
+    const busySt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(busySt.pid, settledSt.pid, 'active work retains the helper');
+    busy = false;
+    const started = Date.now();
     await native.request(req('overlayPermissionGuide', {
       visible: true,
       language: 'en',
@@ -425,8 +475,19 @@ h.test('native overlay 10-round panel reuse + permissionGuide stress test stays 
       theme: 'dark',
     }, seq++), AbortSignal.timeout(5000));
     const permSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    const permRss = permSt.rssBytes as number;
-    assert(permRss <= RSS_LIMIT_BYTES, `post-10-cycle permissionGuide RSS <= 45 MB (got ${(permRss / 1048576).toFixed(2)} MB)`);
+    const shownMs = Date.now() - started;
+    assert(permSt.pid !== settledSt.pid, 'idle permission onboarding retires the previous renderer');
+    let retired = false;
+    try { process.kill(Number(settledSt.pid), 0); } catch (err) { retired = (err as NodeJS.ErrnoException).code === 'ESRCH'; }
+    assert(retired, 'prior renderer exited before the permission panel opened');
+    await native.request(req('overlayPermissionGuide', { visible: true, language: 'zh' }, seq++), AbortSignal.timeout(5000));
+    await sleep(1500);
+    const refreshed = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(refreshed.pid, permSt.pid, 'permission updates reuse the new process');
+    const permRss = Math.max(permSt.rssBytes as number, refreshed.rssBytes as number);
+    console.log('Permission lifecycle', { before: settledSt.pid, after: refreshed.pid, shownMs, permRss });
+    console.log('Overlay RSS bytes', JSON.stringify({ altRssBytes, fullActiveRssBytes, fullAfterCloseRssBytes, settledRss, permRss }));
+    assert(permRss <= 42 * 1024 * 1024,`post-10-cycle permissionGuide RSS <= 42 MiB (got ${(permRss / 1048576).toFixed(2)} MB)`);
     await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
 
     const tailDriftMb = (fullAfterCloseRssBytes[9]! - fullAfterCloseRssBytes[1]!) / 1048576;
@@ -442,7 +503,7 @@ h.test('Batch B-Fix: TS overlay managers preserve semantic colors, timeout metho
     availability: () => ({ available: true }),
     request: async r => {
       calls.push({ method: r.method, args: r.args });
-      return { ok: true };
+      return { ok: true, visible: r.args.requestId !== 'req-hidden' };
     },
     close: async () => ({ complete: true }),
   };
@@ -509,6 +570,14 @@ h.test('Batch B-Fix: TS overlay managers preserve semantic colors, timeout metho
     assertEqual(decisions[0]!.decision, 'allow', 'confirmPill decision === allow');
     assertEqual(decisions[0]!.method, 'timeout', 'confirmPill preserves timeout method (not mis-mapped to click)');
 
+    confirm.present({
+      requestId: 'req-hidden', sessionId: 's1', actionLabel: 'Confirm', reason: 'Send message',
+      riskCategory: 'send', mode: 'confirm', timeoutMs: 15000,
+      targetDip: { x: 500, y: 400 }, bounds: { x: 400, y: 300, width: 312, height: 106 },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assertEqual(decisions[1]?.method, 'aborted', 'an invisible confirmation immediately fails closed');
+    assertEqual(decisions[1]?.decision, 'deny', 'an invisible confirmation cannot allow input');
     const permCall = calls.find(c => c.method === 'overlayPermissionGuide');
     assertEqual(permCall?.args.screenRecording, 'granted', 'PermissionCompanionOverlay forwards screenRecording');
     assertEqual(permCall?.args.accessibility, 'denied', 'PermissionCompanionOverlay forwards accessibility');
@@ -528,7 +597,7 @@ h.test('Batch B-Fix: TS overlay managers preserve semantic colors, timeout metho
   }
 });
 
-h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-state forms, virtual typing, drag snap, icon buttons, and <= 45 MB RSS', async () => {
+h.test('Native glass input stays docked, takes focus only on request and uses <= 45 MB RSS', async () => {
   if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
     return;
   }
@@ -545,7 +614,7 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     const beforeSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     const initialFront = String(beforeSt.frontmostBundleId ?? '');
 
-    // 1. Collapsed form (456x48 capsule + shadow pad) with CABackdropLayer glass, non-activating.
+    // 1. Collapsed form (456x48 capsule + shadow pad) with system glass, non-activating.
     const colRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       form: 'collapsed',
@@ -561,13 +630,31 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     assertEqual(colRes.visible, true, 'collapsed island visible=true');
     assertEqual(colRes.canBecomeKeyWindow, false, 'KlausCompanionPanel never becomes key window');
     assertEqual(colRes.nonActivating, true, 'NSWindowStyleMaskNonactivatingPanel enforced on companion panel');
-    assertEqual(colRes.sharingNone, true, 'NSWindowSharingNone enforced on companion panel');
-    assertEqual(colRes.glassBackdropApplied, true, 'CABackdropLayer system glass blur enabled');
-    assertEqual(colRes.backgroundBlurEngine, 'CABackdropLayer', 'real WindowServer CABackdropLayer blur active');
+    assertEqual(colRes.sharingNone, false, 'The input panel is visible to system screenshots');
+    assertEqual(colRes.glassBackdropApplied, true, 'system glass blur enabled');
+    if (Number(require('node:os').release().split('.')[0]) >= 25) {
+      assertEqual(colRes.backgroundBlurEngine, 'NSGlassEffectView', 'public system glass on macOS 26 and later');
+    } else {
+      assert(['CABackdropLayer', 'NSVisualEffectView'].includes(String(colRes.backgroundBlurEngine)), 'legacy blur available');
+    }
     const colBounds = colRes.bounds as { width: number; height: number };
-    assert(colBounds && colBounds.width >= 450 && colBounds.height <= 90, `collapsed panel uses compact capsule height (got ${colBounds?.width}x${colBounds?.height})`);
+    assertEqual(colRes.status, 'Working', 'the compact call shows a single localized state');
+    assertEqual(colBounds.width, 240, 'Fixed input width');
+    assertEqual(colBounds.height, 36, 'Single line input height');
+    assertEqual(colRes.placeholder, 'Control computer', 'Keyboard entry remains available while working');
+    assertEqual(colRes.showsStop, true, 'Work can be stopped without opening another view');
 
-    // 2. Expanded form with inline composer + reply card & undo button; verify zero focus switch.
+    const answer = await native.request(req('overlayCompanionIsland', {
+      visible: true, form: 'collapsed', voiceActive: true, phase: 'listening', language: 'zh',
+      replyText: '当前微雨，19°C。',
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(answer.status, '聆听中', 'listening state is independent of reply output');
+    assertEqual(answer.placeholder, '说话或打字', 'Voice and typing are available together');
+    assertEqual(answer.showsNotice, false, 'No connection notice on a healthy call');
+    assert(Number(answer.answerWindowNumber) > 0 && answer.answerWindowNumber !== answer.windowNumber,
+      'the answer appears in its own panel while collapsed');
+
+    // A separate reply window keeps the text field at the same position.
     const expRes = await native.request(req('overlayCompanionIsland', {
       visible: true,
       form: 'expanded',
@@ -585,7 +672,7 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     assertEqual(expRes.ok, true, 'expanded native companion island opens');
     assertEqual(expRes.canBecomeKeyWindow, false, 'expanded panel stays non-activating');
     const expBounds = expRes.bounds as { width: number; height: number };
-    assert(expBounds && expBounds.height > colBounds.height + 50, `expanded panel grows cleanly for composer + reply (got ${expBounds?.width}x${expBounds?.height})`);
+    assertEqual(expBounds.height, colBounds.height, 'Focusing or displaying replies preserves the dock height');
     const afterExpFront = String(expRes.frontmostBundleId ?? '');
     if (initialFront && afterExpFront) {
       assertEqual(afterExpFront, initialFront, 'opening expanded native panel causes 0 foreground app switches');
@@ -638,33 +725,33 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     const stillCovering = ptX >= dodgedRect.x && ptX <= dodgedRect.x + dodgedRect.width && ptY >= dodgedRect.y && ptY <= dodgedRect.y + dodgedRect.height;
     assertEqual(stillCovering, false, 'D2-FIX-05: dodgePoint moves island clear of target coordinate');
 
-    // 5. Native icon button action dispatch (pause / toggleMute / undo / toggleExpand -> setForm).
-    for (const btn of ['pause', 'toggleMute', 'undo', 'toggleExpand']) {
+    // The menu and the inline buttons use the same action dispatch.
+    for (const btn of ['pause', 'toggleMute', 'undo', 'stop']) {
       await native.request(req('overlayCompanionIsland', {
         visible: true,
         testButtonAction: btn,
       }, seq++), AbortSignal.timeout(5000));
     }
     await new Promise(resolve => setTimeout(resolve, 120));
-    for (const expectedAction of ['pause', 'toggleMute', 'undo', 'setForm']) {
+    for (const expectedAction of ['pause', 'toggleMute', 'undo', 'stopSession']) {
       assert(actions.some(a => a.surface === 'companionIsland' && a.action === expectedAction), `native icon button emits action=${expectedAction}`);
     }
 
-    // 6. Drag + top-edge 3-anchor magnetic snap emits persisted xRatio/yRatio/anchor.
-    const dragRes = await native.request(req('overlayCompanionIsland', {
-      visible: true,
-      testDragTo: { x: 24, y: 40 },
+    // Ignore saved positions from older clients when returning from a dodge.
+    const restored = await native.request(req('overlayCompanionIsland', {
+      visible: true, phase: 'idle', muted: true, language: 'zh', anchor: 'left', xRatio: 0, yRatio: 0.8,
     }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
-    assertEqual(dragRes.ok, true, 'testDragTo succeeds');
-    const dragBounds = dragRes.bounds as { x: number; y: number };
-    assert(dragBounds && dragBounds.x <= 32, `dragging near top-left snaps panel near left edge (got x=${dragBounds?.x})`);
-    await new Promise(resolve => setTimeout(resolve, 120));
-    const movedAction = actions.find(a => a.surface === 'companionIsland' && a.action === 'moved');
-    assert(movedAction && movedAction.anchor === 'left' && typeof movedAction.xRatio === 'number', `drag emits moved action with anchor=left and xRatio (got ${JSON.stringify(movedAction)})`);
+    const dock = restored.bounds as { x: number; y: number };
+    assertEqual(dock.x, islandRect.x, 'The panel returns to the horizontal center');
+    assertEqual(dock.y, islandRect.y, 'The panel stays at the top');
+    assertEqual(restored.placeholder, '控制电脑', 'Idle input is always visible');
+    assertEqual(restored.showsStop, false, 'The idle input provides a microphone button');
+    assert(!actions.some(a => a.action === 'moved'), 'Native layout never persists a drag');
 
     // 7. D2-FIX-06: Active steady-state native glass companion RSS strictly <= 43.5 MB (>= 1.5 MB headroom under 45 MB ceiling).
     const steadySt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     const steadyRss = Number(steadySt.rssBytes ?? 0);
+    console.log('Active panel RSS bytes', steadyRss);
     assert(steadyRss > 0 && steadyRss <= 43.5 * 1024 * 1024, `D2-FIX-06 active native glass panel RSS <= 43.5 MB (got ${(steadyRss / 1048576).toFixed(2)} MB)`);
 
     // 8. D2-FIX-02 (IME focus & full NSTextInputClient protocol):
@@ -681,6 +768,7 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
 
     const vrProbe = await native.request(req('setVirtualInputRouting', { enabled: true }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
     assertEqual(vrProbe.nativeOverlayActive, true, 'D2-FIX-02: setVirtualInputRouting observes active native overlay');
+    assertEqual(vrProbe.tapActive, false, 'only the native input client receives marked text');
     assertEqual(vrProbe.inputFocused, true, 'D2-FIX-02: setVirtualInputRouting observes focused native IME input');
     assertEqual(vrProbe.swallowsExternalKeys, false, 'D2-FIX-02: VirtualInputTap never swallows external or IME keys while native panel is active');
     await native.request(req('setVirtualInputRouting', { enabled: false }, seq++), AbortSignal.timeout(5000));
@@ -758,6 +846,35 @@ h.test('Batch D2: native glass companion panel enforces non-activating focus, 2-
     assertEqual(vevGlassRes.backgroundBlurEngine, 'NSVisualEffectView', 'D2-FIX-04: NSVisualEffectView engine active when forced');
     assertEqual(vevGlassRes.borderAboveGlass, true, 'D2-FIX-04: 1pt specular border renders above NSVisualEffectView');
     assertEqual(vevGlassRes.clipLayerHiddenForPublicGlass, true, 'D2-FIX-04: islandClipLayer hidden underneath NSVisualEffectView');
+
+    const receipts = [
+      ['Ready', 88],
+      ['First\nSecond', 106],
+      ['中文'.repeat(18), 106],
+      ['One\nTwo\nThree\nFour', 124],
+    ] as const;
+    for (const [summary, height] of receipts) {
+      await native.request(req('overlayCompanionIsland', {
+        visible: true, form: 'collapsed', animate: false,
+      }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayCompanionIsland', {
+        visible: true, form: 'expanded', animate: true,
+      }, seq++), AbortSignal.timeout(5000));
+      await native.request(req('overlayReceiptCard', {
+        visible: true, title: 'Done', summary, autoDismissMs: 0,
+      }, seq++), AbortSignal.timeout(5000));
+      // Wait past the preceding island resize. A stale animation must not crop the card.
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const start = actions.length;
+      const click = await native.request(req('overlayCompanionIsland', {
+        testButtonAction: 'receipt',
+      }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assertEqual(click.ok, true, 'title, body and center route to the receipt click handler');
+      assertEqual(click.height, height, 'receipt fits one to three lines after resizing');
+      const status = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assertEqual((status.surfaces as Record<string, boolean>).receiptCard, false, 'center click hides receipt');
+      assertEqual(actions.slice(start).filter(a => a.surface === 'receiptCard' && a.action === 'dismiss').length, 1, 'one dismissal per click');
+    }
 
     // Even after loading macOS IMK + both public glass views in the same process, RSS stays tightly bounded <= 68 MB (vs ~79 MB with NSTextField).
     const postFallbackSt = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;

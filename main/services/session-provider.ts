@@ -1,3 +1,4 @@
+import { isAntigravityPlaceholder } from '../../shared/antigravity-model-catalog';
 import { antigravityModelThinkingLevel } from './antigravity-model-options';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
@@ -30,8 +31,10 @@ async function resolveMainProvider(sessionId: string, deps: SessionProviderDeps)
       if (latest.mode !== saved.mode || latest.source !== saved.source) throw new IpcHandlerError('MODEL_SELECTION_CHANGED', 'The model selection changed while the session was starting. Try again.');
     };
     ensureUnchanged();
+    // Disabled catalog entries resolve against the active account on every read.
+    const accountPlaceholder = saved.source === 'antigravity' && isAntigravityPlaceholder(saved.mode);
     if (['high', 'medium', 'low'].includes(saved.mode)
-      || (saved.mode !== 'auto' && selection !== saved.mode)) {
+      || (saved.mode !== 'auto' && !accountPlaceholder && selection !== saved.mode)) {
       pinSessionModel(root, sessionId, selection);
       saved.mode = selection;
     }

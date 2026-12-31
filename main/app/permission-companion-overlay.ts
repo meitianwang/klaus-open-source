@@ -1,3 +1,4 @@
+import { createOverlayWindow } from './computer-use-overlay';
 import { app, BrowserWindow, nativeImage, powerMonitor, screen, shell } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -479,7 +480,7 @@ export class PermissionCompanionOverlay {
     const lang = this.deps.language();
     if (this.deps.nativeOverlay?.available) {
       this.nativeVisible = true;
-      await this.deps.nativeOverlay.permissionGuide({
+      const shown = await this.deps.nativeOverlay.permissionGuide({
         visible: true,
         focusedKind: this.focusedKind,
         language: lang,
@@ -489,6 +490,10 @@ export class PermissionCompanionOverlay {
         microphone: perms.microphone,
         settingsBounds,
       });
+      if (!shown || shown.visible === false || !this.nativeVisible || this.destroyed) {
+        this.nativeVisible = false;
+        return false;
+      }
       this.startPolling();
       return true;
     }
@@ -555,7 +560,7 @@ export class PermissionCompanionOverlay {
         activeIds.add(disp.id);
         let veil = this.veilWindows.get(disp.id);
         if (!veil || veil.isDestroyed()) {
-          veil = new BrowserWindow({
+          veil = createOverlayWindow(this.deps.nativeOverlay, {
             title: PERMISSION_VEIL_WINDOW_TITLE,
             x: disp.bounds.x,
             y: disp.bounds.y,
@@ -611,7 +616,7 @@ export class PermissionCompanionOverlay {
       }
 
       if (!this.arrowWindow || this.arrowWindow.isDestroyed()) {
-        const arrow = new BrowserWindow({
+        const arrow = createOverlayWindow(this.deps.nativeOverlay, {
           title: PERMISSION_ARROW_WINDOW_TITLE,
           width: 188,
           height: 38,
@@ -735,7 +740,7 @@ export class PermissionCompanionOverlay {
 
   private ensureWindow(): BrowserWindow {
     if (this.window && !this.window.isDestroyed()) return this.window;
-    const win = new BrowserWindow({
+    const win = createOverlayWindow(this.deps.nativeOverlay, {
       title: PERMISSION_COMPANION_WINDOW_TITLE,
       width: 352,
       height: 342,

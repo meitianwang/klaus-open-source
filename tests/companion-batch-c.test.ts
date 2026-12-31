@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, release, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { NativeComputerUse, type DeltaFrameEvent } from '../main/native/computer-use';
 import { DeltaFrameStreamController } from '../main/services/computer-use/delta-frame-stream';
@@ -395,6 +395,12 @@ h.test('compact-line DSL streams over real HTTP SSE and executes on real helper 
         if (eventName === 'response.output_text.delta') {
           const n = executor.pushTextDelta(String(parsed.response_id), String(parsed.delta ?? ''));
           dispatchedTotal += n;
+          // Arm the cancellation scenario after the first real helper ACK.
+          // Two SSE records may arrive in the same read under load.
+          if (mode === 'stop' && dispatchedTotal === 1) {
+            const first = await executor.waitForResponse('sse-resp-stop');
+            assertEqual(first.executedCount, 1, 'first action must have executed before emergency stop');
+          }
           if (n > 0) onDeltaCount?.(dispatchedTotal);
         } else if (eventName === 'response.output_text.done') {
           executor.markResponseCompleted(String(parsed.response_id), { fullText: String(parsed.text ?? '') });
@@ -503,6 +509,48 @@ h.test('compact-line DSL streams over real HTTP SSE and executes on real helper 
   } finally {
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     await native.close();
+  }
+});
+
+h.test('an installed listener survives host exit, coalesces wakes and hands off to one authenticated host', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) return;
+  const stateDir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const hostExecutable = join(stateDir, 'wake');
+  const launched = join(stateDir, 'launched');
+  writeFileSync(hostExecutable, '#!/bin/sh\necho "$1" >> "$(dirname "$0")/launched"\n', { mode: 0o700 });
+  const options = { helperExecutable: HELPER_PATH, hostExecutable, stateDir, hotkey: 'Control+Shift+Alt+K', autoRestart: false };
+  const first = new HotkeyDaemonSupervisor(options);
+  const wakes: string[] = [];
+  const next = new HotkeyDaemonSupervisor({ ...options, onHotkeyTriggered: event => {
+    if (event.coldStart) wakes.push(event.hotkey);
+  } });
+  const disabled = new HotkeyDaemonSupervisor(options);
+  const state = () => JSON.parse(readFileSync(join(stateDir, 'daemon-state.json'), 'utf8'));
+  try {
+    const { pid } = await first.start();
+    await first.detachHost();
+    assertEqual((await first.simulateHotkey({ simulateSecureInput: true })).degraded, true, 'secure input blocks launch');
+    assert(!existsSync(launched), 'no launch during secure input');
+    assertEqual((await first.simulateHotkey()).queuedForColdStart, true, 'cold intent queued');
+    assertEqual((await first.simulateHotkey()).coalesced, true, 'duplicate wake coalesced');
+    const panelPid = Number(state().panelPid);
+    assert(panelPid > 0 && isProcessAlive(panelPid), 'cold panel running before host attach');
+    await first.park();
+    assert(isProcessAlive(pid), 'listener outlives host');
+    assertEqual((await next.start()).pid, pid, 'listener reused without rotation');
+    const until = Date.now() + 3000;
+    while (Date.now() < until && (!existsSync(launched) || isProcessAlive(panelPid))) await sleep(25);
+    assertEqual(readFileSync(launched, 'utf8').trim(), '--background', 'exactly one hidden launch');
+    assertEqual(wakes.join(','), options.hotkey, 'one replay');
+    assertEqual(state().pendingWakeups, 0, 'empty queue after handoff');
+    assert(!isProcessAlive(panelPid), 'temporary panel exited');
+    await next.park();
+    await disabled.stopParked();
+    assert(!existsSync(first.socketPath), 'disabling the shortcut retires the parked listener');
+  } finally {
+    await disabled.stopParked();
+    if (first.status().authenticated) await first.stop();
+    if (next.status().authenticated) await next.stop();
   }
 });
 
@@ -737,6 +785,42 @@ h.test('RC-NEW-02: real helper delta-frame stream suppresses frames on SecureInp
     );
 
     await controller.stop();
+    receivedFrames.length = 0;
+    await controller.start({
+      streamId: 'protected-video', nativeVideo: true, includeImage: false,
+      simulateSecureInput: true, maxWidth: 640, maxHeight: 400,
+    });
+    const protectedUntil = Date.now() + 2500;
+    while (!receivedFrames.length && Date.now() < protectedUntil) await sleep(25);
+    assert(receivedFrames[0]?.secureInputProtected, 'Video stream reports secure input');
+    assertEqual(receivedFrames[0]?.videoTicket, undefined, 'Secure input must not issue a video ticket');
+    assertEqual(controller.getFreshFrame(5000, true), null, 'Protected surfaces cannot feed the encoder');
+    await controller.update({
+      simulateSecureInput: false, forceKeyframe: true, activeFps: 6,
+      redactRects: [{ x: -10000, y: -10000, width: 30000, height: 30000 }],
+    });
+    const videoUntil = Date.now() + 2500;
+    while (!controller.getFreshFrame(5000, true) && Date.now() < videoUntil) await sleep(25);
+    const masked = controller.getFreshFrame(5000, true);
+    assert(masked?.videoTicket && masked.redactedCount >= 1, 'Only the redacted video surface can be staged');
+    assertEqual(masked?.imageBase64, undefined, 'The video path must not create a second JPEG');
+    assertEqual(controller.getFreshFrame(5000), null, 'Video tickets must not be treated as JPEG attachments');
+    if (Number.parseInt(release(), 10) >= 23) {
+      // Single-sample capture is available on macOS 14 and later.
+      await controller.update({ forceKeyframe: true });
+      const deadline = Date.now() + 2500;
+      const refreshed = () => receivedFrames.find(frame => frame.seq > masked.seq && frame.isKeyframe);
+      while (Date.now() < deadline && !refreshed()) {
+        await sleep(20);
+      }
+      const next = refreshed();
+      assert(next && next.streamId === masked.streamId, 'Refresh keeps the live stream and advances its sequence');
+      assert(next.videoTicket && next.videoTicket !== masked.videoTicket && next.redactedCount >= 1,
+        'A fresh video ticket must pass the redaction gate again');
+      await controller.update({ forceKeyframe: true });
+    }
+    await controller.stop();
+    assertEqual(controller.getFreshFrame(5000, true), null, 'Stop invalidates the last video ticket');
   } finally {
     await controller.stop().catch(() => {});
     await native.close();
@@ -831,10 +915,24 @@ h.test('RC-NEW-01/03/04/05: computer-use-runtime wires real delta stream lifecyc
     }]);
     assert(builtMsg !== null && typeof builtMsg === 'object', 'RC2-NEW-01 / PF-06: in-memory firstFrame inlineBase64 must pass real attachments.buildMessageInput without BAD_REQUEST');
 
+    const sent: number[] = [];
+    const stopVideo = runtime.subscribeCompanionVideo('sess-live', async frame => {
+      assertEqual(frame.imageBase64, liveFrame!.imageBase64, 'video reuses the authorized JPEG without encoding again');
+      assert(Number.isSafeInteger(frame.capturedAtMs), 'native fractional timestamps become wire integers');
+      sent.push(frame.seq);
+    });
+    const videoDeadline = Date.now() + 1200;
+    while (!sent.length && Date.now() < videoDeadline) await sleep(15);
+    stopVideo();
+    assertEqual(sent.length, 1, 'an active socket receives an already cached authorized frame');
     assert(firstFrame!.appName, 'cached pixels require an authorized foreground identity');
     await runtime.policy.setAppPolicy({ blocked_apps: ['Calculator', 'name:' + firstFrame!.appName] });
     assertEqual(await runtime.captureFastCompanionFirstFrame('sess-live'), undefined,
       'a newly denied application must lose access to the cached stream and its metadata');
+    const stopDenied = runtime.subscribeCompanionVideo('sess-live', async frame => { sent.push(frame.seq); });
+    await sleep(200);
+    stopDenied();
+    assertEqual(sent.length, 1, 'a newly denied app cannot send cached frames to a video socket');
     await runtime.policy.setAppPolicy({ blocked_apps: ['Calculator'] });
     await runtime.pauseCompanionDeltaStream();
     assertEqual(runtime.deltaFrameStream.isPaused(), true, 'pauseCompanionDeltaStream must pause real stream');
@@ -886,12 +984,26 @@ h.test('RC-NEW-01/03/04/05: computer-use-runtime wires real delta stream lifecyc
     const hkStatus = await runtime.startHotkeyDaemon({ stateDir: join(isoRoot, 'hk-state'), hotkey: 'Alt+Space' });
     assert(hkStatus !== null && hkStatus.running === true, 'runtime.startHotkeyDaemon must start real hotkey daemon');
     assert(typeof hkStatus!.listenerActive === 'boolean' && hkStatus!.listenerBackend.length > 0, 'runtime hotkey daemon must report real listener backend');
+    const same = await runtime.startHotkeyDaemon({ stateDir: join(isoRoot, 'hk-state'), hotkey: 'Alt+Space' });
+    assertEqual(same?.pid, hkStatus!.pid, 'unchanged preferences must keep the active listener');
     await runtime.stopHotkeyDaemon();
 
     // clearCompanionSession must stop the live delta stream
     runtime.clearCompanionSession('sess-live');
     await sleep(150);
     assertEqual(runtime.deltaFrameStream.isActive(), false, 'clearCompanionSession must stop the real delta stream');
+    await runtime.ensureCompanionDeltaStream('sess-live');
+    assert(runtime.deltaFrameStream.isActive(), 'a new call starts capture before hangup');
+    const cutoff = Date.now() + 3000;
+    runtime.releaseCompanionCapture();
+    let probe = await runtime.deltaFrameStream.status();
+    do {
+      await sleep(200);
+      probe = await runtime.deltaFrameStream.status();
+    } while (Date.now() < cutoff && (probe.active || probe.activeResidentStreams || probe.captureFps));
+    assertEqual(probe.activeResidentStreams, 0, 'no active resident display capture after hangup');
+    assertEqual(probe.captureFps, 0, 'resident display callbacks stop after hangup');
+    assert(!probe.active && Date.now() <= cutoff, 'helper must stop all capture within three seconds');
   } finally {
     await runtime.shutdown();
     rmSync(isoRoot, { recursive: true, force: true });

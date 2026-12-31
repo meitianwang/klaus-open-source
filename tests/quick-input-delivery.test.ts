@@ -284,9 +284,8 @@ h.test('top-center 12pt island geometry, horizontal snap anchors, non-hiding col
   const rightOffset = extractQuickInputOffset(area, { x: 1080, y: 40, width: 416, height: 76 });
   assertEqual(rightOffset.anchor, 'right', 'top-right drag snaps to right anchor');
 
-  const orbSize = computeQuickInputFormSize({ form: 'orb' });
   const collapsedWithReceipt = computeQuickInputFormSize({ form: 'collapsed', hasReceipt: true });
-  assertEqual(orbSize.width < collapsedWithReceipt.width && collapsedWithReceipt.width < expandedSize.width, true, 'orb < collapsed < expanded widths');
+  assertEqual(collapsedWithReceipt.width < expandedSize.width, true, 'collapsed < expanded widths');
   assertEqual(collapsedWithReceipt.height > computeQuickInputFormSize({ form: 'collapsed', hasReceipt: false }).height, true, 'receipt expands collapsed height');
 
   class FakeWebContents extends EventEmitter {
@@ -339,10 +338,9 @@ h.test('top-center 12pt island geometry, horizontal snap anchors, non-hiding col
   win.focused = false;
   win.emit('blur');
   assertEqual(win.visible, true, 'collapsed top activity capsule stays visible on blur');
-  runtime.setForm(win.webContents.id, { form: 'orb' });
-  assertEqual(win.bounds.width, 68, 'orb form resizes cleanly');
-  win.emit('blur');
-  assertEqual(win.visible, true, 'orb stays visible on blur');
+  const ignored = runtime.setForm(win.webContents.id, { form: 'unknown' });
+  assertEqual(ignored.form, 'collapsed', 'an unsupported form preserves the current form');
+  assertEqual(win.bounds.width, 452, 'an unsupported form cannot shrink the capsule');
   await runtime.shutdown();
 
   const registered = new Map<string, () => void>();
@@ -539,7 +537,13 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
     destroy() { this.destroyed = true; this.emit('closed'); }
     async loadURL() { queueMicrotask(() => { this.webContents.emit('did-finish-load'); }); }
   }
+  let controlReserved = false;
+  let activeStepLabel: string | undefined;
+  const userInputEvents: string[] = [];
   const darwinRuntime = new QuickInputRuntime({
+    autoStartCall: () => true,
+    interruptSpeech: () => userInputEvents.push('interrupt'),
+    onNativeInputStart: () => userInputEvents.push('hide receipt'),
     platform: 'darwin',
     createWindow: () => {
       electronWindowsCreated += 1;
@@ -555,7 +559,9 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
     detachVoiceOwner: async () => ({ complete: true }),
     deliverFocus: async () => {},
     deliverState: async () => {},
-    companionState: () => ({ mode: 'new-conversation', guideCount: 0, companionEnabled: true }),
+    companionState: () => controlReserved
+      ? { mode: 'control-companion', status: 'controlling', activeStepLabel, guideCount: 0, companionEnabled: true }
+      : { mode: 'new-conversation', guideCount: 0, companionEnabled: true },
     submitCompanionBackground: async value => {
       submittedBg.push(value.text);
       return { sessionId: 'native-s1', feedback: '已在后台启动屏幕协作' };
@@ -582,8 +588,32 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   assertEqual(electronWindowsCreated, 0, 'companion show() creates 0 Electron BrowserWindows');
   assertEqual(darwinRuntime.isVisible(), true, 'isVisible() reflects native panel visibility');
   assertEqual(darwinRuntime.snapshot().focused, false, 'native panel never reports focused=true (non-activating)');
-  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'show({ surface: "companion" }) opens expanded inline composer');
-  assertEqual(nativeSyncCalls.some(c => c.visible === true && c.form === 'expanded'), true, 'nativePanel.sync received visible expanded payload');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), false, 'auto voice starts with a compact status');
+  assertEqual(nativeSyncCalls.some(c => c.visible === true && c.form === 'collapsed' && c.dockFlight === true), true, 'explicit summon opens from the Dock');
+  assertEqual(nativeSyncCalls.at(-1)?.spoken, false, 'playback is opt in');
+  controlReserved = true;
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'listening' });
+  assertEqual(nativeSyncCalls.at(-1)?.phase, 'listening', 'reserved control between actions listens');
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'listening', transcript: '杭州' });
+  assertEqual(nativeSyncCalls.at(-1)?.replyText, '杭州', 'first live text arrives before completion');
+  assertEqual(nativeSyncCalls.at(-1)?.answerOnly, true, 'live text does not redraw the strip');
+  darwinRuntime.setNativeReplyText('杭州 9°');
+  assertEqual(nativeSyncCalls.at(-1)?.answerOnly, true, 'partial answers update the bubble without relaying out the strip');
+  const count = nativeSyncCalls.length;
+  darwinRuntime.setNativeReplyText('杭州 9°');
+  assertEqual(nativeSyncCalls.length, count, 'identical final text does not restart the bubble');
+  darwinRuntime.setNativeReplyText('');
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'listening', slowConnection: true });
+  assertEqual(nativeSyncCalls.at(-1)?.slowConnection, true, 'in-call congestion reaches the native strip');
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'listening' });
+  activeStepLabel = 'Inspect';
+  darwinRuntime.refreshCompanionState();
+  assertEqual(nativeSyncCalls.at(-1)?.phase, 'controlling', 'live step changes the status');
+  activeStepLabel = undefined;
+  darwinRuntime.refreshCompanionState();
+  assertEqual(nativeSyncCalls.at(-1)?.phase, 'listening', 'finishing a step restores the microphone status');
+  controlReserved = false;
+  darwinRuntime.setNativeForm('expanded');
 
   // D2-FIX-01: Real voice telemetry drives native panel voiceActive, muted, audioLevel, and 12-band bars.
   darwinRuntime.setNativeVoiceTelemetry({
@@ -595,26 +625,39 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
     transcript: '打开系统设置',
   });
   const voiceSync = nativeSyncCalls[nativeSyncCalls.length - 1]!;
+  assertEqual(voiceSync.dockFlight, false, 'meter updates do not restart the Dock transition');
   assertEqual(voiceSync.voiceActive, true, 'real voice telemetry sets voiceActive=true');
   assertEqual(voiceSync.muted, false, 'real voice telemetry forwards muted=false');
   assertEqual(voiceSync.audioLevel, 0.72, 'real voice telemetry forwards live audioLevel');
   assertEqual(Array.isArray(voiceSync.bars) && (voiceSync.bars as number[]).length === 12, true, 'real voice telemetry forwards 12-band bars');
 
+  darwinRuntime.setNativeVoiceTelemetry({ ...darwinRuntime.nativeVoiceSnapshot()!, audioLevel: 0.2 });
+  assertEqual(nativeSyncCalls.at(-1)?.meterOnly, true, 'unchanged activity updates only the meter');
   // D2-FIX-05: dodgePoint routes cleanly to nativePanel.dodgePoint.
   assertEqual(darwinRuntime.dodgePoint({ x: 640, y: 40 }), true, 'dodgePoint returns true on native panel');
   assertEqual(dodgedPoints.length, 1, 'dodgePoint forwards coordinates to nativePanel adapter');
 
-  const submitRes = await darwinRuntime.submitNativeText('帮我查看日历');
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'speaking', transcript: '上轮播报' });
+  darwinRuntime.setNativeReplyText('上轮回复');
+  darwinRuntime.beginNativeInput();
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'listening', transcript: '上轮播报' });
+  assertEqual(nativeSyncCalls.at(-1)?.replyText, '', 'speech onset clears stale reply through meter refresh');
+  darwinRuntime.setNativeVoiceTelemetry({ phase: 'active', muted: false, activity: 'speaking' });
+  const submitting = darwinRuntime.submitNativeText('帮我查看日历');
+  assertEqual(userInputEvents.join(','), 'hide receipt,interrupt,hide receipt', 'speech clears receipt and typing interrupts before dispatch');
+  const submitRes = await submitting;
   assertEqual(submitRes.ok, true, 'submitNativeText dispatches cleanly');
   assertEqual(submittedBg[0], '帮我查看日历', 'submitNativeText forwards prompt to submitCompanionBackground');
   assertEqual(nativeSyncCalls.some(c => c.submitPulse === true), true, 'submitNativeText triggers radial ink submitPulse');
 
-  darwinRuntime.handleNativeMoved({ xRatio: 0.5, yRatio: 0.0, anchor: 'center' });
-  assertEqual(savedOffsets.length, 1, 'handleNativeMoved persists dragged anchor offset');
-  assertEqual(savedOffsets[0]!.offset.anchor, 'center', 'persisted anchor matches top-center snap');
+  assertEqual(savedOffsets.length, 0, 'The native dock does not persist a drag position');
 
   darwinRuntime.setNativeForm('collapsed');
   assertEqual(darwinRuntime.isNativeComposerExpanded(), false, 'collapsing disarms expanded composer state');
+  const listening = { phase: 'active', muted: false, activity: 'listening', bars: Array(12).fill(0) } as const;
+  darwinRuntime.setNativeVoiceTelemetry({ ...listening, audioLevel: 0 });
+  darwinRuntime.setNativeVoiceTelemetry({ ...listening, audioLevel: 0.25 });
+  assertEqual(nativeSyncCalls.at(-1)?.meterOnly, true, 'The compact input receives real microphone levels');
 
   await darwinRuntime.hide();
   assertEqual(darwinRuntime.isVisible(), false, 'hide() hides native panel');

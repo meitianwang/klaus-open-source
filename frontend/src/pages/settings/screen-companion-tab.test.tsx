@@ -125,7 +125,12 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     expect(scHost.querySelector('#screen-companion-open-bar')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-keep-active')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-shortcut-title')).not.toBeNull()
-    expect(scHost.querySelector('#screen-companion-pointer-speed-title')).not.toBeNull()
+    const options = scHost.querySelector('details[data-screen-companion-options]') as HTMLDetailsElement | null
+    expect(options?.open).toBe(false)
+    expect(options?.querySelector('#screen-companion-pointer-speed-title')).toBeTruthy()
+    expect(options?.querySelector('#screen-companion-realtime-title')).toBeTruthy()
+    expect(scHost.querySelector('#screen-companion-auto-voice')?.closest('details')).toBeNull()
+    expect(scHost.querySelector('#screen-companion-default-input-title')).toBeNull()
     // Top-level settings stay focused (<= 8 controls); internal/tuning knobs stay hidden under Developer Settings.
     const advanced = scHost.querySelector('details[data-screen-companion-advanced="true"][data-developer-settings="true"]') as HTMLDetailsElement | null
     expect(advanced).not.toBeNull()

@@ -3583,6 +3583,56 @@
         "type": "object"
       }
     },
+    "session/realtimeAppendVideo": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "RealtimeAppendVideoParams",
+        "type": "object",
+        "required": [
+          "capturedAtMs",
+          "imageBase64",
+          "keyframe",
+          "requestId",
+          "seq",
+          "sessionId",
+          "streamId"
+        ],
+        "properties": {
+          "capturedAtMs": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "imageBase64": {
+            "type": "string"
+          },
+          "keyframe": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "streamId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Empty",
+        "description": "The result of a method whose answer is that it finished.\n\n`JsonSchema` is derived, not hand-waved into an empty object: every type this module hands a client has to be describable in the bundle, and an empty schema would say \"anything\" about a reply that is always `{}`.",
+        "type": "object"
+      }
+    },
     "session/realtimeAppendAudio": {
       "params": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -3600,6 +3650,34 @@
           "requestId": {
             "type": "string"
           },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "result": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Empty",
+        "description": "The result of a method whose answer is that it finished.\n\n`JsonSchema` is derived, not hand-waved into an empty object: every type this module hands a client has to be describable in the bundle, and an empty schema would say \"anything\" about a reply that is always `{}`.",
+        "type": "object"
+      }
+    },
+    "session/realtimeUpdate": {
+      "params": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "RealtimeUpdateParams",
+        "type": "object",
+        "required": [
+          "requestId",
+          "session",
+          "sessionId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string"
+          },
+          "session": true,
           "sessionId": {
             "type": "string"
           }

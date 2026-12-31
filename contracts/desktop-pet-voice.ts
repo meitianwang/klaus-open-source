@@ -1,7 +1,7 @@
 import type { PetVoiceState } from './desktop-pet';
 
 export const CODEX_REALTIME_SOURCE_ID = 'subscription:codex';
-export type PetRealtimeProtocol = 'v1' | 'frameless' | 'public' | 'qoder';
+export type PetRealtimeProtocol = 'v1' | 'frameless' | 'public' | 'qoder' | 'multimodal';
 export type PetTranscriptSource = 'engine' | 'peer';
 export interface PetRealtimeOptions {
   available: boolean;

@@ -1247,7 +1247,7 @@ export const coreEn: Record<string, string> = {
   screen_companion_default_input_voice: 'Voice first',
   screen_companion_default_input_text: 'Text first',
   screen_companion_auto_voice_title: 'Auto-listen on summon',
-  screen_companion_auto_voice_desc: 'Start hands-free voice listening automatically when Screen Companion opens in voice mode.',
+  screen_companion_auto_voice_desc: 'Speak as soon as Screen Companion opens. When off, type or click the microphone to talk.',
   screen_companion_sound_cue_title: 'Voice cue tones',
   screen_companion_sound_cue_desc: 'Play a subtle chime when voice listening starts or finishes.',
   screen_companion_tts_summary_title: 'Speak completion summary',

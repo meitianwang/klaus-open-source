@@ -264,8 +264,7 @@ describe('quick-input-helpers (P1-2 / P2-5)', () => {
     expect(formatShortcutBadge('CommandOrControl+Shift+.', false)).toBe('Ctrl+Shift+.')
   })
 
-  test('shouldHideOnBlur keeps orb, collapsed capsule, active companion, realtime voice, and visible receipts pinned', () => {
-    expect(shouldHideOnBlur({ form: 'orb', isCompanionActive: false, hasReceipt: false })).toBe(false)
+  test('shouldHideOnBlur keeps the collapsed capsule, active companion, realtime voice, and visible receipts pinned', () => {
     expect(shouldHideOnBlur({ form: 'collapsed', isCompanionActive: false, hasReceipt: false })).toBe(false)
     expect(shouldHideOnBlur({ form: 'expanded', isCompanionActive: true, hasReceipt: false })).toBe(false)
     expect(shouldHideOnBlur({ form: 'expanded', isCompanionActive: false, hasReceipt: true })).toBe(false)

@@ -136,7 +136,7 @@ try {
   for (const file of [recordingFilename, recordingFilename + '.json']) copyTree(join(recordingDirectory, file), join(resources, 'recording', target, file));
   if (pipDirectory) for (const file of ['klaus-pip-producer', 'klaus-pip-producer.json']) copyTree(join(pipDirectory, file), join(resources, 'pip', target, file));
   const computerUseFilename = computerUseArtifactName(platform);
-  for (const file of [computerUseFilename, computerUseFilename + '.json']) copyTree(join(computerUseDirectory, file), join(resources, 'computer-use', target, file));
+  for (const file of [computerUseFilename, computerUseFilename + '.json', ...Object.keys(computerUse.voiceArtifacts ?? {})]) copyTree(join(computerUseDirectory, file), join(resources, 'computer-use', target, file));
   // The relay ships beside the engine binary so the engine's sibling discovery finds it.
   const egressFilename = egressRelayArtifactName(platform);
   for (const file of [egressFilename, `${egressFilename}.json`]) copyTree(join(egressDirectory, file), join(resources, 'bin', target, file));

@@ -3,7 +3,7 @@
 // Preserves full Tier-1 WebRTC/WebSocket realtime voice (PetRealtimeClient) and Tier-2
 // dictation fallback (DictationPipeline) for the native macOS floating companion capsule
 // without spawning an auxiliary Electron BrowserWindow or extra renderer process.
-// Audio/WebRTC resources are created lazily on voice start and released immediately on stop.
+// Prewarming prepares a local offer only. Audio capture starts exclusively on a voice request.
 
 import type {
   PetLiveVoiceState,
@@ -13,7 +13,7 @@ import type {
   PetRealtimeOffer,
   PetVoiceEvent,
 } from '../../../contracts/desktop-pet-voice';
-import { PetRealtimeClient, type RealtimeVoiceOptions } from '../pets/realtime-client';
+import { PetRealtimeClient, type RealtimeVoiceOptions, type RealtimeConnectTimings } from '../pets/realtime-client';
 import { extract12BandLogSpectrum } from '../quick-input-helpers';
 import { DictationPipeline, type PipelineTransport } from './voice-pipeline';
 
@@ -22,9 +22,11 @@ export type CompanionVoiceCommand = {
   muted?: boolean;
   sessionId?: string;
   autoVoice?: boolean;
+  reserveAfterStop?: boolean;
 };
 
 export type CompanionVoiceTelemetry = {
+  connectTimings?: RealtimeConnectTimings;
   phase: 'inactive' | 'connecting' | 'active' | 'dictating' | 'error';
   muted: boolean;
   activity?: 'idle' | 'listening' | 'speaking';
@@ -99,6 +101,11 @@ export class ScreenCompanionVoiceHost {
   private dictationOperationId: string | null = null;
   private pttUnmutedRealtime = false;
   private pttStartedDictation = false;
+  private reserveTimer?: ReturnType<typeof setTimeout>;
+  private voiceRevision = 0;
+  private speechSince?: number;
+  private lastLevelAt = 0;
+  private pendingSpeechUntil = 0;
   private lastAudioLevel = 0;
   private lastBars12: number[] = Array(12).fill(0);
   private lastNoiseFloor = 12;
@@ -153,7 +160,18 @@ export class ScreenCompanionVoiceHost {
     if (this.realtimeClient) return this.realtimeClient;
     const factory = this.deps.createRealtimeClient ?? (opts => new PetRealtimeClient(opts));
     this.realtimeClient = factory({
-      enablePeerReservation: false,
+      enablePeerReservation: true,
+      onTimings: connectTimings => this.pushTelemetry({ force: true, connectTimings }),
+      acceptBargeIn: () => {
+        const now = (this.deps.now ?? Date.now)();
+        if (this.speechSince !== undefined && now - this.lastLevelAt < 100 && now - this.speechSince >= 180) {
+          this.speechSince = undefined;
+          this.pendingSpeechUntil = 0;
+          return true;
+        }
+        this.pendingSpeechUntil = now + 600;
+        return false;
+      },
       onReviewAudioChunk: chunk => {
         void this.deps.bridge.appendReviewAudio?.({
           ...chunk,
@@ -171,6 +189,10 @@ export class ScreenCompanionVoiceHost {
       },
       state: next => {
         this.realtimeState = next;
+        if (next.phase !== 'active' || next.microphoneMuted || next.activity === 'thinking') {
+          this.speechSince = undefined;
+          this.pendingSpeechUntil = 0;
+        }
         if (next.phase === 'inactive') {
           this.lastAudioLevel = 0;
           this.lastBars12 = Array(12).fill(0);
@@ -184,6 +206,16 @@ export class ScreenCompanionVoiceHost {
       },
       level: value => {
         this.lastAudioLevel = Math.max(0, Math.min(1, value));
+        const now = (this.deps.now ?? Date.now)();
+        if (now - this.lastLevelAt > 100) this.speechSince = undefined;
+        this.lastLevelAt = now;
+        if (value < 0.035 || this.realtimeState.microphoneMuted) this.speechSince = undefined;
+        else this.speechSince ??= now;
+        if (now < this.pendingSpeechUntil && this.speechSince !== undefined && now - this.speechSince >= 180) {
+          this.pendingSpeechUntil = 0;
+          this.speechSince = undefined;
+          void this.realtimeClient?.interrupt(true).catch(() => {});
+        }
         this.pushTelemetry({ force: false });
       },
       inputBins: bins => {
@@ -240,6 +272,7 @@ export class ScreenCompanionVoiceHost {
 
   async handleCommand(command: CompanionVoiceCommand): Promise<void> {
     if (this.disposed || !command) return;
+    clearTimeout(this.reserveTimer);
     if (command.sessionId) this.activeSessionId = command.sessionId;
     switch (command.action) {
       case 'prewarm':
@@ -251,7 +284,7 @@ export class ScreenCompanionVoiceHost {
         await this.startVoice(command.sessionId);
         return;
       case 'stop':
-        await this.stopVoice();
+        await this.stopVoice(command.reserveAfterStop === true);
         return;
       case 'toggleMute':
         await this.toggleMute(command.sessionId);
@@ -282,6 +315,7 @@ export class ScreenCompanionVoiceHost {
     }
     if (this.dictationActive) return;
 
+    const revision = ++this.voiceRevision;
     let tier1Available = false;
     try {
       const avail = await this.deps.bridge.realtimeAvailability();
@@ -290,6 +324,7 @@ export class ScreenCompanionVoiceHost {
       tier1Available = false;
     }
 
+    if (this.disposed || revision !== this.voiceRevision) return;
     if (tier1Available) {
       const client = this.ensureRealtimeClient();
       try {
@@ -305,10 +340,11 @@ export class ScreenCompanionVoiceHost {
       }
     }
 
-    await this.startDictation();
+    if (!this.disposed && revision === this.voiceRevision) await this.startDictation();
   }
 
-  private async stopVoice(): Promise<void> {
+  private async stopVoice(reserveAfterStop: boolean): Promise<void> {
+    const revision = ++this.voiceRevision;
     this.pttUnmutedRealtime = false;
     this.pttStartedDictation = false;
     if (this.dictationActive) {
@@ -318,7 +354,16 @@ export class ScreenCompanionVoiceHost {
       try {
         await this.realtimeClient.stop(true);
       } catch {
-        // Best-effort cleanup.
+        // A failed sideband close is retried by the client on the next start.
+      }
+      if (this.disposed || revision !== this.voiceRevision) return;
+      if (reserveAfterStop && this.realtimeState.transport !== 'websocket') {
+        clearTimeout(this.reserveTimer);
+        this.reserveTimer = setTimeout(() => {
+          if (!this.disposed && revision === this.voiceRevision && !this.dictationActive && this.realtimeState.phase === 'inactive') {
+            this.realtimeClient?.reservePeer();
+          }
+        }, 250);
       }
     }
     this.realtimeState = {
@@ -529,7 +574,7 @@ export class ScreenCompanionVoiceHost {
     } catch {}
   }
 
-  private pushTelemetry(opts: { force: boolean; transcript?: string; dictationText?: string; error?: string }): void {
+  private pushTelemetry(opts: { force: boolean; connectTimings?: RealtimeConnectTimings; transcript?: string; dictationText?: string; error?: string }): void {
     if (this.disposed) return;
     const now = (this.deps.now ?? Date.now)();
     const interval = this.deps.telemetryIntervalMs ?? DEFAULT_TELEMETRY_INTERVAL_MS;
@@ -540,6 +585,7 @@ export class ScreenCompanionVoiceHost {
     const latestTranscript = opts.transcript
       ?? [...this.realtimeState.transcript].reverse().find(item => item.text?.trim())?.text?.trim();
     const payload: CompanionVoiceTelemetry = {
+      ...(opts.connectTimings ? { connectTimings: opts.connectTimings } : {}),
       phase: opts.error && snap.phase === 'inactive' ? 'error' : snap.phase,
       muted: snap.muted,
       activity: snap.activity,
@@ -555,6 +601,7 @@ export class ScreenCompanionVoiceHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    clearTimeout(this.reserveTimer);
     for (const unsub of this.unsubs.splice(0)) {
       try { unsub(); } catch {}
     }

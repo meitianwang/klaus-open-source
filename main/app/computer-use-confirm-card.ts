@@ -1,3 +1,4 @@
+import { createOverlayWindow } from './computer-use-overlay';
 import { BrowserWindow, globalShortcut, screen } from 'electron';
 import { applyOverlayCaptureProtection, type ComputerUseOverlayLanguage } from './computer-use-overlay';
 import type { NativeOverlayBridge } from './native-overlay-bridge';
@@ -36,6 +37,7 @@ export interface ComputerUseConfirmCardDependencies {
    * holds focus. Prevents blur auto-deny while the user opens voice confirmation.
    */
   isVoiceConfirmSurfaceFocused?(): boolean;
+  canConfirmByVoice?(sessionId: string): boolean;
   /** Native macOS AppKit ConfirmPill bridge (0 Electron BrowserWindows on darwin). */
   nativeOverlay?: NativeOverlayBridge;
 }
@@ -333,13 +335,18 @@ export class ComputerUseConfirmCard {
   private deferredBlurRequestId?: string;
   private nativeUnsub?: () => void;
   private nativeActive = false;
+  private visibleNativeRequestId?: string;
+
+  voicePromptVisible(requestId: string): boolean {
+    return this.nativeActive && this.visibleNativeRequestId === requestId && this.activeRequestId === requestId;
+  }
 
   constructor(private readonly deps: ComputerUseConfirmCardDependencies) {
     if (deps.nativeOverlay) {
       this.nativeUnsub = deps.nativeOverlay.onAction(ev => {
         if (ev.surface !== 'confirmPill') return;
-        const reqId = ev.requestId || this.activeRequestId;
-        if (!reqId || (this.activeRequestId && reqId !== this.activeRequestId)) return;
+        const reqId = ev.requestId;
+        if (!reqId || reqId !== this.activeRequestId) return;
         this.activeRequestId = undefined;
         this.nativeActive = false;
         const decision: InPlaceConfirmDecision = ev.action === 'allow' ? 'allow' : 'deny';
@@ -385,11 +392,22 @@ export class ComputerUseConfirmCard {
       void this.deps.nativeOverlay.confirmPill({
         visible: true,
         requestId: card.requestId,
-        label: card.actionLabel,
+        language: resolveLanguage(this.deps.language()),
+        label: card.mode === 'pacing' ? card.actionLabel : card.reason?.trim() || card.actionLabel,
         x: Math.round(card.bounds.x),
         y: Math.round(card.bounds.y),
         timeoutMs: card.timeoutMs ?? 3000,
         autoCountdown: card.mode === 'pacing',
+        voice: this.deps.canConfirmByVoice?.(card.sessionId) === true,
+      }).then(result => {
+        if (this.activeRequestId !== card.requestId) return;
+        if (result?.visible === true) {
+          this.visibleNativeRequestId = card.requestId;
+          this.deps.log(`Native confirmation visible mode=${card.mode} window=${result.windowNumber}`);
+          return;
+        }
+        this.deps.log('Native confirmation unavailable, cancelling input');
+        this.deps.onDecision(card.requestId, 'deny', 'aborted');
       });
       return;
     }
@@ -505,7 +523,7 @@ export class ComputerUseConfirmCard {
 
   private ensureWindow(): BrowserWindow {
     if (this.window && !this.window.isDestroyed()) return this.window;
-    const win = new BrowserWindow({
+    const win = createOverlayWindow(this.deps.nativeOverlay, {
       title: CONFIRM_CARD_WINDOW_TITLE,
       width: 312,
       height: 122,

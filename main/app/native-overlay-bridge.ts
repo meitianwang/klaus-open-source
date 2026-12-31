@@ -3,6 +3,7 @@ import type { NativeOverlayActionEvent } from '../native/computer-use';
 import type { ComputerUseBackend, NativeRequest, Row } from '../services/computer-use/types';
 
 export interface NativeOverlayStatus {
+  pid?: number;
   ok: boolean;
   metal: {
     available: boolean;
@@ -94,23 +95,30 @@ export class NativeOverlayBridge {
 
   companionIsland(args: {
     visible?: boolean;
-    form?: 'orb' | 'collapsed' | 'expanded';
+    form?: 'collapsed' | 'expanded';
     phase?: 'idle' | 'listening' | 'thinking' | 'controlling' | 'paused';
     label?: string;
     language?: 'zh' | 'en';
     audioLevel?: number;
     bars?: number[];
+    meterOnly?: boolean;
+    answerOnly?: boolean;
+    spoken?: boolean;
+    connecting?: boolean;
+    slowConnection?: boolean;
     theme?: 'light' | 'dark' | 'system';
     reducedMotion?: boolean;
     animate?: boolean;
     voiceActive?: boolean;
     muted?: boolean;
+    companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
     canPause?: boolean;
     canStop?: boolean;
     canUndo?: boolean;
     placeholder?: string;
     draftText?: string;
     replyText?: string;
+    dockFlight?: boolean;
     submitPulse?: boolean;
     x?: number;
     y?: number;
@@ -193,17 +201,23 @@ export class NativeOverlayBridge {
   confirmPill(args: {
     visible?: boolean;
     requestId?: string;
+    language?: 'zh' | 'en';
     label?: string;
     x?: number;
     y?: number;
     timeoutMs?: number;
     autoCountdown?: boolean;
+    voice?: boolean;
     progress?: number;
     testKeyEvent?: { keyCode: number; modifiers: number; isRepeat: boolean };
     theme?: 'light' | 'dark' | 'system';
     captureVisible?: boolean;
   }): Promise<Row | null> {
     return this.call('overlayConfirmPill', args as unknown as Row);
+  }
+
+  utility(surface: 'notes' | 'diagnostics' | 'canvas', visible: boolean, options: Row = {}): Promise<Row | null> {
+    return this.call('overlayUtility', { ...options, surface, visible });
   }
 
   permissionGuide(args: {

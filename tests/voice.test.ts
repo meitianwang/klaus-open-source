@@ -343,7 +343,9 @@ h.test('system and custom capture configuration never waits for an unrelated pro
   assert.equal(settings.sourceAvailable, true); assert.equal(object(settings.availability).workbuddy, false);
   // A full availability request probes every gated account source; each fails independently here.
   assert.equal(object(settings.availability).antigravity, false);
-  assert.equal(object(settings.availability).trae, false); assert.equal(reads, 3);
+  assert.equal(object(settings.availability).trae, false);
+  assert.equal(object(settings.availability).bailian, false);
+  assert.equal(reads, 4);
   await close(service);
 });
 h.test('disabled dictation capability remains selected, reports unavailable and never starts any transcription route', async () => {

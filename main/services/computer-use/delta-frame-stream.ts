@@ -20,6 +20,7 @@ export interface StartDeltaFrameStreamOptions {
   changeThreshold?: number;
   jpegQuality?: number;
   includeImage?: boolean;
+  nativeVideo?: boolean;
   simulateSecureInput?: boolean;
   redactRects?: DeltaFrameRedactionRect[];
 }
@@ -36,6 +37,9 @@ export interface UpdateDeltaFrameStreamOptions {
 }
 
 export interface DeltaFrameStreamStatus {
+  activeResidentStreams?: number;
+  captureFps?: number;
+  residentSamples?: number;
   active: boolean;
   paused: boolean;
   streamId: string;
@@ -125,9 +129,9 @@ export class DeltaFrameStreamController {
   }
 
   /** Returns the latest cached frame when fresh within `maxAgeMs` and not protected by Secure Input. */
-  getFreshFrame(maxAgeMs = 1500): DeltaFrameEvent | null {
+  getFreshFrame(maxAgeMs = 1500, nativeVideo = false): DeltaFrameEvent | null {
     if (!this.ready || this.paused || !this.latestFrame) return null;
-    if (this.latestFrame.secureInputProtected || !this.latestFrame.imageBase64) return null;
+    if (this.latestFrame.secureInputProtected || !(nativeVideo ? this.latestFrame.videoTicket : this.latestFrame.imageBase64)) return null;
     if (Date.now() - this.latestFrame.capturedAtMs > maxAgeMs) return null;
     return this.latestFrame;
   }
@@ -180,6 +184,7 @@ export class DeltaFrameStreamController {
           ...(typeof options.activeFps === 'number' ? { activeFps: options.activeFps } : {}),
           ...(typeof options.changeThreshold === 'number' ? { changeThreshold: options.changeThreshold } : {}),
           ...(typeof options.jpegQuality === 'number' ? { jpegQuality: options.jpegQuality } : {}),
+          ...(options.nativeVideo ? { nativeVideo: true } : {}),
           ...(typeof options.includeImage === 'boolean' ? { includeImage: options.includeImage } : {}),
           ...(typeof options.simulateSecureInput === 'boolean' ? { simulateSecureInput: options.simulateSecureInput } : {}),
           ...(Array.isArray(options.redactRects) ? { redactRects: options.redactRects } : {}),
@@ -257,6 +262,9 @@ export class DeltaFrameStreamController {
   private toStatus(raw: Row): DeltaFrameStreamStatus {
     return {
       active: raw.active === true,
+      ...(typeof raw.activeResidentStreams === 'number' ? { activeResidentStreams: raw.activeResidentStreams } : {}),
+      ...(typeof raw.captureFps === 'number' ? { captureFps: raw.captureFps } : {}),
+      ...(typeof raw.residentSamples === 'number' ? { residentSamples: raw.residentSamples } : {}),
       paused: raw.paused === true || this.paused,
       streamId: typeof raw.streamId === 'string' ? raw.streamId : (this.activeStreamId ?? ''),
       displayId: typeof raw.displayId === 'number' ? raw.displayId : 0,

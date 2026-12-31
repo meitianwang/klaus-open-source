@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { NativeCompanionVoice, NATIVE_VOICE_OWNER } from '../main/app/native-companion-voice';
 import { performance } from 'node:perf_hooks';
 import { DesktopPetRealtime, registerCompanionRealtimeHandlers } from '../main/pets/realtime';
 import { resolveSameSourceRealtimeProvider } from '../main/pets/realtime-source';
@@ -192,7 +194,9 @@ async function run(): Promise<void> {
   const engineRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
   let failNextStop = false;
   const phaseTransitions: string[] = [];
+  const inputs: string[] = [];
   const r8Realtime = new DesktopPetRealtime({
+    onMicrophoneChange: message => inputs.push(message),
     owns: id => id === 77,
     visible: id => id === 77,
     availability: async () => ({
@@ -236,10 +240,16 @@ async function run(): Promise<void> {
   r8Realtime.observeEngine({
     type: 'productEvent',
     method: 'session/realtimeEvent',
-    params: { sessionId: 'engine-r8', requestId: 'req-r8-1', event: { type: 'started' } },
+    params: { sessionId: 'engine-r8', requestId: 'req-r8-1', event: { type: 'started', connectTimings: { sdpPostMs: 107, sidebandConnectMs: 38 } } },
   } as never);
   await r8Realtime.control(77, { requestId: 'req-r8-1', generation: ansA.generation, action: 'connected' });
   assert.ok(phaseTransitions.includes('active'), 'onPhaseChange observes active transition');
+  assert.deepEqual(r8Realtime.connectionTimingsFor(77, 'req-r8-1'), { sdpPostMs: 107, sidebandConnectMs: 38 });
+  assert.equal(r8Realtime.connectionTimingsFor(78, 'req-r8-1'), undefined);
+  for (const muted of [true, true, false]) {
+    await r8Realtime.control(77, { requestId: 'req-r8-1', generation: ansA.generation, action: 'microphone', muted });
+  }
+  assert.deepEqual(inputs, ['Audio input inactive.', 'Audio input active.']);
 
   // Engine enters speaking state (no delegated task): frameless interrupt must succeed.
   r8Realtime.observeEngine({
@@ -575,7 +585,101 @@ async function run(): Promise<void> {
   assert.ok(ansRecovered.generation > ansFailFast.generation, 'subsequent call succeeds without VOICE_BUSY');
   await b2Realtime.close();
 
-  console.log('screen-companion-realtime: 12 passed, 0 failed, 0 info');
+  // A native peer can deliver subtitles but cannot take ownership of tasks or the engine handshake.
+  const received: string[] = [];
+  const native = new DesktopPetRealtime({
+    owns: id => id === NATIVE_VOICE_OWNER, visible: () => true,
+    availability: async () => ({ available: true, protocol: 'public' }),
+    prepare: async () => ({ sessionId: 'native', engineId: 'media' }),
+    request: async () => ({ callId: 'local', answerSdp: 'v=0\r\n' }),
+    emit: () => {}, onEngineEvent: event => received.push(event.kind),
+  });
+  const owner = NATIVE_VOICE_OWNER;
+  await native.negotiate(owner, { requestId: 'peer', microphoneMuted: false, speakerMuted: false, offerSdp: 'v=0\r\n' });
+  const subtitle = { type: 'response.audio_transcript.delta', item_id: 's', delta: 'hello' };
+  native.observePeer(77, 'peer', subtitle);
+  native.observePeer(owner, 'expired', subtitle);
+  native.observePeer(owner, 'peer', { type: 'started' });
+  native.observePeer(owner, 'peer', { type: 'task.started', turnId: 'forged', owned: true });
+  native.observePeer(owner, 'peer', subtitle);
+  assert.deepEqual(received, [subtitle.type]);
+  assert.equal(native.snapshot().transcript[0]?.text, 'hello');
+  await native.release(owner);
+  native.observePeer(owner, 'peer', subtitle);
+  assert.equal(received.length, 1);
+
+  const vector = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/desktop-pet-voice-vectors.json'), 'utf8')).screenVideo;
+  const sentVideo: Array<Record<string, Json>> = [];
+  let visible = true;
+  const played: string[] = [];
+  const socket = new DesktopPetRealtime({
+    owns: id => id === owner, visible: () => visible,
+    availability: async () => ({ available: true, protocol: vector.protocol, sourceId: 'local' }),
+    prepare: async () => ({ sessionId: 'live', engineId: 'engine-live', protocol: vector.protocol, modelProviderId: 'local' }),
+    request: async (method, params) => {
+      if (method === vector.method) sentVideo.push(params);
+      if (method === 'session/realtimeStart') assert.equal(params.offerSdp, undefined);
+      return { callId: 'socket', protocol: vector.protocol, transcriptSource: 'engine' };
+    },
+    emit: (_, event) => { if (event.type === 'audio') played.push(event.audio); },
+  });
+  const frame = { imageBase64: '/9j/2Q==', seq: 1, capturedAtMs: Date.now(), streamId: 'stream', keyframe: true };
+  for (const codec of ['unknown', vector.codec]) {
+    const requestId = 'call-' + codec;
+    const { generation } = await socket.negotiate(owner, { requestId, microphoneMuted: false, speakerMuted: true });
+    assert.equal(socket.snapshot().transport, vector.transport);
+    await socket.appendVideo('live', frame);
+    socket.observeEngine({ type: 'productEvent', method: 'session/realtimeEvent',
+      params: { sessionId: 'engine-live', requestId, event: { type: 'started', videoCodec: codec } } } as never);
+    await socket.control(owner, { requestId, generation, action: 'connected' });
+    const receive = (event: Record<string, string>) => socket.observeEngine({
+      type: 'productEvent', method: 'session/realtimeEvent', params: { sessionId: 'engine-live', requestId, event },
+    } as never);
+    receive({ type: 'response.output_audio.delta', delta: 'AAAB' });
+    receive({ type: 'response.output_text.done', text: '杭州 9°', item_id: 'weather' });
+    assert.equal(socket.snapshot().transcript.at(-1)?.text, '杭州 9°');
+    assert.deepEqual(played, []);
+    await socket.control(owner, { requestId, generation, action: 'speaker', muted: false });
+    receive({ type: 'response.output_audio.delta', delta: 'AAAC' });
+    assert.deepEqual(played.splice(0), ['AAAC']);
+    await socket.appendVideo('other', frame);
+    visible = false;
+    await socket.appendVideo('live', frame);
+    visible = true;
+    await socket.appendVideo('live', frame);
+    await socket.release(owner);
+    await socket.appendVideo('live', frame);
+  }
+  assert.deepEqual(sentVideo, [{ ...frame, requestId: 'call-' + vector.codec, sessionId: 'engine-live' }]);
+  await socket.close();
+
+  if (process.platform === 'darwin') {
+    const events: string[] = [];
+    let grant!: (value: {ok: boolean}) => void;
+    const permission = new Promise<{ok: boolean}>(resolve => { grant = resolve; });
+    const unexpected = async () => { throw new Error('Unexpected microphone input'); };
+    const client = new NativeCompanionVoice({
+      executable: join(__dirname, '../../native/artifacts/computer-use', 'darwin-' + process.arch, 'klaus-voice-peer'),
+      realtime: native, visible: () => true, telemetry: state => events.push(state.phase),
+      submit: assert.fail, review: assert.fail, timings: assert.fail, log: assert.fail,
+      voice: {
+        attachOwner: id => assert.equal(id, owner), microphone: async () => permission,
+        cancel: async () => ({ ok: true }), config: unexpected, start: unexpected, audio: unexpected,
+        stop: unexpected, transcribe: unexpected,
+      },
+    });
+    client.command({ action: 'prewarm' });
+    client.command({ action: 'pttStart' });
+    await new Promise(resolve => setImmediate(resolve));
+    client.command({ action: 'pttEnd' });
+    grant({ ok: true });
+    await client.stop();
+    assert.equal(client.busy(), false);
+    assert.equal(native.reserved(), false);
+    assert.deepEqual(events, ['connecting', 'inactive']);
+  }
+  await native.close();
+  console.log('screen-companion-realtime: 13 passed, 0 failed, 0 info');
   process.exitCode = 0;
 }
 

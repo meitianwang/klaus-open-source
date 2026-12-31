@@ -103,7 +103,10 @@ h.test('a failed manual end restores live controls while forced release remains 
   await runtime.control(7, { requestId, generation: answer.generation, action: 'interrupt' });
   await assertRejects(() => runtime.release(7), 'Forced release reports incomplete cleanup');
   assertEqual(runtime.snapshot().phase, 'stopping', 'Forced release never resumes a call');
-  fail = false; await runtime.release(7); await runtime.close();
+  fail = false; await runtime.release(7);
+  assertEqual(runtime.snapshot().phase, 'inactive', 'Successful release retry frees the owner');
+  assert(!runtime.reserved(), 'Retry relinquishes the audio lease');
+  await runtime.close();
 });
 h.test('main voice handlers preserve per-request target selection and refuse other roles', async () => {
   const calls: unknown[] = [], engineCalls: string[] = []; let reservation: string | undefined;

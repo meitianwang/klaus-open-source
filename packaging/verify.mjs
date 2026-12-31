@@ -127,7 +127,7 @@ export function verifyComputerUseResource(resources, manifest) {
   if (!lstatSync(directory).isDirectory()) throw new Error('Computer Use helper target must be a regular directory');
   const computerUse = validateComputerUse(directory, { platform: manifest.platform, arch: manifest.arch });
   const filename = computerUseArtifactName(manifest.platform);
-  if (!isDeepStrictEqual(computerUse, manifest.computerUse) || readdirSync(directory).sort().join(',') !== [filename, filename + '.json'].sort().join(',')) throw new Error('Packaged Computer Use helper differs from its resource identity');
+  if (!isDeepStrictEqual(computerUse, manifest.computerUse) || readdirSync(directory).sort().join(',') !== [filename, filename + '.json', ...Object.keys(computerUse.voiceArtifacts ?? {})].sort().join(',')) throw new Error('Packaged Computer Use helper differs from its resource identity');
   return computerUse;
 }
 

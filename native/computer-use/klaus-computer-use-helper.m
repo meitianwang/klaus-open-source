@@ -564,6 +564,22 @@ static BOOL ShouldExcludeSCWindow(SCWindow *win, BOOL excludeHostUi, NSSet<NSNum
     return NO;
 }
 
+// Exclude the owner as well as the initial window list. A reply can appear
+// between filter refreshes. Exceptions owned by an excluded app re-include
+// its windows, so only pass exceptions belonging to other applications.
+static SCContentFilter *LiveDisplayFilter(SCDisplay *display, SCShareableContent *content,
+                                          NSArray<SCWindow *> *excluded) API_AVAILABLE(macos(12.3)) {
+    for (SCRunningApplication *app in content.applications) {
+        if (app.processID != getpid()) continue;
+        NSMutableArray<SCWindow *> *others = [NSMutableArray array];
+        for (SCWindow *window in excluded) {
+            if (window.owningApplication.processID != app.processID) [others addObject:window];
+        }
+        return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[app] exceptingWindows:others];
+    }
+    return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded];
+}
+
 static BOOL IsSystemChromeBundleId(NSString *bundleId, NSString *ownerName) {
     NSString *b = bundleId.lowercaseString ?: @"";
     NSString *o = ownerName.lowercaseString ?: @"";
@@ -1595,6 +1611,8 @@ static NSDictionary *Activate(NSDictionary *args) {
         }
     }
     CGWindowID requestedWindowId = args[@"windowId"] ? (CGWindowID)Numeric(args[@"windowId"], 1, UINT32_MAX) : kCGNullWindowID;
+    BOOL observe = [args[@"observeWindow"] boolValue] && app.activationPolicy == NSApplicationActivationPolicyRegular;
+    BOOL windowReady = !observe;
     AXUIElementRef appAx = AXUIElementCreateApplication(app.processIdentifier);
     if (appAx) {
         @try {
@@ -1610,11 +1628,17 @@ static NSDictionary *Activate(NSDictionary *args) {
                 AXUIElementPerformAction(axWin, kAXRaiseAction);
                 WaitForWindowOnCurrentSpace(app, appAx, [availability[@"windowId"] unsignedIntValue], 1.2);
             }
+            // Application activation can precede the first composited window.
+            if (observe) {
+                windowReady = (identity[@"pid"] && [status isEqualToString:@"onScreen"])
+                    || WaitForWindowOnCurrentSpace(app, appAx, requestedWindowId, 1.2);
+            }
         } @finally { CFRelease(appAx); }
     }
-    if (!unlocked) return Identity(app, Text(identity[@"input"]));
     NSMutableDictionary *activated = [Identity(app, Text(identity[@"input"])) mutableCopy];
-    activated[@"autoUnlocked"] = @YES; return activated;
+    if (unlocked) activated[@"autoUnlocked"] = @YES;
+    if (observe) activated[@"windowReady"] = @(windowReady);
+    return activated;
 }
 static CFTypeRef CopyAxAttr(AXUIElementRef element, CFStringRef attribute) {
     CFTypeRef value = NULL;
@@ -1824,6 +1848,7 @@ static NSDictionary *CaptureForegroundSnapshotPayload(void) {
         @"path": front.bundleURL.path ?: @"",
         @"windowTitle": windowTitle ?: @"",
         @"windowId": @(wid),
+        @"secureInputActive": @(secure),
         @"atMs": @(NowMs()),
     };
 }
@@ -2175,15 +2200,16 @@ static CGImageRef ScaleCGImageToMaxDimension(CGImageRef source, double maxDimens
     return scaled;
 }
 
-static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
+static NSData *ComputeLumaGrid(CVPixelBufferRef pixels) {
     if (!pixels) return nil;
     if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return nil;
     NSData *result = nil;
     const size_t width = CVPixelBufferGetWidth(pixels);
     const size_t height = CVPixelBufferGetHeight(pixels);
-    const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixels);
-    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixels);
-    if (base && width > 0 && height > 0 && bytesPerRow >= width * 4) {
+    const BOOL planar = CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    const size_t bytesPerRow = planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) : CVPixelBufferGetBytesPerRow(pixels);
+    const uint8_t *base = planar ? CVPixelBufferGetBaseAddressOfPlane(pixels, 0) : CVPixelBufferGetBaseAddress(pixels);
+    if (base && width > 0 && height > 0 && bytesPerRow >= width * (planar ? 1 : 4)) {
         uint8_t grid[32 * 18];
         for (size_t gy = 0; gy < 18; gy++) {
             size_t y0 = (gy * height) / 18;
@@ -2200,8 +2226,12 @@ static NSData *ComputeLumaGridBGRA(CVPixelBufferRef pixels) {
                 for (size_t y = y0; y < y1; y += stepY) {
                     const uint8_t *row = base + y * bytesPerRow;
                     for (size_t x = x0; x < x1; x += stepX) {
-                        const uint8_t *px = row + x * 4;
-                        sum += (uint64_t)((77u * px[2] + 150u * px[1] + 29u * px[0]) >> 8);
+                        if (planar) {
+                            sum += row[x];
+                        } else {
+                            const uint8_t *px = row + x * 4;
+                            sum += (77u * px[2] + 150u * px[1] + 29u * px[0]) >> 8;
+                        }
                         count++;
                     }
                 }
@@ -2281,7 +2311,7 @@ static const double ResidentCaptureIdleTimeoutSec = 15.0;
     if (!pixels) return;
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
     if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
-    NSData *luma = ComputeLumaGridBGRA(pixels);
+    NSData *luma = ComputeLumaGrid(pixels);
     double ts = NowMs();
     @synchronized(self) {
         if (!self.active) return;
@@ -2438,6 +2468,8 @@ static NSMutableSet<NSNumber *> *ManualAxAttemptedPids = nil;
 static const double ResidentDisplayIdleTimeoutSec = 45.0;
 static const double ShareableContentCacheTtlSec = 8.0;
 
+// Count real sample callbacks, including late deliveries after a stop request.
+static uint64_t ResidentSampleCount = 0;
 @interface ResidentDisplayStream : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) CGDirectDisplayID displayId;
 @property(nonatomic) CGRect frame;
@@ -2483,7 +2515,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
     }
 }
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)buffer ofType:(SCStreamOutputType)type {
-    (void)stream;
+    __atomic_fetch_add(&ResidentSampleCount, 1, __ATOMIC_RELAXED);
     if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(buffer)) return;
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer);
     if (!pixels) return;
@@ -2491,7 +2523,7 @@ static const double ShareableContentCacheTtlSec = 8.0;
     if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
     double ts = NowMs();
     @synchronized(self) {
-        if (!self.active) return;
+        if (!self.active || stream != self.stream) return;
         // Retain only the single latest IOSurface-backed CVPixelBuffer so SCStream's
         // queueDepth pool (5) always has free buffers and never stalls after frame 3.
         CVPixelBufferRetain(pixels);
@@ -2890,6 +2922,7 @@ static CGImageRef CreateCGImageFromBGRA32PixelBuffer(CVPixelBufferRef pixels) {
 
 static ResidentDisplayPool *DisplayPool = nil;
 static uint32_t LastObservedPointerDisplayId = 0;
+static uint64_t LastDeliveredDesktopFrameSeq = 0;
 
 // --- Reference-counted AXEnablementAssertionPool + AXObserver incremental cache + 9-step AX compression ---
 static NSMutableDictionary<NSNumber *, NSNumber *> *ActiveAxAssertionPids = nil;
@@ -3383,7 +3416,7 @@ static NSDictionary *ComputeAxIncrementalDiff(pid_t pid, NSArray<NSDictionary *>
     };
 }
 
-// --- SystemCursor isolation, pointer event passthrough, IOHID pointer backend & VirtualInputRouter ---
+// --- SystemCursor isolation, pointer event passthrough, IOHID pointer backend ---
 typedef int (*CGSDefaultConnectionFn)(void);
 typedef CGError (*CGSSetConnectionPropertyFn)(int cid, int targetCid, CFStringRef key, CFTypeRef value);
 static BOOL CursorCurrentlyIsolated = NO;
@@ -3457,123 +3490,18 @@ static void SetSystemCursorIsolated(BOOL isolated) {
     }
 }
 
-// --- VirtualInputRouter (D3-03): route physical typing to Companion while passing synthetic AI keystrokes ---
-static BOOL VirtualInputRoutingEnabled = NO;
-static CFMachPortRef VirtualInputTap = NULL;
-static CFRunLoopSourceRef VirtualInputSource = NULL;
-
-static CGEventRef VirtualInputTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
-    (void)proxy; (void)context;
-    if (type == kCGEventTapDisabledByTimeout && VirtualInputTap) {
-        CGEventTapEnable(VirtualInputTap, true);
-        return event;
-    }
-    if (!VirtualInputRoutingEnabled) return event;
-    // Never intercept synthetic events posted by Computer Use automation.
-    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0x4b4c4155) {
-        return event;
-    }
-    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
-    // Never swallow physical or IME keystrokes when the native AppKit companion input
-    // holds key focus, nor hijack unrelated applications while the native non-activating
-    // glass capsule is visible (hybrid focus handles inline typing directly without a
-    // global HID key swallow tap).
-    if (KlausOverlayIsInputFocused()) {
-        return event;
-    }
-    int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-    CGEventFlags flags = CGEventGetFlags(event);
-    BOOL hasCmd = (flags & kCGEventFlagMaskCommand) != 0;
-    BOOL hasShift = (flags & kCGEventFlagMaskShift) != 0;
-    BOOL hasAlt = (flags & kCGEventFlagMaskAlternate) != 0;
-    BOOL hasCtrl = (flags & kCGEventFlagMaskControl) != 0;
-    // Always pass Escape (53), emergency stop Cmd+Shift+. (47), and OS switcher chords.
-    if (keyCode == 53) {
-        if (type == kCGEventKeyDown) {
-            BOOL isRep = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-            (void)KlausOverlayHandleVirtualKeyEvent(keyCode, @"", hasCmd, hasShift, hasAlt, hasCtrl, isRep);
-        }
-        return event;
-    }
-    if (hasCmd && hasShift && keyCode == 47) return event;
-    if (hasCmd && (keyCode == 48 || keyCode == 49 || keyCode == 12)) return event;
-    if (KlausOverlayIsIslandVisible()) {
-        return event;
-    }
-    if (type == kCGEventKeyUp) {
-        // Swallow matching key-up for routed physical keys so the target app stays clean.
-        return NULL;
-    }
-    UniChar chars[8];
-    UniCharCount actualLen = 0;
-    CGEventKeyboardGetUnicodeString(event, 8, &actualLen, chars);
-    NSString *text = actualLen > 0 ? [NSString stringWithCharacters:chars length:actualLen] : @"";
-    BOOL isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-    BOOL handledNatively = KlausOverlayHandleVirtualKeyEvent(keyCode, text ?: @"", hasCmd, hasShift, hasAlt, hasCtrl, isRepeat);
-    NSMutableArray<NSString *> *mods = [NSMutableArray array];
-    if (hasCmd) [mods addObject:@"cmd"];
-    if (hasShift) [mods addObject:@"shift"];
-    if (hasAlt) [mods addObject:@"alt"];
-    if (hasCtrl) [mods addObject:@"ctrl"];
-    WriteFramedJson(@{
-        @"event": @"virtualKey",
-        @"keyCode": @(keyCode),
-        @"text": text ?: @"",
-        @"modifiers": mods,
-        @"isRepeat": isRepeat ? @YES : @NO,
-        @"handledNatively": handledNatively ? @YES : @NO,
-        @"atMs": @(NowMs()),
-    });
-    return NULL;
-}
-
+// Older hosts can still query this capability. Text belongs exclusively to
+// the focused AppKit input client. A hidden or resigned panel must never
+// start capturing the next application's physical keys.
 static NSDictionary *SetVirtualInputRoutingRpc(NSDictionary *args) {
-    BOOL enable = [args[@"enabled"] isKindOfClass:NSNumber.class] && [args[@"enabled"] boolValue];
-    BOOL islandVisible = KlausOverlayIsIslandVisible();
-    BOOL inputFocused = KlausOverlayIsInputFocused();
-    if (enable == VirtualInputRoutingEnabled) {
-        return @{
-            @"enabled": (VirtualInputRoutingEnabled ? @YES : @NO),
-            @"tapActive": (VirtualInputTap != NULL ? @YES : @NO),
-            @"nativeOverlayActive": islandVisible ? @YES : @NO,
-            @"inputFocused": inputFocused ? @YES : @NO,
-            @"swallowsExternalKeys": (VirtualInputRoutingEnabled && !islandVisible && !inputFocused) ? @YES : @NO,
-        };
-    }
-    if (enable) {
-        if (!VirtualInputTap) {
-            CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-            CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, VirtualInputTapCallback, NULL);
-            if (!tap) {
-                return @{@"enabled": @NO, @"tapActive": @NO, @"reason": @"event_tap_unavailable"};
-            }
-            CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-            CGEventTapEnable(tap, true);
-            VirtualInputTap = tap;
-            VirtualInputSource = src;
-        }
-        VirtualInputRoutingEnabled = YES;
-    } else {
-        VirtualInputRoutingEnabled = NO;
-        if (VirtualInputTap) {
-            CGEventTapEnable(VirtualInputTap, false);
-            if (VirtualInputSource) {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), VirtualInputSource, kCFRunLoopCommonModes);
-                CFRelease(VirtualInputSource);
-                VirtualInputSource = NULL;
-            }
-            CFMachPortInvalidate(VirtualInputTap);
-            CFRelease(VirtualInputTap);
-            VirtualInputTap = NULL;
-        }
-    }
+    (void)args;
     return @{
-        @"enabled": (VirtualInputRoutingEnabled ? @YES : @NO),
-        @"tapActive": (VirtualInputTap != NULL ? @YES : @NO),
-        @"nativeOverlayActive": islandVisible ? @YES : @NO,
-        @"inputFocused": inputFocused ? @YES : @NO,
-        @"swallowsExternalKeys": (VirtualInputRoutingEnabled && !islandVisible && !inputFocused) ? @YES : @NO,
+        @"enabled": @NO,
+        @"tapActive": @NO,
+        @"nativeOverlayActive": @(KlausOverlayIsIslandVisible()),
+        @"inputFocused": @(KlausOverlayIsInputFocused()),
+        @"swallowsExternalKeys": @NO,
+        @"reason": @"native_text_input",
     };
 }
 
@@ -4356,7 +4284,7 @@ static ReviewVideoRecorder *ActiveReviewRecorder = nil;
     CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(buffer); if (!pixels) return;
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(buffer, false);
     if (attachments.count && [attachments[0][SCStreamFrameInfoStatus] integerValue] != SCFrameStatusComplete) return;
-    self.lumaGrid = ComputeLumaGridBGRA(pixels);
+    self.lumaGrid = ComputeLumaGrid(pixels);
     CIImage *image = [CIImage imageWithCVPixelBuffer:pixels]; CGImageRef cg = [[CIContext contextWithOptions:nil] createCGImage:image fromRect:image.extent];
     if (!cg) return;
     CGImageRef finalCg = NULL;
@@ -4644,6 +4572,22 @@ static CGImageRef CaptureDisplayCGImage(SCDisplay *display, NSArray<SCWindow *> 
     config.queueDepth = 3;
     config.minimumFrameInterval = CMTimeMake(1, 30);
     config.capturesAudio = NO;
+    // A one-shot observation only needs one composited frame. Starting a second
+    // stream here can stall for seconds if the resident stream is also starting.
+    if (@available(macOS 14.0, *)) {
+        __block id snapshot = nil;
+        __block BOOL completed = NO;
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *error) {
+            id result = error ? nil : (__bridge id)image;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                snapshot = result;
+                completed = YES;
+            });
+        }];
+        WaitUntil(^BOOL { return completed; }, 1.2);
+        if (!snapshot) Fail(@"ScreenCaptureKit could not capture the current desktop");
+        return CGImageRetain((__bridge CGImageRef)snapshot);
+    }
     DisplayFrameCapture *capture = [DisplayFrameCapture new];
     capture.stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:capture];
     NSError *outputError = nil;
@@ -4712,11 +4656,33 @@ static void DrawCompositedCursor(CGContextRef ctx, CGFloat px, CGFloat pyQuartz,
     CGContextRestoreGState(ctx);
 }
 
+// Render both overview variants with the same residual privacy mask as the main frame.
+static void DrawDisplayThumbnail(CGContextRef ctx, CGRect box, SCDisplay *display, CGImageRef image,
+                                 NSArray<NSValue *> *redactions) {
+    CGContextDrawImage(ctx, box, image);
+    CGRect frame = display.frame;
+    CGFloat sx = box.size.width / frame.size.width, sy = box.size.height / frame.size.height;
+    CGContextSetRGBFillColor(ctx, 0.07, 0.08, 0.10, 1.0);
+    for (NSValue *value in redactions) {
+        CGRect hit = CGRectIntersection(frame, NSRectToCGRect(value.rectValue));
+        if (CGRectIsEmpty(hit)) continue;
+        CGContextFillRect(ctx, CGRectIntegral(CGRectMake(
+            box.origin.x + (hit.origin.x - frame.origin.x) * sx,
+            box.origin.y + (CGRectGetMaxY(frame) - CGRectGetMaxY(hit)) * sy,
+            hit.size.width * sx, hit.size.height * sy)));
+    }
+}
+
 static NSDictionary *DesktopState(NSDictionary *args) {
     Permissions(YES);
     double captureStartedMs = NowMs();
     CaptureOptions options = CaptureOptionsFromArgs(args, YES);
     BOOL useResident = RunningSessionLoop || ([args[@"useResidentPool"] isKindOfClass:NSNumber.class] && [args[@"useResidentPool"] boolValue]);
+    // Take a fresh post-activation snapshot, even if static content hasn't
+    // produced a new dirty frame. Re-enumerate window exclusions at the same time.
+    if (@available(macOS 14.0, *)) {
+        if ([args[@"requireFreshWindow"] boolValue]) useResident = NO;
+    }
     BOOL allowCachedContent = useResident && !([args[@"refreshContent"] isKindOfClass:NSNumber.class] && [args[@"refreshContent"] boolValue]);
     if (useResident && !DisplayPool) DisplayPool = [ResidentDisplayPool new];
     __block SCShareableContent *content = nil;
@@ -4893,10 +4859,11 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     double waitAfterMs = [args[@"waitTimestampMs"] isKindOfClass:NSNumber.class] ? [args[@"waitTimestampMs"] doubleValue] : 0.0;
     BOOL liveMode = !([args[@"captureMode"] isKindOfClass:NSString.class] && [args[@"captureMode"] isEqualToString:@"warmupIdle"]);
     BOOL requireNewFrame = [args[@"requireNewFrame"] isKindOfClass:NSNumber.class] ? [args[@"requireNewFrame"] boolValue] : NO;
-    static uint64_t LastDeliveredDesktopFrameSeq = 0;
+
     BOOL usedResidentAny = NO;
     uint64_t latestFrameSeq = 0;
     double latestFrameAgeMs = 0.0;
+    NSMutableArray *thumbnailDisplays = [NSMutableArray array];
     NSMutableDictionary<NSNumber *, id> *capturedImagesByDisplayId = [NSMutableDictionary dictionary];
 
     CGRect cropRect = anchoredDisplay ? anchoredDisplay.frame : virtualBounds;
@@ -4942,10 +4909,15 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         } else {
         for (SCDisplay *display in activeDisplays) {
             Check();
-            if (!CGRectIntersectsRect(display.frame, cropRect)) continue;
+            BOOL overviewOnly = !CGRectIntersectsRect(display.frame, cropRect);
+            if (overviewOnly && (!anchoredDisplay || options.hasCrop)) continue;
             BOOL singleExactFit = (activeDisplays.count == 1 && !options.hasCrop && !anchoredDisplay);
             double capW = singleExactFit ? (double)dstW : fmax(1.0, fmin(4096.0, display.frame.size.width * scaleX));
             double capH = singleExactFit ? (double)dstH : fmax(1.0, fmin(4096.0, display.frame.size.height * scaleY));
+            if (overviewOnly) {
+                capW = 220;
+                capH = 128;
+            }
             CGImageRef dispImage = NULL;
             NSInteger captureFps = [args[@"captureFps"] isKindOfClass:NSNumber.class]
                 ? (NSInteger)Numeric(args[@"captureFps"], 1, 120)
@@ -4962,6 +4934,11 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 uint64_t seq = 0;
                 double age = 0;
                 dispImage = [DisplayPool copyImageForDisplay:display excludingWindows:excludedOverlays targetWidth:capW targetHeight:capH waitAfterMs:waitAfterMs liveMode:liveMode captureFps:captureFps usedResident:&residentHit frameSequence:&seq frameAgeMs:&age];
+                // A launch can leave an unchanged frame from the previous app in the pool.
+                if (dispImage && [args[@"requireFreshWindow"] boolValue] && waitAfterMs > 0 && NowMs() - age < waitAfterMs) {
+                    CGImageRelease(dispImage);
+                    dispImage = NULL;
+                }
                 if (dispImage) {
                     if (residentHit) usedResidentAny = YES;
                     if (seq > latestFrameSeq) latestFrameSeq = seq;
@@ -4976,7 +4953,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 CGFloat drawW = (CGFloat)(display.frame.size.width * scaleX);
                 CGFloat drawH = (CGFloat)(display.frame.size.height * scaleY);
                 CGFloat drawY = (CGFloat)dstH - (CGFloat)(((display.frame.origin.y + display.frame.size.height) - cropRect.origin.y) * scaleY);
-                CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), dispImage);
+                if (!overviewOnly) CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), dispImage);
                 if (activeDisplays.count > 1 || ([args[@"includeThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"includeThumbnailStrip"] boolValue])) {
                     capturedImagesByDisplayId[@(display.displayID)] = (__bridge_transfer id)CGImageRetain(dispImage);
                 }
@@ -5030,12 +5007,14 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 cursorComposited = YES;
             }
         }
-        BOOL compositeMultiDisplayOverlay = activeDisplays.count > 1 && capturedImagesByDisplayId.count > 1
+        BOOL compositeMultiDisplayOverlay = activeDisplays.count > 1 && capturedImagesByDisplayId.count == activeDisplays.count
+            && dstW >= 30 + 14 * activeDisplays.count && dstH >= 116
             && !([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue]);
         if (compositeMultiDisplayOverlay) {
             // Composite a compact red-bordered multi-display overview strip inside the single primary frame
             // so callers never pay for a second Base64 JPEG attachment.
-            CGFloat thumbW = fmin(144.0, fmax(72.0, ((CGFloat)dstW * 0.28) / (CGFloat)activeDisplays.count));
+            CGFloat thumbW = floor(fmin(fmin(144.0, fmax(72.0, ((CGFloat)dstW * 0.28) / activeDisplays.count)),
+                ((CGFloat)dstW - 30.0 - 6.0 * (activeDisplays.count - 1)) / activeDisplays.count));
             CGFloat thumbH = round(thumbW * 0.58);
             CGFloat gap = 6.0, pad = 6.0;
             CGFloat stripW = (CGFloat)activeDisplays.count * thumbW + (CGFloat)(activeDisplays.count - 1) * gap + pad * 2.0;
@@ -5049,7 +5028,10 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 CGFloat ox = originX + pad + (CGFloat)i * (thumbW + gap);
                 CGRect box = CGRectMake(ox, originY + pad, thumbW, thumbH);
                 id imgObj = capturedImagesByDisplayId[@(d.displayID)];
-                if (imgObj) CGContextDrawImage(ctx, box, (__bridge CGImageRef)imgObj);
+                DrawDisplayThumbnail(ctx, box, d, (__bridge CGImageRef)imgObj, redactionRects);
+                CGRect pixelRect = CGRectMake(ox, dstH - CGRectGetMaxY(box), thumbW, thumbH);
+                [thumbnailDisplays addObject:@{ @"displayId": @(d.displayID), @"desktopBounds": Rectangle(d.frame),
+                    @"thumbnailPixelRect": Rectangle(pixelRect) }];
                 if (pointerDisplayId && d.displayID == [pointerDisplayId unsignedIntValue]) {
                     CGContextSetRGBStrokeColor(ctx, 0.94, 0.27, 0.27, 1.0);
                     CGContextSetLineWidth(ctx, 3.0);
@@ -5162,7 +5144,9 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         @"encodeMs": @(encodeElapsedMs),
         @"encoderBackend": encoderBackend,
         @"captureFps": @([args[@"captureFps"] isKindOfClass:NSNumber.class] ? (NSInteger)Numeric(args[@"captureFps"], 1, 120) : 60),
-        @"multiDisplayCompositedInFrame": ((activeDisplays.count > 1 && capturedImagesByDisplayId.count > 1 && !([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue])) ? @YES : @NO),
+        @"multiDisplayCompositedInFrame": @(thumbnailDisplays.count > 0),
+        @"thumbnailDisplays": thumbnailDisplays,
+        @"thumbnailDisplayIds": [thumbnailDisplays valueForKey:@"displayId"],
         @"videoToolboxAvailable": (ProbeVideoToolboxHardware() ? @YES : @NO),
         @"vtHardwareProbeCached": @YES,
     } mutableCopy];
@@ -5177,7 +5161,7 @@ static NSDictionary *DesktopState(NSDictionary *args) {
     }
     BOOL wantSeparateStrip = ([args[@"separateThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"separateThumbnailStrip"] boolValue])
         || ([args[@"includeThumbnailStrip"] isKindOfClass:NSNumber.class] && [args[@"includeThumbnailStrip"] boolValue]);
-    if (capturedImagesByDisplayId.count > 0 && wantSeparateStrip) {
+    if (capturedImagesByDisplayId.count == activeDisplays.count && wantSeparateStrip && !thumbnailDisplays.count) {
         size_t thumbW = 220, thumbH = 128, gap = 8;
         size_t stripW = activeDisplays.count * thumbW + (activeDisplays.count > 1 ? (activeDisplays.count - 1) * gap : 0);
         CGColorSpaceRef stripCs = CGColorSpaceCreateDeviceRGB();
@@ -5186,12 +5170,15 @@ static NSDictionary *DesktopState(NSDictionary *args) {
         if (stripCtx) {
             CGContextSetRGBFillColor(stripCtx, 0.08, 0.09, 0.11, 1.0);
             CGContextFillRect(stripCtx, CGRectMake(0, 0, (CGFloat)stripW, (CGFloat)thumbH));
+            NSMutableArray *stripDisplays = [NSMutableArray array];
             for (NSUInteger i = 0; i < activeDisplays.count; i++) {
                 SCDisplay *d = activeDisplays[i];
                 CGFloat ox = (CGFloat)(i * (thumbW + gap));
                 CGRect box = CGRectMake(ox, 0, (CGFloat)thumbW, (CGFloat)thumbH);
                 id imgObj = capturedImagesByDisplayId[@(d.displayID)];
-                if (imgObj) CGContextDrawImage(stripCtx, box, (__bridge CGImageRef)imgObj);
+                if (imgObj) DrawDisplayThumbnail(stripCtx, box, d, (__bridge CGImageRef)imgObj, redactionRects);
+                [stripDisplays addObject:@{@"displayId": @(d.displayID), @"desktopBounds": Rectangle(d.frame),
+                    @"thumbnailPixelRect": Rectangle(box) }];
                 if (pointerDisplayId && d.displayID == [pointerDisplayId unsignedIntValue]) {
                     CGContextSetRGBStrokeColor(stripCtx, 0.94, 0.27, 0.27, 1.0);
                     CGContextSetLineWidth(stripCtx, 4.0);
@@ -5205,6 +5192,8 @@ static NSDictionary *DesktopState(NSDictionary *args) {
                 NSData *stripJpeg = [stripRep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{NSImageCompressionFactor: @0.65}];
                 CGImageRelease(stripImg);
                 if (stripJpeg.length) {
+                    result[@"thumbnailDisplays"] = stripDisplays;
+                    result[@"thumbnailDisplayIds"] = [stripDisplays valueForKey:@"displayId"];
                     result[@"thumbnailStrip"] = @{
                         @"data": [stripJpeg base64EncodedStringWithOptions:0],
                         @"mimeType": @"image/jpeg",
@@ -6493,6 +6482,24 @@ static NSDictionary *AxState(NSDictionary *args) {
     }
     AXUIElementRef appRef = AXUIElementCreateApplication(target.processIdentifier);
     @try {
+        if (args[@"inspectLimit"]) {
+            NSUInteger limit = (NSUInteger)Numeric(args[@"inspectLimit"], 1, 100);
+            if (target.processIdentifier != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) Fail(@"Foreground changed");
+            id window = CopyAttribute(appRef, kAXFocusedWindowAttribute);
+            NSMutableArray *nodes = [NSMutableArray array];
+            NSUInteger budget = 0;
+            BOOL truncated = NO;
+            if (IsElement(window)) {
+                CGWindowID expected = [args[@"inspectWindowId"] unsignedIntValue];
+                if (!expected || WindowIdentifier((__bridge AXUIElementRef)window) != expected) {
+                    return @{@"redacted": @YES};
+                }
+                WalkWithLimit((__bridge AXUIElementRef)window, @"w0", 0, nodes, &budget, &truncated, limit * 2, 16000);
+            }
+            NSDictionary *stats = nil;
+            NSArray *compact = CompressAxTreeNodes(nodes, &stats);
+            return @{@"pid": @(target.processIdentifier), @"elements": [compact subarrayWithRange:NSMakeRange(0, MIN(limit, compact.count))]};
+        }
         AcquireAxEnablementAssertion(target.processIdentifier, appRef);
         BOOL forceRefresh = [args[@"forceRefresh"] isKindOfClass:NSNumber.class] && [args[@"forceRefresh"] boolValue];
         BOOL incrementalAx = ![args[@"incrementalAx"] isKindOfClass:NSNumber.class] || [args[@"incrementalAx"] boolValue];
@@ -7580,7 +7587,104 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     return out;
 }
 
+// Exactly one pending frame, after the secure-input and redaction gates.
+// The host approves its opaque ticket only after checking the foreground policy.
+static NSDictionary *PendingScreenVideo;
+static NSString *ApprovedVideoTicket;
+static pid_t ApprovedVideoPid;
+static void ClearScreenVideo(void) {
+    @synchronized([SCStream class]) {
+        PendingScreenVideo = nil;
+        ApprovedVideoTicket = nil;
+    }
+}
+
+BOOL KlausVideoStillCurrent(NSString *ticket) {
+    pid_t pid;
+    @synchronized([SCStream class]) {
+        if (![ApprovedVideoTicket isEqual:ticket]) return NO;
+        pid = ApprovedVideoPid;
+    }
+    return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid
+        && ![SecureInputStatusEx(NO)[@"active"] boolValue];
+}
+
+static NSString *StageScreenVideo(CVPixelBufferRef image, pid_t pid, double captured) {
+    NSString *ticket = NSUUID.UUID.UUIDString;
+    @synchronized([SCStream class]) {
+        PendingScreenVideo = @{@"ticket":ticket, @"image":(__bridge id)image,
+                               @"pid":@(pid), @"captured":@(captured)};
+    }
+    return ticket;
+}
+
+CVPixelBufferRef KlausTakeScreenVideo(NSString *ticket) {
+    NSDictionary *frame;
+    @synchronized([SCStream class]) {
+        if (![PendingScreenVideo[@"ticket"] isEqual:ticket]) return NULL;
+        frame = PendingScreenVideo;
+        PendingScreenVideo = nil;
+        ApprovedVideoTicket = ticket;
+        ApprovedVideoPid = [frame[@"pid"] intValue];
+    }
+    if (NowMs() - [frame[@"captured"] doubleValue] > 1500 || [SecureInputStatusEx(NO)[@"active"] boolValue]
+        || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != [frame[@"pid"] intValue]) return NULL;
+    return CVPixelBufferRetain((__bridge CVPixelBufferRef)frame[@"image"]);
+}
+
+// The encoder accepts the capture surface directly. Only protected frames
+// need a private copy. Each interleaved UV pair covers a 2x2 block of luma.
+static NSString *StageMaskedVideo(CVPixelBufferRef source, pid_t pid, double captured,
+                                  CGRect bounds, NSArray<NSValue *> *rects) {
+    const OSType format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (CVPixelBufferGetPixelFormatType(source) != format || CGRectIsEmpty(bounds)) return nil;
+    if (!rects.count) return StageScreenVideo(source, pid, captured);
+    size_t width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source);
+    if ((width | height) & 1) return nil;
+    CVPixelBufferRef masked = NULL;
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    if (CVPixelBufferCreate(NULL, width, height, format, (__bridge CFDictionaryRef)attributes, &masked) != kCVReturnSuccess) return nil;
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferRelease(masked);
+        return nil;
+    }
+    if (CVPixelBufferLockBaseAddress(masked, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(masked);
+        return nil;
+    }
+    BOOL valid = YES;
+    for (size_t plane = 0; plane < 2; ++plane) {
+        size_t rows = height >> plane;
+        const uint8_t *src = CVPixelBufferGetBaseAddressOfPlane(source, plane);
+        uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(masked, plane);
+        size_t srcStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane);
+        size_t dstStride = CVPixelBufferGetBytesPerRowOfPlane(masked, plane);
+        if (!src || !dst || srcStride < width || dstStride < width) { valid = NO; break; }
+        for (size_t y = 0; y < rows; ++y) memcpy(dst + y * dstStride, src + y * srcStride, width);
+        for (NSValue *value in rects) {
+            CGRect hit = value.rectValue;
+            double sx = width / bounds.size.width, sy = height / bounds.size.height;
+            // Round outwards to even pixel boundaries on both planes.
+            size_t x0 = 2 * floor(fmax(0, (CGRectGetMinX(hit) - bounds.origin.x) * sx) / 2);
+            size_t x1 = 2 * ceil(fmin(width, (CGRectGetMaxX(hit) - bounds.origin.x) * sx) / 2);
+            size_t y0 = 2 * floor(fmax(0, (CGRectGetMinY(hit) - bounds.origin.y) * sy) / 2);
+            size_t y1 = 2 * ceil(fmin(height, (CGRectGetMaxY(hit) - bounds.origin.y) * sy) / 2);
+            if (x0 >= x1 || y0 >= y1) { valid = NO; break; }
+            for (size_t y = y0 >> plane; y < (y1 >> plane); ++y) {
+                memset(dst + y * dstStride + x0, plane ? 128 : 16, x1 - x0);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(masked, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    NSString *ticket = valid ? StageScreenVideo(masked, pid, captured) : nil;
+    CVPixelBufferRelease(masked);
+    return ticket;
+}
+
 @interface KlausDeltaFrameStream : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic) BOOL nativeVideo;
 @property(nonatomic, copy) NSString *streamId;
 @property(nonatomic) uint32_t displayId;
 @property(nonatomic) uint32_t windowId;
@@ -7605,6 +7709,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
 @property(nonatomic) double startedAtMs;
 @property(nonatomic) NSData *lastLumaGrid;
 @property(nonatomic) SCStream *stream;
+@property(nonatomic, strong) SCContentFilter *videoFilter;
 @property(nonatomic, copy) NSString *lastExcludedSignature;
 @property(nonatomic, copy) NSSet<NSNumber *> *scExcludedPrivacyIds;
 @property(nonatomic) double lastFilterCheckAtMs;
@@ -7710,6 +7815,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             NSDictionary *sec = SecureInputStatusEx(NO);
             pid_t foregroundPid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             BOOL secProtected = simSecSnap || [sec[@"active"] boolValue];
+            BOOL video = self.nativeVideo;
+            NSString *ticket = nil;
+            if (video) ClearScreenVideo();
             NSUInteger redactedCount = 0;
             NSData *jpeg = nil;
 
@@ -7718,7 +7826,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                 redactedCount = 1;
                 CVPixelBufferRelease(pixels);
             } else {
-                if (includeImg && pw > 0 && ph > 0) {
+                if ((video || includeImg) && pw > 0 && ph > 0) {
                     NSMutableArray<NSValue *> *redacts = CollectLivePrivacyRedactionRects(scExcludedPrivSnap);
                     if (extraRedacts.count > 0) [redacts addObjectsFromArray:extraRedacts];
                     NSMutableArray<NSValue *> *hitting = nil;
@@ -7731,7 +7839,10 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                             }
                         }
                     }
-                    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+                    if (video) {
+                        ticket = StageMaskedVideo(pixels, foregroundPid, capturedAtMs, boundsSnap, hitting);
+                        redactedCount = hitting.count;
+                    } else if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
                         const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixels);
                         size_t bpr = CVPixelBufferGetBytesPerRow(pixels);
                         size_t totalBytes = bpr * ph;
@@ -7821,6 +7932,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                 @"mimeType": @"image/jpeg",
                 @"imageBytes": @(jpeg ? (NSInteger)jpeg.length : 0),
             }];
+            if (ticket) payload[@"videoTicket"] = ticket;
             if (!secProtected && includeImg && jpeg.length > 0) {
                 payload[@"imageBase64"] = [jpeg base64EncodedStringWithOptions:0];
             }
@@ -7895,7 +8007,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         }
     }
 
-    NSData *luma = secProtected ? nil : ComputeLumaGridBGRA(pixels);
+    NSData *luma = secProtected ? nil : ComputeLumaGrid(pixels);
     double lumaDelta = secProtected ? 0.0 : (prevLuma ? LumaGridDiffRatio(prevLuma, luma) : 1.0);
     BOOL hasDirtyRect = !secProtected && dirtyList.count > 0 && dirtyArea >= 16.0;
     BOOL changed = forceKey || (!secProtected && ((lumaDelta >= thresholdSnap) || (hasDirtyRect && lumaDelta >= (thresholdSnap * 0.25))));
@@ -7966,6 +8078,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     if (requestedWindowId > 0) {
         for (SCWindow *w in content.windows) {
             if (w.windowID == requestedWindowId && !CGRectIsEmpty(w.frame)) {
+                if (ShouldExcludeSCWindow(w, YES, CopyExcludedWindowIds(), NULL)) return nil;
                 if (outDisplayId) *outDisplayId = 0;
                 if (outWindowId) *outWindowId = w.windowID;
                 if (outBounds) *outBounds = w.frame;
@@ -8011,7 +8124,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     double scale = fmin(1.0, fmin((double)self.maxWidth / (double)srcW, (double)self.maxHeight / (double)srcH));
     if (outW) *outW = MAX((NSUInteger)64, ((NSUInteger)llround(srcW * scale)) & ~(NSUInteger)1);
     if (outH) *outH = MAX((NSUInteger)64, ((NSUInteger)llround(srcH * scale)) & ~(NSUInteger)1);
-    return [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+    return LiveDisplayFilter(target, content, excluded);
 }
 
 - (void)scheduleContentFilterRefresh {
@@ -8072,7 +8185,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         }
         NSString *nextSig = SortedWindowIdSignature(excluded);
         if ([nextSig isEqualToString:prevSig]) return;
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        SCContentFilter *filter = LiveDisplayFilter(target, content, excluded);
         __block BOOL updated = NO;
         __block NSError *updateErr = nil;
         [liveStream updateContentFilter:filter completionHandler:^(NSError *error) {
@@ -8090,6 +8203,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             @synchronized(self) {
                 if (self.stream == liveStream && self.windowId == winId) {
                     self.lastExcludedSignature = nextSig;
+                    if (self.nativeVideo) self.videoFilter = filter;
                     self.scExcludedPrivacyIds = [nextPrivIds copy];
                 }
             }
@@ -8127,6 +8241,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         self.extraRedactionRects = @[];
         self.pendingFilterRefresh = NO;
         self.scExcludedPrivacyIds = nil;
+        self.videoFilter = nil;
         toStop = self.stream;
         self.stream = nil;
         if (_pendingPixels) { CVPixelBufferRelease(_pendingPixels); _pendingPixels = NULL; }
@@ -8152,6 +8267,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     // Wait for any in-flight sample/encode blocks to drain and release staging pages.
     dispatch_sync(self.sampleQueue, ^{});
     dispatch_sync(self.encodeQueue, ^{});
+    if (self.nativeVideo) ClearScreenVideo();
     @autoreleasepool {
         @synchronized(self) {
             if (_pendingPixels) { CVPixelBufferRelease(_pendingPixels); _pendingPixels = NULL; }
@@ -8229,7 +8345,8 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
     cfg.width = capW;
     cfg.height = capH;
-    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    BOOL nativeVideo = [args[@"nativeVideo"] isEqual:@YES];
+    cfg.pixelFormat = nativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
     cfg.showsCursor = NO;
     cfg.queueDepth = 2;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
@@ -8251,7 +8368,8 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         self.activeFps = fps;
         self.changeThreshold = threshold;
         self.jpegQuality = quality;
-        self.includeImage = includeImg;
+        self.nativeVideo = nativeVideo;
+        self.includeImage = includeImg && !self.nativeVideo;
         self.simulateSecureInput = simSec;
         self.extraRedactionRects = extraRedacts;
         self.paused = NO;
@@ -8267,6 +8385,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         self.scExcludedPrivacyIds = candidatePrivIds;
         self.lastFilterCheckAtMs = NowMs();
         self.stream = stream;
+        self.videoFilter = nativeVideo ? filter : nil;
         self.active = YES;
     }
 
@@ -8286,6 +8405,41 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         Fail(startError.localizedDescription ?: @"Failed to start delta frame SCStream");
     }
     return [self statusSnapshot];
+}
+
+// A static display can stop producing complete samples. Ask for one fresh
+// surface using the live filter, then run the normal sample and privacy gates.
+- (void)requestStillVideoSample:(SCStream *)stream API_AVAILABLE(macos(14.0)) {
+    SCContentFilter *filter;
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    @synchronized(self) {
+        filter = self.videoFilter;
+        if (!filter || !self.active || self.paused || self.stream != stream) return;
+        config.width = self.currentCapWidth;
+        config.height = self.currentCapHeight;
+    }
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    config.showsCursor = NO;
+    config.capturesAudio = NO;
+    if ([SecureInputStatusEx(NO)[@"active"] boolValue]) return;
+    pid_t owner = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    double start = NowMs();
+    [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config
+        completionHandler:^(CMSampleBufferRef buffer, NSError *error) {
+            if (!buffer || error) return;
+            CFRetain(buffer);
+            dispatch_async(self.sampleQueue, ^{
+                BOOL current;
+                @synchronized(self) {
+                    current = self.active && !self.paused && self.forceNextKeyframe
+                        && self.stream == stream && self.videoFilter == filter;
+                }
+                if (current && NowMs() - start < 500 && owner == NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier) {
+                    [self stream:stream didOutputSampleBuffer:buffer ofType:SCStreamOutputTypeScreen];
+                }
+                CFRelease(buffer);
+            });
+        }];
 }
 
 - (NSDictionary *)updateWithArgs:(NSDictionary *)args {
@@ -8315,6 +8469,9 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
         if (updateFps) {
             self.activeFps = (NSInteger)Numeric(args[@"activeFps"], 1, 60);
         }
+    }
+    if (!retarget && !updateFps && !args[@"paused"] && [args[@"forceKeyframe"] isEqual:@YES] && self.nativeVideo) {
+        if (@available(macOS 14.0, *)) [self requestStillVideoSample:liveStream];
     }
     if (retarget || updateFps) {
         uint32_t reqDisp = [args[@"displayId"] isKindOfClass:NSNumber.class] ? [args[@"displayId"] unsignedIntValue] : self.displayId;
@@ -8351,6 +8508,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
                 self.currentCapWidth = capW;
                 self.currentCapHeight = capH;
                 self.lastExcludedSignature = candidateSig;
+                if (self.nativeVideo) self.videoFilter = filter;
                 self.scExcludedPrivacyIds = candidatePrivIds;
                 self.lastFilterCheckAtMs = NowMs();
                 self.lastLumaGrid = nil;
@@ -8359,7 +8517,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.width = capW;
             cfg.height = capH;
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.pixelFormat = self.nativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.queueDepth = 2;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)self.activeFps);
@@ -8377,7 +8535,7 @@ static NSArray<NSValue *> *ParseExtraRedactionRects(id raw) {
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.width = preservedW;
             cfg.height = preservedH;
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.pixelFormat = self.nativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
             cfg.queueDepth = 2;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)self.activeFps);
@@ -8447,10 +8605,22 @@ static NSDictionary *StopDeltaFrameStreamRpc(void) {
 static NSDictionary *DeltaFrameStreamStatusRpc(void) {
     uint64_t rssBytes = 0, physBytes = 0;
     ReadHelperMemoryBytes(&rssBytes, &physBytes);
+    static double lastSampleTime = 0;
+    static uint64_t lastSampleCount = 0;
+    double now = NowMs();
+    uint64_t count = __atomic_load_n(&ResidentSampleCount, __ATOMIC_RELAXED);
+    double fps = lastSampleTime && now > lastSampleTime ? 1000.0 * (count - lastSampleCount) / (now - lastSampleTime) : 0;
+    lastSampleTime = now;
+    lastSampleCount = count;
+    NSUInteger active = ResidentPool.active ? 1 : 0;
+    for (ResidentDisplayStream *entry in DisplayPool.streams.allValues) if (entry.active) active++;
     if (!ActiveDeltaFrameStream) {
-        return @{@"active": @NO, @"paused": @NO, @"streamId": @"", @"displayId": @0, @"windowId": @0, @"seq": @0, @"dropped": @0, @"suppressedStatic": @0, @"activeFps": @0, @"changeThreshold": @0.0, @"lastFrameAtMs": @0, @"rssBytes": @(rssBytes), @"physFootprintBytes": @(physBytes)};
+        return @{@"activeResidentStreams": @(active), @"captureFps": @(fps), @"residentSamples": @(count), @"active": @NO, @"paused": @NO, @"streamId": @"", @"displayId": @0, @"windowId": @0, @"seq": @0, @"dropped": @0, @"suppressedStatic": @0, @"activeFps": @0, @"changeThreshold": @0.0, @"lastFrameAtMs": @0, @"rssBytes": @(rssBytes), @"physFootprintBytes": @(physBytes)};
     }
     NSMutableDictionary *snap = [[ActiveDeltaFrameStream statusSnapshot] mutableCopy];
+    snap[@"activeResidentStreams"] = @(active);
+    snap[@"captureFps"] = @(fps);
+    snap[@"residentSamples"] = @(count);
     snap[@"rssBytes"] = @(rssBytes);
     snap[@"physFootprintBytes"] = @(physBytes);
     return snap;
@@ -8655,7 +8825,43 @@ static OSStatus HotkeyDaemonCarbonCallback(EventHandlerCallRef nextHandler, Even
     return noErr;
 }
 
+// The daemon stays small between wakes. Only the short-lived panel process
+// loads AppKit. It owns no microphone, screen capture, or text input lease.
+static int RunColdPanel(BOOL chinese) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
+    NSDictionary *panel = KlausOverlayHandleRpc(@"overlayCompanionIsland", @{
+        @"visible": @YES, @"form": @"collapsed", @"phase": @"thinking", @"animate": @YES, @"starting": @YES,
+        @"label": chinese ? @"正在启动…" : @"Starting…", @"language": chinese ? @"zh" : @"en",
+    });
+    if (![panel[@"visible"] boolValue]) return 1;
+    [CATransaction flush];
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 15;
+    while (!Cancelled && getppid() == Parent && CFAbsoluteTimeGetCurrent() < deadline) {
+        @autoreleasepool {
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:.03]
+                inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (event) [NSApp sendEvent:event];
+        }
+    }
+    KlausOverlayShutdown();
+    return 0;
+}
+
+static NSTask *LaunchBackgroundTask(NSString *path, NSArray<NSString *> *arguments) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = arguments;
+    task.standardInput = task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    NSError *error = nil;
+    return [task launchAndReturnError:&error] ? task : nil;
+}
+
 static int RunHotkeyDaemon(int argc, const char *argv[]) {
+    NSString *hostExecutable = nil;
+    BOOL chinese = NO;
     NSString *socketPath = nil;
     NSString *tokenFile = nil;
     NSString *stateDir = nil;
@@ -8665,8 +8871,11 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
         else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) tokenFile = [NSString stringWithUTF8String:argv[++i]];
         else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) stateDir = [NSString stringWithUTF8String:argv[++i]];
         else if (strcmp(argv[i], "--hotkey") == 0 && i + 1 < argc) hotkeyLabel = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--host-executable") == 0 && i + 1 < argc) hostExecutable = [NSString stringWithUTF8String:argv[++i]];
+        else if (strcmp(argv[i], "--language") == 0 && i + 1 < argc) chinese = strcmp(argv[++i], "zh") == 0;
     }
-    if (!socketPath.length || socketPath.length >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+    if (hostExecutable && (!hostExecutable.isAbsolutePath || ![NSFileManager.defaultManager isExecutableFileAtPath:hostExecutable])) return 2;
+    if (!socketPath.length || strlen(socketPath.fileSystemRepresentation) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         fprintf(stderr, "hotkey-daemon: invalid or missing --socket path\n");
         return 2;
     }
@@ -8833,6 +9042,15 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     NSString *stateFile = [stateDir stringByAppendingPathComponent:@"daemon-state.json"];
     NSString *wakeupFile = [stateDir stringByAppendingPathComponent:@"wakeup-intent.json"];
     NSMutableArray<NSDictionary *> *pendingWakeups = [NSMutableArray array];
+    __block NSTask *coldPanel = nil;
+    __block NSTask *launchingHost = nil;
+    __block double wakeDeadline = 0;
+    void (^finishWake)(void) = ^{
+        if (coldPanel.running) [coldPanel terminate];
+        coldPanel = nil;
+        launchingHost = nil;
+        wakeDeadline = 0;
+    };
     __block int hostFd = -1;
     NSMutableData *hostBuf = [NSMutableData data];
     __block BOOL hostAttached = NO;
@@ -8858,6 +9076,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             @"listenerDegradedReason": listenerDegradedReason,
             @"osHotkeyCount": @(osHotkeyCount),
             @"pendingWakeups": @(pendingWakeups.count),
+            @"panelPid": @(coldPanel.processIdentifier),
+            @"launchPid": @(launchingHost.processIdentifier),
             @"rejectedAuthCount": @(rejectedAuthCount),
             @"hostCrashRecoveries": @(hostCrashRecoveries),
         });
@@ -8880,6 +9100,19 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             WriteFdJsonLine(hostFd, evt);
             return @{@"delivered": @YES, @"degraded": @NO};
         }
+        if (hostExecutable) {
+            if (wakeDeadline > NowMs()) return @{@"delivered": @NO, @"coalesced": @YES};
+            // Both paths are fixed at startup. Socket requests cannot supply an
+            // executable, a command line, a script, or an environment override.
+            coldPanel = LaunchBackgroundTask(NSProcessInfo.processInfo.arguments.firstObject,
+                @[@"--cold-panel", chinese ? @"zh" : @"en"]);
+            launchingHost = LaunchBackgroundTask(hostExecutable, @[@"--background"]);
+            if (!launchingHost) {
+                finishWake();
+                return @{@"delivered": @NO, @"degraded": @YES, @"reason": @"host_launch_failed"};
+            }
+            wakeDeadline = NowMs() + 15000;
+        }
         NSDictionary *intent = @{
             @"hotkey": hk,
             @"atMs": @(NowMs()),
@@ -8898,6 +9131,12 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
 
     while (!Cancelled && !shouldExit) {
         @autoreleasepool {
+            if (wakeDeadline && NowMs() >= wakeDeadline) {
+                finishWake();
+                [pendingWakeups removeAllObjects];
+                unlink(wakeupFile.fileSystemRepresentation);
+                persistState();
+            }
             if (carbonHotKeyRef != NULL) {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
             }
@@ -8981,6 +9220,9 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                                     WriteFdJsonLine(hostFd, @{
                                         @"ok": @YES,
                                         @"authenticated": @YES,
+                                        @"hotkey": hotkeyLabel,
+                                        @"hostExecutable": hostExecutable ?: @"",
+                                        @"language": chinese ? @"zh" : @"en",
                                         @"pid": @(getpid()),
                                         @"uid": @((NSUInteger)peerUid),
                                         @"hostAttached": hostAttached ? @YES : @NO,
@@ -9059,6 +9301,10 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         resp[@"hostCrashRecoveries"] = @(hostCrashRecoveries);
                         persistState();
                         WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"panelReady"]) {
+                        if (hostAttached) finishWake();
+                        persistState();
+                        WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"detachHost"]) {
                         hostAttached = NO;
                         resp[@"hostAttached"] = @NO;
@@ -9076,39 +9322,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                     } else if ([method isEqualToString:@"simulateHotkey"]) {
                         NSString *hk = Text(req[@"hotkey"]).length ? Text(req[@"hotkey"]) : hotkeyLabel;
                         BOOL forceSec = [req[@"simulateSecureInput"] isKindOfClass:NSNumber.class] && [req[@"simulateSecureInput"] boolValue];
-                        BOOL secActive = forceSec || (IsSecureEventInputEnabled() ? YES : NO);
-                        if (secActive) {
-                            resp[@"delivered"] = @NO;
-                            resp[@"degraded"] = @YES;
-                            resp[@"reason"] = @"secure_input_active";
-                            WriteFdJsonLine(hostFd, resp);
-                        } else if (hostAttached) {
-                            NSDictionary *evt = @{
-                                @"event": @"hotkeyTriggered",
-                                @"hotkey": hk,
-                                @"atMs": @(NowMs()),
-                                @"coldStart": @NO,
-                            };
-                            resp[@"delivered"] = @YES;
-                            resp[@"degraded"] = @NO;
-                            WriteFdJsonLine(hostFd, resp);
-                            WriteFdJsonLine(hostFd, evt);
-                        } else {
-                            NSDictionary *intent = @{
-                                @"hotkey": hk,
-                                @"atMs": @(NowMs()),
-                                @"coldStart": @YES,
-                                @"daemonPid": @(getpid()),
-                            };
-                            if (pendingWakeups.count < 16) [pendingWakeups addObject:intent];
-                            WriteAtomicJsonFile(wakeupFile, intent);
-                            persistState();
-                            resp[@"delivered"] = @NO;
-                            resp[@"degraded"] = @NO;
-                            resp[@"queuedForColdStart"] = @YES;
-                            resp[@"wakeupIntentPath"] = wakeupFile;
-                            WriteFdJsonLine(hostFd, resp);
-                        }
+                        [resp addEntriesFromDictionary:dispatchHotkeyTrigger(hk, forceSec)];
+                        WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"restoreBorrowed"]) {
                         RestoreAllBorrowedSymbolicHotKeys();
                         resp[@"restored"] = @YES;
@@ -9128,6 +9343,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
         }
     }
 
+    finishWake();
     if (tapThreadSpawned) {
         pthread_mutex_lock(&tapCtx.lock);
         CFRunLoopRef rl = tapCtx.runLoop;
@@ -9240,7 +9456,6 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         ReleaseAllAxEnablementAssertions();
                         RestoreAllBorrowedSymbolicHotKeys();
                         SetSystemCursorIsolated(NO);
-                        SetVirtualInputRoutingRpc(@{@"enabled": @NO});
                         response[@"ok"] = @YES;
                         response[@"result"] = @{@"stopped": @YES};
                         shouldExit = YES;
@@ -9249,6 +9464,8 @@ static void RunSessionWorkerLoop(NSData *leftover) {
                         [DisplayPool stopAll];
                         LastPreActionLumaGrid = nil;
                         response[@"ok"] = @YES;
+                        LastDeliveredDesktopFrameSeq = 0;
+                        LastObservedPointerDisplayId = 0;
                         response[@"result"] = @{@"invalidated": @YES};
                     } else {
                         if (!Text(request[@"resourceId"]).length || !Text(request[@"operationId"]).length) Fail(@"Native request identity is missing");
@@ -9324,18 +9541,26 @@ static void RunSessionWorkerLoop(NSData *leftover) {
         RestoreAllBorrowedSymbolicHotKeys();
         ResetSharedIoHidConnect();
         SetSystemCursorIsolated(NO);
-        SetVirtualInputRoutingRpc(@{@"enabled": @NO});
         SetCompanionGestureTapRpc(@{@"enabled": @NO});
         RunningSessionLoop = NO;
     }
 }
 
 static void RunSessionLoop(NSData *leftover) {
+#ifdef KLAUS_EMBEDDED_VOICE
+    extern void KlausStartVoiceChannel(void);
+    if (getenv("KLAUS_VOICE_PIPES")) KlausStartVoiceChannel();
+#endif
     // Initialize AppKit lazily as Accessory (no Dock icon, allows non-activating NSPanel overlays).
     // Pump NSEvent/RunLoop directly without [NSApp finishLaunching] so the helper avoids
     // loading menu-bar/LaunchServices/SCIM resources that bloat resident memory.
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // The outer pool lasts until the session exits. Drain startup temporaries
+    // before the first panel and its graphics resources are allocated.
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    }
+    malloc_zone_pressure_relief(NULL, 0);
     __block BOOL keepRunning = YES;
     dispatch_queue_t rpcQueue = dispatch_queue_create("com.klaus.computer-use.rpc", DISPATCH_QUEUE_SERIAL);
     dispatch_async(rpcQueue, ^{
@@ -9357,7 +9582,15 @@ static void RunSessionLoop(NSData *leftover) {
                 inMode:NSDefaultRunLoopMode
                 dequeue:YES];
             if (event) {
-                [NSApp sendEvent:event];
+                // A nonactivating panel has no app menu. Let its own first responder
+                // handle Return and Escape (including marked text) before menu lookup.
+                if (event.type == NSEventTypeKeyDown && (event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53)
+                    && event.window.isKeyWindow && KlausOverlayIsInputFocused()
+                    && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl))) {
+                    [event.window sendEvent:event];
+                } else {
+                    [NSApp sendEvent:event];
+                }
             }
         }
     }
@@ -9366,6 +9599,10 @@ static void RunSessionLoop(NSData *leftover) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         Parent = getppid(); StartedAt = CFAbsoluteTimeGetCurrent(); signal(SIGTERM, Stop); signal(SIGINT, Stop); signal(SIGPIPE, SIG_IGN);
+        if (argc == 2 && strcmp(argv[1], "--panel-symbols") == 0) return KlausWriteSymbolMasks();
+        if (argc > 1 && strcmp(argv[1], "--cold-panel") == 0) {
+            return RunColdPanel(argc > 2 && strcmp(argv[2], "zh") == 0);
+        }
         if (argc > 1 && strcmp(argv[1], "--hotkey-daemon") == 0) {
             return RunHotkeyDaemon(argc, argv);
         }

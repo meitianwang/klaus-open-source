@@ -342,7 +342,21 @@ export class CompanionTurnLatencyTracker {
     await this.pendingWrite;
   }
 
-  private enqueuePersist(record: CompanionTurnLatencyRecord): void {
+  voiceConnect(sessionId: string, timings: Record<string, unknown>, transport: { sdpPostMs: number; sidebandConnectMs: number }): void {
+    const connectTimings: Record<string, number | boolean> = {
+      ...transport, reusedReservedPeer: timings.reusedReservedPeer === true, reusedOffer: timings.reusedOffer === true,
+    };
+    for (const key of ['getUserMediaMs', 'prepareOfferMs', 'iceConnectMs', 'connectedControlMs', 'totalMs']) {
+      const value = timings[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return;
+      connectTimings[key] = value;
+    }
+    this.enqueuePersist({ type: 'voice_connect', sessionId, atMs: Date.now(), connectTimings });
+  }
+
+  private enqueuePersist(record: CompanionTurnLatencyRecord | {
+    type: 'voice_connect'; sessionId: string; atMs: number; connectTimings: Record<string, number | boolean>;
+  }): void {
     const line = `${JSON.stringify(record)}\n`;
     this.pendingWrite = this.pendingWrite
       .then(async () => {

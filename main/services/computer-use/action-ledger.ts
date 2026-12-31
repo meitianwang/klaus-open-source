@@ -278,7 +278,7 @@ export class ComputerUseActionLedger {
   }
 
   /** Build a compact turn-completion receipt directly from persisted ledger entries. */
-  summarizeTurnReceipt(sessionId: string, turnId?: string): {
+  summarizeTurnReceipt(sessionId: string, turnId?: string, actionsOnly = false): {
     sessionId: string;
     completedAt: string;
     stepCount: number;
@@ -287,7 +287,8 @@ export class ComputerUseActionLedger {
     steps: Array<{ toolName: string; targetSummary?: string; status: string; durationMs: number }>;
   } | undefined {
     const all = [...readJsonLines(this.previousPath), ...readJsonLines(this.filePath)]
-      .filter(entry => entry.sessionId === sessionId && (!turnId || entry.turnId === turnId));
+      .filter(entry => entry.sessionId === sessionId && (!turnId || entry.turnId === turnId)
+        && (!actionsOnly || (entry.actionKind !== 'observe' && entry.status === 'completed')));
     if (!all.length) return undefined;
     const recent = all.slice(-12);
     const totalDurationMs = recent.reduce((sum, entry) => sum + entry.durationMs, 0);

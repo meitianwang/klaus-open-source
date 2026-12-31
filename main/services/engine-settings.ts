@@ -398,7 +398,7 @@ export function modelEntry(payload: JsonObject): JsonObject {
   if (payload.realtime !== undefined && payload.realtime !== null) {
     const realtime = object(payload.realtime), keys = ['model', 'voice', 'transcriptionModel', 'protocol'];
     if (string(payload.provider) !== 'openai' || !string(realtime.model).trim() || !string(realtime.transcriptionModel).trim() || Object.keys(realtime).some(key => !keys.includes(key))
-      || realtime.protocol !== undefined && !['public', 'v1', 'frameless'].includes(string(realtime.protocol))
+      || realtime.protocol !== undefined && !['public', 'v1', 'frameless', 'multimodal'].includes(string(realtime.protocol))
       || keys.some(key => realtime[key] !== undefined && (typeof realtime[key] !== 'string' || !string(realtime[key]).trim() || string(realtime[key]).length > 160 || /[\x00-\x1f\x7f]/u.test(string(realtime[key]))))) throw new IpcHandlerError('BAD_REQUEST', 'Configure explicit realtime and transcription models on an OpenAI-compatible source');
     entry.realtime = Object.fromEntries(keys.filter(key => typeof realtime[key] === 'string').map(key => [key, string(realtime[key]).trim()]));
   }

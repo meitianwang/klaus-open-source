@@ -13,13 +13,15 @@ export function macSigningOptions({ app, arch, identity, electronVersion, editio
   const speech = join(resources, 'speech', target, 'klaus-speech-helper');
   const recording = join(resources, 'recording', target, 'klaus-recording-helper');
   const pip = join(resources, 'pip', target, 'klaus-pip-producer');
+  const peer = join(resources, 'computer-use', target, 'klaus-voice-peer');
+  const rtc = join(resources, 'computer-use', target, 'libKlausRTC.dylib');
   const computerUse = join(resources, 'computer-use', target, 'klaus-computer-use-helper');
   const engine = join(resources, 'bin', target, 'klaus-agent-stdio');
   const egressRelay = join(resources, 'bin', target, 'antigravity-egress');
   const native = join(resources, 'native', `klaus-native-${target}.node`);
   return {
     app: bundle, platform: 'darwin', identity, identityValidation: true, version: electronVersion,
-    binaries: [engine, native, speech, recording, pip, computerUse, egressRelay],
+    binaries: [engine, native, speech, recording, pip, computerUse, rtc, peer, egressRelay],
     optionsForFile(file) {
       const path = resolve(file), inside = relative(bundle, path);
       if (inside.startsWith('..') || isAbsolute(inside)) throw new Error('Signing options cannot target a file outside the application');
@@ -34,11 +36,11 @@ export function macSigningOptions({ app, arch, identity, electronVersion, editio
           'com.apple.security.device.audio-input', 'com.apple.security.device.camera',
           'com.apple.security.personal-information.photos-library'],
       };
-      if (path === speech) return { hardenedRuntime: true, entitlements: ['com.apple.security.device.audio-input'] };
+      if (path === speech || path === peer) return { hardenedRuntime: true, entitlements: ['com.apple.security.device.audio-input'] };
       // The engine embeds V8 for locale sorting. Its executable pages require
       // JIT permission under hardened runtime, independently of Electron's V8.
       if (path === engine) return { hardenedRuntime: true, entitlements: ['com.apple.security.cs.allow-jit'] };
-      if (path === native || path === recording || path === pip || path === computerUse || path === egressRelay) return { hardenedRuntime: true, entitlements: [] };
+      if (path === rtc || path === native || path === recording || path === pip || path === computerUse || path === egressRelay) return { hardenedRuntime: true, entitlements: [] };
       // Electron's framework and renderer/GPU helpers retain osx-sign defaults.
       return { hardenedRuntime: true };
     },

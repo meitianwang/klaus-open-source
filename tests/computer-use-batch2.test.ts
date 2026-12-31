@@ -508,6 +508,30 @@ h.test('P0-5: coordinator allows click/Tab/voice and fails closed on Esc/blur/ab
     dismiss: () => { dismissedCount++; },
   });
 
+  const review = () => coordinator.request({
+    sessionId: 's1', turnId: 't1', actionLabel: 'Send', reason: 'Send', riskCategory: 'send',
+    targetPoint: { x: 300, y: 300 }, signal: new AbortController().signal,
+  });
+  const old = review();
+  coordinator.beginVoiceInput('s1');
+  const current = review();
+  strict.equal((await old).decision, 'deny');
+  strict.equal(coordinator.finishVoiceInput('s1', '确认'), false);
+  coordinator.beginVoiceInput('s2');
+  strict.equal(coordinator.finishVoiceInput('s2', '确认'), false);
+  coordinator.beginVoiceInput('s1');
+  strict.equal(coordinator.finishVoiceInput('s1', '确认吗？'), false);
+  coordinator.beginVoiceInput('s1');
+  strict.equal(coordinator.finishVoiceInput('s1', ' 确认。'), true);
+  strict.equal((await current).decision, 'allow');
+  const next = review();
+  strict.equal(coordinator.finishVoiceInput('s1', '确认'), false);
+  coordinator.beginVoiceInput('s1', 'new-utterance');
+  strict.equal(coordinator.finishVoiceInput('s1', '确认', 'late-utterance'), false);
+  strict.equal(coordinator.finishVoiceInput('s1', '取消', 'new-utterance'), true);
+  strict.equal((await next).decision, 'deny');
+  dismissedCount = 0;
+
   // 1. Tab allow.
   strict.equal(CONFIRM_CARD_WINDOW_TITLE, 'Klaus Computer Use Confirm');
   const tabPromise = coordinator.request({

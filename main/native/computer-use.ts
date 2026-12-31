@@ -1,4 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { Readable, Writable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import type { ComputerUseBackend, NativeRequest } from '../services/computer-use/types';
 import { deadline, object } from '../services/computer-use/types';
@@ -17,14 +19,15 @@ export interface CompanionGestureEvent {
   atMs: number;
 }
 export interface NativeOverlayActionEvent {
-  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard';
+  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard' | 'notes' | 'diagnostics' | 'canvas';
   action: string;
+  companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
   requestId?: string;
   method?: string;
   permission?: string;
   path?: string;
   text?: string;
-  form?: 'orb' | 'collapsed' | 'expanded';
+  form?: 'collapsed' | 'expanded';
   xRatio?: number;
   yRatio?: number;
   anchor?: 'left' | 'center' | 'right';
@@ -55,6 +58,7 @@ export interface DeltaFrameEvent {
   redactedCount: number;
   mimeType: string;
   imageBytes: number;
+  videoTicket?: string;
   imageBase64?: string;
 }
 export interface ForegroundChangedEvent {
@@ -127,6 +131,7 @@ export function parseDeltaFrameLine(line: string): DeltaFrameEvent | null {
       redactedCount: typeof parsed.redactedCount === 'number' ? parsed.redactedCount : 0,
       mimeType: typeof parsed.mimeType === 'string' ? parsed.mimeType : 'image/jpeg',
       imageBytes: typeof parsed.imageBytes === 'number' ? parsed.imageBytes : 0,
+      ...(parsed.secureInputProtected !== true && typeof parsed.videoTicket === 'string' ? { videoTicket: parsed.videoTicket } : {}),
       ...(parsed.secureInputProtected !== true && typeof parsed.imageBase64 === 'string' ? { imageBase64: parsed.imageBase64 } : {}),
     };
   } catch { /* fall through */ }
@@ -141,18 +146,21 @@ export function parseOverlayActionLine(line: string): NativeOverlayActionEvent |
     const parsed = object(JSON.parse(line), 'overlayAction event');
     if (
       parsed.event === 'overlayAction'
-      && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide' || parsed.surface === 'receiptCard')
+      && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide' || parsed.surface === 'receiptCard'
+        || parsed.surface === 'notes' || parsed.surface === 'diagnostics' || parsed.surface === 'canvas')
       && typeof parsed.action === 'string'
     ) {
       return {
         surface: parsed.surface,
         action: parsed.action,
+        ...(parsed.companionModelSpeed === 'fast' || parsed.companionModelSpeed === 'balanced' || parsed.companionModelSpeed === 'deliberate'
+          ? { companionModelSpeed: parsed.companionModelSpeed } : {}),
         ...(typeof parsed.requestId === 'string' ? { requestId: parsed.requestId } : {}),
         ...(typeof parsed.method === 'string' ? { method: parsed.method } : {}),
         ...(typeof parsed.permission === 'string' ? { permission: parsed.permission } : {}),
         ...(typeof parsed.path === 'string' ? { path: parsed.path } : {}),
         ...(typeof parsed.text === 'string' ? { text: parsed.text } : {}),
-        ...(parsed.form === 'orb' || parsed.form === 'collapsed' || parsed.form === 'expanded' ? { form: parsed.form } : {}),
+        ...(parsed.form === 'collapsed' || parsed.form === 'expanded' ? { form: parsed.form } : {}),
         ...(typeof parsed.xRatio === 'number' && Number.isFinite(parsed.xRatio) ? { xRatio: parsed.xRatio } : {}),
         ...(typeof parsed.yRatio === 'number' && Number.isFinite(parsed.yRatio) ? { yRatio: parsed.yRatio } : {}),
         ...(parsed.anchor === 'left' || parsed.anchor === 'center' || parsed.anchor === 'right' ? { anchor: parsed.anchor } : {}),
@@ -213,6 +221,7 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'windowFrame',
   'setForegroundWatch',
   'evaluatePrivacyRedaction',
+  'invalidateCapture',
   'setExcludedWindowIds',
   'overlayStatus',
   'overlayCompanionIsland',
@@ -221,6 +230,7 @@ export const PERSISTENT_SESSION_METHODS: readonly string[] = [
   'overlayGuide',
   'overlayConfirmPill',
   'overlayPermissionGuide',
+  'overlayUtility',
   'overlaySnapshot',
   'overlayCloseAll',
 ];
@@ -253,9 +263,14 @@ export class NativeComputerUse implements ComputerUseBackend {
     stderrBytes: number;
     exited: Promise<void>;
     closed: boolean;
+    voice?: { id: string; receive(row: Record<string, unknown>): void; failed(error: Error): void };
     onLine?: (line: string) => void;
     onClose?: (err: Error) => void;
   };
+  private retiring?: Promise<void>;
+  private permissionSession = false;
+  private gestureTapEnabled = false;
+  private readonly residentWork = new Set<string>();
   private passwordSequence = 0;
   private readonly passwordResource = randomUUID();
   constructor(private readonly options: {
@@ -263,6 +278,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     platform?: NodeJS.Platform;
     timeoutMs?: number;
     autoUnlockEnabled?(): boolean;
+    canStartPermissionGuide?(): boolean;
     onVirtualKey?(event: VirtualInputKeyEvent): void;
     onCompanionGesture?(event: CompanionGestureEvent): void;
     onOverlayAction?(event: NativeOverlayActionEvent): void;
@@ -391,18 +407,12 @@ export class NativeComputerUse implements ComputerUseBackend {
   }
   /** Stop any resident capture stream inside the persistent macOS helper (best-effort). */
   invalidateCapture(): void {
-    const session = this.persistent;
-    if (!session || session.closed || this.active || session.child.stdin.destroyed || !session.child.stdin.writable) return;
-    try {
-      session.child.stdin.write(`${JSON.stringify({
-        resourceId: this.passwordResource,
-        operationId: randomUUID(),
-        generation: 1,
-        sequence: ++this.passwordSequence,
-        method: 'invalidateCapture',
-        args: {},
-      })}\n`);
-    } catch { /* ignore */ }
+    if (!this.persistent || this.persistent.closed || this.closing) return;
+    // Serialize with captures so an in-flight observation cannot repopulate a retired pool.
+    void this.enqueue({
+      resourceId: this.passwordResource, operationId: randomUUID(), generation: 1,
+      sequence: ++this.passwordSequence, method: 'invalidateCapture', args: {},
+    }, AbortSignal.timeout(5000)).catch(() => {});
   }
   private killPersistent(session: NonNullable<NativeComputerUse['persistent']>, graceful = false): void {
     if (this.persistent === session) this.persistent = undefined;
@@ -428,10 +438,46 @@ export class NativeComputerUse implements ComputerUseBackend {
     const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 500);
     void session.exited.finally(() => clearTimeout(timer));
   }
+  openVoiceChannel(receive: (row: Record<string, unknown>) => void, failed: (error: Error) => void) {
+    if (this.closing || !this.options.command || !this.supportsNativeOverlay() || this.retiring) return;
+    const session = this.ensurePersistentSession(this.options.command);
+    if (session.voice) throw new Error('Native microphone already reserved');
+    const input = session.child.stdio[3];
+    if (!(input instanceof Writable)) return;
+    const id = randomUUID();
+    session.voice = { id, receive, failed };
+    const send = (command: Record<string, unknown>) => {
+      if (session.voice?.id !== id || session.closed) return;
+      if (input.writableLength > 1024 * 1024) {
+        this.killPersistent(session);
+        return;
+      }
+      input.write(JSON.stringify({ id, command }) + '\n');
+    };
+    void session.ready.catch(error => {
+      if (session.voice?.id === id) failed(error);
+    });
+    return { send, close: () => {
+      if (session.voice?.id !== id) return;
+      send({ action: 'close' });
+      session.voice = undefined;
+    } };
+  }
   private ensurePersistentSession(command: ComputerUseHelperCommand): NonNullable<NativeComputerUse['persistent']> {
     if (this.persistent && !this.persistent.closed) return this.persistent;
-    const spawnEnv = { ...(command.env ?? process.env), KLAUS_HOST_PID: String(process.pid) };
-    const child = spawn(command.executable, command.args ?? [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv });
+    // The persistent macOS helper serializes RPCs. Share allocator magazines across
+    // its short-lived worker threads instead of retaining a separate heap per CPU.
+    this.residentWork.clear();
+    this.permissionSession = false;
+    const spawnEnv = {
+      MallocMaxMagazines: '1',
+      MallocSpaceEfficient: '1',
+      ...(command.env ?? process.env),
+      KLAUS_HOST_PID: String(process.pid),
+    };
+    const child = spawn(command.executable, command.args ?? [], {
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...spawnEnv, KLAUS_VOICE_PIPES: '1' },
+    }) as ChildProcessWithoutNullStreams;
     let resolveReady!: () => void;
     let rejectReady!: (err: Error) => void;
     const ready = new Promise<void>((res, rej) => { resolveReady = res; rejectReady = rej; });
@@ -457,6 +503,9 @@ export class NativeComputerUse implements ComputerUseBackend {
     const failSession = (err: Error): void => {
       clearTimeout(readyTimer);
       if (!isReady) rejectReady(err);
+      const voice = session.voice;
+      session.voice = undefined;
+      voice?.failed(err);
       const handler = session.onClose;
       session.onClose = undefined;
       session.onLine = undefined;
@@ -464,6 +513,22 @@ export class NativeComputerUse implements ComputerUseBackend {
       session.closed = true;
       handler?.(err);
     };
+    const voiceInput = child.stdio[3], voiceOutput = child.stdio[4];
+    const voiceError = (error: Error) => {
+      if (session.closed) return;
+      this.killPersistent(session);
+      failSession(error);
+    };
+    if (voiceInput instanceof Writable && voiceOutput instanceof Readable) {
+      voiceInput.on('error', voiceError);
+      voiceOutput.on('error', voiceError);
+      createInterface({ input: voiceOutput }).on('line', line => {
+        try {
+          const { id, event } = JSON.parse(line);
+          if (session.voice && id === session.voice.id) session.voice.receive(event);
+        } catch { voiceError(new Error('Invalid native audio event')); }
+      });
+    }
     child.once('error', err => failSession(err instanceof Error ? err : new Error(String(err))));
     child.stdin.on('error', err => failSession(err instanceof Error ? err : new Error(String(err))));
     child.stderr.on('data', (chunk: Buffer) => {
@@ -655,6 +720,7 @@ export class NativeComputerUse implements ComputerUseBackend {
           if ((item.request.method === 'action' || item.request.method === 'desktopAction') && typeof response.actionStarted === 'boolean') Object.assign(error, { computerUseActionStarted: response.actionStarted });
           throw error;
         }
+        this.trackResidentWork(item.request);
         finish(() => item.resolve(response.result));
       } catch (error) {
         finish(() => item.reject(broken ?? (error instanceof Error ? error : new Error('Computer Use native result is invalid'))));
@@ -669,8 +735,66 @@ export class NativeComputerUse implements ComputerUseBackend {
       cancel(err instanceof Error ? err : new Error(String(err)));
     });
   }
+  private trackResidentWork({ method, args }: Queued['request']): void {
+    switch (method) {
+      case 'setCompanionGestureTap': this.gestureTapEnabled = args.enabled === true; break;
+      case 'startDeltaFrameStream': this.residentWork.add('stream'); break;
+      case 'stopDeltaFrameStream': this.residentWork.delete('stream'); break;
+      case 'startReviewRecording': this.residentWork.add('recording'); break;
+      case 'stopReviewRecording': this.residentWork.delete('recording'); break;
+      case 'borrowSymbolicHotKey': this.residentWork.add('key:' + args.symbolicId); break;
+      case 'restoreSymbolicHotKey': this.residentWork.delete('key:' + args.symbolicId); break;
+      case 'setForegroundWatch':
+      case 'setCursorIsolation':
+      case 'setVirtualInputRouting':
+        if (args.enabled) this.residentWork.add(method);
+        else this.residentWork.delete(method);
+        break;
+      case 'overlayUtility': {
+        const key = 'panel:' + args.surface + ':' + (args.id ?? '');
+        if (args.visible) this.residentWork.add(key);
+        else this.residentWork.delete(key);
+        break;
+      }
+      case 'overlayPermissionGuide': this.permissionSession = args.visible === true; break;
+      case 'overlayCloseAll': this.permissionSession = false; break;
+      case 'overlayCompanionIsland':
+      case 'overlayReceiptCard':
+        if (args.visible !== false) this.permissionSession = false;
+        break;
+    }
+  }
+
   private pump(): void {
-    if (this.active || this.closing) return;
+    if (this.active || this.closing || this.retiring) return;
+    const next = this.queue[0];
+    if (next?.request.method === 'overlayPermissionGuide' && next.request.args.visible === true
+      && this.options.canStartPermissionGuide) {
+      // Keep the request queued (and abortable) until the old renderer has exited.
+      // Recheck host ownership after the await, including work started during retirement.
+      if (this.residentWork.size || !this.options.canStartPermissionGuide()) {
+        this.queue.shift();
+        next.signal.removeEventListener('abort', next.abort);
+        next.reject(new Error('Permission guide deferred while native control is active'));
+        this.pump();
+        return;
+      }
+      if (this.persistent && !this.permissionSession) {
+        const prior = this.persistent;
+        this.killPersistent(prior, true);
+        this.retiring = prior.exited.then(() => {
+          this.retiring = undefined;
+          if (this.closing) return;
+          if (this.gestureTapEnabled && !this.queue.some(item => item.request.method === 'setCompanionGestureTap')) {
+            void this.enqueue({ resourceId: this.passwordResource, operationId: randomUUID(),
+              generation: 1, sequence: ++this.passwordSequence, method: 'setCompanionGestureTap',
+              args: { enabled: true } }, AbortSignal.timeout(2000)).catch(() => {});
+          }
+          this.pump();
+        });
+        return;
+      }
+    }
     const item = this.queue.shift(); if (!item) return;
     item.signal.removeEventListener('abort', item.abort);
     if (item.signal.aborted) { item.reject(new Error('Computer Use operation was cancelled')); this.pump(); return; }
@@ -776,6 +900,7 @@ export class NativeComputerUse implements ComputerUseBackend {
     if (persistent) this.killPersistent(persistent, true);
     const waiters: Promise<unknown>[] = [...this.pending];
     if (persistent) waiters.push(persistent.exited);
+    if (this.retiring) waiters.push(this.retiring);
     const complete = await deadline(Promise.allSettled(waiters), deadlineMs);
     return { complete: complete && !this.active && !this.pending.size && !this.persistent };
   }

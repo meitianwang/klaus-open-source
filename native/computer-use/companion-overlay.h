@@ -21,6 +21,7 @@ void KlausOverlayEndPointerPassthrough(KlausPointerPassthroughState state);
 BOOL KlausOverlayHandleVirtualKeyEvent(int64_t keyCode, NSString *text, BOOL hasCmd, BOOL hasShift, BOOL hasAlt, BOOL hasCtrl, BOOL isRepeat);
 BOOL KlausOverlayIsIslandVisible(void);
 BOOL KlausOverlayIsInputFocused(void);
+int KlausWriteSymbolMasks(void);
 void KlausOverlayShutdown(void);
 
 NS_ASSUME_NONNULL_END
