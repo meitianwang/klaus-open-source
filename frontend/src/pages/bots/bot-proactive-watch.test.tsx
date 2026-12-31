@@ -5,8 +5,8 @@ import {
   botProactiveWatchZh,
   registerBotProactiveWatchMessages,
 } from '../../i18n/bot-proactive-watch-messages'
-import { DEFAULT_BOT_PROACTIVE_WATCH, type BotProactiveWatchSnapshot, type BotProactiveWatchTopic } from '../../../../shared/bots'
-import { BotProactiveWatchSection, buildTopicScopeHint } from './BotProactiveWatchSection'
+import { DEFAULT_BOT_PROACTIVE_WATCH, type BotProactiveWatchSnapshot } from '../../../../shared/bots'
+import { BotProactiveWatchSection } from './BotProactiveWatchSection'
 import { isInternalBotMemberOrLookSession } from './store'
 
 let hadWindow = false
@@ -62,27 +62,6 @@ function sampleSnapshot(): BotProactiveWatchSnapshot {
   }
 }
 
-function sampleTopics(): BotProactiveWatchTopic[] {
-  return [
-    {
-      id: 'topic-gh',
-      title: 'acme/desktop 未回复 Issue 与 PR',
-      kind: 'github_repo',
-      query: 'acme/desktop open issues',
-      fingerprints: { repos: ['acme/desktop'], domains: [], keywords: ['acme/desktop'] },
-      enabled: true,
-    },
-    {
-      id: 'topic-mentions',
-      title: 'desktop 外部报道与用户评价',
-      kind: 'product_mention',
-      query: 'desktop acme.dev',
-      fingerprints: { repos: ['acme/desktop'], domains: ['acme.dev'], keywords: ['desktop'] },
-      enabled: true,
-    },
-  ]
-}
-
 test('proactive watch i18n keys stay synchronized across EN and ZH dictionaries', () => {
   const enKeys = Object.keys(botProactiveWatchEn).sort()
   const zhKeys = Object.keys(botProactiveWatchZh).sort()
@@ -93,13 +72,7 @@ test('proactive watch i18n keys stay synchronized across EN and ZH dictionaries'
   }
 })
 
-test('buildTopicScopeHint omits redundant repo slugs already present in topic title', () => {
-  const [gh, mentions] = sampleTopics()
-  expect(buildTopicScopeHint(gh!)).toBeNull()
-  expect(buildTopicScopeHint(mentions!)).toBe('acme.dev · acme/desktop')
-})
-
-test('BotProactiveWatchSection defaults OFF cleanly with zero native checkboxes and zero hover tooltips', () => {
+test('BotProactiveWatchSection defaults OFF with a single toggle and zero native checkboxes or hover tooltips', () => {
   const html = renderToStaticMarkup(
     <BotProactiveWatchSection
       bot={{ id: 'bot-1', paused: false, proactiveWatch: DEFAULT_BOT_PROACTIVE_WATCH }}
@@ -112,56 +85,50 @@ test('BotProactiveWatchSection defaults OFF cleanly with zero native checkboxes 
   expect(html).toContain('data-proactive-watch-toggle="true"')
   expect(html).toContain('role="switch"')
   expect(html).toContain('data-proactive-watch-state="off"')
-  expect(html).toContain('data-proactive-watch-preview-btn="true"')
+  expect(html).not.toContain('data-proactive-watch-confirm-banner')
   expect(html).not.toContain('type="checkbox"')
-  expect(html).not.toContain('data-proactive-watch-confirm-banner="true"')
   expect(html).not.toContain(' title="')
   expect(html).not.toContain('data-klaus-tip')
 })
 
-test('BotProactiveWatchSection renders compact inline confirmation preview when pending confirmation', () => {
-  const uuid = '79e7b346-b827-4299-8236-c43a023a4dcb'
+test('BotProactiveWatchSection activates immediately with minimal zero-config card (even for legacy pendingConfirmation)', () => {
+  const legacyPendingBot = {
+    id: 'bot-1',
+    paused: false,
+    proactiveWatch: {
+      on: true,
+      cadence: 'daily' as const,
+      confirmedAt: null,
+      topics: [],
+      sources: {
+        publicWeb: true,
+        githubReadOnly: true,
+        emailReadOnly: false,
+        privateConnectors: [],
+      },
+    },
+  }
+
   const html = renderToStaticMarkup(
     <BotProactiveWatchSection
-      bot={{
-        id: 'bot-1',
-        paused: false,
-        proactiveWatch: {
-          on: true,
-          cadence: 'daily',
-          confirmedAt: null,
-          topics: [
-            {
-              id: 'topic-dirty',
-              title: `${uuid} 外部报道与用户评价`,
-              kind: 'product_mention',
-              query: `"${uuid}" acme/desktop`,
-              fingerprints: { repos: ['acme/desktop'], domains: ['acme.dev'], keywords: [uuid, 'desktop'] },
-              enabled: true,
-            },
-          ],
-          sources: {
-            publicWeb: true,
-            githubReadOnly: true,
-            emailReadOnly: false,
-            privateConnectors: [],
-          },
-        },
-      }}
+      bot={legacyPendingBot}
       snapshot={sampleSnapshot()}
       connectors={[]}
       onPatchConfig={() => {}}
     />,
   )
-  expect(html).toContain('data-proactive-watch-confirm-banner="true"')
-  expect(html).toContain('data-proactive-watch-confirm-btn="true"')
-  expect(html).toContain('desktop 外部报道与用户评价')
-  expect(html).not.toContain(uuid)
+  expect(html).toContain('data-proactive-watch-status-line="true"')
+  expect(html).toContain('data-proactive-watch-action="run"')
+  expect(html).toContain('data-proactive-watch-more-btn="true"')
+  expect(html).toContain('更多设置')
+  // Zero confirmation banners and zero auto-inferred topic switch lists.
+  expect(html).not.toContain('data-proactive-watch-confirm-banner')
+  expect(html).not.toContain('data-proactive-watch-more="true"')
   expect(html).not.toContain('type="checkbox"')
   expect(html).not.toContain(' title="')
 })
 
-test('BotProactiveWatchSection defaults to compact summary when enabled, and reveals topics & opt-in sources when expanded', () => {
+test('BotProactiveWatchSection More settings exposes cadence, opt-in read-only sources, and optional mutes/keywords', () => {
   const enabledBot = {
     id: 'bot-1',
     paused: false,
@@ -169,7 +136,16 @@ test('BotProactiveWatchSection defaults to compact summary when enabled, and rev
       on: true,
       cadence: 'daily' as const,
       confirmedAt: 1_700_000_000_000,
-      topics: sampleTopics(),
+      topics: [
+        {
+          id: 'topic-custom-1',
+          title: 'WebGPU shader regressions',
+          kind: 'custom' as const,
+          query: 'WebGPU shader regressions',
+          fingerprints: { repos: [], domains: [], keywords: ['WebGPU'] },
+          enabled: true,
+        },
+      ],
       sources: {
         publicWeb: true,
         githubReadOnly: true,
@@ -191,44 +167,29 @@ test('BotProactiveWatchSection defaults to compact summary when enabled, and rev
     },
   ]
 
-  // Default active state: collapsed summary
-  const summaryHtml = renderToStaticMarkup(
+  const html = renderToStaticMarkup(
     <BotProactiveWatchSection
       bot={enabledBot}
       snapshot={sampleSnapshot()}
       connectors={connectors}
       onPatchConfig={() => {}}
+      initialMoreOpen={true}
+      initialExtrasOpen={true}
     />,
   )
-  expect(summaryHtml).toContain('data-proactive-watch-summary="true"')
-  expect(summaryHtml).toContain('data-proactive-watch-manage-btn="true"')
-  expect(summaryHtml).toContain('2 项')
-  expect(summaryHtml).toContain('网页 · GitHub')
-  expect(summaryHtml).not.toContain('data-proactive-watch-topic=')
-  expect(summaryHtml).not.toContain('type="checkbox"')
-
-  // Expanded management with sources open: topics + opt-in switches + budget + mutes
-  const expandedHtml = renderToStaticMarkup(
-    <BotProactiveWatchSection
-      bot={enabledBot}
-      snapshot={sampleSnapshot()}
-      connectors={connectors}
-      onPatchConfig={() => {}}
-      initialManageOpen={true}
-      initialSourcesOpen={true}
-    />,
-  )
-  expect(expandedHtml).toContain('data-proactive-watch-manage="true"')
-  expect(expandedHtml).toContain('data-proactive-watch-topic="topic-gh"')
-  expect(expandedHtml).toContain('data-proactive-watch-source="publicWeb"')
-  expect(expandedHtml).toContain('data-proactive-watch-source="githubReadOnly"')
-  expect(expandedHtml).toContain('data-proactive-watch-source="emailReadOnly"')
-  expect(expandedHtml).toContain('data-proactive-watch-private-connector="google-calendar"')
-  expect(expandedHtml).toContain('data-proactive-watch-budget="true"')
-  expect(expandedHtml).toContain('noisy.example.org')
-  expect(expandedHtml).not.toContain('type="checkbox"')
-  expect(expandedHtml).not.toContain(' title="')
-  expect(expandedHtml).not.toContain('data-klaus-tip')
+  expect(html).toContain('data-proactive-watch-more="true"')
+  expect(html).toContain('data-proactive-watch-cadence="daily"')
+  expect(html).toContain('data-proactive-watch-cadence="twice-daily"')
+  expect(html).toContain('data-proactive-watch-source="publicWeb"')
+  expect(html).toContain('data-proactive-watch-source="githubReadOnly"')
+  expect(html).toContain('data-proactive-watch-source="emailReadOnly"')
+  expect(html).toContain('data-proactive-watch-private-connector="google-calendar"')
+  expect(html).toContain('noisy.example.org')
+  expect(html).toContain('WebGPU shader regressions')
+  expect(html).toContain('data-proactive-watch-budget="true"')
+  expect(html).not.toContain('type="checkbox"')
+  expect(html).not.toContain(' title="')
+  expect(html).not.toContain('data-klaus-tip')
 })
 
 test('isInternalBotMemberOrLookSession hides proactive-watch ephemeral sessions', () => {

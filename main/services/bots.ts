@@ -1063,6 +1063,18 @@ export class BotsService {
           return [];
         }
       },
+      listRecentSessionTitles: botId => {
+        try {
+          return this.workerLifecycle.listWorkers(botId)
+            .slice()
+            .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+            .map(w => (w.title ?? '').trim())
+            .filter(title => title.length > 0)
+            .slice(0, 8);
+        } catch {
+          return [];
+        }
+      },
       listProjects: () => this.listProjectSummariesWithRemotes(),
       isChineseLocale: () => this.isChineseLocale(),
       disableProactiveWatch: async (botId, _reason) => {

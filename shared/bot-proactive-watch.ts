@@ -521,9 +521,10 @@ export function patchBotProactiveWatch(
   if (!patch) return base;
   const nextOn = typeof patch.on === 'boolean' ? patch.on : base.on;
   const nextCadence = isBotProactiveWatchCadence(patch.cadence) ? patch.cadence : base.cadence;
+  const becameActive = nextOn && !base.on;
   const nextConfirmedAt =
     patch.confirmedAt === undefined
-      ? base.confirmedAt
+      ? (becameActive ? (base.confirmedAt ?? Math.floor(now)) : base.confirmedAt)
       : (typeof patch.confirmedAt === 'number' && Number.isFinite(patch.confirmedAt) && patch.confirmedAt > 0
         ? Math.floor(patch.confirmedAt)
         : null);
@@ -534,10 +535,6 @@ export function patchBotProactiveWatch(
   const nextSources = patch.sources
     ? normalizeBotProactiveWatchSources({ ...base.sources, ...patch.sources })
     : base.sources;
-  const becameActive =
-    nextOn &&
-    nextConfirmedAt !== null &&
-    (!base.on || base.confirmedAt === null);
   const nextSince = becameActive ? Math.floor(now) : base.since;
   return {
     on: nextOn,
@@ -550,16 +547,13 @@ export function patchBotProactiveWatch(
 }
 
 /**
- * Proactive Watch only becomes eligible to run scheduled checks once it is
- * explicitly enabled, confirmed by the owner, and has at least one enabled topic.
+ * Proactive Watch activates immediately when enabled — topics are inferred
+ * automatically from projects, memory, recent sessions, and active items.
+ * Legacy configs persisted with `{ on: true, confirmedAt: null }` migrate
+ * seamlessly and become active without manual confirmation.
  */
 export function isBotProactiveWatchActive(config: BotProactiveWatchConfig | undefined): boolean {
-  const normalized = normalizeBotProactiveWatch(config);
-  return Boolean(
-    normalized.on &&
-    normalized.confirmedAt !== null &&
-    normalized.topics.some(topic => topic.enabled),
-  );
+  return normalizeBotProactiveWatch(config).on;
 }
 
 export function localDateKey(ts: number): string {
@@ -897,6 +891,7 @@ export interface WatchTopicExtractionInput {
     remoteUrl?: string | null;
   }>;
   activeItemTitles?: string[];
+  recentSessionTitles?: string[];
   isChinese?: boolean;
 }
 
@@ -1118,8 +1113,11 @@ export function extractCandidateWatchTopics(
     });
   }
 
-  // 5. Ecosystem / active-item signal to ensure 3-5 rich topics (prefer human-authored items without raw UUIDs)
-  const rawActiveItems = (input.activeItemTitles ?? []).map(t => t.trim()).filter(Boolean);
+  // 5. Ecosystem / active-item / recent-session signal to ensure 3-5 rich topics (prefer human-authored items without raw UUIDs)
+  const rawActiveItems = [
+    ...(input.activeItemTitles ?? []),
+    ...(input.recentSessionTitles ?? []),
+  ].map(t => t.trim()).filter(Boolean);
   const cleanFirstHint = rawActiveItems.find(raw => {
     CANONICAL_UUID_GLOBAL.lastIndex = 0;
     const hasUuid = CANONICAL_UUID_GLOBAL.test(raw);

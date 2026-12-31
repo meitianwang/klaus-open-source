@@ -143,7 +143,7 @@ function runReadOnlyGuard(args: {
   };
 }
 
-test('Guardrail #1: defaults OFF, requires explicit confirmation, and extracts 3-5 grounded topics with fingerprints', () => {
+test('Guardrail #1: defaults OFF, activates immediately on toggle with zero-config inference, and migrates legacy pendingConfirmation', async () => {
   const normalized = normalizeBotProactiveWatch(undefined);
   assert.equal(normalized.on, false);
   assert.equal(normalized.cadence, 'daily');
@@ -162,6 +162,7 @@ test('Guardrail #1: defaults OFF, requires explicit confirmation, and extracts 3
       { name: 'nova-desktop', path: '/tmp/nova-desktop', remoteUrl: 'git@github.com:acme/nova-desktop.git' },
     ],
     activeItemTitles: ['Fix macOS tray startup delay'],
+    recentSessionTitles: ['Investigate Electron GPU flicker'],
     isChinese: true,
   });
 
@@ -174,16 +175,73 @@ test('Guardrail #1: defaults OFF, requires explicit confirmation, and extracts 3
   assert.ok(mentionTopic);
   assert.ok(mentionTopic.fingerprints.domains.includes('nova-desktop.io'));
 
-  // Turning on WITHOUT confirmation must NOT activate scheduled scans.
-  const unconfirmed = patchBotProactiveWatch(normalized, { on: true, topics, confirmedAt: null }, 1_700_000_000_000);
-  assert.equal(isBotProactiveWatchActive(unconfirmed), false);
-  assert.equal(computeDueProactiveWatchSlot(unconfirmed, new Date(2026, 11, 31, 10, 0, 0).getTime()), null);
+  // Zero-config one-click toggle activates immediately even with empty `topics: []`.
+  const enabledAt = new Date(2026, 11, 30, 8, 0, 0).getTime();
+  const enabled = patchBotProactiveWatch(normalized, { on: true }, enabledAt);
+  assert.equal(isBotProactiveWatchActive(enabled), true);
+  assert.equal(enabled.since, enabledAt);
+  assert.equal(enabled.confirmedAt, enabledAt);
+  assert.ok(computeDueProactiveWatchSlot(enabled, new Date(2026, 11, 31, 10, 0, 0).getTime()) !== null);
 
-  // Confirming activates scheduled scans.
-  const confirmedAt = new Date(2026, 11, 30, 8, 0, 0).getTime();
-  const confirmed = patchBotProactiveWatch(unconfirmed, { on: true, confirmedAt }, confirmedAt);
-  assert.equal(isBotProactiveWatchActive(confirmed), true);
-  assert.ok(computeDueProactiveWatchSlot(confirmed, new Date(2026, 11, 31, 10, 0, 0).getTime()) !== null);
+  // Legacy persisted pendingConfirmation (`{ on: true, confirmedAt: null }`) migrates seamlessly.
+  const legacyPending = normalizeBotProactiveWatch({ on: true, confirmedAt: null, cadence: 'daily', topics: [] });
+  assert.equal(isBotProactiveWatchActive(legacyPending), true);
+  assert.ok(computeDueProactiveWatchSlot(legacyPending, new Date(2026, 11, 31, 10, 0, 0).getTime()) !== null);
+
+  // Autonomous runtime infers topics dynamically when `config.topics` is empty (and merges custom extras & respects mutes).
+  const root = makeTempDir('klaus-pw-zeroconfig-');
+  try {
+    const bot = makeBotDetail(root, {
+      proactiveWatch: {
+        on: true,
+        cadence: 'daily',
+        confirmedAt: enabledAt,
+        topics: [
+          {
+            id: 'topic-custom-1',
+            title: 'WebGPU shader regressions',
+            kind: 'custom',
+            query: 'WebGPU shader regressions',
+            fingerprints: { repos: [], domains: [], keywords: ['WebGPU'] },
+            enabled: true,
+          },
+        ],
+        sources: { publicWeb: true, githubReadOnly: true, emailReadOnly: false, privateConnectors: [] },
+      },
+    });
+    let probedTopicIds: string[] = [];
+    const service = new BotProactiveWatchService({
+      listBots: () => [bot],
+      getBot: id => (id === bot.id ? bot : null),
+      readBotMemory: () => 'Shipping https://github.com/acme/nova-desktop on https://nova-desktop.io',
+      listProjects: () => [
+        { name: 'nova-desktop', path: '/tmp/nova-desktop', remoteUrl: 'git@github.com:acme/nova-desktop.git' },
+      ],
+      listRecentSessionTitles: () => ['macOS menu bar refresh'],
+      disableProactiveWatch: () => {},
+      notifyAutoDisabled: () => {},
+      deliverFindingsToHome: async () => {},
+      sessions: {
+        newSession: async () => ({ id: 'pw-zc-1' }),
+      },
+      cheapProbe: async ctx => {
+        probedTopicIds = ctx.enabledTopics.map(t => t.id);
+        return { candidates: [], requiresSessionSearch: false };
+      },
+    });
+
+    // Mute one inferred topic to verify negative feedback filters it out automatically.
+    service.muteForBot(bot.id, { kind: 'topic', value: 'topic-release-feedback', label: 'Release feedback' });
+
+    const res = await service.runNow(bot.id);
+    assert.equal(res.ok, true);
+    assert.equal(res.started, true);
+    assert.ok(probedTopicIds.includes('topic-github-issues'), 'inferred GitHub topic should be probed automatically');
+    assert.ok(probedTopicIds.includes('topic-custom-1'), 'optional user custom keyword should be merged');
+    assert.equal(probedTopicIds.includes('topic-release-feedback'), false, 'muted topic must be skipped');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('Anti-false-positive fingerprinting rejects unrelated namesake collisions and respects excludeKeywords', () => {

@@ -174,6 +174,7 @@ export interface BotProactiveWatchServiceDeps {
   getBot(botId: string): BotDetail | null;
   readBotMemory(botId: string): string;
   listActiveItemTitles?(botId: string): string[];
+  listRecentSessionTitles?(botId: string): string[];
   listProjects?(): Array<{ name: string; path: string; remoteUrl?: string | null }>;
   isChineseLocale?(): boolean;
   disableProactiveWatch(botId: string, reason: string): Promise<void> | void;
@@ -227,6 +228,7 @@ interface ActiveWatchRun {
   startedAt: number;
   abortController: AbortController;
   sessionId: string | null;
+  effectiveTopics: BotProactiveWatchTopic[];
   reportedFindings: BotProactiveWatchFinding[];
   reportCalled: boolean;
   stoppedByUser: boolean;
@@ -407,6 +409,7 @@ function buildHomeDeliveryPrompt(args: {
         ? '对于待跟进条目，请保留可复制的引用块回复草稿，并明确注明「未发送，仅供你复制或确认」。'
         : '本次仅为正面动态汇报，请简明呈现即可，无需催促主人。',
       '严格红线：绝不要自动回复/发送任何评论、邮件或外发消息；绝不要修改任何代码仓库；绝不要写入 MEMORY.md；绝不要自动创建新会话或子任务，除非主人后续明确回复确认。',
+      '负反馈静音：如果主人回复表示对某类动态不感兴趣或「以后别推这类内容」，请直接调用静音接口将该主题或来源域名静音 30 天。',
     ]
     : [
       'Present these findings clearly and concisely to the owner in Markdown, preserving source links.',
@@ -414,6 +417,7 @@ function buildHomeDeliveryPrompt(args: {
         ? 'For action items, keep the copyable blockquote reply draft and state explicitly that it has NOT been sent and is only for the owner to copy or confirm.'
         : 'These are routine positive updates; share them briefly without demanding action.',
       'Hard safety line: NEVER auto-send any comment, reply, email, or outbound message; NEVER modify any repository; NEVER write to MEMORY.md; NEVER create threads or sub-tasks unless the owner explicitly confirms afterward.',
+      'Negative feedback: If the owner replies that they are not interested in similar updates, mute that topic or domain for 30 days.',
     ];
 
   return [
@@ -773,6 +777,7 @@ export class BotProactiveWatchService {
     const memoryMarkdown = this.deps.readBotMemory(bot.id);
     const projects = this.deps.listProjects?.() ?? [];
     const activeItemTitles = this.deps.listActiveItemTitles?.(bot.id) ?? [];
+    const recentSessionTitles = this.deps.listRecentSessionTitles?.(bot.id) ?? [];
     const topics = extractCandidateWatchTopics({
       botName: bot.name,
       botDescription: bot.description,
@@ -780,9 +785,54 @@ export class BotProactiveWatchService {
       memoryMarkdown,
       projects,
       activeItemTitles,
+      recentSessionTitles,
       isChinese: this.deps.isChineseLocale?.() ?? false,
     });
     return { botId: bot.id, topics };
+  }
+
+  /**
+   * Resolves the effective watch topics for a run.
+   *
+   * Zero-config mode (default): when the Bot has no explicit non-custom topics
+   * saved, infer fresh topics dynamically from live projects/repos, MEMORY.md,
+   * active items, and recent sessions, then merge any optional user-added
+   * `custom` keywords on top.
+   *
+   * Explicit/legacy mode: if explicit non-custom topics were saved, honor their
+   * enabled entries along with any enabled custom topics.
+   *
+   * Active 30-day topic mutes are always excluded.
+   */
+  resolveEffectiveTopics(
+    bot: BotDetail,
+    config: BotProactiveWatchConfig,
+    activeMutes: readonly BotProactiveWatchMuteEntry[],
+    now: number,
+  ): BotProactiveWatchTopic[] {
+    const explicitNonCustom = config.topics.filter(t => t.kind !== 'custom');
+    const enabledCustom = config.topics.filter(t => t.kind === 'custom' && t.enabled);
+
+    let candidates: BotProactiveWatchTopic[];
+    if (explicitNonCustom.length > 0) {
+      candidates = config.topics.filter(t => t.enabled);
+    } else {
+      const inferred = this.suggestTopicsForBot(bot.id).topics;
+      const seenIds = new Set<string>();
+      const seenTitles = new Set<string>();
+      candidates = [];
+      for (const topic of [...inferred, ...enabledCustom]) {
+        const titleKey = topic.title.trim().toLowerCase();
+        if (!topic.enabled || seenIds.has(topic.id) || seenTitles.has(titleKey)) continue;
+        seenIds.add(topic.id);
+        seenTitles.add(titleKey);
+        candidates.push(topic);
+      }
+    }
+
+    return candidates.filter(
+      topic => !isProactiveWatchMuted(activeMutes, { topicId: topic.id }, now),
+    );
   }
 
   snapshotForBot(botId: string): BotProactiveWatchSnapshot {
@@ -870,8 +920,7 @@ export class BotProactiveWatchService {
     }
 
     const now = this.nowFn();
-    const config = normalizeBotProactiveWatch(bot.proactiveWatch);
-    const topicById = new Map(config.topics.filter(t => t.enabled).map(t => [t.id, t]));
+    const topicById = new Map(run.effectiveTopics.map(t => [t.id, t]));
     const rawList = Array.isArray(rawArgs.findings) ? rawArgs.findings : [];
     const accepted: BotProactiveWatchFinding[] = [];
     let rejectedFingerprint = 0;
@@ -966,7 +1015,10 @@ export class BotProactiveWatchService {
       };
     }
     const config = normalizeBotProactiveWatch(bot.proactiveWatch);
-    const enabledTopics = config.topics.filter(t => t.enabled);
+    const now = this.nowFn();
+    const ledger = loadLedger(bot.botDir, now);
+    const activeMutes = ledger.mutes.filter(m => m.expiresAt > now);
+    const enabledTopics = this.resolveEffectiveTopics(bot, config, activeMutes, now);
     if (enabledTopics.length === 0) {
       return {
         ok: false,
@@ -1051,6 +1103,7 @@ export class BotProactiveWatchService {
       startedAt,
       abortController,
       sessionId: null,
+      effectiveTopics: [],
       reportedFindings: [],
       reportCalled: false,
       stoppedByUser: false,
@@ -1078,9 +1131,8 @@ export class BotProactiveWatchService {
     try {
       const ledger = loadLedger(bot.botDir, startedAt);
       const activeMutes = ledger.mutes.filter(m => m.expiresAt > startedAt);
-      const enabledTopics = config.topics.filter(
-        t => t.enabled && !isProactiveWatchMuted(activeMutes, { topicId: t.id }, startedAt),
-      );
+      const enabledTopics = this.resolveEffectiveTopics(bot, config, activeMutes, startedAt);
+      run.effectiveTopics = enabledTopics;
 
       if (enabledTopics.length === 0) {
         this.recordQuietRun(bot, ledger, run, {
