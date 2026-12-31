@@ -151,6 +151,7 @@ import diceFiveSvg from '@phosphor-icons/core/assets/regular/dice-five.svg?raw'
 import userSquareSvg from '@phosphor-icons/core/assets/regular/user-square.svg?raw'
 import bookOpenSvg from '@phosphor-icons/core/assets/regular/book-open.svg?raw'
 import bellSvg from '@phosphor-icons/core/assets/regular/bell.svg?raw'
+import bellSlashSvg from '@phosphor-icons/core/assets/regular/bell-slash.svg?raw'
 import pulseSvg from '@phosphor-icons/core/assets/regular/pulse.svg?raw'
 import plugSvg from '@phosphor-icons/core/assets/regular/plug.svg?raw'
 import userCheckSvg from '@phosphor-icons/core/assets/regular/user-check.svg?raw'
@@ -482,6 +483,7 @@ export const LIBRARY: Record<string, string> = {
   'browser-history-more': shell(dotsThreeSvg, { size: 16 }),
   'browser-history-favicon': shell(globeSvg),
   'tool-bell': shell(bellSvg, { cls: 'tool-item-icon' }),
+  'bell-slash': shell(bellSlashSvg),
   'tool-monitor': shell(pulseSvg, { cls: 'tool-item-icon' }),
   'tool-worktree': shell(gitBranchSvg, { cls: 'tool-item-icon' }),
   'tool-mcp-plug': shell(plugSvg, { cls: 'tool-item-icon' }),

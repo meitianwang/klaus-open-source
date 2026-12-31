@@ -327,11 +327,64 @@ function cleanStringList(raw: unknown, maxItems: number, maxLen: number, lowerca
   return out;
 }
 
+const CANONICAL_UUID_GLOBAL = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const CANONICAL_UUID_EXACT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const OPAQUE_HEX_EXACT = /^[0-9a-f]{24,}$/i;
+const OPAQUE_WORKTREE_SLUG = /^[a-z0-9._-]+-\d{8}-\d{6}-[0-9a-f]{6,}$/i;
+const OPAQUE_PREFIXED_ID = /^(?:bot|ws|session|thread|item|run|worktree|wt)[-_][0-9a-f]{6,}(?:-[0-9a-f]{4,})*$/i;
+
+/**
+ * Returns true when a folder name, project ID, or token looks like an internal
+ * opaque identifier (UUID, long hex hash, worktree slug, or internal ID) that
+ * must never be exposed to users as a readable topic title or project name.
+ */
+export function isOpaqueWatchIdentifier(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  return (
+    CANONICAL_UUID_EXACT.test(trimmed) ||
+    OPAQUE_HEX_EXACT.test(trimmed) ||
+    OPAQUE_WORKTREE_SLUG.test(trimmed) ||
+    OPAQUE_PREFIXED_ID.test(trimmed)
+  );
+}
+
+/**
+ * Strips or replaces bare UUIDs inside a topic title or search query with a
+ * readable fallback label so internal IDs never leak into watch UI or probes.
+ */
+export function sanitizeProactiveWatchText(raw: string, fallbackLabel?: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (!CANONICAL_UUID_GLOBAL.test(trimmed)) {
+    CANONICAL_UUID_GLOBAL.lastIndex = 0;
+    return trimmed;
+  }
+  CANONICAL_UUID_GLOBAL.lastIndex = 0;
+  const cleanFallback = fallbackLabel && !isOpaqueWatchIdentifier(fallbackLabel)
+    ? fallbackLabel.trim()
+    : '';
+  let replaced = trimmed.replace(CANONICAL_UUID_GLOBAL, cleanFallback);
+  if (cleanFallback) {
+    const escaped = cleanFallback.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    replaced = replaced.replace(new RegExp(`(${escaped})(?:\\s+\\1)+`, 'gi'), '$1');
+  }
+  replaced = replaced
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s:：·—-]+/, '')
+    .replace(/[\s:：·—-]+$/, '')
+    .trim();
+  return replaced || cleanFallback;
+}
+
 export function normalizeRepoSlug(raw: string): string | null {
   const trimmed = raw.trim().replace(/^https?:\/\/(?:www\.)?github\.com\//i, '').replace(/\.git$/i, '');
   const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:$|[/?#])/.exec(trimmed);
   if (!match) return null;
-  return `${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
+  const owner = match[1]!.toLowerCase();
+  const repo = match[2]!.toLowerCase();
+  if (isOpaqueWatchIdentifier(owner) || isOpaqueWatchIdentifier(repo)) return null;
+  return `${owner}/${repo}`;
 }
 
 export function normalizeDomainHost(raw: string): string | null {
@@ -352,22 +405,33 @@ export function normalizeDomainHost(raw: string): string | null {
 export function normalizeBotProactiveWatchTopic(raw: unknown, index = 0): BotProactiveWatchTopic | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, BOT_PROACTIVE_WATCH_LIMITS.maxTitleChars) : '';
-  const query = typeof obj.query === 'string' ? obj.query.trim().slice(0, BOT_PROACTIVE_WATCH_LIMITS.maxQueryChars) : '';
-  if (!title || !query) return null;
+  const rawTitle = typeof obj.title === 'string' ? obj.title.trim() : '';
+  const rawQuery = typeof obj.query === 'string' ? obj.query.trim() : '';
+  if (!rawTitle || !rawQuery) return null;
   const rawId = typeof obj.id === 'string' ? obj.id.trim().slice(0, 64) : '';
   const id = rawId || `topic-${index + 1}`;
   const kind = isBotProactiveWatchTopicKind(obj.kind) ? obj.kind : 'custom';
   const rawFp = (obj.fingerprints && typeof obj.fingerprints === 'object' && !Array.isArray(obj.fingerprints))
     ? (obj.fingerprints as Record<string, unknown>)
     : {};
-  const repos = cleanStringList(rawFp.repos, 8, 120, true)
-    .map(normalizeRepoSlug)
-    .filter((v): v is string => v !== null);
-  const domains = cleanStringList(rawFp.domains, 8, 120, true)
-    .map(normalizeDomainHost)
-    .filter((v): v is string => v !== null);
-  const keywords = cleanStringList(rawFp.keywords, 12, 64, false);
+  const repos = [...new Set(
+    cleanStringList(rawFp.repos, 8, 120, true)
+      .map(normalizeRepoSlug)
+      .filter((v): v is string => v !== null),
+  )];
+  const domains = [...new Set(
+    cleanStringList(rawFp.domains, 8, 120, true)
+      .map(normalizeDomainHost)
+      .filter((v): v is string => v !== null),
+  )];
+  const fallbackLabel = (repos[0]?.split('/')[1] ?? domains[0] ?? '').trim();
+  const title = sanitizeProactiveWatchText(rawTitle, fallbackLabel).slice(0, BOT_PROACTIVE_WATCH_LIMITS.maxTitleChars);
+  const query = sanitizeProactiveWatchText(rawQuery, fallbackLabel).slice(0, BOT_PROACTIVE_WATCH_LIMITS.maxQueryChars);
+  if (!title || !query) return null;
+  const keywords = cleanStringList(rawFp.keywords, 12, 64, false)
+    .map(kw => sanitizeProactiveWatchText(kw, fallbackLabel))
+    .filter(kw => kw.length > 0 && !isOpaqueWatchIdentifier(kw));
+  const dedupedKeywords = cleanStringList(keywords, 12, 64, false);
   const excludeKeywords = cleanStringList(rawFp.excludeKeywords, 12, 64, false);
   return {
     id,
@@ -375,9 +439,9 @@ export function normalizeBotProactiveWatchTopic(raw: unknown, index = 0): BotPro
     kind,
     query,
     fingerprints: {
-      repos: [...new Set(repos)],
-      domains: [...new Set(domains)],
-      keywords,
+      repos,
+      domains,
+      keywords: dedupedKeywords,
       ...(excludeKeywords.length > 0 ? { excludeKeywords } : {}),
     },
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : true,
@@ -901,44 +965,83 @@ function extractReleaseVersions(text: string): string[] {
   return found;
 }
 
+function resolveReadableProjectName(
+  project: { name: string; path: string; remoteUrl?: string | null },
+): { name: string; repoSlug: string | null } | null {
+  const repoSlug = project.remoteUrl ? normalizeRepoSlug(project.remoteUrl) : null;
+  const rawName = project.name.trim();
+  if (rawName && !isOpaqueWatchIdentifier(rawName)) {
+    return { name: rawName, repoSlug };
+  }
+  const fromRemote = repoSlug ? repoSlug.split('/')[1] ?? '' : '';
+  if (fromRemote && !isOpaqueWatchIdentifier(fromRemote)) {
+    return { name: fromRemote, repoSlug };
+  }
+  return null;
+}
+
+function selectPrimaryBoundRepo(projectName: string, repos: readonly string[]): string | null {
+  if (repos.length === 0) return null;
+  const normalizedTarget = projectName.trim().toLowerCase();
+  const matched = repos.find(slug => slug.split('/')[1]?.toLowerCase() === normalizedTarget);
+  return matched ?? repos[0] ?? null;
+}
+
 /**
  * Extracts 3-5 grounded watch topic candidates from MEMORY.md, active projects,
- * SOUL.md, and tracked items, binding repository slugs and official domains to
- * prevent namesake false positives.
+ * SOUL.md, and tracked items, binding scoped repository slugs and official
+ * domains per topic while filtering out opaque IDs.
  */
 export function extractCandidateWatchTopics(
   input: WatchTopicExtractionInput,
 ): BotProactiveWatchTopic[] {
   const zh = input.isChinese === true;
+  const resolvedProjects = (input.projects ?? [])
+    .map(resolveReadableProjectName)
+    .filter((entry): entry is { name: string; repoSlug: string | null } => entry !== null);
+
   const corpus = [
     input.memoryMarkdown ?? '',
     input.soulMarkdown ?? '',
     input.botDescription ?? '',
-    ...(input.projects ?? []).map(p => `${p.name} ${p.remoteUrl ?? ''}`),
+    ...resolvedProjects.map(p => `${p.name} ${p.repoSlug ?? ''}`),
+    ...(input.projects ?? []).map(p => p.remoteUrl ?? ''),
     ...(input.activeItemTitles ?? []),
   ].join('\n');
 
   const repos = extractReposFromText(corpus).slice(0, 4);
   const domains = extractDomainsFromText(corpus).slice(0, 4);
   const versions = extractReleaseVersions(corpus);
+  const preferredProject =
+    resolvedProjects.find(p => p.repoSlug !== null)
+    ?? resolvedProjects[0]
+    ?? null;
+  const cleanBotName = !isOpaqueWatchIdentifier(input.botName) ? input.botName.trim() : '';
   const primaryProjectName =
-    input.projects?.find(p => p.name.trim())?.name.trim()
+    preferredProject?.name
     || (repos[0] ? repos[0].split('/')[1]! : '')
-    || input.botName.trim()
+    || cleanBotName
+    || domains[0]
     || 'Project';
+  const primaryBoundRepo =
+    preferredProject?.repoSlug
+    ?? selectPrimaryBoundRepo(primaryProjectName, repos);
 
   const topics: BotProactiveWatchTopic[] = [];
   const seenTitles = new Set<string>();
   const pushTopic = (topic: BotProactiveWatchTopic) => {
-    const key = topic.title.toLowerCase();
+    const normalized = normalizeBotProactiveWatchTopic(topic, topics.length);
+    if (!normalized) return;
+    const key = normalized.title.toLowerCase();
     if (seenTitles.has(key) || topics.length >= BOT_PROACTIVE_WATCH_LIMITS.maxSuggestedTopics) return;
     seenTitles.add(key);
-    topics.push(topic);
+    topics.push(normalized);
   };
 
-  // 1. Primary GitHub repository open issues & PRs
+  // 1. Primary GitHub repository open issues & PRs (scoped strictly to primaryRepo)
   if (repos.length > 0) {
-    const primaryRepo = repos[0]!;
+    const primaryRepo = primaryBoundRepo ?? repos[0]!;
+    const primaryShort = primaryRepo.split('/')[1] ?? primaryRepo;
     pushTopic({
       id: 'topic-github-issues',
       title: zh
@@ -947,15 +1050,15 @@ export function extractCandidateWatchTopics(
       kind: 'github_repo',
       query: `${primaryRepo} open issues pull requests`,
       fingerprints: {
-        repos: repos.slice(0, 2),
+        repos: [primaryRepo],
         domains: [],
-        keywords: [primaryRepo, primaryProjectName].filter(Boolean),
+        keywords: cleanStringList([primaryRepo, primaryShort], 4, 64, false),
       },
       enabled: true,
     });
   }
 
-  // 2. Product / project external coverage & community mentions (bound to domains/repos)
+  // 2. Product / project external coverage & community mentions (bound to primary project)
   pushTopic({
     id: 'topic-product-mentions',
     title: zh
@@ -963,22 +1066,22 @@ export function extractCandidateWatchTopics(
       : `${primaryProjectName} coverage & community mentions`,
     kind: 'product_mention',
     query: domains[0]
-      ? `"${primaryProjectName}" (${domains[0]} OR ${repos[0] ?? 'release'})`
-      : `"${primaryProjectName}" ${repos[0] ?? 'software review release'}`,
+      ? `"${primaryProjectName}" (${domains[0]} OR ${primaryBoundRepo ?? 'release'})`
+      : `"${primaryProjectName}" ${primaryBoundRepo ?? 'software review release'}`,
     fingerprints: {
-      repos: repos.slice(0, 2),
-      domains: domains.slice(0, 3),
-      keywords: [
-        ...(domains.slice(0, 2)),
-        ...(repos.slice(0, 1)),
-        ...(versions.slice(0, 2)),
+      repos: primaryBoundRepo ? [primaryBoundRepo] : [],
+      domains: domains.slice(0, 2),
+      keywords: cleanStringList([
         primaryProjectName,
-      ].filter(Boolean),
+        ...domains.slice(0, 2),
+        ...(primaryBoundRepo ? [primaryBoundRepo] : []),
+        ...versions.slice(0, 1),
+      ], 6, 64, false),
     },
     enabled: true,
   });
 
-  // 3. Release feedback & version issues
+  // 3. Release feedback & version issues (bound to primary project)
   pushTopic({
     id: 'topic-release-feedback',
     title: zh
@@ -989,34 +1092,43 @@ export function extractCandidateWatchTopics(
       ? `"${primaryProjectName}" ${versions[0]} feedback bug issue`
       : `"${primaryProjectName}" latest release feedback issue`,
     fingerprints: {
-      repos: repos.slice(0, 2),
-      domains: domains.slice(0, 2),
-      keywords: [...versions.slice(0, 3), primaryProjectName].filter(Boolean),
+      repos: primaryBoundRepo ? [primaryBoundRepo] : [],
+      domains: domains.slice(0, 1),
+      keywords: cleanStringList([...versions.slice(0, 2), primaryProjectName], 5, 64, false),
     },
     enabled: true,
   });
 
-  // 4. Secondary GitHub repo if present
-  if (repos.length >= 2) {
-    const secondRepo = repos[1]!;
+  // 4. Secondary GitHub repo if present (scoped strictly to that second repo)
+  const secondaryRepo = repos.find(r => r !== (primaryBoundRepo ?? repos[0]));
+  if (secondaryRepo) {
     pushTopic({
       id: 'topic-github-secondary',
       title: zh
-        ? `${secondRepo} 仓库动态与讨论`
-        : `${secondRepo} repository issues & discussions`,
+        ? `${secondaryRepo} 仓库动态与讨论`
+        : `${secondaryRepo} repository issues & discussions`,
       kind: 'github_repo',
-      query: `${secondRepo} open issues discussions`,
+      query: `${secondaryRepo} open issues discussions`,
       fingerprints: {
-        repos: [secondRepo],
+        repos: [secondaryRepo],
         domains: [],
-        keywords: [secondRepo],
+        keywords: [secondaryRepo],
       },
       enabled: true,
     });
   }
 
-  // 5. Ecosystem / active-item signal to ensure 3-5 rich topics
-  const activeHint = (input.activeItemTitles ?? []).find(t => t.trim().length >= 4)?.trim();
+  // 5. Ecosystem / active-item signal to ensure 3-5 rich topics (prefer human-authored items without raw UUIDs)
+  const rawActiveItems = (input.activeItemTitles ?? []).map(t => t.trim()).filter(Boolean);
+  const cleanFirstHint = rawActiveItems.find(raw => {
+    CANONICAL_UUID_GLOBAL.lastIndex = 0;
+    const hasUuid = CANONICAL_UUID_GLOBAL.test(raw);
+    CANONICAL_UUID_GLOBAL.lastIndex = 0;
+    return !hasUuid && raw.length >= 4 && !isOpaqueWatchIdentifier(raw);
+  });
+  const activeHint = cleanFirstHint ?? rawActiveItems
+    .map(raw => sanitizeProactiveWatchText(raw))
+    .find(clean => clean.length >= 4 && !isOpaqueWatchIdentifier(clean));
   if (topics.length < BOT_PROACTIVE_WATCH_LIMITS.minSuggestedTopics || activeHint) {
     pushTopic({
       id: 'topic-ecosystem-updates',
@@ -1028,9 +1140,9 @@ export function extractCandidateWatchTopics(
         ? `${primaryProjectName} ${activeHint.slice(0, 80)}`
         : `${primaryProjectName} ecosystem updates changelog`,
       fingerprints: {
-        repos: repos.slice(0, 2),
-        domains: domains.slice(0, 2),
-        keywords: [primaryProjectName, ...(activeHint ? [activeHint.slice(0, 32)] : [])].filter(Boolean),
+        repos: primaryBoundRepo ? [primaryBoundRepo] : [],
+        domains: domains.slice(0, 1),
+        keywords: cleanStringList([primaryProjectName, ...(activeHint ? [activeHint.slice(0, 32)] : [])], 5, 64, false),
       },
       enabled: true,
     });

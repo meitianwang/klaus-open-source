@@ -3437,6 +3437,32 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         return path.trim() ? [path.trim()] : [];
       });
     },
+    projectEntries: () => {
+      const entries: Array<{ path: string; label?: string }> = [];
+      const seen = new Set<string>();
+      const push = (path: string, label?: string) => {
+        const cleanPath = path.trim();
+        if (!cleanPath || seen.has(cleanPath)) return;
+        seen.add(cleanPath);
+        const cleanLabel = label?.trim();
+        entries.push(cleanLabel ? { path: cleanPath, label: cleanLabel } : { path: cleanPath });
+      };
+      const roots = object(workspaces.projectsList())?.roots;
+      if (Array.isArray(roots)) {
+        for (const entry of roots) {
+          const row = object(entry);
+          const path = typeof row?.path === 'string' ? row.path : '';
+          const label = typeof row?.label === 'string' ? row.label : undefined;
+          push(path, label);
+        }
+      }
+      for (const item of workspaces.listUnifiedProjects()) {
+        for (const rootPath of item.roots) {
+          push(rootPath, item.kind === 'root' ? item.name : undefined);
+        }
+      }
+      return entries;
+    },
     projectsSummary: () => {
       const roots = object(workspaces.projectsList())?.roots;
       const rows = Array.isArray(roots) ? roots : [];

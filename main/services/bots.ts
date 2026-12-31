@@ -31,6 +31,7 @@ import {
   isBotItemStatus,
   isBotTone,
   isConnectorAuthorizedForProactiveWatch,
+  isOpaqueWatchIdentifier,
   isRemoteWorkerHostId,
   isSafeBotAvatarFilename,
   normalizeBotIdArray,
@@ -41,6 +42,7 @@ import {
   normalizeBotSkills,
   normalizeBotStandingRules,
   normalizeBotTidyUp,
+  normalizeRepoSlug,
   normalizeStoredBotThinkingLevel,
   normalizeStoredBotWorkerModel,
   normalizeWorkerHostId,
@@ -399,6 +401,7 @@ export interface BotsServiceDeps {
     thinkingLevel?: string | null,
   ) => Promise<string | { selection: string; supportedThinkingLevels?: string[] }>;
   projectRoots?: () => string[];
+  projectEntries?: () => Array<{ path: string; label?: string }>;
   projectsSummary?: () => Promise<string> | string;
   cronStore?: {
     listTasks(): JsonObject[];
@@ -6379,23 +6382,98 @@ export class BotsService {
     };
   }
 
-  private listProjectSummariesWithRemotes(): Array<{ name: string; path: string; remoteUrl?: string | null }> {
-    const roots = this.deps.projectRoots?.() ?? [];
-    return roots.slice(0, 12).map(rootPath => {
-      const name = basename(rootPath) || rootPath;
-      let remoteUrl: string | null = null;
-      try {
-        const gitConfigPath = join(rootPath, '.git', 'config');
-        if (existsSync(gitConfigPath)) {
-          const text = readFileSync(gitConfigPath, 'utf8');
-          const match = /\[remote "origin"\][\s\S]*?url\s*=\s*([^\r\n]+)/i.exec(text);
-          if (match?.[1]) remoteUrl = match[1].trim();
+  private readGitOriginRemoteUrl(rootPath: string): string | null {
+    try {
+      const dotGit = join(rootPath, '.git');
+      if (!existsSync(dotGit)) return null;
+      let configPath = join(dotGit, 'config');
+      if (statSync(dotGit).isFile()) {
+        const pointer = readFileSync(dotGit, 'utf8');
+        const gitDirMatch = /^gitdir:\s*(.+)$/im.exec(pointer);
+        if (!gitDirMatch?.[1]) return null;
+        const resolvedGitDir = resolve(rootPath, gitDirMatch[1].trim());
+        const commonDirFile = join(resolvedGitDir, 'commondir');
+        if (existsSync(commonDirFile)) {
+          const relCommon = readFileSync(commonDirFile, 'utf8').trim();
+          const candidate = join(resolve(resolvedGitDir, relCommon), 'config');
+          if (existsSync(candidate)) configPath = candidate;
+          else configPath = join(resolvedGitDir, 'config');
+        } else {
+          configPath = join(resolvedGitDir, 'config');
         }
-      } catch {
-        // Ignore unreadable git config.
       }
-      return { name, path: rootPath, remoteUrl };
-    });
+      if (!existsSync(configPath)) return null;
+      const text = readFileSync(configPath, 'utf8');
+      const match = /\[remote "origin"\][\s\S]*?url\s*=\s*([^\r\n]+)/i.exec(text);
+      return match?.[1] ? match[1].trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private readManifestProjectName(rootPath: string): string | null {
+    try {
+      const pkgPath = join(rootPath, 'package.json');
+      if (existsSync(pkgPath)) {
+        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown };
+        if (typeof parsed.name === 'string') {
+          const clean = parsed.name.trim().replace(/^@[^/]+\//, '');
+          if (clean && !isOpaqueWatchIdentifier(clean)) return clean;
+        }
+      }
+    } catch {
+      // Ignore unreadable package.json.
+    }
+    try {
+      const cargoPath = join(rootPath, 'Cargo.toml');
+      if (existsSync(cargoPath)) {
+        const text = readFileSync(cargoPath, 'utf8');
+        const pkgSection = /\[package\][\s\S]*?(?=\n\[|$)/.exec(text)?.[0] ?? '';
+        const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(pkgSection);
+        if (nameMatch?.[1] && !isOpaqueWatchIdentifier(nameMatch[1])) {
+          return nameMatch[1].trim();
+        }
+      }
+    } catch {
+      // Ignore unreadable Cargo.toml.
+    }
+    return null;
+  }
+
+  private listProjectSummariesWithRemotes(): Array<{ name: string; path: string; remoteUrl?: string | null }> {
+    const rawEntries: Array<{ path: string; label?: string }> = this.deps.projectEntries
+      ? this.deps.projectEntries()
+      : (this.deps.projectRoots?.() ?? []).map(path => ({ path }));
+    const resolvedConfigRoot = resolve(this.deps.configRoot);
+    const configPrefix = resolvedConfigRoot.endsWith(sep) ? resolvedConfigRoot : `${resolvedConfigRoot}${sep}`;
+    const results: Array<{ name: string; path: string; remoteUrl?: string | null }> = [];
+    const seenPaths = new Set<string>();
+
+    for (const entry of rawEntries) {
+      const rootPath = entry.path.trim();
+      if (!rootPath || rootPath.startsWith('ssh://')) continue;
+      const canonical = resolve(rootPath);
+      if (seenPaths.has(canonical)) continue;
+      seenPaths.add(canonical);
+      // Never derive watch topics from internal scratch/session/bot directories under configRoot.
+      if (canonical === resolvedConfigRoot || canonical.startsWith(configPrefix)) continue;
+
+      const remoteUrl = this.readGitOriginRemoteUrl(rootPath);
+      const repoName = remoteUrl ? (normalizeRepoSlug(remoteUrl)?.split('/')[1] ?? '') : '';
+      const rawLabel = typeof entry.label === 'string' ? entry.label.trim() : '';
+      const rawBase = basename(rootPath).trim();
+      const resolvedName =
+        (rawLabel && !isOpaqueWatchIdentifier(rawLabel) ? rawLabel : '')
+        || (repoName && !isOpaqueWatchIdentifier(repoName) ? repoName : '')
+        || (rawBase && !isOpaqueWatchIdentifier(rawBase) ? rawBase : '')
+        || this.readManifestProjectName(rootPath)
+        || '';
+      if (!resolvedName) continue;
+
+      results.push({ name: resolvedName, path: rootPath, remoteUrl });
+      if (results.length >= 12) break;
+    }
+    return results;
   }
 
   suggestProactiveWatchTopics(raw: Json): BotProactiveWatchSuggestTopicsResult {

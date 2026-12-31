@@ -14,10 +14,13 @@ import {
   extractGitHubRepoRef,
   isBotProactiveWatchActive,
   isConnectorAuthorizedForProactiveWatch,
+  isOpaqueWatchIdentifier,
   matchesTopicFingerprints,
   normalizeBotProactiveWatch,
+  normalizeBotProactiveWatchTopic,
   normalizeWatchUrl,
   patchBotProactiveWatch,
+  sanitizeProactiveWatchText,
   type BotProactiveWatchTopic,
 } from '../shared/bot-proactive-watch';
 import {
@@ -840,6 +843,107 @@ test('Guardrail #6: physical read-only sandbox guard blocks writes, MEMORY.md ed
     ], false);
     assert.match(enMd, /not sent/i);
     assert.match(enMd, /^> Thanks! Could you share your crash log\?$/m);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Topic extraction & normalization eliminate bare UUIDs and scope fingerprints per topic', async () => {
+  const uuid = '79e7b346-b827-4299-8236-c43a023a4dcb';
+  assert.equal(isOpaqueWatchIdentifier(uuid), true);
+  assert.equal(isOpaqueWatchIdentifier('klaus-20261231-113353-c511bf60'), true);
+  assert.equal(isOpaqueWatchIdentifier('widget-app'), false);
+  assert.equal(isOpaqueWatchIdentifier('widget-cli'), false);
+
+  // 1. Extraction with UUID-named project folder must resolve readable names and NEVER emit raw UUIDs.
+  const topics = extractCandidateWatchTopics({
+    botName: 'Project Dev Bot',
+    memoryMarkdown: [
+      'Repositories: https://github.com/acme/widget-app and https://github.com/acme/widget-cli',
+      'Portal: https://widget-app.dev — release v2.1.0',
+    ].join('\n'),
+    projects: [
+      { name: uuid, path: `/tmp/${uuid}`, remoteUrl: null },
+      { name: 'widget-app', path: '/tmp/widget-app', remoteUrl: 'git@github.com:acme/widget-app.git' },
+      { name: 'widget-cli', path: '/tmp/widget-cli', remoteUrl: 'git@github.com:acme/widget-cli.git' },
+    ],
+    activeItemTitles: [`${uuid} cleanup`, 'Daily CI & build gate checks'],
+    isChinese: true,
+  });
+
+  assert.ok(topics.length >= 3 && topics.length <= 5);
+  for (const topic of topics) {
+    assert.equal(topic.title.includes(uuid), false, `UUID leaked into title: ${topic.title}`);
+    assert.equal(topic.query.includes(uuid), false, `UUID leaked into query: ${topic.query}`);
+    for (const kw of topic.fingerprints.keywords) {
+      assert.equal(kw.includes(uuid), false, `UUID leaked into keyword: ${kw}`);
+    }
+  }
+
+  // Primary & secondary GitHub repo topics must keep scoped fingerprints (no duplicate cross-repo pileup).
+  const primaryGh = topics.find(t => t.id === 'topic-github-issues');
+  assert.ok(primaryGh);
+  assert.deepEqual(primaryGh.fingerprints.repos, ['acme/widget-app']);
+  const secondaryGh = topics.find(t => t.id === 'topic-github-secondary');
+  assert.ok(secondaryGh);
+  assert.deepEqual(secondaryGh.fingerprints.repos, ['acme/widget-cli']);
+  const mentions = topics.find(t => t.id === 'topic-product-mentions');
+  assert.ok(mentions);
+  assert.equal(mentions.title.startsWith('widget-app '), true, `expected readable title, got: ${mentions.title}`);
+  assert.deepEqual(mentions.fingerprints.repos, ['acme/widget-app']);
+
+  // 2. Persisted legacy topics with raw UUIDs self-heal cleanly during normalization.
+  const healed = normalizeBotProactiveWatchTopic({
+    id: 'legacy-1',
+    title: `${uuid} 外部报道与用户评价`,
+    kind: 'product_mention',
+    query: `"${uuid}" acme/widget-app`,
+    fingerprints: {
+      repos: ['acme/widget-app'],
+      domains: ['widget-app.dev'],
+      keywords: [uuid, 'widget-app'],
+    },
+    enabled: true,
+  });
+  assert.ok(healed);
+  assert.equal(healed.title, 'widget-app 外部报道与用户评价');
+  assert.equal(healed.query.includes(uuid), false);
+  assert.deepEqual(healed.fingerprints.keywords, ['widget-app']);
+  assert.equal(sanitizeProactiveWatchText(`${uuid} 版本发布反馈`, 'widget-app'), 'widget-app 版本发布反馈');
+
+  // 3. BotsService.suggestProactiveWatchTopics ignores scratch dirs under configRoot and resolves labels/manifests.
+  const root = makeTempDir('klaus-pw-suggest-');
+  try {
+    const configRoot = join(root, '.klaus');
+    const scratchUuidDir = join(configRoot, 'sessions', uuid);
+    const externalUuidWithManifest = join(root, uuid);
+    const realRepoDir = join(root, 'widget-app');
+    mkdirSync(scratchUuidDir, { recursive: true });
+    mkdirSync(externalUuidWithManifest, { recursive: true });
+    mkdirSync(join(realRepoDir, '.git'), { recursive: true });
+    writeFileSync(join(externalUuidWithManifest, 'package.json'), JSON.stringify({ name: '@acme/studio-app' }), 'utf8');
+    writeFileSync(join(realRepoDir, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:acme/widget-app.git\n', 'utf8');
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        newSession: async () => ({ id: 'home-suggest-1' }),
+        rename: async () => null,
+        deliverDelegation: async () => ({ ok: true, route: 'turn', archived: false, overridesApplied: false }),
+      },
+      projectEntries: () => [
+        { path: scratchUuidDir },
+        { path: externalUuidWithManifest },
+        { path: realRepoDir, label: 'WidgetApp' },
+      ],
+    });
+    const created = await bots.create({ name: 'Dev Bot' });
+    const suggested = bots.suggestProactiveWatchTopics({ botId: created.bot.id });
+    assert.ok(suggested.topics.length >= 3);
+    for (const topic of suggested.topics) {
+      assert.equal(topic.title.includes(uuid), false, `UUID leaked from projectEntries: ${topic.title}`);
+    }
+    assert.ok(suggested.topics.some(t => t.title.includes('WidgetApp') || t.title.includes('acme/widget-app')));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
