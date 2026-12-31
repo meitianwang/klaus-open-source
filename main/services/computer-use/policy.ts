@@ -1267,7 +1267,10 @@ export class ComputerUsePolicyService {
   /** This preflight precedes even a non-activating native metadata lookup. */
   guardInput(sessionId: string, input: string): void {
     this.owner(sessionId);
-    const app = { input: appString(input, 'app') }, settings = this.availableSettings(sessionId);
+    const app = { input: appString(input, 'app') };
+    const settings = this.isCompanionSession(sessionId)
+      ? this.guardCompanionSession(sessionId)
+      : this.availableSettings(sessionId);
     if (computerUseSafetyForbidden(app)) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.safetyForbiddenApp(app.input));
     const managed = this.managed();
     if (managed.status === 'active' && computerUseAppMatches(app, managed.policy.blockedApps)) throw new Error(COMPUTER_USE_GOVERNANCE_MESSAGES.organizationBlockedApp(app.input));

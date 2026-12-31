@@ -1,0 +1,603 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { ScreenCommands, SYMBOLIC_HOTKEY_NAMES, type ScreenCommandTraceEntry } from '../main/app/screen-commands';
+import { ScreenRtc } from '../main/app/screen-rtc';
+import { VoiceReview } from '../main/app/screen-voice-review';
+import { NativeComputerUse } from '../main/native/computer-use';
+import {
+  hasMalformedKeyChord,
+  isHighRiskKeyCombo,
+  type CompactDslActionDescriptor,
+} from '../main/services/computer-use/streaming-dsl-executor';
+import { Harness, assert, assertEqual } from './harness';
+
+const h = new Harness();
+
+const HELPER_PATH = join(
+  __dirname,
+  '../../native/artifacts/computer-use',
+  `${process.platform}-${process.arch}`,
+  process.platform === 'win32' ? 'klaus-computer-use-helper.exe' : 'klaus-computer-use-helper',
+);
+
+function req(method: any, args: Record<string, unknown>, seq: number) {
+  return {
+    resourceId: 'screen-companion-protocol-test',
+    operationId: `op-${seq}`,
+    generation: 1,
+    sequence: seq,
+    method,
+    args,
+  };
+}
+
+h.test('Pointer, click pacing, stateful drag, scroll, and screen.* prefix aliases translate accurately', async () => {
+  const executed: CompactDslActionDescriptor[] = [];
+  const receipts: Array<Record<string, unknown>> = [];
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      executed.push(action);
+      return true;
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results') {
+        receipts.push(...(payload.results as Array<Record<string, unknown>>));
+      }
+    },
+    hangup: () => {},
+  });
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      // Absolute axis objects
+      { command_id: 'm1', op: 'ready', command: { type: 'computer.move', x: { absolute: 400 }, y: { absolute: 300 } } },
+      // Relative move from current cursor
+      { command_id: 'm2', op: 'ready', command: { type: 'screen.move', x: { relative: 20 }, y: { relative: -10 } } },
+      // Three rapid clicks at the same coordinate increment clickCount 1 -> 2 -> 3
+      { command_id: 'c1', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+      { command_id: 'c2', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+      { command_id: 'c3', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+      // Explicit double_click & right_click aliases
+      { command_id: 'c4', op: 'ready', command: { type: 'computer.double_click', at: [500, 220] } },
+      { command_id: 'c5', op: 'ready', command: { type: 'computer.right_click' } },
+      // Stateful drag (button-only mouse_down) -> move (becomes mouse_move) -> release
+      { command_id: 'd1', op: 'ready', command: { type: 'computer.drag', button: 'left' } },
+      { command_id: 'd2', op: 'ready', command: { type: 'computer.move', x: { absolute: 620 }, y: { absolute: 340 } } },
+      // Clicking while mouse button is held fails without locking subsequent release
+      { command_id: 'd_err', op: 'ready', command: { type: 'computer.click', button: 'left' } },
+      { command_id: 'd3', op: 'ready', command: { type: 'computer.release' } },
+      // One-shot drag and directional scroll
+      { command_id: 'd4', op: 'ready', command: { type: 'computer.drag', from: [100, 100], to: [200, 250] } },
+      { command_id: 's1', op: 'ready', command: { type: 'computer.scroll', dx: 0, dy: -240 } },
+      { command_id: 's2', op: 'ready', command: { type: 'screen.scroll', direction: 'down', amount: 120 } },
+    ],
+  });
+  await sleep(30);
+
+  const byId = new Map(receipts.map(r => [String(r.command_id), r]));
+  assertEqual(byId.get('m1')?.status, 'succeeded', 'absolute move succeeded');
+  assertEqual(byId.get('m2')?.status, 'succeeded', 'relative move succeeded');
+  assertEqual(executed[1]?.payload.x, 420, 'relative x offset applied');
+  assertEqual(executed[1]?.payload.y, 290, 'relative y offset applied');
+
+  assertEqual(executed[2]?.payload.clickCount, 1, 'click pacing 1st click');
+  assertEqual(executed[3]?.payload.clickCount, 2, 'click pacing 2nd click promotes to double-click');
+  assertEqual(executed[4]?.payload.clickCount, 3, 'click pacing 3rd click promotes to triple-click');
+  assertEqual(executed[5]?.payload.clickCount, 2, 'explicit double_click count');
+  assertEqual(executed[6]?.payload.button, 'right', 'explicit right_click button');
+
+  assertEqual(executed[7]?.kind, 'mouse_down', 'button-only drag emits mouse_down');
+  assertEqual(executed[8]?.kind, 'mouse_move', 'move while dragging emits mouse_move');
+  assertEqual(byId.get('d_err')?.status, 'failed', 'click during active mouse hold is rejected');
+  assertEqual(byId.get('d_err')?.code, 'mouse_button_held', 'mouse_button_held error code');
+  assertEqual(byId.get('d3')?.status, 'succeeded', 'release after rejected click still succeeds');
+  assertEqual(executed[9]?.kind, 'release_held', 'release clears held state');
+  assertEqual(executed[10]?.kind, 'drag', 'one-shot from/to drag emits drag');
+  assertEqual(executed[11]?.kind, 'scroll', 'numeric dx/dy scroll');
+  assertEqual(executed[12]?.payload.deltaY, -120, 'directional scroll down maps negative deltaY');
+  commands.close();
+});
+
+h.test('Keyboard hold/press/release, 34 symbolic hotkeys, right-side modifiers, streaming text, and open_app work end to end', async () => {
+  assertEqual(SYMBOLIC_HOTKEY_NAMES.size, 34, 'all 34 macOS symbolic hotkeys registered');
+  assertEqual(hasMalformedKeyChord('right_shift+a'), false, 'right_shift modifier prefix accepted');
+  assertEqual(hasMalformedKeyChord('left_option+space'), false, 'left_option modifier prefix accepted');
+  assertEqual(hasMalformedKeyChord('cmd_l_r+q'), true, 'double-suffixed malformed modifier still rejected');
+  assertEqual(isHighRiskKeyCombo('right_command+q'), true, 'right_command+q remains classified high-risk');
+
+  const executed: CompactDslActionDescriptor[] = [];
+  const resultEnvelopes: Array<Record<string, unknown>> = [];
+  const traces: ScreenCommandTraceEntry[] = [];
+
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      executed.push(action);
+      return true;
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results') {
+        resultEnvelopes.push(payload);
+      }
+    },
+    hangup: () => {},
+    trace: entry => traces.push(entry),
+  });
+
+  const secretText = 'Weather Forecast Secret Query 12345';
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      // Hold modifier -> reported in held_modifiers -> press key -> duplicate hold rejected -> release
+      { command_id: 'k1', op: 'ready', command: { type: 'computer.hold', key: 'right_shift' } },
+      { command_id: 'k_dup', op: 'ready', command: { type: 'computer.hold', key: 'right_shift' } },
+      { command_id: 'k2', op: 'ready', command: { type: 'computer.press', key: 'a' } },
+      // Hotkey rejected while modifier held
+      { command_id: 'hk_blocked', op: 'ready', command: { type: 'computer.hotkey', name: 'spotlight' } },
+      { command_id: 'k3', op: 'ready', command: { type: 'computer.release' } },
+      // Symbolic hotkeys & regular key chords
+      { command_id: 'hk1', op: 'ready', command: { type: 'computer.hotkey', name: 'spotlight' } },
+      { command_id: 'hk2', op: 'ready', command: { type: 'computer.hotkey', name: 'space_left' } },
+      { command_id: 'hk3', op: 'ready', command: { type: 'computer.hotkey', keys: ['command', 'f'] } },
+      // Streaming text via begin + delta + ready
+      { command_id: 't1', op: 'begin', command_type: 'computer.text', preview: { text: 'Weather ' } },
+      { command_id: 't1', op: 'delta', append: 'Forecast Secret Query 12345' },
+      { command_id: 't1', op: 'ready' },
+      // App activation variants
+      { command_id: 'app1', op: 'ready', command: { type: 'computer.open_app', name: 'Weather' } },
+      { command_id: 'app2', op: 'ready', command: { type: 'computer.activate', app: 'Calculator' } },
+      // Sleep & monotonic wait
+      { command_id: 'w1', op: 'ready', command: { type: 'computer.sleep', ms: 15 } },
+      { command_id: 'w2', op: 'ready', command: { type: 'computer.wait', timestamp: process.uptime() + 0.01 } },
+    ],
+  });
+  await sleep(80);
+
+  const envByCmd = new Map(
+    resultEnvelopes.map(env => [String((env.results as Array<Record<string, unknown>>)[0]?.command_id), env]),
+  );
+
+  assertEqual(
+    JSON.stringify(envByCmd.get('k1')?.held_modifiers),
+    JSON.stringify(['right_shift']),
+    'held_modifiers reports active right_shift modifier',
+  );
+  assertEqual(
+    (envByCmd.get('k_dup')?.results as Array<Record<string, unknown>>)[0]?.code,
+    'key_already_held',
+    'holding an already-held key fails cleanly',
+  );
+  assertEqual(
+    (envByCmd.get('hk_blocked')?.results as Array<Record<string, unknown>>)[0]?.code,
+    'input_held',
+    'hotkey rejected while modifier is still held',
+  );
+  assertEqual(
+    JSON.stringify(envByCmd.get('k3')?.held_modifiers),
+    JSON.stringify([]),
+    'release clears held_modifiers in receipt',
+  );
+
+  const hkSpotlight = executed.find(a => a.kind === 'symbolic_hotkey' && a.payload.hotkey === 'spotlight');
+  const hkSpaceLeft = executed.find(a => a.kind === 'symbolic_hotkey' && a.payload.hotkey === 'space_left');
+  const hkChord = executed.find(a => a.kind === 'key' && a.payload.combo === 'command+f');
+  assert(Boolean(hkSpotlight), 'spotlight routes to symbolic_hotkey');
+  assert(Boolean(hkSpaceLeft), 'space_left routes to symbolic_hotkey');
+  assert(Boolean(hkChord), 'array hotkey routes to key chord');
+
+  const typedAction = executed.find(a => a.kind === 'type');
+  assertEqual(typedAction?.payload.text, secretText, 'streaming begin+delta text assembled accurately');
+
+  const openApps = executed.filter(a => a.kind === 'open_app').map(a => a.payload.app);
+  assertEqual(openApps.join(','), 'Weather,Calculator', 'open_app and activate both launch target apps');
+
+  // Verify privacy sanitization: trace records byte length only and NEVER contains raw typed text.
+  const serializedTraces = JSON.stringify(traces);
+  assert(!serializedTraces.includes('Secret Query'), 'trace entries must never leak typed text');
+  const textTrace = traces.find(t => t.commandId === 't1');
+  assertEqual(textTrace?.textBytes, Buffer.byteLength(secretText, 'utf8'), 'trace logs exact UTF-8 byte count');
+  commands.close();
+});
+
+h.test('Visual annotations (11 shapes), anchored label, canvas + canvas.list, inspect, tasks, and stop vs hangup semantics', async () => {
+  const executed: CompactDslActionDescriptor[] = [];
+  const outbound: Array<Record<string, unknown>> = [];
+  const labels: string[] = [];
+  let inspectCount = 0;
+  let hangupCount = 0;
+
+  const commands = new ScreenCommands({
+    label: (text, final) => labels.push(`${text}:${final}`),
+    execute: async action => {
+      executed.push(action);
+      return true;
+    },
+    send: payload => outbound.push(payload),
+    inspect: async () => {
+      inspectCount += 1;
+    },
+    hangup: () => {
+      hangupCount += 1;
+    },
+  });
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'g_box', op: 'ready', command: { type: 'computer.box', x: 40, y: 50, width: 200, height: 100, color: '#3399ff' } },
+      { command_id: 'g_rect', op: 'ready', command: { type: 'screen.rect', rect: [10, 20, 120, 60] } },
+      { command_id: 'g_fill', op: 'ready', command: { type: 'computer.fill', from: [0, 0], to: [80, 40], color: '#ffaa00' } },
+      { command_id: 'g_platter', op: 'ready', command: { type: 'computer.platter', x: 100, y: 100, w: 180, h: 90 } },
+      { command_id: 'g_line', op: 'ready', command: { type: 'computer.line', from: [10, 10], to: [90, 90], arrow: true } },
+      { command_id: 'g_circle', op: 'ready', command: { type: 'computer.circle', at: [300, 300], radius: 44 } },
+      { command_id: 'g_arc', op: 'ready', command: { type: 'computer.arc', at: [300, 300], radius: 60, start_angle: 0, end_angle: 90, degrees: true } },
+      { command_id: 'g_arc_sweep', op: 'ready', command: { type: 'computer.arc', at: [300, 300], radius: 45, startAngle: 0, sweep: 1.57 } },
+      { command_id: 'g_poly', op: 'ready', command: { type: 'computer.polyline', points: [[10, 20], [30, 40], [60, 25]] } },
+      { command_id: 'g_ink', op: 'ready', command: { type: 'computer.ink', strokes: [{ points: [[1, 2], [15, 22]], color: '#ff0055' }] } },
+      { command_id: 'g_ink_single', op: 'ready', command: { type: 'computer.ink', stroke: { points: [[5, 8]], strokeColor: '#00aa88', width: 5 } } },
+      { command_id: 'g_ink_evt1', op: 'ready', command: { type: 'computer.ink', eventType: 'begin', x: 100, y: 120 } },
+      { command_id: 'g_ink_evt2', op: 'ready', command: { type: 'computer.ink', eventType: 'end', x: 140, y: 160 } },
+      { command_id: 'k_plus', op: 'ready', command: { type: 'computer.press', character: '+' } },
+      { command_id: 'k_cmd_plus', op: 'ready', command: { type: 'computer.press', key: 'command++' } },
+      { command_id: 'g_angle', op: 'ready', command: { type: 'computer.angle', vertex: [200, 200], from: [260, 200], to: [200, 260] } },
+      { command_id: 'g_lbl', op: 'ready', command: { type: 'computer.label', at: [250, 140], text: 'Click here' } },
+      { command_id: 'cv_open', op: 'ready', command: { type: 'computer.canvas', id: 'main-pad', action: 'open', x: 120, y: 80, width: 480, height: 320, title: 'Scratchpad' } },
+      { command_id: 'cv_list', op: 'ready', command: { type: 'computer.canvas.list' } },
+      { command_id: 'insp', op: 'ready', command: { type: 'computer.inspect' } },
+      { command_id: 'tk1', op: 'ready', command: { type: 'computer.task.activate', id: 'weather-check' } },
+      { command_id: 'tk2', op: 'ready', command: { type: 'computer.task.finish', id: 'weather-check' } },
+      { command_id: 'g_clr', op: 'ready', command: { type: 'computer.annotations.clear' } },
+      // Hold a key, then send computer.stop -> must release held inputs AND NOT hang up the call!
+      { command_id: 'hold_pre_stop', op: 'ready', command: { type: 'computer.hold', key: 'shift' } },
+    ],
+  });
+  await sleep(40);
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 2,
+    updates: [
+      { command_id: 'stop_only', op: 'ready', command: { type: 'computer.stop' } },
+      // Post-stop label in the same call still works because stop did not hang up!
+      { command_id: 'lbl_after_stop', op: 'ready', command: { type: 'computer.label', text: 'Still connected' } },
+    ],
+  });
+  await sleep(30);
+
+  assertEqual(hangupCount, 0, 'computer.stop must never hang up the live WebRTC session');
+  assertEqual(labels.includes('Still connected:true'), true, 'commands after computer.stop continue normally');
+  assertEqual(inspectCount, 1, 'computer.inspect triggers immediate frame capture');
+
+  const labelUpdated = outbound.find(m => m.type === 'computer.label.updated' && m.command_id === 'g_lbl');
+  assert(Boolean(labelUpdated), 'anchored computer.label emits computer.label.updated event');
+
+  const canvasListResult = outbound
+    .filter(m => m.type === 'computer.command.results')
+    .flatMap(m => m.results as Array<Record<string, unknown>>)
+    .find(r => r.command_id === 'cv_list');
+  const canvases = (canvasListResult?.output as { canvases?: Array<{ id: string }> } | undefined)?.canvases ?? [];
+  assertEqual(canvases.length, 1, 'canvas.list returns active canvas');
+  assertEqual(canvases[0]?.id, 'main-pad', 'canvas id preserved');
+
+  // Explicit computer.hangup terminates the call.
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 3,
+    updates: [{ command_id: 'bye', op: 'ready', command: { type: 'computer.hangup' } }],
+  });
+  await sleep(10);
+  assertEqual(hangupCount, 1, 'computer.hangup terminates the call');
+  assert(executed.length >= 16, 'all visual, canvas, task, and release actions executed');
+  commands.close();
+});
+
+h.test('Same-call fault recovery: unknown, invalid, and failed commands never lock subsequent actions in voice mode', async () => {
+  const executed: string[] = [];
+  const statuses: string[] = [];
+  let failNextOpen = true;
+
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      if (action.kind === 'open_app' && failNextOpen) {
+        failNextOpen = false;
+        return false;
+      }
+      executed.push(`${action.kind}:${String(action.payload.hotkey ?? action.payload.app ?? action.payload.x ?? '')}`);
+      return true;
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results') {
+        for (const r of payload.results as Array<Record<string, unknown>>) {
+          statuses.push(`${String(r.command_id)}:${String(r.status)}:${String(r.code ?? '')}`);
+        }
+      }
+    },
+    hangup: () => {},
+  });
+
+  // Voice session calls beginInput() once on mic open, then streams multiple batches across utterances.
+  commands.beginInput();
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'u1', op: 'ready', command: { type: 'computer.unrecognized_experimental_op', foo: 1 } },
+      { command_id: 'u2', op: 'ready', command: { type: 'computer.move', x: 'bad' } },
+      { command_id: 'u3', op: 'ready', command: { type: 'computer.open_app', name: 'NonExistentApp' } },
+      // Immediately following actions in the SAME voice call MUST succeed!
+      { command_id: 'ok1', op: 'ready', command: { type: 'computer.hotkey', name: 'spotlight' } },
+      { command_id: 'ok2', op: 'ready', command: { type: 'computer.open_app', name: 'Weather' } },
+    ],
+  });
+  await sleep(30);
+
+  assertEqual(commands.isReviewBlocked(), false, 'ordinary command failures never set reviewBlocked');
+  assertEqual(
+    statuses.join('|'),
+    'u1:failed:unsupported_command|u2:failed:invalid_command|u3:failed:execution_failed|ok1:succeeded:|ok2:succeeded:',
+    'failed/unknown commands return structured failure codes and immediately allow subsequent actions',
+  );
+  assertEqual(
+    executed.join(','),
+    'symbolic_hotkey:spotlight,open_app:Weather',
+    'follow-up spotlight and Weather launch execute in the same voice call',
+  );
+
+  // Denied confirmation blocks follow-up in that confirmation batch, then resets on next user speech!
+  const confirmCmds = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      if (action.kind === 'confirm') return false;
+      executed.push(`after:${action.kind}`);
+      return true;
+    },
+    send: () => {},
+    hangup: () => {},
+  });
+  confirmCmds.beginInput();
+  confirmCmds.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'cf1', op: 'ready', command: { type: 'computer.confirm', action: 'Delete file?', at: [50, 50] } },
+      { command_id: 'cf_click', op: 'ready', command: { type: 'computer.click', at: [50, 50] } },
+    ],
+  });
+  await sleep(20);
+  assertEqual(confirmCmds.isReviewBlocked(), true, 'denied confirmation blocks dependent follow-up click');
+  assert(!executed.includes('after:click'), 'dependent click was blocked');
+
+  // Simulate user starting a new spoken utterance in the ongoing call
+  confirmCmds.resetReviewGateOnUserSpeech();
+  assertEqual(confirmCmds.isReviewBlocked(), false, 'new user speech clears prior review gate');
+  confirmCmds.handle({
+    type: 'computer.commands',
+    batch_seq: 2,
+    updates: [{ command_id: 'next_turn_open', op: 'ready', command: { type: 'computer.open_app', name: 'Calculator' } }],
+  });
+  await sleep(20);
+  assert(executed.includes('after:open_app'), 'subsequent spoken turn executes normally');
+  commands.close();
+  confirmCmds.close();
+});
+
+h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activation metrics, and voice speech gate reset', async () => {
+  const traces: Array<{ name: string; values?: Record<string, string | number | boolean> }> = [];
+  const executed: string[] = [];
+  let deliver: (row: Record<string, unknown>) => void = () => {};
+  const serverExpiry = Date.now() + 90_000;
+  let videoPackets = 0;
+  let videoFrames = 0;
+
+  const rtc = new ScreenRtc({
+    openChannel(receive) {
+      deliver = receive;
+      return {
+        close() {},
+        send(msg) {
+          switch (msg.action) {
+            case 'prepare':
+              receive({ type: 'offer', sdp: 'v=0\r\noffer' });
+              break;
+            case 'answer':
+              receive({ type: 'connected' });
+              receive({ type: 'peer', payload: { type: 'session.created' } });
+              break;
+            case 'statistics':
+              receive({ type: 'statistics', videoPackets, videoFrames });
+              break;
+            case 'video':
+              videoPackets += 1;
+              videoFrames += 1;
+              receive({ type: 'frame', accepted: true });
+              break;
+            case 'microphone':
+              receive({ type: 'microphone', enabled: msg.enabled });
+              break;
+            case 'send':
+              receive({ type: 'submitted' });
+              break;
+          }
+        },
+      };
+    },
+    negotiate: async (_sid, _sdp, reserve) => ({
+      sdp: 'v=0\r\nanswer',
+      ...(reserve ? { cacheExpiresAtMs: serverExpiry } : {}),
+    }),
+    subscribe: (_sid, send) => {
+      void send('frame-ticket');
+      return () => {};
+    },
+    execute: async (_sid, action) => {
+      if (action.kind === 'confirm') return false;
+      executed.push(action.kind);
+      return true;
+    },
+    microphone: async () => true,
+    review: () => new VoiceReview('', 'zh-CN', () => false, () => {}, () => {}),
+    label: () => {},
+    telemetry: () => {},
+    current: () => true,
+    trace: (name, values) => traces.push({ name, values }),
+  });
+
+  try {
+    rtc.reserve('companion-s1');
+    await sleep(30);
+    assertEqual(rtc.hasValidReservation('companion-s1'), true, 'reservation stays valid under server cacheExpiresAtMs');
+    const answerTrace = traces.find(t => t.name === 'answer');
+    assertEqual(answerTrace?.values?.serverExpiryHeader, true, 'server expiry header recorded in trace');
+    assert(Number(answerTrace?.values?.ttlMs ?? 0) >= 80_000, 'TTL derived from cacheExpiresAtMs (> 80s)');
+
+    // Activate warm voice call
+    await rtc.command('companion-s1', { action: 'start' });
+    const connectedTrace = traces.find(t => t.name === 'connected');
+    assertEqual(connectedTrace?.values?.warmHit, true, 'warm reservation hit on summon');
+
+    // Deny a confirmation, then feed spoken PCM audio above VAD threshold and verify next command runs!
+    deliver({
+      type: 'peer',
+      payload: {
+        type: 'computer.commands',
+        batch_seq: 1,
+        updates: [{ command_id: 'c1', op: 'ready', command: { type: 'computer.confirm', action: 'Confirm?' } }],
+      },
+    });
+    await sleep(20);
+
+    const loudPcm = Buffer.alloc(320);
+    for (let i = 0; i < 160; i++) loudPcm.writeInt16LE(4000, i * 2);
+    deliver({ type: 'audio', direction: 'uplink', audio: loudPcm.toString('base64') });
+
+    deliver({
+      type: 'peer',
+      payload: {
+        type: 'computer.commands',
+        batch_seq: 2,
+        updates: [{ command_id: 'c2', op: 'ready', command: { type: 'computer.open_app', name: 'Calculator' } }],
+      },
+    });
+    await sleep(25);
+    assertEqual(executed.includes('open_app'), true, 'new spoken audio unlocks denied confirmation gate');
+  } finally {
+    rtc.stop();
+  }
+});
+
+h.test('Compiled darwin helper renders connecting status and lightweight custom context menu with RSS <= 45 MB (no Carbon spike)', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) {
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'klaus-companion-menu-rss-'));
+  const actions: Array<Record<string, unknown>> = [];
+  const native = new NativeComputerUse({
+    command: { executable: HELPER_PATH, args: [] },
+    platform: 'darwin',
+    onOverlayAction: ev => actions.push(ev as unknown as Record<string, unknown>),
+  });
+  let seq = 1;
+  try {
+    await native.initialize();
+    // 1. Verify connecting=true renders localized connecting placeholder when microphone isn't live yet.
+    const connectingZh = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      connecting: true,
+      language: 'zh',
+      theme: 'dark',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(connectingZh.placeholder, '正在连接…', 'Chinese connecting placeholder displayed during handshake');
+
+    const connectingEn = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      connecting: true,
+      language: 'en',
+      theme: 'dark',
+      animate: false,
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(connectingEn.placeholder, 'Connecting…', 'English connecting placeholder displayed during handshake');
+
+    // 2. Open custom lightweight context menu repeatedly (English + Chinese) and measure peak & settled RSS
+    //    (eliminating the 74.17 MiB AppKit NSMenu / Carbon HIToolbox spike and keeping multi-cycle drift ~0).
+    const beforeStats = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const beforeRss = Number(beforeStats.rssBytes ?? 0);
+
+    const enOpened = await native.request(req('overlayCompanionIsland', {
+      visible: true,
+      language: 'en',
+      companionModelSpeed: 'fast',
+      speakerEnabled: false,
+      testContextMenu: 'open',
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(enOpened.contextMenuVisible, true, 'English custom context menu opens non-activating panel');
+    const enMenuStats = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const enMenuRss = Number(enMenuStats.rssBytes ?? 0);
+    await native.request(req('overlayCompanionIsland', { visible: true, testContextMenu: 'close' }, seq++), AbortSignal.timeout(5000));
+    assert(enMenuRss > 0 && enMenuRss <= 45 * 1024 * 1024, `English context menu RSS must stay <= 45 MiB (got ${(enMenuRss / 1048576).toFixed(2)} MiB)`);
+
+    let warmZhMenuRss = 0;
+    let peakZhMenuRss = 0;
+    for (let round = 0; round < 8; round++) {
+      const opened = await native.request(req('overlayCompanionIsland', {
+        visible: true,
+        language: 'zh',
+        companionModelSpeed: 'fast',
+        speakerEnabled: false,
+        testContextMenu: 'open',
+      }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      assertEqual(opened.contextMenuVisible, true, 'Chinese custom context menu opens non-activating panel');
+
+      const duringStats = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+      const duringRss = Number(duringStats.rssBytes ?? 0);
+      if (round === 3) warmZhMenuRss = duringRss;
+      if (round >= 3 && duringRss > peakZhMenuRss) peakZhMenuRss = duringRss;
+
+      if (round === 2) {
+        const selected = await native.request(req('overlayCompanionIsland', {
+          visible: true,
+          testContextMenu: 'speed:balanced',
+        }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+        assertEqual(selected.contextMenuVisible, false, 'selecting speed synchronously dismisses menu before action');
+      } else {
+        const closed = await native.request(req('overlayCompanionIsland', {
+          visible: true,
+          testContextMenu: 'close',
+        }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+        assertEqual(closed.contextMenuVisible, false, 'closing custom context menu hides panel');
+      }
+    }
+
+    await sleep(80);
+    const afterStats = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    const afterRss = Number(afterStats.rssBytes ?? 0);
+    const speedAction = actions.find(a => a.action === 'setSpeed' && a.companionModelSpeed === 'balanced');
+    assert(Boolean(speedAction), 'custom context menu dispatches setSpeed action');
+    const cycleDriftMiB = (peakZhMenuRss - warmZhMenuRss) / (1024 * 1024);
+    console.log(
+      `Custom context menu RSS: before=${(beforeRss / 1048576).toFixed(2)} MiB en=${(enMenuRss / 1048576).toFixed(2)} MiB ` +
+      `zhWarm=${(warmZhMenuRss / 1048576).toFixed(2)} MiB zhPeak=${(peakZhMenuRss / 1048576).toFixed(2)} MiB ` +
+      `afterClose=${(afterRss / 1048576).toFixed(2)} MiB driftWarmCycles=${cycleDriftMiB.toFixed(2)} MiB`,
+    );
+    assert(peakZhMenuRss > 0 && peakZhMenuRss <= 49.5 * 1024 * 1024, `Chinese context menu peak RSS must stay <= 49.5 MiB (got ${(peakZhMenuRss / 1048576).toFixed(2)} MiB)`);
+    assert(cycleDriftMiB <= 2.0, `warm-cycle context menu RSS drift must stay <= 2.0 MiB (got ${cycleDriftMiB.toFixed(2)} MiB)`);
+  } finally {
+    await native.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+void h.finish(join(__dirname, 'screen-companion-protocol-results.json'), 'screen-companion-protocol').then(code => {
+  process.exitCode = code;
+});

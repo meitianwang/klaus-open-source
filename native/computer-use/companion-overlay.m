@@ -2110,8 +2110,17 @@ static NSData *PanelSymbols(void) {
         self.target = target;
         self.action = action;
         self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.layer.cornerRadius = 14.0;
         self.layer.masksToBounds = YES;
+        self.layer.actions = @{
+            @"hidden": [NSNull null],
+            @"opacity": [NSNull null],
+            @"contents": [NSNull null],
+            @"bounds": [NSNull null],
+            @"position": [NSNull null],
+            @"backgroundColor": [NSNull null],
+        };
         [self setAccessibilityRole:NSAccessibilityButtonRole];
     }
     return self;
@@ -2203,47 +2212,188 @@ static NSData *PanelSymbols(void) {
 }
 @end
 
+// Lightweight custom context menu view that avoids AppKit NSMenu / Carbon HIToolbox
+// (+30 MiB RSS dirty-page allocation) and eliminates fade-out ghosting on mic toggle.
+@interface KlausContextMenuView : NSView
+@property(nonatomic, copy) NSArray<NSDictionary *> *items;
+@property(nonatomic, assign) BOOL darkTheme;
+@property(nonatomic, assign) NSInteger hoveredIndex;
+@property(nonatomic, strong, nullable) NSTrackingArea *trackingArea;
+@property(nonatomic, copy, nullable) void (^onSelect)(NSDictionary *item);
+@end
+
+@implementation KlausContextMenuView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _hoveredIndex = -1;
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)setDarkTheme:(BOOL)darkTheme {
+    _darkTheme = darkTheme;
+    [self setNeedsDisplay:YES];
+}
+- (void)setItems:(NSArray<NSDictionary *> *)items {
+    _items = [items copy];
+    _hoveredIndex = -1;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    BOOL dark = self.darkTheme;
+    NSRect bounds = self.bounds;
+    NSBezierPath *bgPath = [NSBezierPath bezierPathWithRoundedRect:bounds xRadius:11.0 yRadius:11.0];
+    [(dark
+        ? [NSColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:0.96]
+        : [NSColor colorWithRed:0.97 green:0.975 blue:0.985 alpha:0.97]) setFill];
+    [bgPath fill];
+    NSBezierPath *borderPath = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5) xRadius:10.5 yRadius:10.5];
+    borderPath.lineWidth = 1.0;
+    [(dark
+        ? [NSColor colorWithWhite:1.0 alpha:0.16]
+        : [NSColor colorWithWhite:0.0 alpha:0.12]) setStroke];
+    [borderPath stroke];
+
+    NSFont *itemFont = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    NSFont *checkFont = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    NSFont *headerFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    CGFloat w = NSWidth(bounds);
+    CGFloat y = 5.0;
+    for (NSUInteger i = 0; i < self.items.count; i++) {
+        NSDictionary *item = self.items[i];
+        NSString *kind = item[@"kind"];
+        if ([kind isEqualToString:@"separator"]) {
+            [(dark
+                ? [NSColor colorWithWhite:1.0 alpha:0.12]
+                : [NSColor colorWithWhite:0.0 alpha:0.09]) setFill];
+            NSRectFillUsingOperation(NSMakeRect(10.0, y + 4.0, fmax(0.0, w - 20.0), 1.0), NSCompositingOperationSourceOver);
+            y += 9.0;
+            continue;
+        }
+        if ([kind isEqualToString:@"header"]) {
+            NSColor *hdrColor = dark
+                ? [NSColor colorWithWhite:0.92 alpha:0.50]
+                : [NSColor colorWithWhite:0.12 alpha:0.50];
+            NSString *title = item[@"title"] ?: @"";
+            [title drawInRect:NSMakeRect(24.0, y + 3.0, fmax(0.0, w - 32.0), 15.0)
+               withAttributes:@{
+                   NSFontAttributeName: headerFont,
+                   NSForegroundColorAttributeName: hdrColor,
+                   NSParagraphStyleAttributeName: para,
+               }];
+            y += 20.0;
+            continue;
+        }
+        BOOL hovered = ((NSInteger)i == self.hoveredIndex);
+        if (hovered) {
+            NSBezierPath *hl = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(5.0, y, fmax(0.0, w - 10.0), 25.0) xRadius:6.0 yRadius:6.0];
+            [(dark
+                ? [NSColor colorWithRed:0.20 green:0.46 blue:0.95 alpha:0.92]
+                : [NSColor colorWithRed:0.16 green:0.45 blue:0.95 alpha:0.90]) setFill];
+            [hl fill];
+        }
+        NSColor *fg = hovered
+            ? NSColor.whiteColor
+            : (dark ? [NSColor colorWithWhite:0.95 alpha:0.95] : [NSColor colorWithWhite:0.08 alpha:0.92]);
+        if ([item[@"checked"] boolValue]) {
+            [@"✓" drawInRect:NSMakeRect(10.0, y + 4.0, 14.0, 17.0)
+              withAttributes:@{
+                  NSFontAttributeName: checkFont,
+                  NSForegroundColorAttributeName: fg,
+              }];
+        }
+        NSString *title = item[@"title"] ?: @"";
+        [title drawInRect:NSMakeRect(24.0, y + 4.0, fmax(0.0, w - 34.0), 17.0)
+           withAttributes:@{
+               NSFontAttributeName: itemFont,
+               NSForegroundColorAttributeName: fg,
+               NSParagraphStyleAttributeName: para,
+           }];
+        y += 25.0;
+    }
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.trackingArea) [self removeTrackingArea:self.trackingArea];
+    self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+        options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.trackingArea];
+}
+- (NSInteger)itemIndexAtPoint:(NSPoint)pt {
+    CGFloat y = 5.0;
+    for (NSUInteger i = 0; i < self.items.count; i++) {
+        NSDictionary *item = self.items[i];
+        NSString *kind = item[@"kind"];
+        CGFloat rowH = [kind isEqualToString:@"separator"] ? 9.0 : ([kind isEqualToString:@"header"] ? 20.0 : 25.0);
+        if (pt.y >= y && pt.y < y + rowH && pt.x >= 4.0 && pt.x <= NSWidth(self.bounds) - 4.0) {
+            return [kind isEqualToString:@"item"] ? (NSInteger)i : -1;
+        }
+        y += rowH;
+    }
+    return -1;
+}
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger next = [self itemIndexAtPoint:pt];
+    if (next != self.hoveredIndex) {
+        self.hoveredIndex = next;
+        [self setNeedsDisplay:YES];
+    }
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (self.hoveredIndex != -1) {
+        self.hoveredIndex = -1;
+        [self setNeedsDisplay:YES];
+    }
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self mouseMoved:event];
+}
+- (void)mouseUp:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger idx = [self itemIndexAtPoint:pt];
+    if (idx >= 0 && (NSUInteger)idx < self.items.count && self.onSelect) {
+        NSDictionary *chosen = self.items[(NSUInteger)idx];
+        void (^cb)(NSDictionary *) = [self.onSelect copy];
+        cb(chosen);
+    }
+}
+@end
+
 // The input stays docked. Context actions are independent of editor focus.
 @interface KlausIslandRootView : NSView
 @property(nonatomic) BOOL chinese, spoken, listening, canUndo, canPause, paused;
 @property(nonatomic, copy) NSString *speed;
+@property(nonatomic, copy, nullable) void (^onRequestContextMenu)(NSPoint screenPt);
 @end
 
 @implementation KlausIslandRootView
-- (void)selectSpeed:(NSMenuItem *)item {
-    EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": @"setSpeed",
-                       @"companionModelSpeed": item.representedObject});
-}
-- (void)performMenuAction:(NSMenuItem *)item {
-    EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": item.representedObject});
-}
-- (NSMenu *)menuForEvent:(NSEvent *)event {
-    (void)event;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-    void (^add)(NSString *, NSString *, NSString *) = ^(NSString *action, NSString *zh, NSString *en) {
-        NSMenuItem *item = [menu addItemWithTitle:self.chinese ? zh : en action:@selector(performMenuAction:) keyEquivalent:@""];
-        item.target = self;
-        item.representedObject = action;
-    };
-    if (self.listening) add(@"muteMicrophone", @"关闭麦克风", @"Mute microphone");
-    else add(@"unmuteMicrophone", @"打开麦克风", @"Unmute microphone");
-    if (self.canPause) {
-        if (self.paused) add(@"resume", @"继续", @"Resume");
-        else add(@"pause", @"暂停", @"Pause");
+- (void)rightMouseDown:(NSEvent *)event {
+    if (self.onRequestContextMenu && self.window) {
+        NSPoint winPt = event.locationInWindow;
+        NSRect screenRect = [self.window convertRectToScreen:NSMakeRect(winPt.x, winPt.y, 1, 1)];
+        self.onRequestContextMenu(screenRect.origin);
+        return;
     }
-    if (self.canUndo) add(@"undo", @"撤销上一步", @"Undo last action");
-    NSMenuItem *speed = [menu addItemWithTitle:self.chinese ? @"速度" : @"Speed" action:nil keyEquivalent:@""];
-    speed.submenu = [[NSMenu alloc] initWithTitle:speed.title];
-    NSArray *titles = self.chinese ? @[@"稳妥", @"均衡", @"快速"] : @[@"Deliberate", @"Balanced", @"Fast"];
-    for (NSUInteger i = 0; i < titles.count; ++i) {
-        NSMenuItem *option = [speed.submenu addItemWithTitle:titles[i] action:@selector(selectSpeed:) keyEquivalent:@""];
-        option.target = self;
-        option.representedObject = @[@"deliberate", @"balanced", @"fast"][i];
-        option.state = [self.speed isEqual:option.representedObject] ? NSControlStateValueOn : NSControlStateValueOff;
+    [super rightMouseDown:event];
+}
+- (void)mouseDown:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagControl) != 0 && self.onRequestContextMenu && self.window) {
+        NSPoint winPt = event.locationInWindow;
+        NSRect screenRect = [self.window convertRectToScreen:NSMakeRect(winPt.x, winPt.y, 1, 1)];
+        self.onRequestContextMenu(screenRect.origin);
+        return;
     }
-    add(@"togglePlayback", @"朗读回复", @"Read replies aloud");
-    menu.itemArray.lastObject.state = self.spoken ? NSControlStateValueOn : NSControlStateValueOff;
-    return menu;
+    [super mouseDown:event];
 }
 @end
 
@@ -2327,7 +2477,9 @@ static NSColor *UtilityColor(NSString *hex, CGFloat alpha) {
     CALayer *ink = [CALayer layer];
     ink.frame = self.contentView.bounds;
     [self.contentView.layer addSublayer:ink];
-    for (NSDictionary *item in [data[@"ink"] arrayByAddingObjectsFromArray:data[@"shapes"]]) {
+    NSArray *inkList = [data[@"ink"] isKindOfClass:NSArray.class] ? data[@"ink"] : @[];
+    NSArray *shapeList = [data[@"shapes"] isKindOfClass:NSArray.class] ? data[@"shapes"] : @[];
+    for (NSDictionary *item in [inkList arrayByAddingObjectsFromArray:shapeList]) {
         NSString *shape = item[@"shape"], *tool = item[@"tool"];
         BOOL erase = [tool isEqualToString:@"eraser"];
         CGFloat opacity = tool ? [item[@"opacity"] doubleValue] : 1;
@@ -2674,9 +2826,16 @@ static NSColor *UtilityColor(NSString *hex, CGFloat alpha) {
 @property(nonatomic, copy, nullable) NSString *permFocusedKind;
 @property(nonatomic, assign) BOOL permActive;
 
+// Surface 6: Lightweight Island Context Menu (zero-NSMenu/HIToolbox RSS footprint)
+@property(nonatomic, strong, nullable) NSPanel *contextMenuPanel;
+@property(nonatomic, strong, nullable) KlausContextMenuView *contextMenuView;
+@property(nonatomic, strong, nullable) id contextMenuLocalMonitor;
+@property(nonatomic, strong, nullable) id contextMenuGlobalMonitor;
+
 + (instancetype)shared;
 - (void)tickOnMainThread;
 - (void)hideConfirmPill;
+- (void)closeIslandContextMenu;
 @end
 
 static void KlausUpdateConfirmRingLayer(CALayer *layer, CGFloat progress, BOOL dark) {
@@ -3092,8 +3251,13 @@ static NSPoint DockAnchor(NSScreen *screen) {
             ((KlausCompanionPanel *)self.islandPanel).allowsKeyInput = NO;
         }
     }
-    if (restore && wasFocused && prevApp && !prevApp.terminated && prevApp.processIdentifier != getpid()) {
-        [prevApp activateWithOptions:0];
+    if (restore && wasFocused) {
+        if ([NSApp isActive]) {
+            [NSApp deactivate];
+        }
+        if (prevApp && !prevApp.terminated && prevApp.processIdentifier != getpid()) {
+            [prevApp activateWithOptions:0];
+        }
     }
 }
 
@@ -3247,6 +3411,188 @@ static NSPoint DockAnchor(NSScreen *screen) {
         [dots addObject:dot];
     }
     self.inputDots = dots;
+}
+
+- (void)closeIslandContextMenu {
+    if (self.contextMenuLocalMonitor) {
+        [NSEvent removeMonitor:self.contextMenuLocalMonitor];
+        self.contextMenuLocalMonitor = nil;
+    }
+    if (self.contextMenuGlobalMonitor) {
+        [NSEvent removeMonitor:self.contextMenuGlobalMonitor];
+        self.contextMenuGlobalMonitor = nil;
+    }
+    if (self.contextMenuView) {
+        [self.contextMenuView setItems:@[]];
+    }
+    if (self.contextMenuPanel && self.contextMenuPanel.isVisible) {
+        [self.contextMenuPanel orderOut:nil];
+    }
+    [CATransaction flush];
+    malloc_zone_pressure_relief(NULL, 0);
+}
+
+- (NSArray<NSDictionary *> *)buildIslandContextMenuItems {
+    KlausIslandRootView *root = self.islandRootView;
+    BOOL zh = root.chinese;
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    if (root.listening) {
+        [items addObject:@{@"kind": @"item", @"action": @"muteMicrophone", @"title": zh ? @"关闭麦克风" : @"Mute microphone"}];
+    } else {
+        [items addObject:@{@"kind": @"item", @"action": @"unmuteMicrophone", @"title": zh ? @"打开麦克风" : @"Unmute microphone"}];
+    }
+    if (root.canPause) {
+        if (root.paused) {
+            [items addObject:@{@"kind": @"item", @"action": @"resume", @"title": zh ? @"继续" : @"Resume"}];
+        } else {
+            [items addObject:@{@"kind": @"item", @"action": @"pause", @"title": zh ? @"暂停" : @"Pause"}];
+        }
+    }
+    if (root.canUndo) {
+        [items addObject:@{@"kind": @"item", @"action": @"undo", @"title": zh ? @"撤销上一步" : @"Undo last action"}];
+    }
+    [items addObject:@{@"kind": @"separator"}];
+    [items addObject:@{@"kind": @"header", @"title": zh ? @"速度" : @"Speed"}];
+    NSArray<NSString *> *titles = zh ? @[@"稳妥", @"均衡", @"快速"] : @[@"Deliberate", @"Balanced", @"Fast"];
+    NSArray<NSString *> *speeds = @[@"deliberate", @"balanced", @"fast"];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        NSString *spd = speeds[i];
+        [items addObject:@{
+            @"kind": @"item",
+            @"action": @"setSpeed",
+            @"speed": spd,
+            @"title": titles[i],
+            @"checked": @([root.speed isEqualToString:spd]),
+        }];
+    }
+    [items addObject:@{@"kind": @"separator"}];
+    [items addObject:@{
+        @"kind": @"item",
+        @"action": @"togglePlayback",
+        @"title": zh ? @"朗读回复" : @"Read replies aloud",
+        @"checked": @(root.spoken),
+    }];
+    return items;
+}
+
+- (void)dispatchContextMenuSelection:(NSDictionary *)chosen {
+    NSString *action = chosen[@"action"];
+    NSString *speed = chosen[@"speed"];
+    [self closeIslandContextMenu];
+    if (!action.length) return;
+    if ([action isEqualToString:@"setSpeed"] && speed.length) {
+        EmitOverlayEvent(@{
+            @"event": @"overlayAction",
+            @"surface": @"companionIsland",
+            @"action": @"setSpeed",
+            @"companionModelSpeed": speed,
+        });
+    } else {
+        EmitOverlayEvent(@{
+            @"event": @"overlayAction",
+            @"surface": @"companionIsland",
+            @"action": action,
+        });
+    }
+}
+
+- (void)showIslandContextMenuAtScreenPoint:(NSPoint)screenPt {
+    [self closeIslandContextMenu];
+    if (!self.islandPanel || !self.islandRootView) return;
+    NSArray<NSDictionary *> *items = [self buildIslandContextMenuItems];
+    CGFloat menuW = self.islandRootView.chinese ? 164.0 : 188.0;
+    CGFloat menuH = 10.0;
+    for (NSDictionary *item in items) {
+        NSString *kind = item[@"kind"];
+        menuH += [kind isEqualToString:@"separator"] ? 9.0 : ([kind isEqualToString:@"header"] ? 20.0 : 25.0);
+    }
+    const CGFloat pad = 12.0;
+    NSScreen *scr = self.islandPanel.screen ?: PrimaryGlobalScreen();
+    NSRect wa = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    CGFloat x = fmax(NSMinX(wa) + 8.0, fmin(NSMaxX(wa) - menuW - 8.0, round(screenPt.x)));
+    CGFloat y = fmax(NSMinY(wa) + 8.0, fmin(NSMaxY(wa) - menuH - 8.0, round(screenPt.y - menuH)));
+    NSRect frame = NSMakeRect(x - pad, y - pad, menuW + pad * 2.0, menuH + pad * 2.0);
+
+    BOOL captureVisible = (self.islandPanel.sharingType == NSWindowSharingReadOnly);
+    NSPanel *panel = self.contextMenuPanel;
+    KlausContextMenuView *view = self.contextMenuView;
+    __weak typeof(self) weakSelf = self;
+    if (!panel || !view) {
+        panel = [[NSPanel alloc] initWithContentRect:frame
+            styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+            backing:NSBackingStoreBuffered defer:YES];
+        panel.releasedWhenClosed = NO;
+        ConfigureNonActivatingPanel(panel, NO, captureVisible);
+        panel.hasShadow = NO;
+        NSView *host = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        host.wantsLayer = YES;
+        host.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
+        host.layer.backgroundColor = [NSColor clearColor].CGColor;
+        host.layer.masksToBounds = NO;
+
+        CALayer *shadowLayer = [CALayer layer];
+        shadowLayer.name = @"menuShadow";
+        shadowLayer.shadowColor = [NSColor blackColor].CGColor;
+        shadowLayer.shadowOpacity = 0.28f;
+        shadowLayer.shadowRadius = 9.0;
+        shadowLayer.shadowOffset = CGSizeMake(0.0, -3.0);
+        [host.layer addSublayer:shadowLayer];
+
+        view = [[KlausContextMenuView alloc] initWithFrame:NSMakeRect(pad, pad, menuW, menuH)];
+        view.onSelect = ^(NSDictionary *chosen) {
+            [weakSelf dispatchContextMenuSelection:chosen];
+        };
+        [host addSubview:view];
+        panel.contentView = host;
+        self.contextMenuPanel = panel;
+        self.contextMenuView = view;
+    } else {
+        ConfigureNonActivatingPanel(panel, NO, captureVisible);
+        panel.hasShadow = NO;
+        [panel setFrame:frame display:NO];
+        view.frame = NSMakeRect(pad, pad, menuW, menuH);
+    }
+    for (CALayer *sub in panel.contentView.layer.sublayers) {
+        if ([sub.name isEqualToString:@"menuShadow"]) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            sub.frame = CGRectMake(pad, pad, menuW, menuH);
+            CGPathRef sp = CGPathCreateWithRoundedRect(CGRectMake(0, 0, menuW, menuH), 11.0, 11.0, NULL);
+            sub.shadowPath = sp;
+            CGPathRelease(sp);
+            [CATransaction commit];
+            break;
+        }
+    }
+    panel.level = self.islandPanel.level + 1;
+    view.darkTheme = self.islandDarkTheme;
+    view.items = items;
+    [panel orderFrontRegardless];
+
+    NSEventMask dismissMask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskKeyDown;
+    self.contextMenuLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:dismissMask handler:^NSEvent * _Nullable(NSEvent *ev) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.contextMenuPanel) return ev;
+        if (ev.type == NSEventTypeKeyDown) {
+            if (ev.keyCode == 53) {
+                [strongSelf closeIslandContextMenu];
+                return nil;
+            }
+            return ev;
+        }
+        if (ev.window != strongSelf.contextMenuPanel) {
+            [strongSelf closeIslandContextMenu];
+        }
+        return ev;
+    }];
+    NSEventMask globalDismissMask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    self.contextMenuGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:globalDismissMask handler:^(NSEvent *ev) {
+        (void)ev;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.contextMenuPanel) return;
+        [strongSelf closeIslandContextMenu];
+    }];
 }
 
 - (void)updateInputLevel:(NSArray<NSNumber *> *)bars {
@@ -3566,13 +3912,17 @@ static NSPoint DockAnchor(NSScreen *screen) {
     self.islandContainer.hidden = NO;
 
     NSString *form = [args[@"form"] isKindOfClass:NSString.class] ? args[@"form"] : @"collapsed";
-    NSString *phase = [args[@"phase"] isKindOfClass:NSString.class] ? args[@"phase"] : @"controlling";
+    NSString *phase = [args[@"phase"] isKindOfClass:NSString.class]
+        ? args[@"phase"]
+        : (self.islandPhase.length ? self.islandPhase : @"controlling");
     self.islandPhase = phase;
     NSString *labelText = [args[@"label"] isKindOfClass:NSString.class] ? args[@"label"] : @"Screen Companion";
 
     BOOL zh = NO;
     if ([args[@"language"] isKindOfClass:NSString.class]) {
         zh = [args[@"language"] isEqualToString:@"zh"];
+    } else if (self.islandLang.length > 0 && ![args[@"label"] isKindOfClass:NSString.class]) {
+        zh = [self.islandLang isEqualToString:@"zh"];
     } else {
         for (NSUInteger i = 0; i < labelText.length; i++) {
             if ([labelText characterAtIndex:i] >= 0x4E00) { zh = YES; break; }
@@ -3781,17 +4131,25 @@ static NSPoint DockAnchor(NSScreen *screen) {
     [self.islandHaloView releaseDrawableBacking];
     self.islandHaloView.submitPulse = 0;
     KlausIslandRootView *root = self.islandRootView;
+    __weak typeof(self) weakSelf = self;
+    root.onRequestContextMenu = ^(NSPoint screenPt) {
+        [weakSelf showIslandContextMenuAtScreenPoint:screenPt];
+    };
     root.chinese = zh;
     root.spoken = [args[@"spoken"] boolValue];
     root.speed = [args[@"companionModelSpeed"] isKindOfClass:NSString.class] ? args[@"companionModelSpeed"] : @"balanced";
-    root.listening = self.islandVoiceActive && !self.islandMuted && !starting && ![args[@"connecting"] boolValue];
+    BOOL isConnecting = starting || [args[@"connecting"] boolValue];
+    root.listening = self.islandVoiceActive && !self.islandMuted && !isConnecting;
     root.canPause = self.islandCanPause;
     root.paused = [phase isEqualToString:@"paused"];
     root.canUndo = self.islandCanUndo;
-    BOOL busy = root.listening || starting || [args[@"connecting"] boolValue] || root.paused
+    BOOL busy = root.listening || isConnecting || root.paused
         || [phase isEqual:@"thinking"] || [phase isEqual:@"controlling"];
     self.islandPlaceholder = root.listening ? (zh ? @"说话或打字" : @"Talk or type")
-        : (zh ? @"控制电脑" : @"Control computer");
+        : (isConnecting ? (zh ? @"正在连接…" : @"Connecting…")
+            : (zh ? @"控制电脑" : @"Control computer"));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.islandMicBtn.hidden = busy;
     self.islandStopBtn.hidden = !busy;
     self.islandCloseBtn.hidden = NO;
@@ -3803,7 +4161,7 @@ static NSPoint DockAnchor(NSScreen *screen) {
     [self.islandMicBtn setAccessibilityLabel:zh ? @"打开麦克风" : @"Unmute microphone"];
     for (KlausIconButton *button in @[self.islandMicBtn, self.islandStopBtn, self.islandCloseBtn]) {
         [button applyThemeDark:dark];
-        [button setNeedsDisplay:YES];
+        [button displayIfNeeded];
     }
     self.islandLabel.hidden = !slow;
     if (slow) {
@@ -3823,6 +4181,7 @@ static NSPoint DockAnchor(NSScreen *screen) {
     self.islandTextField.frame = self.islandComposerBox.bounds;
     [self refreshIslandDraftDisplay];
     [self updateInputLevel:args[@"bars"]];
+    [CATransaction commit];
     [self showAnswer:self.islandReplyText ?: @"" onScreen:scr];
     if (self.pointerPassthroughDepth > 0) {
         // Preserve active atomic pointer passthrough (ignoresMouseEvents=YES, alphaValue=0.15)
@@ -3841,6 +4200,31 @@ static NSPoint DockAnchor(NSScreen *screen) {
 
     if ([args[@"focusInput"] boolValue]) {
         [self focusIslandTextField];
+    }
+    if ([args[@"testContextMenu"] isKindOfClass:NSString.class]) {
+        NSString *menuCmd = args[@"testContextMenu"];
+        if ([menuCmd isEqualToString:@"open"]) {
+            NSRect panelFrame = self.islandPanel.frame;
+            [self showIslandContextMenuAtScreenPoint:NSMakePoint(NSMidX(panelFrame), NSMinY(panelFrame) + 12.0)];
+        } else if ([menuCmd isEqualToString:@"close"]) {
+            [self closeIslandContextMenu];
+        } else if ([menuCmd hasPrefix:@"select:"]) {
+            NSString *targetAction = [menuCmd substringFromIndex:7];
+            for (NSDictionary *item in [self buildIslandContextMenuItems]) {
+                if ([item[@"kind"] isEqualToString:@"item"] && [item[@"action"] isEqualToString:targetAction]) {
+                    [self dispatchContextMenuSelection:item];
+                    break;
+                }
+            }
+        } else if ([menuCmd hasPrefix:@"speed:"]) {
+            NSString *targetSpeed = [menuCmd substringFromIndex:6];
+            for (NSDictionary *item in [self buildIslandContextMenuItems]) {
+                if ([item[@"kind"] isEqualToString:@"item"] && [item[@"speed"] isEqualToString:targetSpeed]) {
+                    [self dispatchContextMenuSelection:item];
+                    break;
+                }
+            }
+        }
     }
     if (!self.islandAnimating && !self.guideActive && !self.pointerActive) {
         [loadedMetal releaseIdlePipelines];
@@ -3869,6 +4253,8 @@ static NSPoint DockAnchor(NSScreen *screen) {
         @"showsStop": @(busy),
         @"showsNotice": @(slow),
         @"answerWindowNumber": @(self.answerPanel.isVisible ? self.answerPanel.windowNumber : 0),
+        @"contextMenuVisible": (self.contextMenuPanel != nil && self.contextMenuPanel.isVisible) ? @YES : @NO,
+        @"contextMenuWindowNumber": @(self.contextMenuPanel ? self.contextMenuPanel.windowNumber : 0),
         @"glassBackdropApplied": blurApplied ? @YES : @NO,
         @"backgroundBlurEngine": self.islandBlurEngine ?: @"CABackdropLayer",
         @"publicGlassFallbackAvailable": @YES,
@@ -5032,6 +5418,8 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     else if ([surface isEqualToString:@"guide"] && self.guideActive) { targetView = self.guidePanel.contentView; metalSubView = self.guideInkView; }
     else if ([surface isEqualToString:@"confirmPill"] && self.confirmActive) { targetView = self.dialogPanel.contentView; }
     else if ([surface isEqualToString:@"permissionGuide"] && self.permActive) { targetView = self.dialogPanel.contentView; }
+    else if ([surface isEqualToString:@"contextMenu"] && self.contextMenuPanel.isVisible) { targetView = self.contextMenuView ?: self.contextMenuPanel.contentView; }
+    else if ([surface isEqualToString:@"answerBubble"] && self.answerPanel.isVisible) { targetView = self.answerPanel.contentView; }
 
     if (!targetView) return @{@"ok": @NO, @"error": @"Target overlay surface is not active"};
     [CATransaction flush];
@@ -5153,7 +5541,13 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         } else {
             CGContextRef cgCtx = NSGraphicsContext.currentContext.CGContext;
             if (cgCtx && targetView.layer) {
+                CGContextSaveGState(cgCtx);
+                if (targetView.isFlipped) {
+                    CGContextTranslateCTM(cgCtx, 0, b.size.height);
+                    CGContextScaleCTM(cgCtx, 1.0, -1.0);
+                }
                 [targetView.layer renderInContext:cgCtx];
+                CGContextRestoreGState(cgCtx);
             } else {
                 NSBitmapImageRep *uiRep = [targetView bitmapImageRepForCachingDisplayInRect:b];
                 if (uiRep) {
@@ -5294,6 +5688,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
 
 - (void)closeAll {
     @autoreleasepool {
+        [self closeIslandContextMenu];
         [self finishFlight];
         [self showAnswer:@"" onScreen:PrimaryGlobalScreen()];
         [self.islandRootView.layer removeAnimationForKey:@"spaceFade"];

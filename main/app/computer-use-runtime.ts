@@ -389,36 +389,175 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     };
   };
   const dslOwners = new Map<string, string>();
+  const activeGuideItemsBySession = new Map<string, Array<Record<string, unknown>>>();
   const streamingDslExecutor = new StreamingDslExecutor({
     executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
+      const startedAt = Date.now();
       const action = envelope.action;
       const p = action.payload;
       const sessionId = dslOwners.get(envelope.responseId) ?? activeCompanionSessionId ?? 'companion-dsl';
       const dslTurnId = deps.currentTurn(sessionId) ?? turns.get(sessionId) ?? envelope.responseId ?? 'companion-dsl';
-      if (action.kind !== 'guide') {
+      const mapPt = (rawX: unknown, rawY: unknown): { x: number; y: number } => {
+        const nx = Number(rawX ?? 0);
+        const ny = Number(rawY ?? 0);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) return { x: 0, y: 0 };
+        return connectorRef ? connectorRef.mapCompanionCoordinates(sessionId, nx, ny, dslTurnId) : { x: nx, y: ny };
+      };
+      const mapScale = (w: number, h: number, originX: number, originY: number): { width: number; height: number } => {
+        const p0 = mapPt(originX, originY);
+        const p1 = mapPt(originX + w, originY + h);
+        const mw = Math.abs(p1.x - p0.x);
+        const mh = Math.abs(p1.y - p0.y);
+        return {
+          width: mw >= 1 ? mw : Math.max(8, w),
+          height: mh >= 1 ? mh : Math.max(8, h),
+        };
+      };
+      if (action.kind !== 'guide' && action.kind !== 'canvas' && action.kind !== 'inspect' && action.kind !== 'task') {
         escapeWatcher.ensure(sessionId, dslTurnId);
       }
       if (action.kind === 'guide') {
         if (p.clear === true) {
+          activeGuideItemsBySession.delete(sessionId);
           screenGuide.clear(sessionId, {});
+          await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
+          deps.log('companion-dsl', `executed kind=guide op=clear session=${sessionId} durationMs=${Date.now() - startedAt}`);
           return;
         }
-        if (p.shape === 'ring' || p.shape === 'box') {
-          await nativeOverlay.guide({
-            visible: true,
-            items: [
-              p.shape === 'ring'
-                ? { kind: 'ring', x: Number(p.x ?? 0), y: Number(p.y ?? 0), radius: Number(p.radius ?? 36), label: typeof p.label === 'string' ? p.label : '' }
-                : { kind: 'box', x: Number(p.x ?? 0), y: Number(p.y ?? 0), width: Number(p.width ?? 120), height: Number(p.height ?? 48), label: typeof p.label === 'string' ? p.label : '' },
-            ],
-          }).catch(() => {});
+        const nextItems: Array<Record<string, unknown>> = [];
+        const rawItems = Array.isArray(p.items) ? p.items : [p];
+        for (const entry of rawItems) {
+          if (!entry || typeof entry !== 'object') continue;
+          const item = entry as Record<string, unknown>;
+          const shape = typeof item.shape === 'string' ? item.shape : (typeof item.kind === 'string' ? item.kind : '');
+          const color = typeof item.color === 'string' ? item.color : undefined;
+          const label = typeof item.label === 'string' ? item.label : '';
+          const opacity = typeof item.opacity === 'number' ? item.opacity : undefined;
+          const width = typeof item.width === 'number' ? item.width : undefined;
+          if (shape === 'ring' || shape === 'circle') {
+            const pt = mapPt(item.x, item.y);
+            const rawR = Number(item.radius ?? 36);
+            const edge = mapPt(Number(item.x ?? 0) + rawR, Number(item.y ?? 0));
+            const mappedR = Math.max(6, Math.hypot(edge.x - pt.x, edge.y - pt.y) || rawR);
+            nextItems.push({
+              kind: 'ring',
+              x: pt.x,
+              y: pt.y,
+              radius: mappedR,
+              ...(color ? { color } : {}),
+              ...(width !== undefined ? { width } : {}),
+              ...(opacity !== undefined ? { opacity } : {}),
+              ...(label ? { label } : {}),
+            });
+          } else if (shape === 'box' || shape === 'marker') {
+            const rx = Number(item.x ?? 0);
+            const ry = Number(item.y ?? 0);
+            const rw = Number(item.width ?? 120);
+            const rh = Number(item.height ?? 48);
+            const pt = mapPt(rx, ry);
+            const sz = mapScale(rw, rh, rx, ry);
+            nextItems.push({
+              kind: shape,
+              x: pt.x,
+              y: pt.y,
+              width: sz.width,
+              height: sz.height,
+              ...(color ? { color } : {}),
+              ...(typeof item.strokeWidth === 'number' ? { strokeWidth: item.strokeWidth } : {}),
+              ...(opacity !== undefined ? { opacity } : {}),
+              ...(label ? { label } : {}),
+            });
+          } else if (shape === 'stroke' || shape === 'arrow') {
+            const pts = Array.isArray(item.points)
+              ? item.points
+                .filter((v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+                .map((v: Record<string, unknown>) => mapPt(v.x, v.y))
+              : [];
+            if (pts.length >= 2) {
+              const last = pts[pts.length - 1]!;
+              nextItems.push({
+                kind: shape,
+                points: pts,
+                ...(color ? { color } : {}),
+                ...(width !== undefined ? { width } : {}),
+                ...(opacity !== undefined ? { opacity } : {}),
+                ...(label ? { label, labelX: last.x, labelY: last.y } : {}),
+              });
+            }
+          } else if (shape === 'label' && label) {
+            const pt = mapPt(item.x, item.y);
+            nextItems.push({
+              kind: 'ring',
+              x: pt.x,
+              y: pt.y,
+              radius: 4,
+              opacity: 0.85,
+              ...(color ? { color } : {}),
+              label,
+              labelX: pt.x,
+              labelY: pt.y,
+            });
+          }
         }
+        if (nextItems.length > 0) {
+          const prev = p.replace === true ? [] : (activeGuideItemsBySession.get(sessionId) ?? []);
+          const merged = [...prev, ...nextItems].slice(-32);
+          activeGuideItemsBySession.set(sessionId, merged);
+          await nativeOverlay.guide({ visible: true, items: merged }).catch(() => {});
+        }
+        deps.log('companion-dsl', `executed kind=guide items=${nextItems.length} session=${sessionId} durationMs=${Date.now() - startedAt}`);
+        return;
+      }
+      if (action.kind === 'canvas') {
+        const visible = p.visible !== false;
+        const rx = typeof p.x === 'number' ? p.x : undefined;
+        const ry = typeof p.y === 'number' ? p.y : undefined;
+        const mappedOrigin = rx !== undefined && ry !== undefined ? mapPt(rx, ry) : undefined;
+        const mappedSize = rx !== undefined && ry !== undefined && typeof p.width === 'number' && typeof p.height === 'number'
+          ? mapScale(p.width, p.height, rx, ry)
+          : undefined;
+        await nativeOverlay.utility('canvas', visible, {
+          ...(typeof p.id === 'string' ? { id: p.id } : {}),
+          ...(typeof p.title === 'string' ? { title: p.title } : {}),
+          ...(mappedOrigin ? { x: mappedOrigin.x, y: mappedOrigin.y } : {}),
+          ...(mappedSize ? { width: mappedSize.width, height: mappedSize.height } : {
+            ...(typeof p.width === 'number' ? { width: p.width } : {}),
+            ...(typeof p.height === 'number' ? { height: p.height } : {}),
+          }),
+          ...(typeof p.frosted === 'boolean' ? { frosted: p.frosted } : {}),
+          ...(typeof p.tint === 'string' ? { tint: p.tint } : {}),
+          ...(Array.isArray(p.ink) ? { ink: p.ink } : {}),
+          ...(Array.isArray(p.shapes) ? { shapes: p.shapes } : {}),
+        }).catch(() => {});
+        deps.log('companion-dsl', `executed kind=canvas visible=${visible} session=${sessionId} durationMs=${Date.now() - startedAt}`);
+        return;
+      }
+      if (action.kind === 'inspect') {
+        if (canStreamScreen(sessionId) && deltaFrameStream.isActive() && !deltaFrameStream.isPaused()) {
+          await deltaFrameStream.update({ forceKeyframe: true }).catch(() => {});
+        }
+        deps.log('companion-dsl', `executed kind=inspect session=${sessionId} durationMs=${Date.now() - startedAt}`);
+        return;
+      }
+      if (action.kind === 'task') {
+        deps.log('companion-dsl', `executed kind=task op=${String(p.taskOp ?? 'update')} session=${sessionId} durationMs=${Date.now() - startedAt}`);
         return;
       }
       if (!connectorRef) {
         throw new Error('Computer Use connector is not initialized');
       }
-      await connectorRef.executeCompanionDslAction(sessionId, action, signal, dslTurnId);
+      try {
+        await connectorRef.executeCompanionDslAction(sessionId, action, signal, dslTurnId);
+        deps.log('companion-dsl', `executed kind=${action.kind} session=${sessionId} durationMs=${Date.now() - startedAt}`);
+      } catch (err) {
+        const rawErr = err instanceof Error ? err.message : String(err);
+        const secretText = typeof p.text === 'string' && p.text.length > 0 ? p.text : undefined;
+        const sanitized = (secretText ? rawErr.split(secretText).join('[redacted]') : rawErr)
+          .replace(/[\r\n\t]+/g, ' ')
+          .slice(0, 160);
+        deps.log('companion-dsl', `failed kind=${action.kind} session=${sessionId} durationMs=${Date.now() - startedAt} error=${sanitized}`);
+        throw err;
+      }
     },
     confirmAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const p = envelope.action.payload;

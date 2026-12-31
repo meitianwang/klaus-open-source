@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { VoicePeer, type VoiceChannel, type VoiceCommand } from './native-companion-voice';
 import type { NativeCompanionVoiceTelemetry } from './quick-input';
-import { ScreenCommands, type InputBoundary } from './screen-commands';
+import { ScreenCommands, type InputBoundary, type ScreenCommandExecuteResult } from './screen-commands';
 import type { CompactDslActionDescriptor } from '../services/computer-use/streaming-dsl-executor';
 import { VoiceReview } from './screen-voice-review';
 
@@ -12,6 +12,21 @@ const NTP_EPOCH_MS = 2_208_988_800_000;
 const FIRST_COMMAND_MS = 7000;
 const VOICE_FRAME_INTERVAL_MS = 750;
 const VOICE_FRAME_TAIL_MS = 2200;
+const DEFAULT_RESERVE_TTL_MS = 55_000;
+const MIN_RESERVE_TTL_MS = 5_000;
+const MAX_RESERVE_TTL_MS = 300_000;
+const RESERVE_SAFETY_MARGIN_MS = 4_000;
+
+export type NegotiateScreenOfferResult = string | {
+  sdp: string;
+  cacheExpiresAtMs?: number;
+};
+
+interface ResolvedAnswer {
+  sdp: string;
+  cacheExpiresAtMs?: number;
+  ttlMs: number;
+}
 
 interface Submission {
   id: string;
@@ -21,30 +36,43 @@ interface Submission {
 
 interface Dependencies {
   openChannel(receive: (row: Row) => void, failed: (error: Error) => void): VoiceChannel | undefined;
-  negotiate(session: string, offer: string, reserve: boolean, signal: AbortSignal): Promise<string>;
+  negotiate(session: string, offer: string, reserve: boolean, signal: AbortSignal): Promise<NegotiateScreenOfferResult>;
   subscribe(session: string, send: (ticket: string) => Promise<boolean>): () => void;
   refreshVideo?(session: string): Promise<void>;
-  execute(session: string, action: CompactDslActionDescriptor, signal: AbortSignal): Promise<boolean>;
+  execute(session: string, action: CompactDslActionDescriptor, signal: AbortSignal): Promise<ScreenCommandExecuteResult>;
   microphone(): Promise<boolean>;
   microphoneUnavailable?(): void;
   review(session: string): VoiceReview;
   label(text: string): void;
   telemetry(value: NativeCompanionVoiceTelemetry): void;
   current(): boolean;
-  trace(name: string, values?: Record<string, number | boolean>): void;
+  trace(name: string, values?: Record<string, string | number | boolean>): void;
+  onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
+}
+
+function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
+  if (typeof cacheExpiresAtMs === 'number' && Number.isFinite(cacheExpiresAtMs) && cacheExpiresAtMs > Date.now()) {
+    const remaining = cacheExpiresAtMs - Date.now() - RESERVE_SAFETY_MARGIN_MS;
+    return Math.max(MIN_RESERVE_TTL_MS, Math.min(MAX_RESERVE_TTL_MS, Math.round(remaining)));
+  }
+  return DEFAULT_RESERVE_TTL_MS;
 }
 
 class ScreenCall {
   readonly abort = new AbortController();
+  readonly createdAtMs = performance.now();
   readonly peer: VoicePeer;
   readonly commands: ScreenCommands;
-  readonly answer: Promise<string>;
+  readonly answer: Promise<ResolvedAnswer>;
   readonly review: VoiceReview;
   activation?: Promise<ScreenCall>;
+  activatedAtMs?: number;
+  private firstCommandLogged = false;
   private video?: Promise<void>;
   private priming = false;
   unsubscribe?: () => void;
   expiry?: NodeJS.Timeout;
+  expiresAtEpochMs = Date.now() + DEFAULT_RESERVE_TTL_MS;
   watchdog?: NodeJS.Timeout;
   microphone = false;
   changingMicrophone = false;
@@ -62,8 +90,13 @@ class ScreenCall {
   private created = false;
   private ready?: () => void;
 
-  constructor(readonly id: string, readonly reserved: boolean, private readonly deps: Dependencies,
-    private readonly terminate: (failed: boolean) => void, speak: (text: string) => void) {
+  constructor(
+    readonly id: string,
+    readonly reserved: boolean,
+    private readonly deps: Dependencies,
+    private readonly terminate: (failed: boolean) => void,
+    speak: (text: string) => void,
+  ) {
     this.review = deps.review(id);
     this.commands = new ScreenCommands({
       label: (text, final) => {
@@ -74,7 +107,7 @@ class ScreenCall {
         // A second command may refine a label. Acknowledge duplicate labels
         // without restarting speech or animating the same text twice.
         if (final && this.input && !this.microphone && this.lastLabel === text) return;
-        deps.trace(final ? 'label' : 'delta');
+        deps.trace(final ? 'label' : 'delta', text ? { textBytes: Buffer.byteLength(text, 'utf8') } : undefined);
         // A later utterance may have the same answer as an expired bubble.
         if (final && this.microphone && this.lastLabel === text && !this.submitted) deps.label('');
         this.lastLabel = final ? text : undefined;
@@ -91,6 +124,29 @@ class ScreenCall {
       send: payload => this.peer.send({ action: 'send', payload }),
       hangup: () => this.terminate(false),
       execute: (action, signal) => deps.execute(id, action, signal),
+      inspect: async () => {
+        if (this.deps.refreshVideo) {
+          await this.deps.refreshVideo(this.id);
+        }
+        if (!this.video && this.deps.current()) {
+          await this.prepareVideo(true);
+        }
+      },
+      trace: entry => {
+        deps.trace('command', {
+          batchSeq: entry.batchSeq,
+          type: entry.type,
+          op: entry.op,
+          status: entry.status,
+          ...(entry.code ? { code: entry.code } : {}),
+          ...(entry.reason ? { reason: entry.reason } : {}),
+          ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+          reviewBlocked: entry.reviewBlocked,
+          heldMods: entry.heldModifiersCount,
+          heldButtons: entry.heldButtonsCount,
+          ...(entry.textBytes !== undefined ? { textBytes: entry.textBytes } : {}),
+        });
+      },
     });
     this.peer = new VoicePeer({ openChannel: deps.openChannel }, row => this.receive(row), () => this.connectionFailed());
     this.answer = this.negotiate();
@@ -102,31 +158,53 @@ class ScreenCall {
     else this.terminate(true);
   }
 
-  private async negotiate(): Promise<string> {
+  private async negotiate(): Promise<ResolvedAnswer> {
+    const t0 = performance.now();
     this.deps.trace(this.reserved ? 'reserve' : 'connect');
     const offer = await this.peer.request({ action: 'prepare', screen: true }, 'offer');
     this.abort.signal.throwIfAborted();
     if (typeof offer.sdp !== 'string') throw new Error('Screen offer unavailable');
-    this.deps.trace('offer');
-    const answer = await this.deps.negotiate(this.id, offer.sdp, this.reserved, this.abort.signal);
+    const offerMs = Math.round(performance.now() - t0);
+    this.deps.trace('offer', { offerMs, reserved: this.reserved });
+    const negStart = performance.now();
+    const rawAnswer = await this.deps.negotiate(this.id, offer.sdp, this.reserved, this.abort.signal);
     this.abort.signal.throwIfAborted();
-    this.deps.trace('answer');
-    return answer;
+    const sdp = typeof rawAnswer === 'string' ? rawAnswer : rawAnswer.sdp;
+    const cacheExpiresAtMs = typeof rawAnswer === 'string' ? undefined : rawAnswer.cacheExpiresAtMs;
+    const ttlMs = computeReservationTtlMs(cacheExpiresAtMs);
+    this.expiresAtEpochMs = Date.now() + ttlMs;
+    this.deps.trace('answer', {
+      negotiateMs: Math.round(performance.now() - negStart),
+      totalHandshakeMs: Math.round(performance.now() - t0),
+      reserved: this.reserved,
+      ...(this.reserved ? { ttlMs, serverExpiryHeader: cacheExpiresAtMs !== undefined } : {}),
+    });
+    return { sdp, cacheExpiresAtMs, ttlMs };
   }
 
   async connect(): Promise<void> {
     clearTimeout(this.expiry);
-    const sdp = await this.answer;
+    const activateStart = performance.now();
+    this.activatedAtMs = activateStart;
+    this.firstCommandLogged = false;
+    this.deps.trace('activate', {
+      warmHit: this.reserved,
+      reserveAgeMs: Math.round(activateStart - this.createdAtMs),
+    });
+    const { sdp } = await this.answer;
     this.abort.signal.throwIfAborted();
     await this.peer.request({ action: 'answer', sdp }, 'connected');
     this.abort.signal.throwIfAborted();
-    this.deps.trace('channel');
+    this.deps.trace('channel', { dtlsMs: Math.round(performance.now() - activateStart) });
     if (!this.created) await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Screen service did not respond')), 8000);
       this.ready = () => { clearTimeout(timer); resolve(); };
     });
     this.abort.signal.throwIfAborted();
-    this.deps.trace('connected');
+    this.deps.trace('connected', {
+      warmHit: this.reserved,
+      connectMs: Math.round(performance.now() - activateStart),
+    });
     this.update();
   }
 
@@ -143,7 +221,12 @@ class ScreenCall {
       energy += sample * sample;
     }
     const rms = Math.sqrt(energy / Math.max(1, pcm.length / 2));
-    if (rms >= 0.004) this.voicedUntil = now + VOICE_FRAME_TAIL_MS;
+    if (rms >= 0.004) {
+      if (now >= this.voicedUntil) {
+        this.commands.resetReviewGateOnUserSpeech();
+      }
+      this.voicedUntil = now + VOICE_FRAME_TAIL_MS;
+    }
     if (now >= this.meterAt && !this.submitted) {
       this.meterAt = now + 100;
       const audioLevel = Math.min(1, rms * 12);
@@ -185,6 +268,10 @@ class ScreenCall {
       this.created = true;
       this.ready?.();
     } else if (event.type === 'error' || event.type === 'session.closed') {
+      this.deps.trace(event.type === 'error' ? 'peer-error' : 'session-closed', {
+        ...(typeof event.code === 'string' ? { code: event.code } : {}),
+        ...(typeof event.reason === 'string' ? { reason: event.reason } : {}),
+      });
       this.connectionFailed();
     } else if (event.type === 'input.accepted' && this.input && !this.input.accepted
         && event.client_event_id === this.input.eventId
@@ -193,6 +280,13 @@ class ScreenCall {
       this.input.accepted = true;
     } else if (event.type === 'computer.commands' && (this.submitted || this.microphone || this.input?.labelsOnly)) {
       if (!this.deps.current()) return this.terminate(false);
+      if (!this.firstCommandLogged) {
+        this.firstCommandLogged = true;
+        this.deps.trace('first-command-rx', {
+          batchSeq: typeof event.batch_seq === 'number' ? event.batch_seq : -1,
+          ...(this.activatedAtMs !== undefined ? { sinceActivateMs: Math.round(performance.now() - this.activatedAtMs) } : {}),
+        });
+      }
       this.commands.handle(event);
     }
   }
@@ -212,6 +306,7 @@ class ScreenCall {
   // frame as well before completing a submission or ending the entry capture.
   private async startVideo(beforeFrame?: () => Promise<void>): Promise<void> {
     const signal = this.abort.signal;
+    const videoStart = performance.now();
     const before = await this.stats();
     signal.throwIfAborted();
     const deadline = performance.now() + 6000;
@@ -226,7 +321,7 @@ class ScreenCall {
         if (!acceptedAt) continue;
         const sent = await this.stats();
         if (sent.frames > before.frames && sent.packets > before.packets) {
-          this.deps.trace('video-sent');
+          this.deps.trace('video-sent', { frameMs: Math.round(performance.now() - videoStart), attempt: attempt + 1 });
           return;
         }
         if (performance.now() - acceptedAt > 460) break;
@@ -301,6 +396,8 @@ class ScreenCall {
     this.commands.beginInput(boundary);
     this.clearWatchdog();
     this.lastLabel = undefined;
+    this.firstCommandLogged = false;
+    this.activatedAtMs = performance.now();
     this.input = boundary;
     this.submitted = true;
     this.update(true);
@@ -321,7 +418,11 @@ class ScreenCall {
     signal.throwIfAborted();
     this.abort.signal.throwIfAborted();
     if (!this.deps.current() || this.input !== boundary) throw new Error('Screen session closed');
-    this.watchdog = setTimeout(() => this.terminate(true), 30000);
+    this.clearWatchdog();
+    this.watchdog = setTimeout(() => {
+      this.deps.trace('watchdog-timeout');
+      this.terminate(true);
+    }, 30000);
     // A static display may produce no dirty frames after the encoder's startup
     // burst. Request one new policy-checked picture, never replay cached pixels.
     this.refreshTimer = setTimeout(() => {
@@ -339,16 +440,22 @@ class ScreenCall {
     await this.peer.request({ action: 'send', payload: {
       type: 'input.text.append', event_id: boundary.eventId, submission_id: id, source: 'typed', text,
     } }, 'submitted');
-    this.deps.trace('submitted');
+    this.deps.trace('submitted', { textBytes: Buffer.byteLength(text, 'utf8') });
   }
 
   enterVoice(): void {
     this.voicedUntil = 0;
     this.voiceRefreshAfter = 0;
+    this.firstCommandLogged = false;
     this.bars.fill(0);
     if (this.submitted) return;
     this.input = undefined;
     this.commands.beginInput();
+  }
+
+  interruptBargeIn(): void {
+    this.commands.interruptPendingForNewInput();
+    this.update();
   }
 
   close(): void {
@@ -376,6 +483,13 @@ export class ScreenRtc {
   get busy(): boolean { return !!this.call; }
   canConfirm(id: string): boolean { return this.call?.id === id && this.call.microphone && this.call.review.available; }
 
+  hasValidReservation(id?: string): boolean {
+    if (!this.call || this.call.abort.signal.aborted) return false;
+    if (id && this.call.id !== id) return false;
+    if (this.call.activation) return true;
+    return Date.now() < this.call.expiresAtEpochMs;
+  }
+
   setSpeaker(value: boolean): void {
     this.speaker = value;
     if (!value) this.reader?.kill();
@@ -400,16 +514,42 @@ export class ScreenRtc {
   }
 
   reserve(id: string): void {
-    if (this.call) return;
+    if (this.call) {
+      if (this.call.id === id && !this.call.activation && Date.now() >= this.call.expiresAtEpochMs) {
+        this.stop();
+      } else {
+        return;
+      }
+    }
     let call: ScreenCall;
     try { call = this.create(id, true); }
     catch { return; }
-    call.expiry = setTimeout(() => { if (this.call === call && !call.activation) this.stop(); }, 20000);
-    void call.answer.catch(() => { if (this.call === call && !call.activation) this.stop(); });
+    const armExpiry = (ttlMs: number) => {
+      clearTimeout(call.expiry);
+      call.expiry = setTimeout(() => {
+        if (this.call === call && !call.activation) {
+          this.deps.trace('reservation-expired', { ttlMs });
+          this.stop();
+        }
+      }, ttlMs);
+      call.expiry.unref?.();
+    };
+    armExpiry(DEFAULT_RESERVE_TTL_MS);
+    void call.answer.then(resolved => {
+      if (this.call === call && !call.activation) {
+        armExpiry(resolved.ttlMs);
+      }
+    }).catch(() => {
+      if (this.call === call && !call.activation) this.stop();
+    });
   }
 
   async activate(id: string): Promise<ScreenCall> {
     if (this.call && this.call.id !== id) this.stop();
+    if (this.call && !this.call.activation && Date.now() >= this.call.expiresAtEpochMs) {
+      this.deps.trace('reservation-stale-replaced');
+      this.stop();
+    }
     const call = this.call ?? this.create(id, false);
     if (!call.activation) {
       this.deps.telemetry({ phase: 'connecting', muted: true });
@@ -468,8 +608,17 @@ export class ScreenRtc {
     }
   }
 
+  interrupt(): void {
+    this.reader?.kill();
+    this.call?.interruptBargeIn();
+  }
+
   async command(id: string, command: VoiceCommand & { primeFrame?: boolean }): Promise<void> {
-    if (command.action === 'stop' || command.action === 'interrupt') return this.stop();
+    if (command.action === 'stop') return this.stop();
+    if (command.action === 'interrupt') {
+      this.interrupt();
+      return;
+    }
     if (command.action === 'prewarm') {
       const call = await this.activate(id);
       if (command.primeFrame && this.deps.current()) await call.prepareVideo(true);
@@ -487,6 +636,7 @@ export class ScreenRtc {
       return;
     }
     if (!enable && !this.call?.microphone) return;
+    const cmdStart = performance.now();
     const call = await this.activate(id);
     if (generation !== this.generation || call.microphone === enable) return;
     try {
@@ -507,7 +657,10 @@ export class ScreenRtc {
       const result = await call.peer.request({ action: 'microphone', enabled: enable }, 'microphone');
       if (result.enabled !== enable) throw new Error('Microphone unavailable');
       call.microphone = enable;
-      this.deps.trace('microphone', { enabled: enable });
+      this.deps.trace('microphone', {
+        enabled: enable,
+        ...(enable ? { openMicMs: Math.round(performance.now() - cmdStart), warmHit: call.reserved } : {}),
+      });
       if (enable) {
         call.enterVoice();
         void call.review.probe();
@@ -529,7 +682,9 @@ export class ScreenRtc {
     this.reader?.kill();
     const call = this.call;
     this.call = undefined;
+    const wasActive = !!call?.activation;
     call?.close();
-    if (call?.activation) this.deps.telemetry({ phase: failed ? 'error' : 'inactive', muted: true, activity: 'idle' });
+    if (wasActive) this.deps.telemetry({ phase: failed ? 'error' : 'inactive', muted: true, activity: 'idle' });
+    if (call) this.deps.onCallEnded?.(call.id, failed, wasActive);
   }
 }

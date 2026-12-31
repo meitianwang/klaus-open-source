@@ -3995,23 +3995,31 @@ export class ComputerUseConnector {
     if (signal.aborted) throw new Error('Streaming DSL action aborted');
 
     let targetApp: { pid?: number; bundleId?: string } | undefined;
+    const isSystemOrReleaseAction = action.kind === 'symbolic_hotkey'
+      || action.kind === 'release_held'
+      || action.kind === 'key_up'
+      || action.kind === 'mouse_up';
     if (action.kind !== 'wait') {
       const fg = await this.captureForegroundContext().catch(() => undefined);
-      if (turnId && !fg) throw new Error('No safe foreground window for this desktop action');
+      if (turnId && !fg && !isSystemOrReleaseAction) {
+        throw new Error('No safe foreground window for this desktop action');
+      }
       if (fg) {
-        targetApp = { pid: fg.pid, bundleId: fg.bundleId };
+        if (!isSystemOrReleaseAction) {
+          targetApp = { pid: fg.pid, bundleId: fg.bundleId };
+        }
         if (fg.bundleId) this.deps.policy.guardInput(sessionId, fg.bundleId);
         if (fg.appName) this.deps.policy.guardInput(sessionId, fg.appName);
       }
-      const keyStr = action.kind === 'key'
+      const keyStr = (action.kind === 'key' || action.kind === 'key_down')
         ? (typeof p.combo === 'string' ? p.combo : (typeof p.key === 'string' ? p.key : undefined))
         : undefined;
       if (keyStr && hasMalformedKeyChord(keyStr)) {
         throw new Error(`Malformed keyboard modifier chord rejected: ${keyStr}`);
       }
       const risk = classifyHighRiskAction({
-        action: action.kind === 'key' ? 'desktop_press_key'
-          : action.kind === 'click' ? 'desktop_click'
+        action: (action.kind === 'key' || action.kind === 'key_down') ? 'desktop_press_key'
+          : (action.kind === 'click' || action.kind === 'mouse_down') ? 'desktop_click'
             : action.kind === 'type' ? 'desktop_type_text'
               : action.kind,
         key: keyStr,
@@ -4048,12 +4056,24 @@ export class ComputerUseConnector {
         (this.deps.isFrameFresh && !this.deps.isFrameFresh(sessionId, frame.capturedAtMs))) {
         throw new Error('A fresh screen frame is required for a pointer action');
       }
-      const mapped = desktopActionValues('desktop_move', { x, y }, frame);
+      const adjX = typeof x === 'number' && Number.isFinite(x) && x >= 0 && x <= frame.screenshot.width && frame.screenshot.width > 1
+        ? Math.min(x, frame.screenshot.width - 0.5)
+        : x;
+      const adjY = typeof y === 'number' && Number.isFinite(y) && y >= 0 && y <= frame.screenshot.height && frame.screenshot.height > 1
+        ? Math.min(y, frame.screenshot.height - 0.5)
+        : y;
+      const mapped = desktopActionValues('desktop_move', { x: adjX, y: adjY }, frame);
       return { x: mapped.x as number, y: mapped.y as number };
     };
     const step: Row = (() => {
       switch (action.kind) {
         case 'move': return { kind: 'move', ...map(p.x, p.y) };
+        case 'mouse_move': return { kind: 'mouse_move', ...map(p.x, p.y), mouse_button: p.button ?? 'left' };
+        case 'mouse_down': return { kind: 'mouse_down', ...map(p.x, p.y), mouse_button: p.button ?? 'left' };
+        case 'mouse_up': {
+          const coords = typeof p.x === 'number' && typeof p.y === 'number' ? map(p.x, p.y) : {};
+          return { kind: 'mouse_up', ...coords, ...(typeof p.button === 'string' ? { mouse_button: p.button } : {}) };
+        }
         case 'click': return { kind: 'click', ...map(p.x, p.y), mouse_button: p.button ?? 'left', click_count: p.clickCount ?? 1 };
         case 'drag': {
           const from = map(p.fromX, p.fromY), to = map(p.toX, p.toY);
@@ -4062,14 +4082,18 @@ export class ComputerUseConnector {
         case 'scroll': return { kind: 'scroll', ...map(p.x, p.y), delta_x: p.deltaX ?? 0, delta_y: p.deltaY ?? 0 };
         case 'type': return { kind: 'type', text: p.text ?? '' };
         case 'key': return { kind: 'key', key: p.combo ?? p.key ?? '' };
+        case 'key_down': return { kind: 'key_down', key: p.combo ?? p.key ?? '' };
+        case 'key_up': return { kind: 'key_up', key: p.combo ?? p.key ?? '' };
+        case 'release_held': return { kind: 'release_held' };
+        case 'symbolic_hotkey': return { kind: 'symbolic_hotkey', hotkey: p.hotkey ?? p.name ?? p.key ?? '' };
         case 'wait': return { kind: 'wait', durationMs: p.durationMs ?? 50 };
         default: throw new Error('Unsupported streaming action');
       }
     })();
 
-    if (action.kind === 'move' && typeof step.x === 'number' && typeof step.y === 'number') {
+    if ((action.kind === 'move' || action.kind === 'mouse_move') && typeof step.x === 'number' && typeof step.y === 'number') {
       this.deps.onPointerActivity?.({ kind: 'move', point: { x: step.x, y: step.y }, space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
-    } else if (action.kind === 'click' && typeof step.x === 'number' && typeof step.y === 'number') {
+    } else if ((action.kind === 'click' || action.kind === 'mouse_down') && typeof step.x === 'number' && typeof step.y === 'number') {
       this.deps.onPointerActivity?.({ kind: 'click', point: { x: step.x, y: step.y }, button: p.button === 'right' ? 'right' : 'left', space: this.deps.screenGuideCoordinateSpace ?? 'physical' });
     }
 
@@ -4084,10 +4108,28 @@ export class ComputerUseConnector {
         // A streamed action has no enclosing desktop batch lease. Preserve
         // native foreground identity, click-through and mouse-held guards.
         ...(targetApp ? { app: targetApp } : {}),
+        ...(this.deps.policy.isCompanionSession(sessionId) ? { allowSymbolicHotkeys: true } : {}),
         pointerBackend: 'cgEvent',
         captureTailFrame: false,
       },
     }, signal, true);
+  }
+  mapCompanionCoordinates(sessionId: string, x: number, y: number, turnId?: string): { x: number; y: number } {
+    const owner = this.owners.get(sessionId);
+    if (!owner || owner.closing) return { x, y };
+    const frame = (turnId && this.resolveTurnDesktop(sessionId, owner, turnId))
+      ?? (owner.pendingPreFrame ? { ...owner.pendingPreFrame.desktop, turnId: turnId ?? 'companion-guide', capturedAtMs: owner.pendingPreFrame.capturedAtMs } : undefined)
+      ?? owner.desktop;
+    if (!frame) return { x, y };
+    try {
+      const mapped = desktopActionValues('desktop_move', { x, y }, frame);
+      if (typeof mapped.x === 'number' && Number.isFinite(mapped.x) && typeof mapped.y === 'number' && Number.isFinite(mapped.y)) {
+        return { x: mapped.x, y: mapped.y };
+      }
+    } catch {
+      // Fall back to direct logical coordinates for purely visual annotations when unscaled.
+    }
+    return { x, y };
   }
   primeCompanionFrame(sessionId: string, frame: { width: number; height: number; capturedAtMs: number }, bounds: Bounds): void {
     if (this.closing || !sessionId || !this.deps.policy.isCompanionSession(sessionId)) return;
@@ -4103,19 +4145,23 @@ export class ComputerUseConnector {
     };
   }
   private resolveTurnDesktop(sessionId: string, owner: Owner, turnId: string): Owner['desktop'] {
-    if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
     const pre = owner.pendingPreFrame;
-    if (pre && Date.now() - pre.capturedAtMs <= COMPANION_PREFRAME_TTL_MS) {
+    if (
+      pre
+      && Date.now() - pre.capturedAtMs <= COMPANION_PREFRAME_TTL_MS
+      && (!owner.desktop?.capturedAtMs || pre.capturedAtMs >= owner.desktop.capturedAtMs)
+    ) {
       owner.pendingPreFrame = undefined;
       owner.desktop = { ...pre.desktop, turnId, capturedAtMs: pre.capturedAtMs };
       owner.lastCaptureKind = 'desktop';
       return owner.desktop;
     }
+    if (owner.desktop && owner.desktop.turnId === turnId) return owner.desktop;
     if (
       owner.desktop
       && this.deps.policy.isCompanionSession(sessionId)
       && typeof owner.desktop.capturedAtMs === 'number'
-      && Date.now() - owner.desktop.capturedAtMs <= 2500
+      && Date.now() - owner.desktop.capturedAtMs <= COMPANION_PREFRAME_TTL_MS
       && (!this.deps.isFrameFresh || this.deps.isFrameFresh(sessionId, owner.desktop.capturedAtMs))
     ) {
       owner.desktop = { ...owner.desktop, turnId };
@@ -4225,7 +4271,14 @@ export class ComputerUseConnector {
         method: 'foregroundWindow',
         args: { contextOnly: true },
       }, AbortSignal.timeout(800)));
-      if (this.closing || revision !== this.foregroundRevision) return undefined;
+      if (this.closing) return undefined;
+      if (revision !== this.foregroundRevision) {
+        if (!frame && this.cachedForeground && (Date.now() - this.cachedForeground.atMs) <= 300) {
+          const { atMs: _atMs, ...snapshot } = this.cachedForeground;
+          return snapshot;
+        }
+        return undefined;
+      }
       // A cached frame must still belong to the foreground being authorized.
       if (frame && (!frame.foregroundPid || frame.foregroundPid !== result.pid ||
           (frame.windowId && frame.windowId !== result.windowId))) return undefined;

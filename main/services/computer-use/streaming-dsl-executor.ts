@@ -2,7 +2,30 @@ import { randomUUID } from 'node:crypto';
 import type { Row } from './types';
 
 export interface CompactDslActionDescriptor {
-  kind: 'move' | 'click' | 'drag' | 'scroll' | 'type' | 'key' | 'wait' | 'open_url' | 'open_app' | 'focus_app' | 'window_frame' | 'confirm' | 'guide';
+  kind:
+    | 'move'
+    | 'mouse_move'
+    | 'mouse_down'
+    | 'mouse_up'
+    | 'click'
+    | 'drag'
+    | 'scroll'
+    | 'type'
+    | 'key'
+    | 'key_down'
+    | 'key_up'
+    | 'release_held'
+    | 'symbolic_hotkey'
+    | 'wait'
+    | 'open_url'
+    | 'open_app'
+    | 'focus_app'
+    | 'window_frame'
+    | 'confirm'
+    | 'guide'
+    | 'canvas'
+    | 'inspect'
+    | 'task';
   payload: Row;
   requiresConfirmation: boolean;
   rawLine: string;
@@ -57,6 +80,12 @@ const MAX_LINE_BYTES = 4096;
 const MAX_RESPONSE_BUFFER_BYTES = 64 * 1024;
 
 function stripSingleSideSuffix(token: string): string {
+  if (token.startsWith('left_')) {
+    return token.slice(5);
+  }
+  if (token.startsWith('right_')) {
+    return token.slice(6);
+  }
   if (token.endsWith('_l') || token.endsWith('_r')) {
     return token.slice(0, -2);
   }
@@ -168,7 +197,7 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
 export function dslActionRequiresConfirmation(action: CompactDslActionDescriptor): boolean {
   if (action.requiresConfirmation) return true;
   if (action.kind === 'confirm') return true;
-  if (action.kind === 'key') {
+  if (action.kind === 'key' || action.kind === 'key_down') {
     const combo = typeof action.payload.combo === 'string'
       ? action.payload.combo
       : (typeof action.payload.key === 'string' ? action.payload.key : '');
@@ -480,7 +509,7 @@ export class StreamingDslExecutor {
         }
       }
       // 2) Reject malformed modifier chords (e.g. cmd_l_r+q, c_lmd+q) outright.
-      if (envelope.action.kind === 'key') {
+      if (envelope.action.kind === 'key' || envelope.action.kind === 'key_down') {
         const combo = typeof envelope.action.payload.combo === 'string'
           ? envelope.action.payload.combo
           : (typeof envelope.action.payload.key === 'string' ? envelope.action.payload.key : '');

@@ -382,12 +382,50 @@ static BOOL IsSymbolicHotkeySpec(NSString *spec) {
     });
     return [symbolic containsObject:canonical];
 }
+static NSMutableOrderedSet<NSNumber *> *SyntheticHeldKeysSet(void) {
+    static NSMutableOrderedSet<NSNumber *> *set = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [[NSMutableOrderedSet alloc] init]; });
+    return set;
+}
+static NSMutableSet<NSNumber *> *SyntheticHeldMouseSet(void) {
+    static NSMutableSet<NSNumber *> *set = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ set = [[NSMutableSet alloc] init]; });
+    return set;
+}
+static CGPoint SyntheticMouseLastPoint = { 0.0, 0.0 };
+static BOOL IsSyntheticKeyHeld(CGKeyCode kc) {
+    return [SyntheticHeldKeysSet() containsObject:@(kc)];
+}
+static BOOL HasAnySyntheticMouseHeld(void) {
+    return SyntheticHeldMouseSet().count > 0;
+}
+static CGMouseButton PrimarySyntheticMouseButton(void) {
+    if ([SyntheticHeldMouseSet() containsObject:@(kCGMouseButtonRight)]) return kCGMouseButtonRight;
+    if ([SyntheticHeldMouseSet() containsObject:@(kCGMouseButtonCenter)]) return kCGMouseButtonCenter;
+    return kCGMouseButtonLeft;
+}
+static CGEventFlags ExpectedSyntheticModifierMask(void) {
+    CGEventFlags mask = 0;
+    for (NSNumber *item in SyntheticHeldKeysSet()) {
+        switch (item.unsignedShortValue) {
+            case 54: case 55: mask |= kCGEventFlagMaskCommand; break;
+            case 56: case 60: mask |= kCGEventFlagMaskShift; break;
+            case 59: case 62: mask |= kCGEventFlagMaskControl; break;
+            case 58: case 61: mask |= kCGEventFlagMaskAlternate; break;
+            case 63: mask |= kCGEventFlagMaskSecondaryFn; break;
+        }
+    }
+    return mask;
+}
 static void GuardSymbolicHotkeyInvocation(NSString *spec, NSDictionary *args) {
     if (!IsSymbolicHotkeySpec(spec)) return;
     if (![args[@"allowSymbolicHotkeys"] boolValue]) {
         Fail([NSString stringWithFormat:@"System symbolic hotkey '%@' is blocked by default for safety.", spec]);
     }
-    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
+    if (HasAnySyntheticMouseHeld()
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
         || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonRight)
         || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonCenter)) {
         Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a mouse button is held down.", spec]);
@@ -395,17 +433,19 @@ static void GuardSymbolicHotkeyInvocation(NSString *spec, NSDictionary *args) {
     CGEventFlags heldFlags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
     CGEventFlags modifierMask = kCGEventFlagMaskCommand | kCGEventFlagMaskControl
         | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift | kCGEventFlagMaskSecondaryFn;
-    if ((heldFlags & modifierMask) != 0) {
+    CGEventFlags unexpectedFlags = (heldFlags & modifierMask) & ~ExpectedSyntheticModifierMask();
+    if (unexpectedFlags != 0) {
         Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a physical keyboard modifier is held down.", spec]);
     }
     for (CGKeyCode kc = 0; kc < 128; kc++) {
-        if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kc)) {
+        if (!IsSyntheticKeyHeld(kc) && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, kc)) {
             Fail([NSString stringWithFormat:@"Cannot trigger system symbolic hotkey '%@' while a physical keyboard key is held down.", spec]);
         }
     }
 }
 static void GuardNoMouseHeld(void) {
-    if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
+    if (HasAnySyntheticMouseHeld()
+        || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)
         || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonRight)
         || CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonCenter)) {
         Fail(@"A mouse button is already held; leave physical input untouched");
@@ -1790,8 +1830,50 @@ static NSString *gForegroundLastSignature = nil;
 static uint64_t gForegroundDebounceGen = 0;
 static uint64_t gForegroundActivationGen = 0;
 
-static NSDictionary *CaptureForegroundSnapshotPayload(void) {
+static NSRunningApplication *EffectiveForegroundApplication(NSString **outWindowTitle, CGWindowID *outWindowId) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front && !front.terminated && front.processIdentifier > 0 && front.processIdentifier != getpid()) {
+        return front;
+    }
+    pid_t selfPid = getpid();
+    pid_t hostPid = HostPid();
+    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *info in infos) {
+        pid_t ownerPid = (pid_t)[info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        if (ownerPid <= 0 || ownerPid == selfPid) continue;
+        NSInteger layer = [info[(__bridge NSString *)kCGWindowLayer] integerValue];
+        double alpha = [info[(__bridge NSString *)kCGWindowAlpha] isKindOfClass:NSNumber.class]
+            ? [info[(__bridge NSString *)kCGWindowAlpha] doubleValue] : 1.0;
+        if (alpha <= 0.05) continue;
+        CGRect frame = CGRectZero;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+        NSString *title = [info[(__bridge NSString *)kCGWindowName] isKindOfClass:NSString.class]
+            ? info[(__bridge NSString *)kCGWindowName] : @"";
+        if (ownerPid == hostPid && IsHostOverlayTitle(title)) continue;
+        NSRunningApplication *candidate = [NSRunningApplication runningApplicationWithProcessIdentifier:ownerPid];
+        if (!candidate || candidate.terminated) continue;
+        NSString *bundleId = candidate.bundleIdentifier ?: @"";
+        BOOL isSpotlightOverlay = [bundleId isEqualToString:@"com.apple.Spotlight"]
+            && layer > 0 && frame.size.width >= 200 && frame.size.height >= 36;
+        BOOL isStandardAppWindow = (layer == 0 && frame.size.width >= 20 && frame.size.height >= 20);
+        if (!isSpotlightOverlay && !isStandardAppWindow) continue;
+        if (outWindowTitle) *outWindowTitle = title;
+        if (outWindowId) *outWindowId = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+        return candidate;
+    }
+    NSRunningApplication *finder = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject;
+    if (finder && !finder.terminated && finder.processIdentifier > 0 && finder.processIdentifier != selfPid) {
+        return finder;
+    }
+    return nil;
+}
+
+static NSDictionary *CaptureForegroundSnapshotPayload(void) {
+    NSString *fallbackTitle = @"";
+    CGWindowID fallbackWid = kCGNullWindowID;
+    NSRunningApplication *front = EffectiveForegroundApplication(&fallbackTitle, &fallbackWid);
     if (!front || front.processIdentifier <= 0) return nil;
     pid_t frontPid = front.processIdentifier;
     if (frontPid == getpid()) return nil;
@@ -1804,23 +1886,25 @@ static NSDictionary *CaptureForegroundSnapshotPayload(void) {
         @"appName": @"", @"bundleId": @"", @"windowTitle": @"", @"windowId": @0,
         @"secureInputActive": @(secure), @"atMs": @(NowMs())};
     if (secure || IsPrivacyProtectedBundleId(bundleId) || IsPrivacyProtectedBundleId(appName)) return withheld;
-    NSString *windowTitle = @"";
-    CGWindowID wid = kCGNullWindowID;
-    NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        kCGNullWindowID));
-    for (NSDictionary *info in infos) {
-        if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != frontPid) continue;
-        if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] != 0) continue;
-        NSString *title = [info[(__bridge NSString *)kCGWindowName] isKindOfClass:NSString.class]
-            ? info[(__bridge NSString *)kCGWindowName] : @"";
-        if ((frontPid == HostPid() || frontPid == getpid()) && IsHostOverlayTitle(title)) continue;
-        CGRect frame = CGRectZero;
-        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
-        if (frame.size.width < 20 || frame.size.height < 20) continue;
-        wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-        windowTitle = title;
-        break;
+    NSString *windowTitle = fallbackTitle ?: @"";
+    CGWindowID wid = fallbackWid;
+    if (wid == kCGNullWindowID) {
+        NSArray *infos = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID));
+        for (NSDictionary *info in infos) {
+            if ([info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != frontPid) continue;
+            if ([info[(__bridge NSString *)kCGWindowLayer] integerValue] != 0) continue;
+            NSString *title = [info[(__bridge NSString *)kCGWindowName] isKindOfClass:NSString.class]
+                ? info[(__bridge NSString *)kCGWindowName] : @"";
+            if ((frontPid == HostPid() || frontPid == getpid()) && IsHostOverlayTitle(title)) continue;
+            CGRect frame = CGRectZero;
+            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &frame)) continue;
+            if (frame.size.width < 20 || frame.size.height < 20) continue;
+            wid = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            windowTitle = title;
+            break;
+        }
     }
     if (windowTitle.length == 0 && AXIsProcessTrusted()) {
         AXUIElementRef appAx = AXUIElementCreateApplication(frontPid);
@@ -5422,23 +5506,42 @@ static void Mouse(NSRunningApplication *app, CGWindowID expectedWindowId, CGRect
 static NSDictionary *Keys(void) {
     return @{@"a": @0, @"s": @1, @"d": @2, @"f": @3, @"h": @4, @"g": @5, @"z": @6, @"x": @7, @"c": @8, @"v": @9, @"b": @11,
         @"q": @12, @"w": @13, @"e": @14, @"r": @15, @"y": @16, @"t": @17, @"1": @18, @"2": @19, @"3": @20, @"4": @21, @"6": @22,
-        @"5": @23, @"=": @24, @"9": @25, @"7": @26, @"-": @27, @"8": @28, @"0": @29, @"]": @30, @"o": @31, @"u": @32, @"[": @33,
-        @"i": @34, @"p": @35, @"return": @36, @"enter": @36, @"l": @37, @"j": @38, @"'": @39, @"k": @40, @";": @41, @"\\": @42, @",": @43,
-        @"/": @44, @"n": @45, @"m": @46, @".": @47, @"tab": @48, @"space": @49, @"`": @50, @"backspace": @51, @"escape": @53, @"esc": @53,
-        @"delete": @117, @"forwarddelete": @117, @"home": @115, @"end": @119, @"pageup": @116, @"pagedown": @121, @"left": @123, @"right": @124,
-        @"down": @125, @"up": @126, @"f1": @122, @"f2": @120, @"f3": @99, @"f4": @118, @"f5": @96, @"f6": @97, @"f7": @98,
+        @"5": @23, @"=": @24, @"equal": @24, @"9": @25, @"7": @26, @"-": @27, @"minus": @27, @"8": @28, @"0": @29,
+        @"]": @30, @"right_bracket": @30, @"o": @31, @"u": @32, @"[": @33, @"left_bracket": @33,
+        @"i": @34, @"p": @35, @"return": @36, @"enter": @36, @"l": @37, @"j": @38, @"'": @39, @"apostrophe": @39, @"quote": @39,
+        @"k": @40, @";": @41, @"semicolon": @41, @"\\": @42, @"backslash": @42, @",": @43, @"comma": @43,
+        @"/": @44, @"slash": @44, @"n": @45, @"m": @46, @".": @47, @"period": @47, @"tab": @48, @"space": @49, @"spacebar": @49,
+        @"`": @50, @"grave": @50, @"backquote": @50, @"backspace": @51, @"escape": @53, @"esc": @53,
+        @"delete": @117, @"forwarddelete": @117, @"forward_delete": @117, @"home": @115, @"end": @119,
+        @"pageup": @116, @"page_up": @116, @"pagedown": @121, @"page_down": @121,
+        @"left": @123, @"arrow_left": @123, @"arrowleft": @123,
+        @"right": @124, @"arrow_right": @124, @"arrowright": @124,
+        @"down": @125, @"arrow_down": @125, @"arrowdown": @125,
+        @"up": @126, @"arrow_up": @126, @"arrowup": @126,
+        @"f1": @122, @"f2": @120, @"f3": @99, @"f4": @118, @"f5": @96, @"f6": @97, @"f7": @98,
         @"f8": @100, @"f9": @101, @"f10": @109, @"f11": @103, @"f12": @111, @"f13": @105, @"f14": @107, @"f15": @113, @"f16": @106,
         @"f17": @64, @"f18": @79, @"f19": @80, @"f20": @90, @"kp_0": @82, @"kp_1": @83, @"kp_2": @84, @"kp_3": @85, @"kp_4": @86,
         @"kp_5": @87, @"kp_6": @88, @"kp_7": @89, @"kp_8": @91, @"kp_9": @92, @"kp_enter": @76, @"kp_equal": @81,
-        @"kp_multiply": @67, @"kp_add": @69, @"kp_subtract": @78, @"kp_decimal": @65, @"kp_divide": @75, @"clear": @71, @"help": @114, @"caps_lock": @57, @"fn": @63, @"globe": @63};
+        @"kp_multiply": @67, @"kp_add": @69, @"kp_subtract": @78, @"kp_decimal": @65, @"kp_divide": @75, @"clear": @71, @"help": @114,
+        @"caps_lock": @57, @"capslock": @57, @"fn": @63, @"globe": @63};
 }
-static CGEventFlags Modifier(NSString *name) {
+static NSString *NormalizeModifierToken(NSString *name, BOOL *isRightOut) {
     NSString *norm = [name.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // Strip at most ONE trailing _l or _r suffix (never global replace) so malformed
-    // tokens such as cmd_l_r or c_lmd are rejected instead of coerced into Command.
-    if ([norm hasSuffix:@"_l"] || [norm hasSuffix:@"_r"]) {
+    BOOL isRight = NO;
+    if ([norm hasPrefix:@"right_"]) {
+        norm = [norm substringFromIndex:6];
+        isRight = YES;
+    } else if ([norm hasPrefix:@"left_"]) {
+        norm = [norm substringFromIndex:5];
+    } else if ([norm hasSuffix:@"_l"] || [norm hasSuffix:@"_r"]) {
+        isRight = [norm hasSuffix:@"_r"];
         norm = [norm substringToIndex:norm.length - 2];
     }
+    if (isRightOut) *isRightOut = isRight;
+    return norm;
+}
+static CGEventFlags Modifier(NSString *name) {
+    NSString *norm = NormalizeModifierToken(name, NULL);
     if ([@[@"super", @"meta", @"cmd", @"command", @"win", @"windows", @"controlormeta", @"cmdorctrl", @"commandorcontrol"] containsObject:norm]) return kCGEventFlagMaskCommand;
     if ([@[@"ctrl", @"control"] containsObject:norm]) return kCGEventFlagMaskControl;
     if ([@[@"alt", @"option", @"opt"] containsObject:norm]) return kCGEventFlagMaskAlternate;
@@ -5447,7 +5550,9 @@ static CGEventFlags Modifier(NSString *name) {
     return 0;
 }
 static CGKeyCode ModifierCode(NSString *name) {
-    CGEventFlags modifier = Modifier(name); BOOL right = [name hasSuffix:@"_r"];
+    BOOL right = NO;
+    NormalizeModifierToken(name, &right);
+    CGEventFlags modifier = Modifier(name);
     return modifier == kCGEventFlagMaskCommand ? (right ? 54 : 55)
         : modifier == kCGEventFlagMaskControl ? (right ? 62 : 59)
         : modifier == kCGEventFlagMaskAlternate ? (right ? 61 : 58)
@@ -5455,25 +5560,50 @@ static CGKeyCode ModifierCode(NSString *name) {
         : (right ? 60 : 56);
 }
 static CGKeyCode CharacterKey(NSString *character, CGEventFlags *flags) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
-    if (!source) Fail(@"The current keyboard layout is unavailable");
-    @try {
-        CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
-        if (!data || CFDataGetLength(data) == 0) Fail(@"The current keyboard layout does not expose character mappings");
-        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
-        const UInt32 variants[] = { 0, shiftKey, optionKey, shiftKey | optionKey };
-        for (NSUInteger variant = 0; variant < 4; variant++) for (UInt16 code = 0; code < 128; code++) {
-            UInt32 dead = 0; UniChar output[8]; UniCharCount length = 0;
-            OSStatus status = UCKeyTranslate(layout, code, kUCKeyActionDown, variants[variant] >> 8, LMGetKbdType(), kUCKeyTranslateNoDeadKeysBit, &dead, 8, &length, output);
-            if (status == noErr && length == character.length && [[NSString stringWithCharacters:output length:length] isEqualToString:character]) {
-                if (variants[variant] & shiftKey) *flags |= kCGEventFlagMaskShift;
-                if (variants[variant] & optionKey) *flags |= kCGEventFlagMaskAlternate;
-                return code;
-            }
+    __block CGKeyCode resolvedCode = 0;
+    __block CGEventFlags resolvedFlags = flags ? *flags : 0;
+    __block NSString *failureReason = nil;
+    void (^lookup)(void) = ^{
+        TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+        if (!source) {
+            failureReason = @"The current keyboard layout is unavailable";
+            return;
         }
-        Fail([NSString stringWithFormat:@"The current keyboard layout cannot produce key %@", character]);
-    } @finally { CFRelease(source); }
-    return 0;
+        @try {
+            CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+            if (!data || CFDataGetLength(data) == 0) {
+                failureReason = @"The current keyboard layout does not expose character mappings";
+                return;
+            }
+            const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+            const UInt32 variants[] = { 0, shiftKey, optionKey, shiftKey | optionKey };
+            for (NSUInteger variant = 0; variant < 4; variant++) {
+                for (UInt16 code = 0; code < 128; code++) {
+                    UInt32 dead = 0;
+                    UniChar output[8];
+                    UniCharCount length = 0;
+                    OSStatus status = UCKeyTranslate(layout, code, kUCKeyActionDown, variants[variant] >> 8, LMGetKbdType(), kUCKeyTranslateNoDeadKeysBit, &dead, 8, &length, output);
+                    if (status == noErr && length == character.length && [[NSString stringWithCharacters:output length:length] isEqualToString:character]) {
+                        if (variants[variant] & shiftKey) resolvedFlags |= kCGEventFlagMaskShift;
+                        if (variants[variant] & optionKey) resolvedFlags |= kCGEventFlagMaskAlternate;
+                        resolvedCode = code;
+                        return;
+                    }
+                }
+            }
+            failureReason = [NSString stringWithFormat:@"The current keyboard layout cannot produce key %@", character];
+        } @finally {
+            CFRelease(source);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        lookup();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), lookup);
+    }
+    if (failureReason) Fail(failureReason);
+    if (flags) *flags = resolvedFlags;
+    return resolvedCode;
 }
 static CGEventFlags HeldFlags(NSArray<NSNumber *> *held) {
     CGEventFlags flags = 0;
@@ -5490,8 +5620,96 @@ static CGEventFlags HeldFlags(NSArray<NSNumber *> *held) {
     }
     return flags;
 }
+static CGKeyCode ResolveSingleKeyCode(NSString *rawKey, CGEventFlags *flagsOut) {
+    NSString *key = [rawKey.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!key.length) Fail(@"Missing keyboard key");
+    CGEventFlags mod = Modifier(key);
+    if (mod) {
+        if (flagsOut) *flagsOut |= mod;
+        return ModifierCode(key);
+    }
+    NSNumber *number = Keys()[key];
+    if (number) return number.unsignedShortValue;
+    if ([key isEqualToString:@"plus"] || (key.length == 1 && [key characterAtIndex:0] >= 33)) {
+        return CharacterKey([key isEqualToString:@"plus"] ? @"+" : key, flagsOut);
+    }
+    Fail(@"Unsupported keyboard key on this platform");
+    return 0;
+}
+static void HoldSyntheticKey(NSString *rawSpec) {
+    CGEventFlags layoutFlags = 0;
+    CGKeyCode code = ResolveSingleKeyCode(rawSpec, &layoutFlags);
+    NSMutableOrderedSet<NSNumber *> *heldSet = SyntheticHeldKeysSet();
+    if ([heldSet containsObject:@(code)]) {
+        Fail(@"A requested key is already held; release it before holding again");
+    }
+    if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, code)) {
+        Fail(@"A requested key is already held; leave physical input untouched");
+    }
+    NSMutableArray<NSNumber *> *nextHeld = [heldSet.array mutableCopy];
+    [nextHeld addObject:@(code)];
+    CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), code, true);
+    if (!down) Fail(@"Could not create keyboard hold event");
+    CGEventSetFlags(down, HeldFlags(nextHeld) | layoutFlags);
+    StampOwnEvent(down);
+    ActionStarted = YES;
+    CGEventPost(kCGHIDEventTap, down);
+    CFRelease(down);
+    PostedAt = NowMs();
+    [heldSet addObject:@(code)];
+}
+static void ReleaseSyntheticKey(NSString *rawSpec) {
+    CGEventFlags layoutFlags = 0;
+    CGKeyCode code = ResolveSingleKeyCode(rawSpec, &layoutFlags);
+    NSMutableOrderedSet<NSNumber *> *heldSet = SyntheticHeldKeysSet();
+    if (![heldSet containsObject:@(code)]) return;
+    [heldSet removeObject:@(code)];
+    CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), code, false);
+    if (up) {
+        CGEventSetFlags(up, HeldFlags(heldSet.array));
+        StampOwnEvent(up);
+        ActionStarted = YES;
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(up);
+        PostedAt = NowMs();
+    }
+}
+static void ReleaseSyntheticHeldInputs(void) {
+    NSMutableSet<NSNumber *> *mouseSet = SyntheticHeldMouseSet();
+    if (mouseSet.count > 0) {
+        NSArray<NSNumber *> *buttons = [mouseSet allObjects];
+        [mouseSet removeAllObjects];
+        for (NSNumber *btnNum in buttons) {
+            CGMouseButton btn = (CGMouseButton)btnNum.intValue;
+            CGEventType upType = btn == kCGMouseButtonRight ? kCGEventRightMouseUp
+                : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
+            CGEventRef up = CGEventCreateMouseEvent(EventSource(), upType, SyntheticMouseLastPoint, btn);
+            if (up) {
+                CGEventSetFlags(up, HeldFlags(SyntheticHeldKeysSet().array));
+                CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+                StampOwnEvent(up);
+                CGEventPost(kCGHIDEventTap, up);
+                CFRelease(up);
+                PostedAt = NowMs();
+            }
+        }
+    }
+    NSMutableOrderedSet<NSNumber *> *heldSet = SyntheticHeldKeysSet();
+    while (heldSet.count > 0) {
+        NSNumber *last = heldSet.lastObject;
+        [heldSet removeObjectAtIndex:heldSet.count - 1];
+        CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), last.unsignedShortValue, false);
+        if (up) {
+            CGEventSetFlags(up, HeldFlags(heldSet.array));
+            StampOwnEvent(up);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+            PostedAt = NowMs();
+        }
+    }
+}
 static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerChord, void (^run)(CGEventFlags)) {
-    NSArray *parts = [spec componentsSeparatedByString:@"+"]; NSString *key = parts.lastObject;
+    NSArray *parts = [spec componentsSeparatedByString:@"+"]; NSString *key = [parts.lastObject lowercaseString];
     CGEventFlags flags = 0; NSMutableArray<NSNumber *> *codes = [NSMutableArray array];
     for (NSUInteger i = 0; i + 1 < parts.count; i++) {
         CGEventFlags modifier = Modifier(parts[i]); if (!modifier) Fail(@"Unsupported keyboard modifier"); flags |= modifier;
@@ -5501,10 +5719,19 @@ static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerCho
     if (modifier) {
         code = ModifierCode(key);
         flags |= modifier;
-    } else if ([key isEqualToString:@"plus"] || (key.length == 1 && [key characterAtIndex:0] >= 33)) {
-        code = CharacterKey([key isEqualToString:@"plus"] ? @"+" : key, &flags);
     } else {
-        NSNumber *number = Keys()[key]; if (!number) Fail(@"Unsupported keyboard key on this platform"); code = number.unsignedShortValue;
+        NSNumber *number = Keys()[key];
+        if (number) {
+            code = number.unsignedShortValue;
+        } else if ([key isEqualToString:@"plus"] || (key.length == 1 && [key characterAtIndex:0] >= 33)) {
+            code = CharacterKey([key isEqualToString:@"plus"] ? @"+" : key, &flags);
+        } else {
+            Fail(@"Unsupported keyboard key on this platform");
+            code = 0;
+        }
+    }
+    if (parts.count == 1 && IsSyntheticKeyHeld(code)) {
+        Fail(@"A requested key is already held; release it before pressing again");
     }
     // Layout-generated Shift/Option must be physically held for pointer chords.
     for (NSString *name in @[@"shift", @"alt"]) if (flags & Modifier(name)) {
@@ -5514,25 +5741,31 @@ static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerCho
     if (![codes containsObject:@(code)]) [codes addObject:@(code)];
     BOOL diagnostics = [NSProcessInfo.processInfo.environment[@"KLAUS_COMPUTER_USE_DIAGNOSTICS"] isEqualToString:@"1"];
     for (NSNumber *item in codes) {
+        if (IsSyntheticKeyHeld(item.unsignedShortValue)) continue;
         BOOL physical = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, item.unsignedShortValue);
         if (diagnostics) fprintf(stderr, "key state before %s code=%u hid=%d combined=%d\n", spec.UTF8String, item.unsignedShortValue, physical, CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, item.unsignedShortValue));
         if (physical) Fail(@"A requested key is already held; leave physical input untouched");
     }
-    NSMutableArray<NSNumber *> *held = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *activeCodes = [SyntheticHeldKeysSet().array mutableCopy];
+    NSMutableArray<NSNumber *> *newlyPressed = [NSMutableArray array];
     @try {
         for (NSNumber *item in codes) {
+            if ([activeCodes containsObject:item]) continue;
             CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), item.unsignedShortValue, true);
-            CGEventSetFlags(down, HeldFlags([held arrayByAddingObject:item])); PostEvent(down, app, pointerChord); [held addObject:item];
+            [activeCodes addObject:item];
+            CGEventSetFlags(down, HeldFlags(activeCodes));
+            PostEvent(down, app, pointerChord);
+            [newlyPressed addObject:item];
         }
-        run(HeldFlags(held));
+        run(HeldFlags(activeCodes));
     }
     @finally {
-        for (NSNumber *item in held.reverseObjectEnumerator) {
+        for (NSNumber *item in newlyPressed.reverseObjectEnumerator) {
             CGKeyCode releaseCode = item.unsignedShortValue;
-            NSArray *remaining = [held subarrayWithRange:NSMakeRange(0, [held indexOfObject:item])];
+            [activeCodes removeObject:item];
             CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), releaseCode, false);
             if (up) {
-                CGEventSetFlags(up, HeldFlags(remaining));
+                CGEventSetFlags(up, HeldFlags(activeCodes));
                 CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155);
                 if (pointerChord) CGEventPost(kCGHIDEventTap, up); else CGEventPostToPid(app.processIdentifier, up);
                 CFRelease(up); PostedAt = NowMs();
@@ -5794,11 +6027,14 @@ static void PostGlobalMouseEvent(CGEventType type, CGPoint point, CGMouseButton 
     Check();
     CGEventRef ev = CGEventCreateMouseEvent(EventSource(), type, point, button);
     if (!ev) Fail(@"Could not create desktop mouse event");
+    CGEventFlags synFlags = HeldFlags(SyntheticHeldKeysSet().array);
+    if (synFlags) CGEventSetFlags(ev, CGEventGetFlags(ev) | synFlags);
     if (clickState > 0) CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
     StampOwnEvent(ev);
     ActionStarted = YES;
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
+    SyntheticMouseLastPoint = point;
     PostedAt = NowMs();
 }
 
@@ -5806,16 +6042,21 @@ static void MoveGlobalPointerSmooth(CGPoint target, KlausPointerPacing pacing) {
     CGEventRef currentEvent = CGEventCreate(NULL);
     CGPoint start = currentEvent ? CGEventGetLocation(currentEvent) : target;
     if (currentEvent) CFRelease(currentEvent);
+    BOOL isDragging = HasAnySyntheticMouseHeld();
+    CGMouseButton moveBtn = isDragging ? PrimarySyntheticMouseButton() : kCGMouseButtonLeft;
+    CGEventType moveType = !isDragging ? kCGEventMouseMoved
+        : (moveBtn == kCGMouseButtonRight ? kCGEventRightMouseDragged
+            : (moveBtn == kCGMouseButtonCenter ? kCGEventOtherMouseDragged : kCGEventLeftMouseDragged));
     double dist = hypot(target.x - start.x, target.y - start.y);
     if (dist < 4.0 || pacing.moveSteps <= 1) {
-        PostGlobalMouseEvent(kCGEventMouseMoved, target, kCGMouseButtonLeft, 0);
+        PostGlobalMouseEvent(moveType, target, moveBtn, 0);
         return;
     }
     NSUInteger steps = pacing.moveSteps;
     for (NSUInteger i = 1; i <= steps; i++) {
         double t = (double)i / (double)steps;
         CGPoint pt = CGPointMake(start.x + (target.x - start.x) * t, start.y + (target.y - start.y) * t);
-        PostGlobalMouseEvent(kCGEventMouseMoved, pt, kCGMouseButtonLeft, 0);
+        PostGlobalMouseEvent(moveType, pt, moveBtn, 0);
         if (i < steps && pacing.moveStepDelay > 0) Pause(pacing.moveStepDelay);
     }
 }
@@ -5823,12 +6064,13 @@ static void MoveGlobalPointerSmooth(CGPoint target, KlausPointerPacing pacing) {
 static NSDictionary *DesktopAction(NSDictionary *args) {
     Permissions(NO);
     NSString *name = Text(args[@"name"]);
-    BOOL isRelease = [name isEqualToString:@"mouse_up"];
+    BOOL isRelease = [name isEqualToString:@"mouse_up"] || [name isEqualToString:@"key_up"]
+        || [name isEqualToString:@"release_held"] || [name isEqualToString:@"release"];
     BOOL isMoveOnly = [name isEqualToString:@"mouse_move"];
     BOOL unlocked = isRelease ? NO : GuardInteraction(args);
     if (!isRelease) GuardSecureInputForDesktopInput();
     KlausPointerPacing pacing = PointerPacingForSpeed(args[@"pointerSpeed"]);
-    NSRunningApplication *frontBefore = NSWorkspace.sharedWorkspace.frontmostApplication;
+    NSRunningApplication *frontBefore = EffectiveForegroundApplication(NULL, NULL);
     if (!isRelease) {
         if (!isMoveOnly && [args[@"app"] isKindOfClass:NSDictionary.class]) {
             BOOL confirmedRestore = IsConfirmedActionGrace(args);
@@ -5870,7 +6112,7 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
             NSUInteger count = args[@"click_count"] ? (NSUInteger)Numeric(args[@"click_count"], 1, 3) : 1;
             double duration = args[@"duration"] ? Numeric(args[@"duration"], 0, 30) : 0;
             NSString *buttonName = Text(args[@"mouse_button"]);
-            if (singleTryIoHid && duration == 0 && (!buttonName.length || [buttonName isEqualToString:@"left"] || [buttonName isEqualToString:@"right"])
+            if (singleTryIoHid && SyntheticHeldKeysSet().count == 0 && duration == 0 && (!buttonName.length || [buttonName isEqualToString:@"left"] || [buttonName isEqualToString:@"right"])
                 && TryPostIoHidClick(point, buttonName.length ? buttonName : @"left", (NSInteger)count)) {
                 PostedAt = NowMs();
                 ActionStarted = YES;
@@ -5890,10 +6132,13 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
                 } @finally {
                     CGEventRef up = CGEventCreateMouseEvent(EventSource(), upType, point, btn);
                     if (up) {
+                        CGEventFlags synFlags = HeldFlags(SyntheticHeldKeysSet().array);
+                        if (synFlags) CGEventSetFlags(up, CGEventGetFlags(up) | synFlags);
                         CGEventSetIntegerValueField(up, kCGMouseEventClickState, (int64_t)i);
                         StampOwnEvent(up);
                         CGEventPost(kCGHIDEventTap, up);
                         CFRelease(up);
+                        SyntheticMouseLastPoint = point;
                         PostedAt = NowMs();
                     }
                 }
@@ -5906,7 +6151,9 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
         KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
         @try {
-            if (singleTryIoHid && TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) {
+            if (singleTryIoHid && !HasAnySyntheticMouseHeld() && SyntheticHeldKeysSet().count == 0
+                && TryPostIoHidPointerEvent(kCGEventMouseMoved, point)) {
+                SyntheticMouseLastPoint = point;
                 PostedAt = NowMs();
                 ActionStarted = YES;
                 return @{@"ok": @YES, @"pointerBackend": @"ioHIDPostEvent"};
@@ -5980,29 +6227,57 @@ static NSDictionary *DesktopAction(NSDictionary *args) {
     } else if ([name isEqualToString:@"mouse_down"]) {
         GuardNoMouseHeld();
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        NSString *buttonName = Text(args[@"mouse_button"]);
+        CGMouseButton btn = [buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
+            : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft;
+        CGEventType downType = btn == kCGMouseButtonRight ? kCGEventRightMouseDown
+            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDown : kCGEventLeftMouseDown;
         KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
         @try {
             MoveGlobalPointerSmooth(point, pacing);
-            PostGlobalMouseEvent(kCGEventLeftMouseDown, point, kCGMouseButtonLeft, 1);
+            PostGlobalMouseEvent(downType, point, btn, 1);
+            [SyntheticHeldMouseSet() addObject:@(btn)];
         } @finally {
             KlausOverlayEndPointerPassthrough(ptState);
         }
     } else if ([name isEqualToString:@"mouse_move"]) {
         CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        NSString *buttonName = Text(args[@"mouse_button"]);
+        CGMouseButton btn = buttonName.length
+            ? ([buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
+                : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft)
+            : PrimarySyntheticMouseButton();
+        CGEventType dragType = btn == kCGMouseButtonRight ? kCGEventRightMouseDragged
+            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseDragged : kCGEventLeftMouseDragged;
         KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
         @try {
-            PostGlobalMouseEvent(kCGEventLeftMouseDragged, point, kCGMouseButtonLeft, 0);
+            PostGlobalMouseEvent(dragType, point, btn, 0);
         } @finally {
             KlausOverlayEndPointerPassthrough(ptState);
         }
     } else if ([name isEqualToString:@"mouse_up"]) {
-        CGPoint point = DesktopValidatedPoint(args, virtualBounds);
+        CGPoint point = (args[@"x"] && args[@"y"]) ? DesktopValidatedPoint(args, virtualBounds) : SyntheticMouseLastPoint;
+        NSString *buttonName = Text(args[@"mouse_button"]);
+        CGMouseButton btn = buttonName.length
+            ? ([buttonName isEqualToString:@"right"] ? kCGMouseButtonRight
+                : [buttonName isEqualToString:@"middle"] ? kCGMouseButtonCenter : kCGMouseButtonLeft)
+            : PrimarySyntheticMouseButton();
+        CGEventType upType = btn == kCGMouseButtonRight ? kCGEventRightMouseUp
+            : btn == kCGMouseButtonCenter ? kCGEventOtherMouseUp : kCGEventLeftMouseUp;
         KlausPointerPassthroughState ptState = KlausOverlayBeginPointerPassthrough(point.x, point.y);
         @try {
-            PostGlobalMouseEvent(kCGEventLeftMouseUp, point, kCGMouseButtonLeft, 1);
+            [SyntheticHeldMouseSet() removeObject:@(btn)];
+            PostGlobalMouseEvent(upType, point, btn, 1);
         } @finally {
             KlausOverlayEndPointerPassthrough(ptState);
         }
+    } else if ([name isEqualToString:@"key_down"] || [name isEqualToString:@"hold"]) {
+        GuardSecureInputForKeyboard();
+        HoldSyntheticKey(Text(args[@"key"]));
+    } else if ([name isEqualToString:@"key_up"]) {
+        ReleaseSyntheticKey(Text(args[@"key"]));
+    } else if ([name isEqualToString:@"release_held"] || [name isEqualToString:@"release"]) {
+        ReleaseSyntheticHeldInputs();
     } else if ([name isEqualToString:@"press_key"]) {
         GuardSecureInputForKeyboard();
         NSString *spec = Text(args[@"key"]);
@@ -6040,47 +6315,75 @@ static NSDictionary *SymbolicHotKeyTable(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         table = @{
-            @"spotlight":            @{@"id": @64,  @"fallback": @"super+space"},
-            @"finder_search":        @{@"id": @65,  @"fallback": @"super+alt+space"},
-            @"mission_control":      @{@"id": @32,  @"fallback": @"ctrl+up"},
-            @"app_expose":           @{@"id": @33,  @"fallback": @"ctrl+down"},
-            @"show_desktop":         @{@"id": @36,  @"fallback": @"f11"},
-            @"move_left_space":      @{@"id": @79,  @"fallback": @"ctrl+left"},
-            @"move_right_space":     @{@"id": @81,  @"fallback": @"ctrl+right"},
-            @"switch_desktop_1":     @{@"id": @118, @"fallback": @"ctrl+1"},
-            @"switch_desktop_2":     @{@"id": @119, @"fallback": @"ctrl+2"},
-            @"switch_desktop_3":     @{@"id": @120, @"fallback": @"ctrl+3"},
-            @"switch_desktop_4":     @{@"id": @121, @"fallback": @"ctrl+4"},
-            @"switch_desktop_5":     @{@"id": @122, @"fallback": @"ctrl+5"},
-            @"switch_desktop_6":     @{@"id": @123, @"fallback": @"ctrl+6"},
-            @"switch_desktop_7":     @{@"id": @124, @"fallback": @"ctrl+7"},
-            @"switch_desktop_8":     @{@"id": @125, @"fallback": @"ctrl+8"},
-            @"switch_desktop_9":     @{@"id": @126, @"fallback": @"ctrl+9"},
-            @"screenshot_full":      @{@"id": @28,  @"fallback": @"super+shift+3"},
-            @"screenshot_selection": @{@"id": @30,  @"fallback": @"super+shift+4"},
-            @"screenshot_panel":     @{@"id": @184, @"fallback": @"super+shift+5"},
-            @"screenshot_clipboard": @{@"id": @29,  @"fallback": @"super+ctrl+shift+3"},
-            @"dock_toggle":          @{@"id": @52,  @"fallback": @"super+alt+d"},
-            @"input_source_prev":    @{@"id": @60,  @"fallback": @"ctrl+space"},
-            @"input_source_next":    @{@"id": @61,  @"fallback": @"ctrl+alt+space"},
-            @"launchpad":            @{@"id": @160, @"fallback": @"f4"},
-            @"notification_center":  @{@"id": @163, @"fallback": @"fn+n"},
-            @"control_center":       @{@"id": @190, @"fallback": @"fn+c"},
-            @"dictation":            @{@"id": @164, @"fallback": @"f5"},
-            @"siri":                 @{@"id": @176, @"fallback": @"f5"},
-            @"lock_screen":          @{@"id": @179, @"fallback": @"super+ctrl+q"},
-            @"quick_note":           @{@"id": @222, @"fallback": @"fn+q"},
-            @"emoji_picker":         @{@"id": @186, @"fallback": @"super+ctrl+space"},
-            @"focus_menu_bar":       @{@"id": @7,   @"fallback": @"ctrl+f2"},
-            @"focus_dock":           @{@"id": @8,   @"fallback": @"ctrl+f3"},
-            @"focus_next_window":    @{@"id": @27,  @"fallback": @"super+`"},
-            @"focus_status_menus":   @{@"id": @57,  @"fallback": @"ctrl+f8"},
-            @"zoom_toggle":          @{@"id": @15,  @"fallback": @"super+alt+8"},
-            @"invert_colors":        @{@"id": @21,  @"fallback": @"super+alt+ctrl+8"},
-            @"voiceover_toggle":     @{@"id": @59,  @"fallback": @"super+f5"},
-            @"help_menu":            @{@"id": @98,  @"fallback": @"super+shift+/"},
-            @"minimize_window":      @{@"id": @23,  @"fallback": @"super+m"},
-            @"hide_app":             @{@"id": @24,  @"fallback": @"super+h"},
+            @"spotlight":                      @{@"id": @64,  @"fallback": @"super+space"},
+            @"spotlight_window":               @{@"id": @65,  @"fallback": @"super+alt+space"},
+            @"finder_search":                  @{@"id": @65,  @"fallback": @"super+alt+space"},
+            @"look_up_word":                   @{@"id": @70,  @"fallback": @"super+ctrl+d"},
+            @"mission_control":                @{@"id": @32,  @"fallback": @"ctrl+up"},
+            @"application_windows":            @{@"id": @33,  @"fallback": @"ctrl+down"},
+            @"app_expose":                     @{@"id": @33,  @"fallback": @"ctrl+down"},
+            @"show_desktop":                   @{@"id": @36,  @"fallback": @"f11"},
+            @"space_left":                     @{@"id": @79,  @"fallback": @"ctrl+left"},
+            @"move_left_space":                @{@"id": @79,  @"fallback": @"ctrl+left"},
+            @"space_right":                    @{@"id": @81,  @"fallback": @"ctrl+right"},
+            @"move_right_space":               @{@"id": @81,  @"fallback": @"ctrl+right"},
+            @"switch_desktop_1":               @{@"id": @118, @"fallback": @"ctrl+1"},
+            @"switch_desktop_2":               @{@"id": @119, @"fallback": @"ctrl+2"},
+            @"switch_desktop_3":               @{@"id": @120, @"fallback": @"ctrl+3"},
+            @"switch_desktop_4":               @{@"id": @121, @"fallback": @"ctrl+4"},
+            @"switch_desktop_5":               @{@"id": @122, @"fallback": @"ctrl+5"},
+            @"switch_desktop_6":               @{@"id": @123, @"fallback": @"ctrl+6"},
+            @"switch_desktop_7":               @{@"id": @124, @"fallback": @"ctrl+7"},
+            @"switch_desktop_8":               @{@"id": @125, @"fallback": @"ctrl+8"},
+            @"switch_desktop_9":               @{@"id": @126, @"fallback": @"ctrl+9"},
+            @"screenshot":                     @{@"id": @28,  @"fallback": @"super+shift+3"},
+            @"screenshot_full":                @{@"id": @28,  @"fallback": @"super+shift+3"},
+            @"screenshot_to_clipboard":        @{@"id": @29,  @"fallback": @"super+ctrl+shift+3"},
+            @"screenshot_clipboard":           @{@"id": @29,  @"fallback": @"super+ctrl+shift+3"},
+            @"screenshot_region":              @{@"id": @30,  @"fallback": @"super+shift+4"},
+            @"screenshot_selection":           @{@"id": @30,  @"fallback": @"super+shift+4"},
+            @"screenshot_region_to_clipboard": @{@"id": @31,  @"fallback": @"super+ctrl+shift+4"},
+            @"screenshot_panel":               @{@"id": @184, @"fallback": @"super+shift+5"},
+            @"toggle_dock_autohide":           @{@"id": @52,  @"fallback": @"super+alt+d"},
+            @"dock_toggle":                    @{@"id": @52,  @"fallback": @"super+alt+d"},
+            @"previous_input_source":          @{@"id": @60,  @"fallback": @"ctrl+space"},
+            @"input_source_prev":              @{@"id": @60,  @"fallback": @"ctrl+space"},
+            @"next_input_source":              @{@"id": @61,  @"fallback": @"ctrl+alt+space"},
+            @"input_source_next":              @{@"id": @61,  @"fallback": @"ctrl+alt+space"},
+            @"launchpad":                      @{@"id": @160, @"fallback": @"f4"},
+            @"notification_center":            @{@"id": @163, @"fallback": @"fn+n"},
+            @"control_center":                 @{@"id": @190, @"fallback": @"fn+c"},
+            @"dictation":                      @{@"id": @164, @"fallback": @"f5"},
+            @"siri":                           @{@"id": @176, @"fallback": @"f5"},
+            @"lock_screen":                    @{@"id": @179, @"fallback": @"super+ctrl+q"},
+            @"quick_note":                     @{@"id": @222, @"fallback": @"fn+q"},
+            @"character_viewer":               @{@"id": @186, @"fallback": @"super+ctrl+space"},
+            @"emoji_picker":                   @{@"id": @186, @"fallback": @"super+ctrl+space"},
+            @"focus_menu_bar":                 @{@"id": @7,   @"fallback": @"ctrl+f2"},
+            @"focus_dock":                     @{@"id": @8,   @"fallback": @"ctrl+f3"},
+            @"focus_floating_window":          @{@"id": @9,   @"fallback": @"ctrl+f6"},
+            @"focus_toolbar":                  @{@"id": @10,  @"fallback": @"ctrl+f5"},
+            @"focus_next_control":             @{@"id": @13,  @"fallback": @"ctrl+f7"},
+            @"toggle_full_keyboard_access":    @{@"id": @12,  @"fallback": @"ctrl+f1"},
+            @"focus_next_window":              @{@"id": @27,  @"fallback": @"super+`"},
+            @"focus_application_window":       @{@"id": @51,  @"fallback": @"ctrl+f4"},
+            @"focus_status_items":             @{@"id": @57,  @"fallback": @"ctrl+f8"},
+            @"focus_status_menus":             @{@"id": @57,  @"fallback": @"ctrl+f8"},
+            @"toggle_zoom":                    @{@"id": @15,  @"fallback": @"super+alt+8"},
+            @"zoom_toggle":                    @{@"id": @15,  @"fallback": @"super+alt+8"},
+            @"zoom_in":                        @{@"id": @17,  @"fallback": @"super+alt+="},
+            @"zoom_out":                       @{@"id": @19,  @"fallback": @"super+alt+-"},
+            @"invert_screen":                  @{@"id": @21,  @"fallback": @"super+alt+ctrl+8"},
+            @"invert_colors":                  @{@"id": @21,  @"fallback": @"super+alt+ctrl+8"},
+            @"toggle_zoom_smoothing":          @{@"id": @23,  @"fallback": @"super+alt+\\"},
+            @"increase_contrast":              @{@"id": @25,  @"fallback": @"super+alt+ctrl+."},
+            @"decrease_contrast":              @{@"id": @26,  @"fallback": @"super+alt+ctrl+,"},
+            @"toggle_voice_over":              @{@"id": @59,  @"fallback": @"super+f5"},
+            @"voiceover_toggle":               @{@"id": @59,  @"fallback": @"super+f5"},
+            @"help":                           @{@"id": @98,  @"fallback": @"super+shift+/"},
+            @"help_menu":                      @{@"id": @98,  @"fallback": @"super+shift+/"},
+            @"minimize_window":                @{@"id": @23,  @"fallback": @"super+m"},
+            @"hide_app":                       @{@"id": @24,  @"fallback": @"super+h"},
         };
     });
     return table;
@@ -6093,6 +6396,7 @@ static NSDictionary *TriggerSymbolicHotKey(NSDictionary *args) {
     if (!entry) Fail([NSString stringWithFormat:@"Unknown macOS symbolic hotkey: %@", name]);
     int hotKeyId = [entry[@"id"] intValue];
     NSString *fallbackChord = entry[@"fallback"];
+    GuardSymbolicHotkeyInvocation(fallbackChord ?: name, @{@"allowSymbolicHotkeys": @YES});
 
     static CGSGetSymbolicHotKeyValueFn getSymFn = NULL;
     static dispatch_once_t once;
@@ -6108,11 +6412,27 @@ static NSDictionary *TriggerSymbolicHotKey(NSDictionary *args) {
         uint32_t mods = 0;
         if (getSymFn(hotKeyId, &keyEq, &vk, &mods) == noErr && vk != 0xFFFF && vk < 128) {
             CGEventFlags flags = (CGEventFlags)mods;
+            NSMutableArray<NSNumber *> *modCodes = [NSMutableArray array];
+            if (flags & kCGEventFlagMaskCommand) [modCodes addObject:@55];
+            if (flags & kCGEventFlagMaskControl) [modCodes addObject:@59];
+            if (flags & kCGEventFlagMaskAlternate) [modCodes addObject:@58];
+            if (flags & kCGEventFlagMaskShift) [modCodes addObject:@56];
+            NSMutableArray<NSNumber *> *active = [NSMutableArray array];
+            for (NSNumber *mc in modCodes) {
+                [active addObject:mc];
+                CGEventRef md = CGEventCreateKeyboardEvent(EventSource(), mc.unsignedShortValue, true);
+                if (md) {
+                    CGEventSetFlags(md, HeldFlags(active));
+                    StampOwnEvent(md);
+                    CGEventPost(kCGHIDEventTap, md);
+                    CFRelease(md);
+                }
+            }
             CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), (CGKeyCode)vk, true);
             CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), (CGKeyCode)vk, false);
             if (down && up) {
-                CGEventSetFlags(down, flags);
-                CGEventSetFlags(up, flags);
+                CGEventSetFlags(down, flags | HeldFlags(active));
+                CGEventSetFlags(up, flags | HeldFlags(active));
                 StampOwnEvent(down); StampOwnEvent(up);
                 ActionStarted = YES;
                 CGEventPost(kCGHIDEventTap, down);
@@ -6124,6 +6444,19 @@ static NSDictionary *TriggerSymbolicHotKey(NSDictionary *args) {
             } else {
                 if (down) CFRelease(down);
                 if (up) CFRelease(up);
+            }
+            for (NSNumber *mc in modCodes.reverseObjectEnumerator) {
+                [active removeObject:mc];
+                CGEventRef mu = CGEventCreateKeyboardEvent(EventSource(), mc.unsignedShortValue, false);
+                if (mu) {
+                    CGEventSetFlags(mu, HeldFlags(active));
+                    StampOwnEvent(mu);
+                    CGEventPost(kCGHIDEventTap, mu);
+                    CFRelease(mu);
+                }
+            }
+            if (usedCgs) {
+                PostedAt = NowMs();
             }
         }
     }
@@ -6209,6 +6542,7 @@ static void RestoreAllBorrowedSymbolicHotKeys(void) {
 }
 
 static void ReleaseCommonModifiersGlobal(void) {
+    ReleaseSyntheticHeldInputs();
     const CGKeyCode mods[6] = { 55, 54, 56, 60, 58, 59 };
     for (int i = 0; i < 6; i++) {
         CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), mods[i], false);
@@ -6241,6 +6575,26 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
         ? fmax(0.0, fmin(0.5, [args[@"clickPacingMs"] doubleValue] / 1000.0))
         : 0.004;
     NSString *speed = [args[@"pointerSpeed"] isKindOfClass:NSString.class] ? args[@"pointerSpeed"] : @"fast";
+    NSMutableDictionary *(^makeStepDesktopArgs)(NSDictionary *) = ^NSMutableDictionary *(NSDictionary *stepDict) {
+        NSMutableDictionary *dArgs = [stepDict mutableCopy];
+        dArgs[@"pointerSpeed"] = speed;
+        for (NSString *inheritKey in @[
+            @"app",
+            @"allowSymbolicHotkeys",
+            @"lastOwnInputAt",
+            @"cooldownUntil",
+            @"autoUnlock",
+            @"confirmedByUser",
+            @"confirmedAtMs",
+            @"restoreTargetFocus",
+            @"steeredAtMs",
+        ]) {
+            if (args[inheritKey] && !dArgs[inheritKey]) {
+                dArgs[inheritKey] = args[inheritKey];
+            }
+        }
+        return dArgs;
+    };
 
     // Guard NSAutomaticPeriodSubstitutionEnabled while typing in a batch.
     CFPropertyListRef savedPeriodSub = CFPreferencesCopyAppValue(CFSTR("NSAutomaticPeriodSubstitutionEnabled"), kCFPreferencesAnyApplication);
@@ -6297,28 +6651,31 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                 double ms = rawWait ? Numeric(rawWait, 0, 5000) : 120.0;
                 Pause(ms / 1000.0);
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
-            } else if ([kind isEqualToString:@"release_modifiers"]) {
-                ReleaseCommonModifiersGlobal();
+            } else if ([kind isEqualToString:@"release_modifiers"] || [kind isEqualToString:@"release_held"] || [kind isEqualToString:@"release"]) {
+                if ([kind isEqualToString:@"release_modifiers"]) ReleaseCommonModifiersGlobal();
+                else ReleaseSyntheticHeldInputs();
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
             } else if ([kind isEqualToString:@"symbolic_hotkey"]) {
                 NSDictionary *hk = TriggerSymbolicHotKey(@{@"name": Text(step[@"hotkey"] ?: step[@"key"])});
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES, @"result": hk}];
             } else if ([kind isEqualToString:@"move"] || [kind isEqualToString:@"mouse_move"] || [kind isEqualToString:@"desktop_move"]) {
-                BOOL tryHid = [pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"auto"];
+                BOOL tryHid = ([pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"auto"])
+                    && ![kind isEqualToString:@"mouse_move"]
+                    && !HasAnySyntheticMouseHeld() && SyntheticHeldKeysSet().count == 0;
                 if (tryHid && step[@"x"] && step[@"y"]
                     && TryPostIoHidPointerEvent(kCGEventMouseMoved, CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]))) {
+                    SyntheticMouseLastPoint = CGPointMake([step[@"x"] doubleValue], [step[@"y"] doubleValue]);
                     usedIoHidBackend = YES;
                     PostedAt = NowMs(); ActionStarted = YES;
                 } else {
-                    NSMutableDictionary *dArgs = [step mutableCopy];
-                    dArgs[@"name"] = @"move";
-                    dArgs[@"pointerSpeed"] = speed;
-                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
+                    NSMutableDictionary *dArgs = makeStepDesktopArgs(step);
+                    dArgs[@"name"] = [kind isEqualToString:@"mouse_move"] ? @"mouse_move" : @"move";
                     DesktopAction(dArgs);
                 }
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
             } else if (([kind isEqualToString:@"click"] || [kind isEqualToString:@"desktop_click"] || [kind isEqualToString:@"double_click"] || [kind isEqualToString:@"right_click"])
                        && ([pointerBackend isEqualToString:@"ioHIDPostEvent"] || [pointerBackend isEqualToString:@"auto"])
+                       && SyntheticHeldKeysSet().count == 0
                        && step[@"x"] && step[@"y"] && !step[@"key"] && !step[@"duration"]) {
                 NSString *btn = [kind isEqualToString:@"right_click"] ? @"right" : (Text(step[@"mouse_button"]).length ? Text(step[@"mouse_button"]) : @"left");
                 NSInteger cc = [kind isEqualToString:@"double_click"] ? 2 : (step[@"click_count"] ? [step[@"click_count"] integerValue] : 1);
@@ -6327,12 +6684,10 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                     usedIoHidBackend = YES;
                     PostedAt = NowMs(); ActionStarted = YES;
                 } else {
-                    NSMutableDictionary *dArgs = [step mutableCopy];
+                    NSMutableDictionary *dArgs = makeStepDesktopArgs(step);
                     dArgs[@"name"] = @"click";
                     dArgs[@"mouse_button"] = btn;
                     dArgs[@"click_count"] = @(cc);
-                    dArgs[@"pointerSpeed"] = speed;
-                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
                     DesktopAction(dArgs);
                 }
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
@@ -6346,10 +6701,8 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                     usedIoHidBackend = YES;
                     PostedAt = NowMs(); ActionStarted = YES;
                 } else {
-                    NSMutableDictionary *dArgs = [step mutableCopy];
+                    NSMutableDictionary *dArgs = makeStepDesktopArgs(step);
                     dArgs[@"name"] = @"scroll";
-                    dArgs[@"pointerSpeed"] = speed;
-                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
                     DesktopAction(dArgs);
                 }
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
@@ -6362,10 +6715,8 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                     usedIoHidBackend = YES;
                     PostedAt = NowMs(); ActionStarted = YES;
                 } else {
-                    NSMutableDictionary *dArgs = [step mutableCopy];
+                    NSMutableDictionary *dArgs = makeStepDesktopArgs(step);
                     dArgs[@"name"] = @"drag";
-                    dArgs[@"pointerSpeed"] = speed;
-                    if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
                     DesktopAction(dArgs);
                 }
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
@@ -6376,7 +6727,7 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                         disabledPeriodSub = YES;
                     }
                 }
-                NSMutableDictionary *dArgs = [step mutableCopy];
+                NSMutableDictionary *dArgs = makeStepDesktopArgs(step);
                 if ([kind isEqualToString:@"double_click"]) {
                     dArgs[@"name"] = @"click"; dArgs[@"click_count"] = @2;
                 } else if ([kind isEqualToString:@"triple_click"]) {
@@ -6396,8 +6747,6 @@ static NSDictionary *BatchExecute(NSDictionary *args) {
                 } else {
                     dArgs[@"name"] = kind;
                 }
-                dArgs[@"pointerSpeed"] = speed;
-                if (args[@"app"] && !dArgs[@"app"]) dArgs[@"app"] = args[@"app"];
                 DesktopAction(dArgs);
                 [executed addObject:@{@"index": @(i), @"kind": kind, @"ok": @YES}];
             }
@@ -7627,8 +7976,10 @@ CVPixelBufferRef KlausTakeScreenVideo(NSString *ticket) {
         ApprovedVideoTicket = ticket;
         ApprovedVideoPid = [frame[@"pid"] intValue];
     }
+    NSRunningApplication *effectiveFront = EffectiveForegroundApplication(NULL, NULL);
+    pid_t effectiveFrontPid = effectiveFront ? effectiveFront.processIdentifier : 0;
     if (NowMs() - [frame[@"captured"] doubleValue] > 1500 || [SecureInputStatusEx(NO)[@"active"] boolValue]
-        || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != [frame[@"pid"] intValue]) return NULL;
+        || effectiveFrontPid != [frame[@"pid"] intValue]) return NULL;
     return CVPixelBufferRetain((__bridge CVPixelBufferRef)frame[@"image"]);
 }
 
@@ -7813,7 +8164,8 @@ static NSString *StageMaskedVideo(CVPixelBufferRef source, pid_t pid, double cap
             size_t pw = CVPixelBufferGetWidth(pixels);
             size_t ph = CVPixelBufferGetHeight(pixels);
             NSDictionary *sec = SecureInputStatusEx(NO);
-            pid_t foregroundPid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            NSRunningApplication *effectiveFront = EffectiveForegroundApplication(NULL, NULL);
+            pid_t foregroundPid = effectiveFront ? effectiveFront.processIdentifier : 0;
             BOOL secProtected = simSecSnap || [sec[@"active"] boolValue];
             BOOL video = self.nativeVideo;
             NSString *ticket = nil;
@@ -9537,6 +9889,7 @@ static void RunSessionWorkerLoop(NSData *leftover) {
         DisplayPool = nil;
         [ActiveReviewRecorder stop];
         ActiveReviewRecorder = nil;
+        ReleaseSyntheticHeldInputs();
         ReleaseAllAxEnablementAssertions();
         RestoreAllBorrowedSymbolicHotKeys();
         ResetSharedIoHidConnect();

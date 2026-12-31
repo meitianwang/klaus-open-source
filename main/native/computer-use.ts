@@ -811,7 +811,9 @@ export class NativeComputerUse implements ComputerUseBackend {
       && Number.isFinite(item.request.args.confirmedAtMs)
       && Math.abs(Date.now() - item.request.args.confirmedAtMs) <= 3_000;
     if (input && !confirmedGrace && Date.now() < this.cooldownUntil) {
-      const app = object(item.request.args.app), label = typeof app.name === 'string' ? app.name : typeof app.input === 'string' ? app.input : 'this app';
+      const rawApp = item.request.args.app;
+      const app = rawApp && typeof rawApp === 'object' && !Array.isArray(rawApp) ? rawApp as Record<string, unknown> : {};
+      const label = typeof app.name === 'string' ? app.name : typeof app.input === 'string' ? app.input : 'this app';
       item.reject(new Error(`The user is still interacting with ${label}. Wait 2 seconds and retry.`)); this.pump(); return;
     }
     let payload: string;

@@ -4146,7 +4146,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
     onActionStarted: (sid, dsl) => companionLatencyTracker.actionStarted(sid, dsl),
     onCancelStreamingDsl: (_sessionId, reason) => {
-      if (screenRtc?.busy) stopScreenRtc();
+      if (screenRtc?.busy) {
+        if (reason === 'preempt') screenRtc.interrupt();
+        else stopScreenRtc();
+      }
       else return companionRealtime?.cancelCompanionDsl(reason);
     },
     onCompanionHotkeyTriggered: async event => {
@@ -4329,6 +4332,40 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const useScreenRtc = (): boolean => !!screenRtc && quickInputRef?.isUsingNativePanel() === true
     && resolveSameSourceRealtimeProvider(petRealtimeProviderId, activeCompanionAuthSource()) === 'subscription:codex';
+  const companionReasoningEffortForSpeed = (speed?: 'fast' | 'balanced' | 'deliberate'): 'low' | 'medium' | 'xhigh' => {
+    if (speed === 'deliberate') return 'xhigh';
+    if (speed === 'balanced') return 'medium';
+    return 'low';
+  };
+  let backgroundReserveTimer: NodeJS.Timeout | undefined;
+  const canBackgroundReserveScreenRtc = (): boolean => (
+    !closing
+    && !!screenRtc
+    && quickInputRef?.isNativePanelAvailable() === true
+    && computerUse?.policy.get().companionEnabled !== false
+    && resolveSameSourceRealtimeProvider(petRealtimeProviderId, activeCompanionAuthSource()) === 'subscription:codex'
+  );
+  const scheduleBackgroundScreenReservation = (delayMs = 350): void => {
+    clearTimeout(backgroundReserveTimer);
+    if (!canBackgroundReserveScreenRtc()) return;
+    backgroundReserveTimer = setTimeout(() => {
+      backgroundReserveTimer = undefined;
+      if (!canBackgroundReserveScreenRtc()) return;
+      if (quickInputRef?.isNativePanelVisible() && screenRtc?.busy) return;
+      if (lastCompanionSessionId && screenRtc?.hasValidReservation(lastCompanionSessionId)) return;
+      prewarmCompanionSession();
+      void ensureCompanionSession().then(async ({ sessionId }) => {
+        if (!canBackgroundReserveScreenRtc() || closing) return;
+        await sessions.followHistory(sessionId).catch(() => {});
+        if (!canBackgroundReserveScreenRtc() || closing) return;
+        if (!screenRtc?.hasValidReservation(sessionId)) {
+          screenRtc?.reserve(sessionId);
+        }
+      }).catch(() => {});
+    }, Math.max(0, delayMs));
+    backgroundReserveTimer.unref?.();
+  };
+  early.add(() => clearTimeout(backgroundReserveTimer));
   const showScreenError = () => quickInputRef?.setNativeReplyText((setting('language') || app.getLocale()).startsWith('zh')
     ? '屏幕协作连接失败，请检查订阅登录、网络和屏幕录制权限后重试。'
     : 'Screen connection failed. Check sign-in, network and screen recording access, then retry.');
@@ -4340,9 +4377,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     reserveAfterStop?: boolean;
     primeFrame?: boolean;
   }): boolean => {
-    if (command.action === 'stop' || command.action === 'interrupt') stopScreenRtc();
+    if (command.action === 'stop') stopScreenRtc();
     if (useScreenRtc() && screenRtc) {
-      if (command.action === 'stop' || command.action === 'interrupt') {
+      if (command.action === 'interrupt') {
+        screenRtc.interrupt();
+        return true;
+      }
+      if (command.action === 'stop') {
         if (command.reserveAfterStop && lastCompanionSessionId && quickInput.isNativePanelVisible() && !closing) {
           screenRtc.reserve(lastCompanionSessionId);
         }
@@ -4564,9 +4605,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
       // Fire-and-forget TCP/TLS keep-alive + token freshness prewarm; never opens microphone.
       if (!useScreenRtc()) fireRealtimePrewarmRef?.();
-      if (quickInput.isUsingNativePanel()) sendCompanionVoiceCommand({
-        action: 'prewarm', primeFrame: explicitCompanionOpen === true && !shouldStartCompanionCall(),
-      });
+      if (quickInput.isUsingNativePanel()) {
+        const autoCall = shouldStartCompanionCall();
+        if (!autoCall || explicitCompanionOpen !== true) {
+          sendCompanionVoiceCommand({
+            action: 'prewarm', primeFrame: explicitCompanionOpen === true && !autoCall,
+          });
+        }
+      }
     },
     onHide: ownerId => {
       computerUse?.syncBannerVisibility();
@@ -4591,6 +4637,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       setCompanionMainBackgroundThrottling(true);
       computerUse?.syncBannerVisibility();
       syncTrayStateRef?.();
+      scheduleBackgroundScreenReservation(300);
     },
     onVisibilityChange: visible => {
       if (!visible && !quickInputRef?.isNativePanelVisible()) { stopScreenRtc(); void nativeVoice?.stop(); }
@@ -5913,11 +5960,20 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (!engineId || !control.isCompanionSession(sessionId)) throw new Error('Screen session unavailable');
           const client = await sessions.client();
           signal.throwIfAborted();
+          const reasoningEffort = companionReasoningEffortForSpeed(control.policy.get().companionModelSpeed);
           const answer = object(await client.requestWithTimeout('session/realtimeStart', {
-            authMode: 'codex', protocol: reserve ? 'screen-reserve' : 'screen', requestId: randomUUID(), sessionId: engineId, offerSdp,
+            authMode: 'codex',
+            protocol: reserve ? 'screen-reserve' : 'screen',
+            requestId: randomUUID(),
+            sessionId: engineId,
+            offerSdp,
+            reasoningEffort,
           }, 35000, { signal }));
           if (answer?.protocol !== 'screen' || typeof answer.answerSdp !== 'string') throw new Error('Screen transport unavailable');
-          return answer.answerSdp;
+          return {
+            sdp: answer.answerSdp,
+            ...(typeof answer.cacheExpiresAtMs === 'number' ? { cacheExpiresAtMs: answer.cacheExpiresAtMs } : {}),
+          };
         },
         subscribe: control.subscribeScreenVideo,
         refreshVideo: control.refreshScreenVideo,
@@ -5931,7 +5987,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
               type: 'companion.dsl.action', responseId, actionId: responseId, seq: 1, action,
             })) return false;
             const result = await control.streamingDslExecutor.waitForResponse(responseId);
-            return !signal.aborted && result.records[0]?.status === 'executed';
+            const rec = result.records[0];
+            if (!signal.aborted && rec?.status === 'executed') {
+              return { ok: true };
+            }
+            const rawErr = rec?.error ?? rec?.status ?? 'not_executed';
+            const secretText = typeof action.payload?.text === 'string' && action.payload.text.length > 0
+              ? action.payload.text
+              : undefined;
+            const reason = (secretText ? rawErr.split(secretText).join('[redacted]') : rawErr)
+              .replace(/[\r\n\t]+/g, ' ')
+              .slice(0, 160);
+            return { ok: false, reason };
           } finally {
             signal.removeEventListener('abort', cancel);
             control.handleRealtimeDslEvent(sessionId, { type: 'companion.dsl.completed', responseId });
@@ -5964,6 +6031,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (value.phase === 'error') showScreenError();
         },
         trace: (name, data) => log.write('screen-transport', JSON.stringify({ atMs: Date.now(), name, ...data })),
+        onCallEnded: (_sid, failed, wasActive) => {
+          if (!failed && wasActive && !quickInput.isNativePanelVisible()) {
+            scheduleBackgroundScreenReservation(300);
+          } else if (!failed && !wasActive && focusedMainWindow()?.isFocused()) {
+            scheduleBackgroundScreenReservation(500);
+          }
+        },
       });
       early.add(() => screenRtc?.stop());
     }
@@ -6006,6 +6080,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   petActivityStore.save(petActivity.persistenceSnapshot());
   early.add(() => petActivityStore.flush());
   desktopPet.setTasks(petActivity.snapshot());
+  scheduleBackgroundScreenReservation(600);
   const controlChannels = new Set(KLAUS_CONTROL_CHANNELS);
   const control = new KlausControlService({
     context: (engineId, signal) => {
@@ -6140,6 +6215,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       void petRealtime?.refreshAvailability().catch(error => log.write('pet-realtime-source', String(error)));
       void chatRealtime?.refreshAvailability().catch(error => log.write('voice-chat-availability', String(error)));
       void companionRealtime?.refreshAvailability().catch(error => log.write('companion-realtime-availability', String(error)));
+      scheduleBackgroundScreenReservation(200);
     });
     owner.on('resize', () => { if (!owner.webContents.isDestroyed()) owner.webContents.send(HOST_CHANNELS.resized); });
     owner.on('close', event => {
