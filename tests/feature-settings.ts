@@ -73,6 +73,23 @@ export function registerFeatureSettingsTests(h: Harness, freshRoot: () => string
     // Signing out immediately marks gemini media unavailable.
     geminiState = { loggedIn: false };
     assertEqual(object(object(await invoke(registry, 'settings:music-selection:get')).availability).gemini, false, 'sign-out disconnects source:gemini');
+
+    // Unbound gemini (empty credentialId) automatically tracks standalone Gemini API Key readiness and allows clearing back to default.
+    const defaultRoot = freshRoot();
+    const defaultRegistry = new ChannelRegistry();
+    let defaultGeminiState: JsonObject = { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com' };
+    registerModelFeatureHandlers(defaultRegistry, {
+      configRoot: defaultRoot,
+      models: async () => [{ id: 'custom-gem', provider: 'gemini' }],
+      sourceStatus: async source => (source === 'gemini' ? defaultGeminiState : { loggedIn: false }),
+      onSettingsChanged: () => {},
+    });
+    assertEqual(object(object(await invoke(defaultRegistry, 'settings:image-selection:get')).availability).gemini, true, 'unbound gemini is ready when standalone Gemini API Key is configured');
+    assertEqual(object(await invoke(defaultRegistry, 'settings:image-gen:set', { source: 'gemini', credentialId: 'custom-gem' })).ok, true, 'bind custom gemini entry');
+    assertEqual(object(await invoke(defaultRegistry, 'settings:image-gen:set', { source: 'gemini', credentialId: '' })).ok, true, 'clear credentialId back to default standalone gemini');
+    assertEqual(object(await invoke(defaultRegistry, 'settings:image-gen:get', { source: 'gemini' })).credentialId, undefined, 'cleared credentialId removed from config');
+    defaultGeminiState = { loggedIn: false };
+    assertEqual(object(object(await invoke(defaultRegistry, 'settings:image-selection:get')).availability).gemini, false, 'unbound gemini turns unavailable after sign-out');
   });
   h.test('speech excludes custom endpoints and retires saved custom selections without a default model', async () => {
     const root = freshRoot(), registry = new ChannelRegistry();

@@ -85,8 +85,8 @@ export function EffectiveMediaModels({ kind, id, label }: { kind: MediaModelKind
   }
   const disabled = !reply
   const selectClass = `kls-select ${styles['model-tier-select']}`
-  return <div data-effective-media-model={kind} data-effective-media-layout={modelRows ? 'card' : 'single'} aria-busy={Boolean(snapshot.pending)}>
-    {modelRows ? <div className={`${styles['pref-card']} ${styles['default-model-card']}`} data-model-settings-card>
+  const cardRows = (
+    <>
       <div className="pref-row" data-effective-media-source>
         <div className={styles['pref-row-text']}>
           <div className={styles['pref-row-label']} id={`${id}-source-label`}>{t('model_tiers_source')}</div>
@@ -111,10 +111,30 @@ export function EffectiveMediaModels({ kind, id, label }: { kind: MediaModelKind
           </div>
         )}
       </div>
-    </div> : <ModelSourceSelect id={id} className="kls-select kls-select-block" ariaLabel={label} items={modeItems}
-      value={reply?.selection ?? ''} disabled={disabled}
-      bindKey={JSON.stringify([modeItems, reply?.selection])} onChange={value => { void save(value, 'source') }} />}
-    {reply && isGoogleMediaSource(reply.selection) && <GoogleMediaBinding key={reply.selection} source={reply.selection} model={reply.current.modelId} kind={kind} id={id} pending={Boolean(snapshot.pending)} />}
+    </>
+  )
+  const googleActive = Boolean(reply && isGoogleMediaSource(reply.selection))
+  return <div data-effective-media-model={kind} data-effective-media-layout={modelRows ? 'card' : 'single'} aria-busy={Boolean(snapshot.pending)}>
+    {modelRows ? (
+      googleActive && reply ? (
+        <GoogleMediaBinding key={reply.selection} source={reply.selection as 'gemini' | 'vertex'} model={reply.current.modelId} kind={kind} id={id} pending={Boolean(snapshot.pending)}>
+          {cardRows}
+        </GoogleMediaBinding>
+      ) : (
+        <div className={`${styles['pref-card']} ${styles['default-model-card']}`} data-model-settings-card>
+          {cardRows}
+        </div>
+      )
+    ) : (
+      <>
+        <ModelSourceSelect id={id} className="kls-select kls-select-block" ariaLabel={label} items={modeItems}
+          value={reply?.selection ?? ''} disabled={disabled}
+          bindKey={JSON.stringify([modeItems, reply?.selection])} onChange={value => { void save(value, 'source') }} />
+        {googleActive && reply && (
+          <GoogleMediaBinding key={reply.selection} source={reply.selection as 'gemini' | 'vertex'} model={reply.current.modelId} kind={kind} id={id} pending={Boolean(snapshot.pending)} />
+        )}
+      </>
+    )}
     {snapshot.error ? <p className="card-meta" role="alert">{snapshot.error} <button className="btn-sm" type="button" onClick={() => { setSnapshot(current => ({ ...current, error: undefined, saveError: false })); setRetry(value => value + 1) }}>{t('auth_status_retry')}</button></p> : null}
   </div>
 }

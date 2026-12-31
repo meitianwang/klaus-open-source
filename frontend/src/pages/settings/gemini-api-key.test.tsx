@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { OVERSEAS_MODEL_SOURCES, defaultUseProxyForSource } from '../../../../contracts/network-proxy-settings'
 import { knownModelSourceErrorText } from '../../app/model-source-errors'
 import { I18N } from '../../i18n/messages'
-import { AUTH_MODE_ORDER, normalizeAuthMode, sourceLabel } from './model-shared'
+import { AUTH_MODE_ORDER, modelSourceIconHtml, normalizeAuthMode, sourceLabel } from './model-shared'
 
 let renderUsageSnapshot: typeof import('../../chat/usage-dashboard').renderUsageSnapshot
 let authErrorText: typeof import('./subscription-card').authErrorText
@@ -146,7 +146,7 @@ describe('standalone Gemini API Key model source', () => {
     const { GEMINI_SOURCE_MEDIA_CREDENTIAL_ID } = await import('../../../../contracts/effective-media-models')
     const trZh = (key: string) => I18N.zh[key] ?? key
 
-    // 1. Standalone Gemini API Key configured & bound -> first option is source:gemini, custom entry preserved, active hint on.
+    // 1. Standalone Gemini API Key configured & bound -> first option is source:gemini, custom entry preserved, active hint on, binding row collapsed by default.
     const activeView = resolveGoogleMediaBindingView({
       source: 'gemini',
       model: 'gemini-nano-banana-3',
@@ -162,6 +162,50 @@ describe('standalone Gemini API Key model source', () => {
     expect(activeView.standaloneBoundActive).toBe(true)
     expect(activeView.standaloneBoundSignedOut).toBe(false)
     expect(activeView.standaloneBoundCustomBase).toBe(false)
+    expect(activeView.showBindingRow).toBe(false)
+
+    // 1b. Unbound Gemini (empty savedCredentialId) automatically reuses standalone Gemini without showing the extra row.
+    const implicitDefaultView = resolveGoogleMediaBindingView({
+      source: 'gemini',
+      model: 'gemini-nano-banana-3',
+      rows: [],
+      geminiSource: { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com', apiKeyMasked: 'AIzaSy…7890' },
+      credentialId: '',
+      savedCredentialId: '',
+      t: trZh,
+    })
+    expect(implicitDefaultView.standaloneBoundActive).toBe(true)
+    expect(implicitDefaultView.selected).toBe('source:gemini')
+    expect(implicitDefaultView.showBindingRow).toBe(false)
+
+    // 1c. Legacy custom Gemini entry remains bound and expands the inline API key row.
+    const legacyCustomView = resolveGoogleMediaBindingView({
+      source: 'gemini',
+      model: 'gemini-nano-banana-3',
+      rows: [{ id: 'custom-gem-1', name: 'My Custom Gemini', provider: 'gemini' }],
+      geminiSource: { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com', apiKeyMasked: 'AIzaSy…7890' },
+      credentialId: 'custom-gem-1',
+      savedCredentialId: 'custom-gem-1',
+      t: trZh,
+    })
+    expect(legacyCustomView.usingCustomEntry).toBe(true)
+    expect(legacyCustomView.missingCustomEntry).toBe(false)
+    expect(legacyCustomView.selected).toBe('custom-gem-1')
+    expect(legacyCustomView.showBindingRow).toBe(true)
+
+    // 1d. Deleted legacy custom entry surfaces missingCustomEntry and keeps the inline row open for recovery.
+    const missingCustomView = resolveGoogleMediaBindingView({
+      source: 'gemini',
+      model: 'gemini-nano-banana-3',
+      rows: [],
+      geminiSource: { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com', apiKeyMasked: 'AIzaSy…7890' },
+      credentialId: '',
+      savedCredentialId: 'deleted-gem-1',
+      t: trZh,
+    })
+    expect(missingCustomView.missingCustomEntry).toBe(true)
+    expect(missingCustomView.standaloneBoundActive).toBe(false)
+    expect(missingCustomView.showBindingRow).toBe(true)
 
     // 2. Signed out after binding source:gemini -> selected cleared, signed-out alert raised.
     const signedOutView = resolveGoogleMediaBindingView({
@@ -176,6 +220,7 @@ describe('standalone Gemini API Key model source', () => {
     expect(signedOutView.selectableOptions.map(o => o.value)).toEqual(['custom-gem-1'])
     expect(signedOutView.selected).toBe('')
     expect(signedOutView.standaloneBoundSignedOut).toBe(true)
+    expect(signedOutView.showBindingRow).toBe(false)
 
     // 3. Custom non-official Base URL -> source:gemini withheld, custom-base alert raised.
     const customBaseView = resolveGoogleMediaBindingView({
@@ -190,7 +235,7 @@ describe('standalone Gemini API Key model source', () => {
     expect(customBaseView.selectableOptions).toEqual([])
     expect(customBaseView.standaloneBoundCustomBase).toBe(true)
 
-    // 4. Vertex never shows source:gemini and preserves Vertex custom entries.
+    // 4. Vertex never shows source:gemini, keeps its inline rows, and exposes a brand logo in modelSourceIconHtml.
     const vertexView = resolveGoogleMediaBindingView({
       source: 'vertex',
       model: 'gemini-nano-banana-3',
@@ -202,8 +247,11 @@ describe('standalone Gemini API Key model source', () => {
     })
     expect(vertexView.selectableOptions.map(o => o.value)).toEqual(['custom-vtx-1'])
     expect(vertexView.standaloneBoundActive).toBe(false)
+    expect(vertexView.showBindingRow).toBe(true)
+    expect(modelSourceIconHtml('vertex')).toContain('vertex-logo.svg')
+    expect(modelSourceIconHtml('gemini')).toContain('gemini-logo.svg')
 
-    // 5. Static SSR verifies initial structure and localized help copy without crashing.
+    // 5. Static SSR verifies unified single-card structure and tooltip copy without crashing or rendering a Save button.
     await withWindow({
       currentLang: 'zh',
       klaus: {
@@ -220,7 +268,7 @@ describe('standalone Gemini API Key model source', () => {
         },
       },
     }, async () => {
-      const html = renderToStaticMarkup(
+      const geminiHtml = renderToStaticMarkup(
         createElement(GoogleMediaBinding, {
           source: 'gemini',
           kind: 'image',
@@ -229,14 +277,48 @@ describe('standalone Gemini API Key model source', () => {
           pending: false,
         }),
       )
-      expect(html).toContain('data-google-media="gemini"')
-      expect(html).toContain(I18N.zh.google_media_help_gemini)
+      expect(geminiHtml).toContain('data-google-media="gemini"')
+      expect(geminiHtml).not.toContain('data-google-media-binding-row')
+
+      const vertexHtml = renderToStaticMarkup(
+        createElement(GoogleMediaBinding, {
+          source: 'vertex',
+          kind: 'image',
+          id: 'test-vtx',
+          model: 'gemini-nano-banana-3',
+          pending: false,
+        }),
+      )
+      expect(vertexHtml).toContain('data-google-media="vertex"')
+      expect(vertexHtml).toContain('data-google-media-binding-row')
+      expect(vertexHtml).toContain('data-google-media-project-row')
+      expect(vertexHtml).toContain(I18N.zh.google_media_vertex_hint_short)
+      expect(vertexHtml).not.toContain(`>${I18N.zh.save}</button>`)
     })
 
     // 6. Bilingual copy keys exist in both zh and en catalogs.
     for (const key of [
+      'google_media_key_label',
+      'google_media_no_custom_gemini',
+      'google_media_no_vertex_keys',
       'google_media_source_gemini_option',
       'google_media_source_gemini_option_masked',
+      'google_media_source_gemini_reusing',
+      'google_media_source_gemini_reusing_masked',
+      'google_media_source_gemini_missing_short',
+      'google_media_source_gemini_custom_base_short',
+      'google_media_custom_key_active',
+      'google_media_custom_key_missing',
+      'google_media_vertex_no_keys_hint',
+      'google_media_vertex_hint_short',
+      'google_media_project_placeholder',
+      'google_media_use_other_key',
+      'google_media_use_default_key',
+      'google_media_collapse_key',
+      'google_media_configure_action',
+      'google_media_edit_action',
+      'google_media_add_key_action',
+      'google_media_manage_keys_action',
       'google_media_source_gemini_active',
       'google_media_source_gemini_unconfigured',
       'google_media_source_gemini_custom_base',

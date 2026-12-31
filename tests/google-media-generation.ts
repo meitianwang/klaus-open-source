@@ -195,4 +195,29 @@ export function registerGoogleMediaTests(h: Harness) {
       equal(calls, 0);
     } finally { await f.close(); }
   });
+  h.test('gemini automatically reuses standalone Gemini API Key when credentialId is unset, without falling back from a deleted custom entry', async () => {
+    let calls = 0;
+    const f = await mediaFixture({ deps: { google: {
+      models: async () => [],
+      credential: async () => '',
+      geminiSource: async () => ({ configured: true, apiKey: 'standalone-gemini-key', baseUrl: 'https://generativelanguage.googleapis.com', useProxy: true }),
+      fetch: async (_url, init) => {
+        calls++;
+        equal(new Headers(init.headers).get('x-goog-api-key'), 'standalone-gemini-key');
+        return Response.json(inline(png));
+      },
+    } } });
+    try {
+      f.select('gemini');
+      const okResult = await f.service.execute('generate_image', { prompt: 'Sunset' }, f.context());
+      equal(object(okResult).success, true, resultText(okResult));
+      equal(calls, 1);
+
+      // Explicitly bound custom entry must fail cleanly if removed rather than switching to the standalone key.
+      f.features.setMedia('image', { source: 'gemini', credentialId: 'deleted-custom-entry' });
+      const missingResult = await f.service.execute('generate_image', { prompt: 'Sunset' }, f.context());
+      match(resultText(missingResult), /missing or has changed provider/i);
+      equal(calls, 1);
+    } finally { await f.close(); }
+  });
 }

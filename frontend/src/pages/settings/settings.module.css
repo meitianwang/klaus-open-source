@@ -695,6 +695,80 @@
 .default-model-card .pref-row-label { margin-bottom: 0; }
 .default-model-card .pref-row-desc { margin-top: 2px; }
 .default-model-card .model-tier-select { width: 200px; max-width: 65%; min-width: 0; flex-shrink: 1; }
+/* Inline text field inside a model-settings card (such as Google Cloud project ID)
+   shares the exact width, height, and surface of the tier selectors above it. */
+.media-text-input {
+  width: 200px;
+  max-width: 65%;
+  min-width: 0;
+  flex-shrink: 1;
+  min-height: 34px;
+  padding: 0 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: var(--text-small);
+  outline: none;
+  transition: border-color var(--transition);
+}
+.media-text-input::placeholder { color: var(--fg-tertiary); }
+.media-text-input:focus { border-color: var(--input-focus); }
+.media-text-input[aria-invalid='true'] { border-color: var(--danger); }
+.media-text-input:disabled { opacity: 0.55; cursor: default; }
+/* Compact single-line caption bar below a Google multimodal card: replaces the
+   old stacked form card, multi-line disclaimer block, and standalone Save button. */
+.media-binding-footnote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 0 2px;
+  min-height: 18px;
+}
+.media-binding-footnote-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--text-small);
+  line-height: var(--leading-settings-description);
+  color: var(--fg-tertiary);
+}
+.media-binding-footnote-text[data-tone='alert'] { color: var(--danger); }
+.media-binding-footnote-text[data-tone='warn'] { color: var(--fg-secondary); }
+.media-binding-footnote-copy {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.media-binding-footnote-status {
+  flex-shrink: 0;
+  color: var(--fg-tertiary);
+}
+.media-binding-footnote-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+.media-binding-link {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font-family: var(--font);
+  font-size: var(--text-small);
+  line-height: var(--leading-settings-description);
+  color: var(--fg-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--transition);
+}
+.media-binding-link:hover { color: var(--fg); text-decoration: underline; }
+.media-binding-link:disabled { opacity: 0.5; cursor: default; text-decoration: none; }
 /* Auxiliary task rows keep the source and model pickers side by side. */
 .feature-model-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .global-tiers { min-width: 0; }

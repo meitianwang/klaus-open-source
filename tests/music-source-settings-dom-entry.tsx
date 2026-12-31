@@ -87,14 +87,15 @@ async function run() {
   assert(!get('[data-select-owner-id="fixture-music-binding"] [data-value="gateway"], [data-select-owner-id="fixture-music-binding"] [data-value="studio"]'), 'Other providers and gateways are not eligible')
   get('[data-select-owner-id="fixture-music-binding"] [data-value="cloud"]').click()
   const project = get('[data-google-media] input') as HTMLInputElement
-  const submit = get('[data-google-media] .btn-sm') as HTMLButtonElement
-  assert(submit.disabled && !get('[data-google-media] input[type="password"]'), 'Requires a project, never another secret')
+  assert(!get('[data-google-media] input[type="password"]') && bindings.length === 0, 'Requires a project before auto-saving, never another secret')
+  project.focus()
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(project, 'demo-project')
   project.dispatchEvent(new Event('input', { bubbles: true }))
-  await until(() => !submit.disabled); submit.click(); await until(() => bindings.length === 1)
-  assert(JSON.stringify(bindings[0]) === JSON.stringify({ source: 'vertex', credentialId: 'cloud', projectId: 'demo-project' }), 'Saves the explicit project and key reference')
-  choose('gemini'); await until(() => selection === 'gemini' && idle() && get('#fixture-music-binding .kls-select-trigger'))
-  assert(!get('[data-google-media] input') && toasts.length === 2, 'Gemini neither requires a project nor prompts for a subscription')
+  project.blur()
+  await until(() => bindings.length === 1)
+  assert(JSON.stringify(bindings[0]) === JSON.stringify({ source: 'vertex', credentialId: 'cloud', projectId: 'demo-project' }), 'Auto-saves the explicit project and key reference')
+  choose('gemini'); await until(() => selection === 'gemini' && idle() && get('[data-google-media="gemini"]'))
+  assert(!get('[data-google-media] input') && !get('[data-google-media-binding-row]') && toasts.length === 2, 'Gemini stays a clean two-row card and neither requires a project nor prompts for a subscription')
   let retiredReads = 0
   w.klsLoading = { render: () => '<div role="status">Loading</div>' }
   w.settingsApi = {

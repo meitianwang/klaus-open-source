@@ -61,7 +61,9 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
     if (isGoogleMediaSource(requested)) {
       const model = configuredMediaModel(kind, requested, { ...object(features.getMedia(kind, { source: requested })), ...payload });
       if (payload.credentialId !== undefined) {
-        if (isGeminiSourceMediaCredential(requested, payload.credentialId)) {
+        if (requested === 'gemini' && payload.credentialId === '') {
+          // Clearing credentialId on Gemini resets to the default standalone Gemini API Key source.
+        } else if (isGeminiSourceMediaCredential(requested, payload.credentialId)) {
           const state = deps.sourceStatus ? object(await deps.sourceStatus('gemini').catch(() => ({}))) : {};
           const loggedIn = state.needsLogin !== true && state.needsReimport !== true
             && (state.loggedIn === true || state.logged_in === true || state.authenticated === true);

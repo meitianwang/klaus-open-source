@@ -32,17 +32,18 @@ export async function googleMediaConnection(access: GoogleMediaAccess, source: G
   const id = string(config.credentialId), project = string(config.projectId);
   const model = configuredMediaModel(kind, source, config);
   if (!isGoogleMediaModel(kind, source, model)) invalid('Choose a supported generation model in Settings → Multimodal Models.');
-  if (!id || source === 'vertex' && !validVertexProject(project)) invalid('Select a saved API key and enter the required cloud project in Settings → Multimodal Models.');
-  if (isGeminiSourceMediaCredential(source, id)) {
+  const usesStandaloneGemini = source === 'gemini' && (!id || isGeminiSourceMediaCredential(source, id));
+  if (source === 'vertex' && (!id || !validVertexProject(project))) invalid('Select a saved API key and enter the required cloud project in Settings → Multimodal Models.');
+  if (usesStandaloneGemini) {
     const resolved = access.geminiSource
       ? await access.geminiSource(signal).catch(() => invalid('Could not read the Gemini API Key model source. Check Model Sources → Gemini API Key and system credential storage.'))
       : undefined;
     current();
     if (!resolved?.configured || !resolved.apiKey) {
-      return invalid('Gemini API Key is not configured or has been signed out. Add your key in Settings → Model Sources → Gemini API Key, or select another key in Settings → Multimodal Models.');
+      return invalid('Gemini API Key is not configured or has been signed out. Add your key in Settings → Model Sources → Gemini API Key, or select a saved API key in Settings → Multimodal Models.');
     }
     if (!supportsGoogleMediaEndpoint(source, model, resolved.baseUrl)) {
-      return invalid('This generation route requires the official service endpoint. Clear any custom Base URL in Settings → Model Sources → Gemini API Key, or select another key in Settings → Multimodal Models.');
+      return invalid('This generation route requires the official service endpoint. Clear any custom Base URL in Settings → Model Sources → Gemini API Key, or select a saved API key in Settings → Multimodal Models.');
     }
     const key = resolved.apiKey;
     const useProxy = resolved.useProxy;

@@ -129,6 +129,7 @@ const SOURCE_LOGO_FILES: Record<string, string> = {
   workbuddy: 'import-workbuddy-logo.svg',
   antigravity: 'antigravity-logo.svg',
   gemini: 'gemini-logo.svg',
+  vertex: 'vertex-logo.svg',
   trae: 'trae-logo.svg',
   kiro: 'kiro-logo.png',
   kimi: 'kimi-icon-rounded-corner.png',

@@ -22,7 +22,7 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
     for (const source of GOOGLE_MEDIA_SOURCES) {
       const config = object(features.getMedia(kind, { source }));
       const modelId = configuredMediaModel(kind, source, config);
-      const usesStandaloneGemini = isGeminiSourceMediaCredential(source, config.credentialId);
+      const usesStandaloneGemini = source === 'gemini' && (!config.credentialId || isGeminiSourceMediaCredential(source, config.credentialId));
       if (usesStandaloneGemini) {
         if (!geminiState) {
           if (deps.sourceStatus) {
