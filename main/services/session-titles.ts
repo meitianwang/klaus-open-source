@@ -147,6 +147,70 @@ export function normalizeSessionTitle(value: unknown, maxChars: number = TITLE_M
   return truncateSessionTitle(title, maxChars);
 }
 
+const PURE_GREETING_PHRASES = new Set([
+  'hi', 'hello', 'hey', 'hiya', 'yo', 'sup', 'greetings',
+  'good morning', 'good afternoon', 'good evening', 'morning', 'afternoon', 'evening',
+  'how are you', 'how are u', 'how r u', "what's up", 'whats up', 'are you there', 'anyone there',
+  'test', 'testing', 'ping', 'ok', 'okay', 'k', 'kk', 'yes', 'yep', 'yeah', 'no', 'nope',
+  'thanks', 'thank you', 'thx', 'ty', 'bye', 'goodbye', 'see you', 'cool', 'nice', 'great',
+  'got it', 'roger', 'ack', 'gm', 'gn',
+  '你好', '您好', '你好呀', '你好啊', '你好吗', '哈喽', '哈罗', '嗨', '嗨嗨', '嘿',
+  '早', '早安', '早上好', '早上好啊', '早上好呀', '上午好', '中午好', '下午好', '晚上好', '晚安',
+  '在吗', '在么', '在不在', '在不', '有人吗', '测试', '测试一下', '测一下', '试一下', '试试',
+  '好的', '好', '好呀', '好啊', '行', '可以', '嗯', '嗯嗯', '哦', '哦哦', '哈哈', '哈哈哈',
+  '收到', '明白', '知道了', '谢谢', '谢谢你', '感谢', '多谢', '拜拜', '再见', '打招呼',
+]);
+
+const ACTIONABLE_SINGLE_WORDS = new Set([
+  'fix', 'push', 'commit', 'deploy', 'build', 'run', 'debug', 'refactor', 'review', 'audit',
+  'merge', 'rebase', 'release', 'publish', 'sync', 'clean', 'cleanup', 'optimize', 'benchmark',
+  'migrate', 'upgrade', 'update', 'install', 'uninstall', 'revert', 'rollback', 'search',
+  'explain', 'summarize', 'translate', 'continue', 'resume', 'retry', 'status', 'diff', 'log',
+  'logs', 'check', 'verify', 'lint', 'format', 'compile', 'package', 'ship', 'plan', 'design',
+  'implement', 'delete', 'remove', 'help', 'docs', 'profile', 'trace',
+  '推送', '提交', '修复', '排查', '检查', '验证', '构建', '打包', '发版', '发布', '部署',
+  '重构', '评审', '审计', '合并', '清理', '同步', '优化', '升级', '更新', '回滚', '安装',
+  '卸载', '翻译', '总结', '解释', '继续', '重试', '诊断', '分析', '修改', '新建', '删除',
+]);
+
+const CODE_OR_IDENTIFIER_SIGNAL = /[\\/:_\-`$#@=()[\]{}<>0-9.]/u;
+
+function stripGreetingEdgeDecorations(value: string): string {
+  return value
+    .replace(/^[\s.,!?~…，。！？、～~·—\-'"“”‘’👋🙏😊😄😁👍✨🎉]+/gu, '')
+    .replace(/[\s.,!?~…，。！？、～~·—\-'"“”‘’👋🙏😊😄😁👍✨🎉]+$/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * Return `true` when an opening user message without attachments is pure
+ * phatic chatter (greetings/acks/ping) or a single non-code, non-actionable
+ * word that should not trigger automatic title generation yet.
+ *
+ * Messages carrying attachments, code/path/issue identifiers, numbers, or
+ * actionable verbs always return `false` so title generation proceeds normally.
+ */
+export function isGreetingOrTrivialTitleInput(value: string, hasAttachments = false): boolean {
+  if (hasAttachments) return false;
+  const visible = visibleSeedText(value).replace(/\s+/gu, ' ').trim();
+  if (!visible) return true;
+  const core = stripGreetingEdgeDecorations(visible);
+  if (!core) return true;
+  const lower = core.toLowerCase();
+  if (PURE_GREETING_PHRASES.has(lower)) return true;
+  // Preserve paths, filenames, flags, issue/PR refs, numbers, and code tokens.
+  if (CODE_OR_IDENTIFIER_SIGNAL.test(visible)) return false;
+  // Preserve camelCase / PascalCase / ALL_CAPS code identifiers.
+  if (/[a-z][A-Z]/u.test(core) || /^[A-Z]{2,}$/u.test(core)) return false;
+  if (ACTIONABLE_SINGLE_WORDS.has(lower)) return false;
+  // Single plain Latin word (e.g. "blah", "wait", "hmm") carries too little topic signal.
+  if (/^[a-z]+$/u.test(lower)) return true;
+  // Single 1-2 character CJK non-action word (e.g. "聊聊", "看看", "啊").
+  if (/^[\p{Script=Han}]{1,2}$/u.test(core)) return true;
+  return false;
+}
+
 /**
  * Delegated prose replaces its envelope so a delivered message titles by its own
  * text, and the model-facing reference block is not part of what the user wrote.
@@ -339,6 +403,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
   private readonly attempts = new Map<string, TitleAttempt<C>>();
   private readonly inference = new Map<string, Promise<void>>();
   private readonly firstTurnInput = new Map<string, string>();
+  private readonly firstTurnHasAttachments = new Map<string, boolean>();
   private readonly pendingFirstTurns = new Set<string>();
   private readonly refreshCounters = new Map<string, { count: number; turnId: string }>();
   private readonly untitledTurns = new Map<string, string>();
@@ -372,10 +437,15 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
    * provisional display title so untitled conversations show the sent message
    * instead of falling back to the placeholder while generation runs.
    */
-  seedFromSend(sessionId: string, text: string): Promise<string | undefined> {
+  seedFromSend(sessionId: string, text: string, options?: { hasAttachments?: boolean }): Promise<string | undefined> {
+    const hasAttachments = Boolean(options?.hasAttachments);
     const visible = visibleSeedText(text).trim();
     if (!sessionId || !visible || this.closed) return Promise.resolve(undefined);
-    if (!this.firstTurnInput.has(sessionId)) this.firstTurnInput.set(sessionId, text);
+    if (isGreetingOrTrivialTitleInput(text, hasAttachments)) return Promise.resolve(undefined);
+    if (!this.firstTurnInput.has(sessionId)) {
+      this.firstTurnInput.set(sessionId, text);
+      this.firstTurnHasAttachments.set(sessionId, hasAttachments);
+    }
     const saved = withSettingsTransaction(this.deps.configRoot, db => (
       seedProvisionalSessionTitleIn(db, sessionId, text, this.now())
     ));
@@ -402,7 +472,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
       return Promise.resolve(false);
     }
     this.pendingFirstTurns.delete(sessionId);
-    return this.runPipeline(sessionId, input);
+    return this.runPipeline(sessionId, input, this.firstTurnHasAttachments.get(sessionId) ?? false);
   }
 
   /**
@@ -420,6 +490,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
     // Claim the single per-process recovery only once there is something to title:
     // an open that lands before the content must stay able to recover later.
     if (!input || !visibleSeedText(input).trim() || this.closed) return false;
+    if (isGreetingOrTrivialTitleInput(input, false)) return false;
     this.recoverySeen.add(sessionId);
     // Attach outside the mutation queue: the pipeline below takes it again.
     if (this.deps.ensureLive) {
@@ -429,7 +500,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
       }
     }
     if (this.closed) return false;
-    return this.runPipeline(sessionId, input);
+    return this.runPipeline(sessionId, input, false);
   }
 
   /** Completed turns drive the gated adaptive refresh of cached generated titles. */
@@ -465,12 +536,17 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
       if (hasSettledTitle(record) || (record?.attemptedAt != null && !this.retryDue(record.attemptedAt))) return;
       const input = this.firstTurnInput.get(sessionId)
         ?? await this.deps.firstUserContent(sessionId).catch(() => undefined);
+      const hasAttachments = this.firstTurnInput.has(sessionId)
+        ? (this.firstTurnHasAttachments.get(sessionId) ?? false)
+        : false;
       if (!input || !visibleSeedText(input).trim() || this.closed) return;
-      await this.runPipeline(sessionId, input);
+      if (isGreetingOrTrivialTitleInput(input, hasAttachments)) return;
+      await this.runPipeline(sessionId, input, hasAttachments);
     })().catch(error => this.deps.log?.('session-title-pipeline-failed', String(error)));
   }
 
-  private async runPipeline(sessionId: string, input: string): Promise<boolean> {
+  private async runPipeline(sessionId: string, input: string, hasAttachments = false): Promise<boolean> {
+    if (isGreetingOrTrivialTitleInput(input, hasAttachments)) return false;
     if (await this.deps.shouldSuppressGeneration?.(sessionId)) return false;
     const attempt = await this.deps.serialize(sessionId, async (): Promise<TitleAttempt<C> | undefined> => {
       if (this.closed || this.attempts.has(sessionId)) return undefined;
@@ -535,7 +611,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
       }
       const generated = generatedSessionTitle({ generatedTitle: reply }, sessionId);
       if (!generated) {
-        if (this.deps.liveSession(sessionId) === attempt.liveId) this.scheduleLiveRetry(sessionId, input, attempt.attemptedAt);
+        if (this.deps.liveSession(sessionId) === attempt.liveId) this.scheduleLiveRetry(sessionId, input, attempt.attemptedAt, hasAttachments);
         return false;
       }
       const revision = await this.deps.serialize(sessionId, async () => {
@@ -571,7 +647,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
       // retries at once instead of waiting out the quiet period for a failure that
       // was structural rather than transient.
       if (this.deps.liveSession(sessionId) !== attempt.liveId) this.voidAttempt(sessionId, attempt);
-      else this.scheduleLiveRetry(sessionId, input, attempt.attemptedAt);
+      else this.scheduleLiveRetry(sessionId, input, attempt.attemptedAt, hasAttachments);
       return false;
     } finally {
       if (this.attempts.get(sessionId) === attempt) this.attempts.delete(sessionId);
@@ -668,7 +744,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
    * retry automatically once the quiet period elapses instead of waiting until
    * the turn finishes thirty minutes later.
    */
-  private scheduleLiveRetry(sessionId: string, input: string, attemptedAt: number): void {
+  private scheduleLiveRetry(sessionId: string, input: string, attemptedAt: number, hasAttachments = false): void {
     if (this.closed || !this.deps.liveSession(sessionId)) return;
     const retries = this.liveRetryCounts.get(sessionId) ?? 0;
     if (retries >= MAX_LIVE_TITLE_RETRIES) return;
@@ -683,7 +759,7 @@ export class SessionTitles<C extends AcknowledgedClient = AcknowledgedClient> {
     const cancel = schedule(() => {
       this.retryTimers.delete(sessionId);
       if (this.closed || !this.deps.liveSession(sessionId)) return;
-      void this.runPipeline(sessionId, input).catch(error => this.deps.log?.('session-title-pipeline-failed', String(error)));
+      void this.runPipeline(sessionId, input, hasAttachments).catch(error => this.deps.log?.('session-title-pipeline-failed', String(error)));
     }, delayMs);
     this.retryTimers.set(sessionId, cancel);
   }

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
 import { requestAcknowledged, type AcknowledgedClient } from '../main/engine/acknowledged';
 import {
-  applySessionTitles, generatedSessionTitle, initialTitlePrompt, normalizeSessionTitle, readSessionTitle,
+  applySessionTitles, generatedSessionTitle, initialTitlePrompt, isGreetingOrTrivialTitleInput, normalizeSessionTitle, readSessionTitle,
   SessionTitles, TITLE_PROMPT_MAX_BYTES, TITLE_RETRY_INTERVAL_MS, truncateSessionTitle, visibleSeedText,
 } from '../main/services/session-titles';
 import { graphemeLength, splitGraphemes, truncateByGraphemes } from '../shared/grapheme-truncate';
@@ -277,13 +277,13 @@ h.test('a turn completing after a voided attempt titles a single-turn conversati
     const vector = JSON.parse(await readFile(vectorPath, 'utf8')) as Vector;
     assertEqual(vector.retry.completedTurnRetriesUntitledConversation, true, 'the vector pins the turn-completion trigger');
     f.client.generate = async () => { f.state.liveId = 'live-rebuilt'; throw { code: -32000 }; };
-    await f.titles.seedFromSend('thread', '早上好啊');
+    await f.titles.seedFromSend('thread', '帮我看一下今天的日程安排');
     assertEqual(await f.titles.firstTurnReady('thread'), false, 'the attempt dies with the rebuilt conversation');
-    f.client.generate = async () => generatedReply('问候好友');
+    f.client.generate = async () => generatedReply('查看今日日程');
     f.titles.turnCompleted('thread', 'turn-1', true);
     await settle();
     assertEqual(generations(f).length, 2, 'the completed turn retries the voided attempt at once');
-    assertEqual(readSessionTitle('thread', f.root)?.title, '问候好友', 'the single-turn conversation is titled inside the process');
+    assertEqual(readSessionTitle('thread', f.root)?.title, '查看今日日程', 'the single-turn conversation is titled inside the process');
     f.titles.turnCompleted('thread', 'turn-1', true);
     await settle();
     assertEqual(generations(f).length, 2, 'the same completed turn is not processed twice');
@@ -789,6 +789,41 @@ h.test('shouldSuppressGeneration keeps the provisional title without issuing ses
   } finally {
     titles.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+h.test('greeting and single non-code openers skip auto-titling without attachments, while attachments and actionable/code inputs proceed', async () => {
+  for (const skipped of ['你好', '你好！', 'hi', 'Hello!', 'hey👋', '在吗？', '测试', 'test', 'ok', '好的', '早上好啊', 'ping', 'hmm', '聊聊']) {
+    assertEqual(isGreetingOrTrivialTitleInput(skipped, false), true, `expected "${skipped}" without attachments to skip`);
+    assertEqual(isGreetingOrTrivialTitleInput(skipped, true), false, `expected "${skipped}" with attachments to proceed`);
+  }
+  for (const kept of ['推送', '修复', 'commit', 'deploy', 'PR#123', 'session-titles.ts', 'src/main.rs', 'useEffect', 'HTTP 429', '帮我看一下今天的构建报错']) {
+    assertEqual(isGreetingOrTrivialTitleInput(kept, false), false, `expected "${kept}" to proceed without attachments`);
+  }
+
+  const f = await fixture();
+  try {
+    // Pure greeting without attachments skips both provisional seeding and RPC.
+    assertEqual(await f.titles.seedFromSend('greeting', '你好！', { hasAttachments: false }), undefined, 'greeting without attachments does not seed a provisional title');
+    assertEqual(await f.titles.firstTurnReady('greeting'), false, 'greeting without attachments skips title generation');
+    assertEqual(generations(f).length, 0, 'no session/generateTitle RPC is sent for a pure greeting');
+    assertEqual(readSessionTitle('greeting', f.root), undefined, 'conversation remains untitled placeholder after pure greeting');
+
+    // A later substantive message seeds and titles cleanly.
+    f.client.generate = async () => generatedReply('修复标题跳过逻辑', 'greeting');
+    assertEqual(await f.titles.seedFromSend('greeting', '帮我修复自动标题的寒暄过滤逻辑', { hasAttachments: false }), '帮我修复自动标题的寒暄过滤逻辑', 'substantive follow-up seeds provisional title');
+    assertEqual(await f.titles.firstTurnReady('greeting'), true, 'substantive follow-up runs title generation');
+    assertEqual(generations(f).length, 1, 'exactly one title RPC fires for the substantive follow-up');
+    assertEqual(readSessionTitle('greeting', f.root)?.title, '修复标题跳过逻辑', 'generated title applies after skipping the greeting opener');
+
+    // Same greeting WITH attachments runs title generation immediately.
+    f.client.generate = async () => generatedReply('分析截图报错', 'with-file');
+    assertEqual(await f.titles.seedFromSend('with-file', '你好', { hasAttachments: true }), '你好', 'greeting with attachment still seeds');
+    assertEqual(await f.titles.firstTurnReady('with-file'), true, 'greeting with attachment runs title generation');
+    assertEqual(generations(f).length, 2, 'title RPC fires when attachments are present');
+    assertEqual(readSessionTitle('with-file', f.root)?.title, '分析截图报错', 'attached conversation receives generated title');
+  } finally {
+    await cleanup(f);
   }
 });
 

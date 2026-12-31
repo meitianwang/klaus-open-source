@@ -841,9 +841,16 @@ export class SessionService {
     this.emptyUntitledRollouts.delete(id);
     // A channel send can carry an envelope as its model-facing text; the generation
     // input follows the human-facing snapshot when one was supplied with the send.
-    const displayText = object(payload.displayMetadata)?.displayText;
+    const displayMeta = object(payload.displayMetadata);
+    const displayText = displayMeta?.displayText;
     const text = typeof displayText === 'string' ? displayText : (typeof payload.text === 'string' ? payload.text : '');
-    return this.titles.seedFromSend(id, text)
+    const hasAttachments = payload.hasAttachments === true
+      || (Array.isArray(payload.attachments) && payload.attachments.length > 0)
+      || (Array.isArray(payload.media) && payload.media.length > 0)
+      || (Array.isArray(payload.images) && payload.images.length > 0)
+      || (Array.isArray(displayMeta?.attachments) && displayMeta.attachments.length > 0)
+      || (Array.isArray(displayMeta?.images) && displayMeta.images.length > 0);
+    return this.titles.seedFromSend(id, text, { hasAttachments })
       .then(seeded => {
         if (this.titles.consumePendingFirstTurn(id)) {
           this.requestOwner.exit(() => {
@@ -6437,7 +6444,10 @@ export class SessionService {
         // `<klaus-delegation>` the conversation's first title. Internal Bot Worker
         // wakeups never rename or seed the coordinator conversation's title.
         if (request.botWorkerWakeup !== true) {
-          this.rememberTitleInput(targetId, { text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text) });
+          this.rememberTitleInput(targetId, {
+            text: (request.displayText ?? '').trim() || (request.attachments?.length ? request.attachments.map(item => item.name).join(', ') : text),
+            hasAttachments: Boolean(request.attachments?.length),
+          });
         }
         const appliedTurnOptions = object(turnOptions);
         const overridesApplied = appliedScopedOverride
