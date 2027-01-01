@@ -1,12 +1,23 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
 import { useT } from '../../i18n'
 import { showToast } from '../../app/ui-shared'
+import { DropdownSelect } from '../../components/DropdownSelect'
+import { Icon } from '../../components/Icon'
 import { SettingsPage } from './kv'
 import { StorageButton, StorageDialog } from './storage-dialog'
 import { FeatureModelNotice, FeatureModelRow, useFeatureModelSettings } from './feature-models'
 import { COMPUTER_USE_FAST_FEATURE_MODEL_ROW } from './feature-models-state'
 import { formatShortcutBadge } from '../../quick-input-helpers'
-import styles from './computer-use.module.css'
+import styles from './screen-companion.module.css'
 
 const CompanionOnboardingModal = lazy(() => import('../companion-onboarding/CompanionOnboardingModal'))
 
@@ -16,12 +27,15 @@ type CompanionDefaultInput = 'voice' | 'text'
 type CompanionCursorStyle = 'companion' | 'system' | 'black' | 'cua' | 'clickEffects'
 type CompanionCaptureQuality = 'standard' | 'fast' | 'original'
 type CompanionWaveformPreset = 'calm' | 'balanced' | 'reactive' | 'vivid'
+
 const POINTER_SPEEDS: readonly PointerSpeed[] = ['slow', 'medium', 'fast']
 const MODEL_SPEEDS: readonly CompanionModelSpeed[] = ['fast', 'balanced', 'deliberate']
-const DEFAULT_INPUTS: readonly CompanionDefaultInput[] = ['voice', 'text']
 const CURSOR_STYLES: readonly CompanionCursorStyle[] = ['companion', 'system', 'black', 'cua', 'clickEffects']
 const CAPTURE_QUALITIES: readonly CompanionCaptureQuality[] = ['fast', 'standard', 'original']
+const CAPTURE_FPS_OPTIONS = [10, 15, 30, 60] as const
 const WAVEFORM_PRESETS: readonly CompanionWaveformPreset[] = ['calm', 'balanced', 'reactive', 'vivid']
+const RETENTION_MINUTES_OPTIONS = [30, 60, 240] as const
+const ARCHIVE_MB_OPTIONS = [100, 250, 500] as const
 const CUSTOM_RULES_MAX_BYTES = 32 * 1024
 const MAX_FALLBACK_QUEUE = 5
 
@@ -80,21 +94,10 @@ interface CompanionRealtimeAvailabilityRow {
   voice?: string
 }
 
-function formatRealtimeSourceLabel(sourceId: string | undefined, t: (key: string) => string): string {
-  const normalized = (sourceId ?? '').trim().toLowerCase()
-  if (normalized === 'subscription:codex' || normalized === 'codex') return t('screen_companion_realtime_source_codex')
-  if (normalized === 'subscription:zhipu' || normalized === 'zhipu') return t('screen_companion_realtime_source_zhipu')
-  if (normalized === 'subscription:qoder' || normalized === 'qoder') return t('screen_companion_realtime_source_qoder')
-  return t('screen_companion_realtime_source_generic')
-}
-
-function realtimeVoiceKvKey(sourceId: string | undefined): string {
-  const mode = (sourceId ?? '').startsWith('subscription:') ? (sourceId ?? '').slice('subscription:'.length) : 'codex'
-  return `desktop_pet.realtime_voice.${mode || 'codex'}`
-}
+type ShortcutSlot = 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop'
 
 interface ShortcutConflictRow {
-  slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop'
+  slot: ShortcutSlot
   effective: string | null
   active: string | null
   error?: string
@@ -128,6 +131,43 @@ interface DiagnosticsSnapshotRow {
 
 const api = () => (window as any).settingsApi.computerUse
 const hasFeatureModelsBridge = () => typeof (window as any).klaus?.settings?.featureModels?.get === 'function'
+
+function formatRealtimeSourceLabel(sourceId: string | undefined, t: (key: string) => string): string {
+  const normalized = (sourceId ?? '').trim().toLowerCase()
+  if (normalized === 'subscription:codex' || normalized === 'codex') return t('screen_companion_realtime_source_codex')
+  if (normalized === 'subscription:zhipu' || normalized === 'zhipu') return t('screen_companion_realtime_source_zhipu')
+  if (normalized === 'subscription:qoder' || normalized === 'qoder') return t('screen_companion_realtime_source_qoder')
+  return t('screen_companion_realtime_source_generic')
+}
+
+function realtimeVoiceKvKey(sourceId: string | undefined): string {
+  const mode = (sourceId ?? '').startsWith('subscription:') ? (sourceId ?? '').slice('subscription:'.length) : 'codex'
+  return `desktop_pet.realtime_voice.${mode || 'codex'}`
+}
+
+function formatShortcutSlotLabel(slot: ShortcutSlot, t: (key: string) => string): string {
+  if (slot === 'screenCompanion') return t('screen_companion_shortcut_slot_summon')
+  if (slot === 'screenCompanionStop') return t('screen_companion_shortcut_slot_stop')
+  if (slot === 'quickInput') return t('screen_companion_shortcut_slot_quick_input')
+  return t('screen_companion_shortcut_slot_main')
+}
+
+function formatLauncherLabel(source: string): string {
+  const lower = source.toLowerCase()
+  if (lower === 'raycast') return 'Raycast'
+  if (lower === 'alfred') return 'Alfred'
+  if (lower === 'spotlight') return 'Spotlight'
+  if (lower === 'claude') return 'Claude'
+  return source
+}
+
+function cursorStyleKey(style: CompanionCursorStyle): string {
+  if (style === 'system') return 'screen_companion_cursor_system'
+  if (style === 'black') return 'screen_companion_cursor_black'
+  if (style === 'cua') return 'screen_companion_cursor_cua'
+  if (style === 'clickEffects') return 'screen_companion_cursor_ripples'
+  return 'screen_companion_cursor_companion'
+}
 
 function normalizePointerSpeed(value: unknown): PointerSpeed {
   return value === 'slow' || value === 'medium' || value === 'fast' ? value : 'fast'
@@ -200,11 +240,122 @@ function parseCompanionSettings(value: any): CompanionSettings {
   }
 }
 
+interface SettingsSliderProps {
+  id: string
+  value: number
+  min: number
+  max: number
+  step: number
+  disabled?: boolean
+  label?: string
+  ariaLabel: string
+  formatValue: (val: number) => string
+  onChange: (val: number) => void
+  onCommit: (val: number) => void
+}
+
+function snapSliderValue(raw: number, min: number, max: number, step: number): number {
+  const clamped = Math.min(max, Math.max(min, raw))
+  const steps = Math.round((clamped - min) / step)
+  const snapped = min + steps * step
+  return Math.min(max, Math.max(min, Math.round(snapped * 1000) / 1000))
+}
+
+function SettingsSlider({
+  id,
+  value,
+  min,
+  max,
+  step,
+  disabled = false,
+  label,
+  ariaLabel,
+  formatValue,
+  onChange,
+  onCommit,
+}: SettingsSliderProps) {
+  const controlRef = useRef<HTMLDivElement>(null)
+  const pct = max > min ? Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)) : 0
+
+  const valueFromClientX = (clientX: number): number => {
+    const rect = controlRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return value
+    const ratio = (clientX - rect.left) / rect.width
+    return snapSliderValue(min + ratio * (max - min), min, max, step)
+  }
+
+  const handleMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (disabled || event.button !== 0) return
+    event.preventDefault()
+    controlRef.current?.focus()
+    const initial = valueFromClientX(event.clientX)
+    let latest = initial
+    onChange(initial)
+    const onMove = (moveEvent: MouseEvent) => {
+      latest = valueFromClientX(moveEvent.clientX)
+      onChange(latest)
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      onCommit(latest)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return
+    let next: number | null = null
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+      next = snapSliderValue(value - step, min, max, step)
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+      next = snapSliderValue(value + step, min, max, step)
+    } else if (event.key === 'Home') {
+      next = min
+    } else if (event.key === 'End') {
+      next = max
+    }
+    if (next !== null) {
+      event.preventDefault()
+      onChange(next)
+      onCommit(next)
+    }
+  }
+
+  return (
+    <div className={styles.sliderRow}>
+      {label && <span className={styles.sliderLabel}>{label}</span>}
+      <div
+        id={id}
+        ref={controlRef}
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        className={styles.sliderControl}
+        aria-label={ariaLabel}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={value}
+        aria-valuetext={formatValue(value)}
+        aria-disabled={disabled ? 'true' : 'false'}
+        onMouseDown={handleMouseDown}
+        onKeyDown={handleKeyDown}
+      >
+        <div className={styles.sliderTrack}>
+          <div className={styles.sliderFill} style={{ width: `${pct}%` }} />
+        </div>
+        <span className={styles.sliderThumb} style={{ left: `${pct}%` }} aria-hidden="true" />
+      </div>
+      <span className={styles.sliderValue}>{formatValue(value)}</span>
+    </div>
+  )
+}
+
 function FastTrackFeatureModelRow() {
   const t = useT()
   const model = useFeatureModelSettings()
   return (
-    <div className={styles.inlineRow}>
+    <div className={styles.featureModelWrap}>
       <FeatureModelRow
         row={COMPUTER_USE_FAST_FEATURE_MODEL_ROW}
         model={model}
@@ -237,6 +388,7 @@ export function ScreenCompanionSettingsTab() {
   const [softYieldClickMs, setSoftYieldClickMs] = useState(0)
   const [companionCaptureQuality, setCompanionCaptureQuality] = useState<CompanionCaptureQuality>('standard')
   const [companionCaptureFps, setCompanionCaptureFps] = useState(30)
+  const [optionsOpen, setOptionsOpen] = useState(false)
   const [showDeveloperSettings, setShowDeveloperSettings] = useState(false)
   const [companionWaveformPreset, setCompanionWaveformPreset] = useState<CompanionWaveformPreset>('balanced')
   const [companionHaloBrightenMs, setCompanionHaloBrightenMs] = useState(220)
@@ -510,7 +662,7 @@ export function ScreenCompanionSettingsTab() {
     }
   }
 
-  const applySafeShortcut = async (slot: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string) => {
+  const applySafeShortcut = async (slot: ShortcutSlot, accelerator: string) => {
     const client = api()
     if (typeof client?.applySafeShortcut !== 'function') return
     const res = await client.applySafeShortcut(slot, accelerator)
@@ -640,24 +792,56 @@ export function ScreenCompanionSettingsTab() {
   const isZh = t('screen_companion_title') === '屏幕协作'
   const autoListen = companionDefaultInput === 'voice' && companionAutoVoice
 
-  return <SettingsPage title={t('screen_companion_title')} subtitle={t('screen_companion_desc')}>
-    <section aria-labelledby="screen-companion-enable-title" className={styles.section}>
-      <div className={styles.card}>
-        <div className={styles.speedRow}>
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-enable-title">{t('screen_companion_enable_title')}</h2>
-            <p className={styles.speedDesc}>
-              {managedDisabled ? t('computer_use_managed_disabled_note') : t('screen_companion_enable_desc')}
-            </p>
-          </div>
-          <div className={styles.queueActions}>
-            <StorageButton
-              id="screen-companion-open-bar"
-              disabled={!loaded || error || !companionEnabled || managedDisabled}
-              onClick={() => void openCompanionBar()}
-            >
-              {t('screen_companion_open_bar')}
-            </StorageButton>
+  const cursorItems = CURSOR_STYLES.map(cursorOpt => ({
+    value: cursorOpt,
+    label: t(cursorStyleKey(cursorOpt)),
+  }))
+
+  const waveformItems = WAVEFORM_PRESETS.map(preset => ({
+    value: preset,
+    label: t(`screen_companion_waveform_${preset}`),
+  }))
+
+  const hourlyStatsSummary = (() => {
+    const rows = diagnostics?.hourlyInputStats ?? []
+    const totalClicks = rows.reduce((s, r) => s + r.clicks, 0)
+    const totalKeys = rows.reduce((s, r) => s + r.keystrokes, 0)
+    const totalBatches = rows.reduce((s, r) => s + r.batches, 0)
+    const totalYields = rows.reduce((s, r) => s + r.yields, 0)
+    return t('screen_companion_hourly_stats_summary')
+      .replace('{hours}', String(rows.length))
+      .replace('{clicks}', String(totalClicks))
+      .replace('{keys}', String(totalKeys))
+      .replace('{batches}', String(totalBatches))
+      .replace('{yields}', String(totalYields))
+  })()
+
+  return (
+    <SettingsPage
+      title={t('screen_companion_title')}
+      subtitle={t('screen_companion_desc')}
+      actions={
+        <StorageButton
+          id="screen-companion-open-bar"
+          tone="outline"
+          disabled={!loaded || error || !companionEnabled || managedDisabled}
+          onClick={() => void openCompanionBar()}
+        >
+          {t('screen_companion_open_bar')}
+        </StorageButton>
+      }
+    >
+      <section aria-labelledby="screen-companion-enable-title" className={styles.section}>
+        <div className={styles.card}>
+          <div className={styles.row}>
+            <div className={styles.rowCopy}>
+              <h2 id="screen-companion-enable-title" className={styles.rowTitle}>
+                {t('screen_companion_enable_title')}
+              </h2>
+              <p className={styles.rowDesc}>
+                {managedDisabled ? t('computer_use_managed_disabled_note') : t('screen_companion_enable_desc')}
+              </p>
+            </div>
             <button
               type="button"
               id="screen-companion-enabled-toggle"
@@ -678,943 +862,1171 @@ export function ScreenCompanionSettingsTab() {
               <span className={styles.switchThumb} aria-hidden="true" />
             </button>
           </div>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-keep-active-title">{t('computer_use_keep_active_title')}</h2>
-            <p className={styles.speedDesc}>{t('computer_use_keep_active_desc')}</p>
-          </div>
-          <button
-            type="button"
-            id="screen-companion-keep-active"
-            role="switch"
-            className={styles.switch}
-            aria-labelledby="screen-companion-keep-active-title"
-            aria-checked={keepActiveOnHide}
-            disabled={!loaded || error || workspaceSaving}
-            onClick={() => void updateWorkspaceOptions({ keepActiveOnHide: !keepActiveOnHide })}
-          >
-            <span className={styles.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-        <div className={`${styles.speedRow} ${styles.prefDivider}`} data-top-level-control="auto-voice">
-          <div className={styles.speedCopy}>
-            <h2 id="screen-companion-auto-voice-title">{t('screen_companion_auto_voice_title')}</h2>
-            <p className={styles.speedDesc}>{t('screen_companion_auto_voice_desc')}</p>
-          </div>
-          <button
-            type="button"
-            id="screen-companion-auto-voice"
-            role="switch"
-            className={styles.switch}
-            aria-labelledby="screen-companion-auto-voice-title"
-            aria-checked={autoListen}
-            disabled={!loaded || error || workspaceSaving}
-            onClick={() => void updateWorkspaceOptions({
-              companionDefaultInput: autoListen ? 'text' : 'voice',
-              companionAutoVoice: !autoListen,
-            })}
-          >
-            <span className={styles.switchThumb} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-    </section>
 
-    <section aria-labelledby="screen-companion-shortcut-title" className={styles.section}>
-      <div className={styles.sectionHeader}>
-        <h2 id="screen-companion-shortcut-title">{t('screen_companion_shortcut_section')}</h2>
-        <StorageButton id="screen-companion-shortcut-manage" onClick={openKeyboardSettings}>
-          {t('screen_companion_shortcut_manage')}
-        </StorageButton>
-      </div>
-      <div className={styles.card}>
-        <div className={styles.speedRow}>
-          <div className={styles.speedCopy}>
-            <strong id="screen-companion-shortcut-display">
-              {formattedSummonShortcut}
-              {' · '}
-              {formattedStopShortcut}
-            </strong>
-            <p className={styles.speedDesc}>
-              {activeConflicts.length ? t('computer_use_shortcut_conflict_title') : t('screen_companion_shortcut_ok')}
-            </p>
-          </div>
-        </div>
-        {activeConflicts.map(row => {
-          const candidates = [
-            (row.conflict?.source ?? '').toLowerCase(),
-            ...((row.conflict?.detectedLaunchers ?? []).map(item => String(item).toLowerCase())),
-          ]
-          const borrowableSources = [...new Set(
-            candidates.filter((src): src is 'raycast' | 'alfred' | 'spotlight' | 'claude' =>
-              src === 'raycast' || src === 'alfred' || src === 'spotlight' || src === 'claude',
-            ),
-          )]
-          return (
-            <div key={row.slot} className={`${styles.speedRow} ${styles.prefDivider}`} data-shortcut-conflict={row.slot}>
-              <div className={styles.speedCopy}>
-                <strong>{row.slot}: {row.effective ? formatShortcutBadge(row.effective, isMac) : '—'}</strong>
-                <p className={styles.speedDesc}>{isZh ? (row.conflict?.reasonZh || row.conflict?.reasonEn) : (row.conflict?.reasonEn || row.conflict?.reasonZh)}</p>
-              </div>
-              <div className={styles.queueActions}>
-                {isMac && borrowableSources.map(borrowableSource => {
-                  const isBorrowed = borrowedSources.includes(borrowableSource)
-                  return (
-                    <StorageButton
-                      key={borrowableSource}
-                      data-borrow-source={borrowableSource}
-                      disabled={borrowBusy}
-                      onClick={async () => {
-                        const client = api()
-                        if (!client) return
-                        setBorrowBusy(true)
-                        try {
-                          if (isBorrowed) {
-                            const res = await client.restoreShortcut?.(borrowableSource)
-                            if (res?.ok) {
-                              setBorrowedSources(prev => prev.filter(s => s !== borrowableSource))
-                              showToast(isZh ? `已归还 ${borrowableSource} 热键` : `Restored ${borrowableSource} shortcut`)
-                            }
-                          } else {
-                            const res = await client.borrowShortcut?.(borrowableSource)
-                            if (res?.ok) {
-                              setBorrowedSources(prev => [...new Set([...prev, borrowableSource])])
-                              showToast(isZh ? `已临时借用 ${borrowableSource} 冲突热键，退出时自动归还` : `Temporarily borrowed ${borrowableSource} shortcut (auto-restored on exit)`)
-                            }
-                          }
-                          await loadWorkspaceExtras()
-                        } finally {
-                          setBorrowBusy(false)
-                        }
-                      }}
-                    >
-                      {isBorrowed
-                        ? (isZh ? `归还 ${borrowableSource} 热键` : `Restore ${borrowableSource}`)
-                        : (isZh ? `临时借用 ${borrowableSource} 热键` : `Borrow from ${borrowableSource}`)}
-                    </StorageButton>
-                  )
-                })}
-                {(row.conflict?.suggestions ?? []).slice(0, 2).map(candidate => (
-                  <StorageButton key={candidate} onClick={() => void applySafeShortcut(row.slot, candidate)}>
-                    {t('computer_use_shortcut_conflict_apply').replace('{shortcut}', formatShortcutBadge(candidate, isMac))}
-                  </StorageButton>
-                ))}
-              </div>
+          <div className={`${styles.row} ${styles.divider}`}>
+            <div className={styles.rowCopy}>
+              <h2 id="screen-companion-keep-active-title" className={styles.rowTitle}>
+                {t('computer_use_keep_active_title')}
+              </h2>
+              <p className={styles.rowDesc}>{t('computer_use_keep_active_desc')}</p>
             </div>
-          )
-        })}
-        {isMac && borrowedSources.length > 0 && activeConflicts.length === 0 && (
-          <div className={`${styles.speedRow} ${styles.prefDivider}`} data-borrowed-shortcuts="true">
-            <div className={styles.speedCopy}>
-              <strong>{isZh ? `已临时借用热键：${borrowedSources.join('、')}` : `Borrowed shortcuts: ${borrowedSources.join(', ')}`}</strong>
-              <p className={styles.speedDesc}>{isZh ? '退出 Klaus 时会自动归还，也可随时立即归还。' : 'Automatically restored on exit, or restore immediately.'}</p>
-            </div>
-            <StorageButton
-              disabled={borrowBusy}
-              onClick={async () => {
-                const client = api()
-                if (!client) return
-                setBorrowBusy(true)
-                try {
-                  const res = await client.restoreShortcut?.()
-                  if (res?.ok) {
-                    setBorrowedSources([])
-                    showToast(isZh ? '已归还全部借用热键' : 'Restored all borrowed shortcuts')
-                    await loadWorkspaceExtras()
-                  }
-                } finally {
-                  setBorrowBusy(false)
-                }
-              }}
+            <button
+              type="button"
+              id="screen-companion-keep-active"
+              role="switch"
+              className={styles.switch}
+              aria-labelledby="screen-companion-keep-active-title"
+              aria-checked={keepActiveOnHide}
+              disabled={!loaded || error || workspaceSaving}
+              onClick={() => void updateWorkspaceOptions({ keepActiveOnHide: !keepActiveOnHide })}
             >
-              {isZh ? '归还全部热键' : 'Restore All'}
-            </StorageButton>
+              <span className={styles.switchThumb} aria-hidden="true" />
+            </button>
           </div>
-        )}
-      </div>
-    </section>
 
-    <details className={styles.advancedDetails} data-screen-companion-options="true">
-      <summary className={styles.advancedSummary}>
-        <strong>{isZh ? '语音、指针与权限' : 'Voice, pointer and permissions'}</strong>
-        <span className={styles.advancedChevron} aria-hidden="true">▸</span>
-      </summary>
-      <div className={styles.advancedBody}>
-        <section aria-labelledby="screen-companion-realtime-title" className={styles.section}>
-          <div className={styles.card} data-screen-companion-realtime-card="true">
-            <div className={styles.speedRow}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-realtime-title">{t('screen_companion_realtime_title')}</h2>
-                <p className={styles.speedDesc}>{t('screen_companion_realtime_desc')}</p>
-              </div>
-              <StorageButton onClick={openVoiceSettings}>
-                {t('screen_companion_realtime_open_voice_settings')}
-              </StorageButton>
+          <div className={`${styles.row} ${styles.divider}`} data-top-level-control="auto-voice">
+            <div className={styles.rowCopy}>
+              <h2 id="screen-companion-auto-voice-title" className={styles.rowTitle}>
+                {t('screen_companion_auto_voice_title')}
+              </h2>
+              <p className={styles.rowDesc}>{t('screen_companion_auto_voice_desc')}</p>
             </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`} data-companion-realtime-status={realtimeAvailability?.available ? 'ready' : 'fallback'}>
-              <div className={styles.speedCopy}>
-                <strong id="screen-companion-realtime-status">
-                  {realtimeAvailability?.available
-                    ? t('screen_companion_realtime_status_ready').replace('{source}', formatRealtimeSourceLabel(realtimeAvailability.sourceId, t))
-                    : t('screen_companion_realtime_status_fallback')}
-                </strong>
-                {!realtimeAvailability?.available && (
-                  <p className={styles.speedDesc}>{t('screen_companion_realtime_status_fallback_desc')}</p>
-                )}
-              </div>
+            <button
+              type="button"
+              id="screen-companion-auto-voice"
+              role="switch"
+              className={styles.switch}
+              aria-labelledby="screen-companion-auto-voice-title"
+              aria-checked={autoListen}
+              disabled={!loaded || error || workspaceSaving}
+              onClick={() => void updateWorkspaceOptions({
+                companionDefaultInput: autoListen ? 'text' : 'voice',
+                companionAutoVoice: !autoListen,
+              })}
+            >
+              <span className={styles.switchThumb} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="screen-companion-shortcut-title" className={styles.section}>
+        <div className={styles.sectionHeader}>
+          <div className={styles.sectionTitleGroup}>
+            <h2 id="screen-companion-shortcut-title" className={styles.sectionTitle}>
+              {t('screen_companion_shortcut_section')}
+            </h2>
+            <span className={`${styles.statusPill} ${activeConflicts.length > 0 ? styles.statusPillWarn : styles.statusPillOk}`}>
+              <span
+                className={`${styles.statusDot} ${activeConflicts.length > 0 ? styles.statusDotWarn : styles.statusDotOk}`}
+                aria-hidden="true"
+              />
+              {activeConflicts.length > 0 ? t('computer_use_shortcut_conflict_title') : t('screen_companion_shortcut_ok')}
+            </span>
+          </div>
+          <StorageButton id="screen-companion-shortcut-manage" tone="outline" onClick={openKeyboardSettings}>
+            {t('screen_companion_shortcut_manage')}
+          </StorageButton>
+        </div>
+
+        <div id="screen-companion-shortcut-display" className={styles.card}>
+          <div className={styles.row} data-shortcut-row="screenCompanion">
+            <div className={styles.rowCopy}>
+              <p className={styles.rowTitle}>{t('screen_companion_shortcut_summon_title')}</p>
+              <p className={styles.rowDesc}>{t('screen_companion_shortcut_summon_desc')}</p>
             </div>
-            {realtimeAvailability?.available && (realtimeAvailability.voices?.length ?? 0) > 0 && (
-              <div className={`${styles.voicePickerRow} ${styles.prefDivider}`}>
-                <span className={styles.voicePickerLabel}>{t('screen_companion_realtime_voice_label')}</span>
-                <div
-                  id="screen-companion-realtime-voice"
-                  className={styles.voicePickerGroup}
-                  role="radiogroup"
-                  aria-label={t('screen_companion_realtime_voice_label')}
-                >
-                  {(realtimeAvailability.voices ?? []).map(voiceOption => {
-                    const selectedVoice = realtimeAvailability.voice || realtimeAvailability.defaultVoice || realtimeAvailability.voices?.[0] || ''
+            <div className={styles.kbdGroup}>
+              <kbd className={styles.kbd} data-shortcut-kbd="screenCompanion">{formattedSummonShortcut}</kbd>
+            </div>
+          </div>
+
+          <div className={`${styles.row} ${styles.divider}`} data-shortcut-row="screenCompanionStop">
+            <div className={styles.rowCopy}>
+              <p className={styles.rowTitle}>{t('screen_companion_shortcut_stop_title')}</p>
+              <p className={styles.rowDesc}>{t('screen_companion_shortcut_stop_desc')}</p>
+            </div>
+            <div className={styles.kbdGroup}>
+              <kbd className={styles.kbd} data-shortcut-kbd="screenCompanionStop">{formattedStopShortcut}</kbd>
+              <span className={styles.kbdJoin}>{t('screen_companion_shortcut_or')}</span>
+              <kbd className={styles.kbd}>Esc × 2</kbd>
+            </div>
+          </div>
+
+          {activeConflicts.map(row => {
+            const candidates = [
+              (row.conflict?.source ?? '').toLowerCase(),
+              ...((row.conflict?.detectedLaunchers ?? []).map(item => String(item).toLowerCase())),
+            ]
+            const borrowableSources = [...new Set(
+              candidates.filter((src): src is 'raycast' | 'alfred' | 'spotlight' | 'claude' =>
+                src === 'raycast' || src === 'alfred' || src === 'spotlight' || src === 'claude',
+              ),
+            )]
+            return (
+              <div key={row.slot} className={`${styles.row} ${styles.divider}`} data-shortcut-conflict={row.slot}>
+                <div className={styles.rowCopy}>
+                  <p className={styles.rowTitle}>
+                    <span>{formatShortcutSlotLabel(row.slot, t)}</span>
+                    <kbd className={styles.kbd}>{row.effective ? formatShortcutBadge(row.effective, isMac) : '—'}</kbd>
+                  </p>
+                  <p className={styles.rowDesc}>
+                    {isZh ? (row.conflict?.reasonZh || row.conflict?.reasonEn) : (row.conflict?.reasonEn || row.conflict?.reasonZh)}
+                  </p>
+                </div>
+                <div className={styles.rowActions}>
+                  {isMac && borrowableSources.map(borrowableSource => {
+                    const isBorrowed = borrowedSources.includes(borrowableSource)
+                    const label = formatLauncherLabel(borrowableSource)
                     return (
-                      <button
-                        key={voiceOption}
-                        type="button"
-                        role="radio"
-                        data-realtime-voice={voiceOption}
-                        aria-checked={selectedVoice === voiceOption}
-                        className={styles.speedOption}
-                        disabled={realtimeVoiceSaving}
-                        onClick={() => void updateRealtimeVoice(voiceOption)}
+                      <StorageButton
+                        key={borrowableSource}
+                        tone="outline"
+                        data-borrow-source={borrowableSource}
+                        disabled={borrowBusy}
+                        onClick={async () => {
+                          const client = api()
+                          if (!client) return
+                          setBorrowBusy(true)
+                          try {
+                            if (isBorrowed) {
+                              const res = await client.restoreShortcut?.(borrowableSource)
+                              if (res?.ok) {
+                                setBorrowedSources(prev => prev.filter(s => s !== borrowableSource))
+                                showToast(t('screen_companion_shortcut_restored_toast').replace('{source}', label))
+                              }
+                            } else {
+                              const res = await client.borrowShortcut?.(borrowableSource)
+                              if (res?.ok) {
+                                setBorrowedSources(prev => [...new Set([...prev, borrowableSource])])
+                                showToast(t('screen_companion_shortcut_borrowed_toast').replace('{source}', label))
+                              }
+                            }
+                            await loadWorkspaceExtras()
+                          } finally {
+                            setBorrowBusy(false)
+                          }
+                        }}
                       >
-                        {voiceOption}
-                      </button>
+                        {isBorrowed
+                          ? t('screen_companion_shortcut_restore').replace('{source}', label)
+                          : t('screen_companion_shortcut_borrow').replace('{source}', label)}
+                      </StorageButton>
                     )
                   })}
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section aria-labelledby="screen-companion-pointer-speed-title" className={styles.section}>
-          <div className={styles.card}>
-            <div className={styles.speedRow}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-pointer-speed-title">{t('computer_use_pointer_speed_title')}</h2>
-                <p className={styles.speedDesc}>{t('computer_use_pointer_speed_desc')}</p>
-              </div>
-              <div className={styles.speedGroup} role="radiogroup" aria-labelledby="screen-companion-pointer-speed-title">
-                {POINTER_SPEEDS.map(option => (
-                  <button
-                    key={option}
-                    type="button"
-                    role="radio"
-                    className={styles.speedOption}
-                    data-pointer-speed={option}
-                    aria-checked={pointerSpeed === option}
-                    disabled={!loaded || error || speedSaving}
-                    onClick={() => void updatePointerSpeed(option)}
-                  >
-                    {t(`computer_use_pointer_speed_${option}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-onboarding-title">{isZh ? '交互引导与系统权限' : 'Interactive Practice & Permissions'}</h2>
-                <p className={styles.speedDesc}>{isZh ? '4 步上手练习或重置系统屏幕录制与辅助功能授权。' : 'Walk through the 4-step practice flow or reset onboarding permissions.'}</p>
-              </div>
-              <div className={styles.queueActions}>
-                <StorageButton id="screen-companion-launch-onboarding" onClick={() => setOnboardingOpen(true)}>
-                  {companionOnboardingCompleted
-                    ? (isZh ? '复练 4 步交互教程' : 'Replay 4-Step Practice')
-                    : (isZh ? '开始 4 步交互练习' : 'Launch 4-Step Practice')}
-                </StorageButton>
-                <StorageButton
-                  id="screen-companion-reset-tcc"
-                  disabled={workspaceSaving}
-                  onClick={async () => {
-                    await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
-                    setCompanionOnboardingCompleted(false)
-                    setOnboardingOpen(true)
-                  }}
-                >
-                  {isZh ? '重置引导与系统权限' : 'Reset Onboarding & TCC'}
-                </StorageButton>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
-    </details>
-
-    <details
-      className={styles.advancedDetails}
-      data-screen-companion-advanced="true"
-      data-developer-settings="true"
-      open={showDeveloperSettings}
-      onToggle={event => setShowDeveloperSettings(event.currentTarget.open)}
-    >
-      <summary className={styles.advancedSummary}>
-        <div className={styles.speedCopy}>
-          <strong>{isZh ? '开发者设置与高级调试' : 'Developer Settings & Advanced'}</strong>
-          <p className={styles.speedDesc}>{t('screen_companion_advanced_desc')}</p>
-        </div>
-        <span className={styles.advancedChevron} aria-hidden="true">▸</span>
-      </summary>
-      {showDeveloperSettings && (
-      <div className={styles.advancedBody}>
-        <section aria-labelledby="screen-companion-dev-tuning-title" className={styles.section}>
-          <div className={styles.sectionHeader}>
-            <h2 id="screen-companion-dev-tuning-title">{isZh ? '执行与交互微调' : 'Execution & Interaction Tuning'}</h2>
-          </div>
-          <div className={styles.card}>
-            <div className={styles.speedRow}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-model-speed-title">{t('screen_companion_model_speed_title')}</h2>
-                <p className={styles.speedDesc}>{t('screen_companion_model_speed_desc')}</p>
-              </div>
-              <div className={styles.speedGroup} role="radiogroup" aria-labelledby="screen-companion-model-speed-title">
-                {MODEL_SPEEDS.map(option => (
-                  <button
-                    key={option}
-                    type="button"
-                    role="radio"
-                    className={styles.speedOption}
-                    data-companion-model-speed={option}
-                    aria-checked={companionModelSpeed === option}
-                    disabled={!loaded || error || workspaceSaving}
-                    onClick={() => void updateWorkspaceOptions({ companionModelSpeed: option })}
-                  >
-                    {t(`screen_companion_model_speed_${option}`)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-sound-cue-title">{t('screen_companion_sound_cue_title')}</h2>
-                <p className={styles.speedDesc}>{t('screen_companion_sound_cue_desc')}</p>
-              </div>
-              <button
-                type="button"
-                id="screen-companion-sound-cue"
-                role="switch"
-                className={styles.switch}
-                aria-labelledby="screen-companion-sound-cue-title"
-                aria-checked={companionSoundCue}
-                disabled={!loaded || error || workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionSoundCue: !companionSoundCue })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-tts-summary-title">{t('screen_companion_tts_summary_title')}</h2>
-                <p className={styles.speedDesc}>{t('screen_companion_tts_summary_desc')}</p>
-              </div>
-              <button
-                type="button"
-                id="screen-companion-tts-summary"
-                role="switch"
-                className={styles.switch}
-                aria-labelledby="screen-companion-tts-summary-title"
-                aria-checked={companionTtsSummary}
-                disabled={!loaded || error || workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionTtsSummary: !companionTtsSummary })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-focus-lock-title">{t('screen_companion_focus_lock_title')}</h2>
-                <p className={styles.speedDesc}>{t('screen_companion_focus_lock_desc')}</p>
-              </div>
-              <button
-                type="button"
-                id="screen-companion-focus-lock"
-                role="switch"
-                className={styles.switch}
-                aria-labelledby="screen-companion-focus-lock-title"
-                aria-checked={companionFocusLock}
-                disabled={!loaded || error || workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionFocusLock: !companionFocusLock })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '独立 AI 光标样式' : 'AI Cursor Style'}</strong>
-                <p className={styles.speedDesc}>{isZh ? '执行点击与拖拽时独立呈现 AI 指示光标，不抢占物理鼠标。' : 'Visual cursor rendered during clicks and drags without stealing the physical mouse.'}</p>
-              </div>
-              <div className={styles.queueActions}>
-                {CURSOR_STYLES.map(cursorOpt => (
-                  <button
-                    key={cursorOpt}
-                    type="button"
-                    className={styles.speedOption}
-                    aria-checked={companionCursorStyle === cursorOpt}
-                    disabled={workspaceSaving}
-                    onClick={() => void updateWorkspaceOptions({ companionCursorStyle: cursorOpt })}
-                  >
-                    {cursorOpt === 'companion' ? (isZh ? '液态星标' : 'Companion')
-                      : cursorOpt === 'system' ? (isZh ? '系统箭' : 'System')
-                        : cursorOpt === 'black' ? (isZh ? '深墨' : 'Black')
-                          : cursorOpt === 'cua' ? (isZh ? '准星' : 'Reticle')
-                            : (isZh ? '仅波纹' : 'Ripples')}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '用户操作让权静默期（默认 0 秒即时恢复）' : 'Soft-Yield Quiet Periods (0s default)'}</strong>
-                <p className={styles.speedDesc}>
-                  {isZh
-                    ? `移鼠标 ${(softYieldPointerMs / 1000).toFixed(1)} 秒 · 键盘输入 ${(softYieldKeyboardMs / 1000).toFixed(1)} 秒 · 点击 ${(softYieldClickMs / 1000).toFixed(1)} 秒`
-                    : `Pointer ${(softYieldPointerMs / 1000).toFixed(1)}s · Keyboard ${(softYieldKeyboardMs / 1000).toFixed(1)}s · Click ${(softYieldClickMs / 1000).toFixed(1)}s`}
-                </p>
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 210 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 52 }}>{isZh ? '鼠标' : 'Pointer'}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={3000}
-                    step={100}
-                    value={softYieldPointerMs}
-                    disabled={workspaceSaving}
-                    onChange={e => setSoftYieldPointerMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ softYieldPointerMs: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 52 }}>{isZh ? '键盘' : 'Keys'}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={5000}
-                    step={100}
-                    value={softYieldKeyboardMs}
-                    disabled={workspaceSaving}
-                    onChange={e => setSoftYieldKeyboardMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ softYieldKeyboardMs: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 52 }}>{isZh ? '点击' : 'Click'}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={3000}
-                    step={100}
-                    value={softYieldClickMs}
-                    disabled={workspaceSaving}
-                    onChange={e => setSoftYieldClickMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ softYieldClickMs: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-              </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '采集帧率与光晕动效时序' : 'Capture Frame Rate & Glow Timing'}</strong>
-                <p className={styles.speedDesc}>
-                  {isZh
-                    ? `帧率 ${companionCaptureFps} 帧/秒 · 点亮 ${companionHaloBrightenMs} 毫秒 · 衰减 ${companionHaloDimMs} 毫秒 · 回落 ${companionWaveformFallSpeed.toFixed(2)}`
-                    : `${companionCaptureFps} fps · Brighten ${companionHaloBrightenMs}ms · Dim ${companionHaloDimMs}ms · Fall ${companionWaveformFallSpeed.toFixed(2)}`}
-                </p>
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 220 }}>
-                <div className={styles.queueActions}>
-                  {([10, 15, 30, 60] as const).map(fpsOpt => (
-                    <button
-                      key={fpsOpt}
-                      type="button"
-                      className={styles.speedOption}
-                      aria-checked={companionCaptureFps === fpsOpt}
-                      disabled={workspaceSaving}
-                      onClick={() => void updateWorkspaceOptions({ companionCaptureFps: fpsOpt })}
-                    >
-                      {isZh ? `${fpsOpt} 帧/秒` : `${fpsOpt} fps`}
-                    </button>
+                  {(row.conflict?.suggestions ?? []).slice(0, 2).map(candidate => (
+                    <StorageButton key={candidate} tone="outline" onClick={() => void applySafeShortcut(row.slot, candidate)}>
+                      {t('computer_use_shortcut_conflict_apply').replace('{shortcut}', formatShortcutBadge(candidate, isMac))}
+                    </StorageButton>
                   ))}
                 </div>
-                <div className={styles.queueActions}>
-                  {WAVEFORM_PRESETS.map(preset => (
-                    <button
-                      key={preset}
-                      type="button"
-                      className={styles.speedOption}
-                      aria-checked={companionWaveformPreset === preset}
-                      disabled={workspaceSaving}
-                      onClick={() => void updateWorkspaceOptions({ companionWaveformPreset: preset })}
-                    >
-                      {preset === 'calm' ? (isZh ? '舒缓' : 'Calm')
-                        : preset === 'balanced' ? (isZh ? '均衡' : 'Balanced')
-                          : preset === 'reactive' ? (isZh ? '灵敏' : 'Reactive')
-                            : (isZh ? '鲜活' : 'Vivid')}
-                    </button>
-                  ))}
-                  {CAPTURE_QUALITIES.map(q => (
-                    <button
-                      key={q}
-                      type="button"
-                      className={styles.speedOption}
-                      aria-checked={companionCaptureQuality === q}
-                      disabled={workspaceSaving}
-                      onClick={() => void updateWorkspaceOptions({ companionCaptureQuality: q })}
-                    >
-                      {q === 'fast' ? (isZh ? '疾速' : 'Fast') : q === 'original' ? (isZh ? '高清' : 'HD') : (isZh ? '标准' : 'Std')}
-                    </button>
-                  ))}
-                </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 62 }}>{isZh ? '语速' : 'Voice'}</span>
-                  <input
-                    type="range"
-                    min={0.8}
-                    max={1.4}
-                    step={0.05}
-                    value={companionVoiceSpeed}
-                    disabled={workspaceSaving}
-                    onChange={e => setCompanionVoiceSpeed(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionVoiceSpeed: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 62 }}>{isZh ? '点亮速度' : 'Brighten'}</span>
-                  <input
-                    type="range"
-                    min={80}
-                    max={800}
-                    step={20}
-                    value={companionHaloBrightenMs}
-                    disabled={workspaceSaving}
-                    onChange={e => setCompanionHaloBrightenMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionHaloBrightenMs: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 62 }}>{isZh ? '衰减时长' : 'Dim'}</span>
-                  <input
-                    type="range"
-                    min={120}
-                    max={1400}
-                    step={40}
-                    value={companionHaloDimMs}
-                    disabled={workspaceSaving}
-                    onChange={e => setCompanionHaloDimMs(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionHaloDimMs: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                  <span style={{ width: 62 }}>{isZh ? '波形回落' : 'Fall'}</span>
-                  <input
-                    type="range"
-                    min={0.3}
-                    max={0.95}
-                    step={0.05}
-                    value={companionWaveformFallSpeed}
-                    disabled={workspaceSaving}
-                    onChange={e => setCompanionWaveformFallSpeed(Number(e.target.value))}
-                    onMouseUp={e => void updateWorkspaceOptions({ companionWaveformFallSpeed: Number((e.target as HTMLInputElement).value) })}
-                  />
-                </label>
               </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '独立笔记窗始终置顶' : 'Keep Companion Notes Always on Top'}</strong>
-                <p className={styles.speedDesc}>{isZh ? '独立任务笔记与规则浮窗停留在其他应用之上。' : 'Float the standalone task notes window above other apps.'}</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                className={styles.switch}
-                aria-checked={companionNotesAlwaysOnTop}
-                disabled={workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionNotesAlwaysOnTop: !companionNotesAlwaysOnTop })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`} data-companion-hourly-stats="true">
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '按小时本地输入统计（点击 / 键盘 / 批执行 / 让权）' : 'Hourly Local Input Statistics (Clicks / Keys / Batches / Yields)'}</strong>
-                <p className={styles.speedDesc}>
-                  {(() => {
-                    const rows = diagnostics?.hourlyInputStats ?? []
-                    const totalClicks = rows.reduce((s, r) => s + r.clicks, 0)
-                    const totalKeys = rows.reduce((s, r) => s + r.keystrokes, 0)
-                    const totalBatches = rows.reduce((s, r) => s + r.batches, 0)
-                    const totalYields = rows.reduce((s, r) => s + r.yields, 0)
-                    return isZh
-                      ? `最近 ${rows.length} 小时桶 · 点击 ${totalClicks} · 键入 ${totalKeys} · 批执行 ${totalBatches} · 让权 ${totalYields}`
-                      : `${rows.length} hour buckets · Clicks ${totalClicks} · Keys ${totalKeys} · Batches ${totalBatches} · Yields ${totalYields}`
-                  })()}
+            )
+          })}
+
+          {isMac && borrowedSources.length > 0 && activeConflicts.length === 0 && (
+            <div className={`${styles.row} ${styles.divider}`} data-borrowed-shortcuts="true">
+              <div className={styles.rowCopy}>
+                <p className={styles.rowTitle}>
+                  {t('screen_companion_shortcut_borrowed_title').replace(
+                    '{sources}',
+                    borrowedSources.map(formatLauncherLabel).join(isZh ? '、' : ', '),
+                  )}
                 </p>
+                <p className={styles.rowDesc}>{t('screen_companion_shortcut_borrowed_desc')}</p>
               </div>
-              <div className={styles.queueActions}>
-                <StorageButton
-                  id="screen-companion-clear-hourly-stats"
-                  disabled={workspaceSaving}
-                  onClick={async () => {
-                    await (window as any).klaus?.settings?.computerUse?.clearHourlyStats?.()
-                    const fresh = await (window as any).klaus?.settings?.computerUse?.diagnosticsGet?.()
-                    if (fresh && alive.current) setDiagnostics(fresh)
-                  }}
-                >
-                  {isZh ? '清空统计' : 'Clear Stats'}
-                </StorageButton>
-              </div>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{isZh ? '允许模型看到屏幕协作浮层（调试用）' : 'Allow Model to See Companion UI (Debug)'}</strong>
-                <p className={styles.speedDesc}>{isZh ? '默认关闭以防自截屏回声；仅排查界面问题时开启。' : 'Off by default to prevent self-capture loops; enable only for diagnostics.'}</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                className={styles.switch}
-                aria-checked={companionAllowModelSeeUi}
-                disabled={workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ companionAllowModelSeeUi: !companionAllowModelSeeUi })}
+              <StorageButton
+                tone="outline"
+                disabled={borrowBusy}
+                onClick={async () => {
+                  const client = api()
+                  if (!client) return
+                  setBorrowBusy(true)
+                  try {
+                    const res = await client.restoreShortcut?.()
+                    if (res?.ok) {
+                      setBorrowedSources([])
+                      showToast(t('screen_companion_shortcut_restored_all_toast'))
+                      await loadWorkspaceExtras()
+                    }
+                  } finally {
+                    setBorrowBusy(false)
+                  }
+                }}
               >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <section aria-labelledby="screen-companion-custom-rules-title" className={styles.section}>
-          <div className={styles.sectionHeader}>
-            <h2 id="screen-companion-custom-rules-title">{t('computer_use_custom_rules_title')}</h2>
-            <StorageButton
-              id="screen-companion-reset-rules"
-              disabled={!loaded || error || rulesSaving || (!savedCustomRules && !customRules)}
-              onClick={() => void resetCustomRules()}
-            >
-              {t('computer_use_custom_rules_reset')}
-            </StorageButton>
-          </div>
-          <div className={styles.card}>
-            <div className={styles.rulesBody}>
-              <p className={styles.speedDesc}>{t('computer_use_custom_rules_desc')}</p>
-              <textarea
-                id="screen-companion-custom-rules-input"
-                className={styles.rulesTextarea}
-                aria-labelledby="screen-companion-custom-rules-title"
-                placeholder={t('computer_use_custom_rules_placeholder')}
-                value={customRules}
-                disabled={!loaded || error || rulesSaving}
-                onChange={event => setCustomRules(event.target.value)}
-              />
-              <div className={styles.rulesFooter}>
-                <span className={`${styles.byteCounter} ${rulesOverLimit ? styles.byteCounterOver : ''}`}>
-                  {formatBytesKb(currentRulesBytes)} / {formatBytesKb(CUSTOM_RULES_MAX_BYTES)}
-                </span>
-                <StorageButton
-                  id="screen-companion-save-rules"
-                  busy={rulesSaving}
-                  disabled={!loaded || error || rulesSaving || !rulesDirty || rulesOverLimit}
-                  onClick={() => void saveCustomRules()}
-                >
-                  {t('computer_use_custom_rules_save')}
-                </StorageButton>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section aria-labelledby="screen-companion-notes-title" className={styles.section}>
-          <div className={styles.sectionHeader}>
-            <h2 id="screen-companion-notes-title">{t('computer_use_notes_title')}</h2>
-            <StorageButton id="screen-companion-clear-completed" disabled={notesBusy} onClick={() => void clearCompletedRecords()}>
-              {t('computer_use_clear_completed_btn')}
-            </StorageButton>
-          </div>
-          <div className={styles.card}>
-            <div className={styles.rulesBody}>
-              <p className={styles.speedDesc}>{t('computer_use_notes_desc')}</p>
-              <input
-                type="text"
-                className={styles.input}
-                placeholder={t('computer_use_notes_add_placeholder')}
-                value={noteTitle}
-                disabled={notesBusy}
-                onChange={e => setNoteTitle(e.target.value)}
-              />
-              <textarea
-                className={styles.rulesTextarea}
-                placeholder={t('computer_use_notes_content_placeholder')}
-                value={noteContent}
-                disabled={notesBusy}
-                onChange={e => setNoteContent(e.target.value)}
-              />
-              <div className={styles.rulesFooter}>
-                <span />
-                <StorageButton disabled={notesBusy || !noteTitle.trim() || !noteContent.trim()} onClick={() => void saveNewTaskNote()}>
-                  {t('computer_use_notes_save')}
-                </StorageButton>
-              </div>
-            </div>
-            {!taskNotes.length ? (
-              <div className={`${styles.message} ${styles.prefDivider}`}>{t('computer_use_notes_empty')}</div>
-            ) : taskNotes.map(note => (
-              <div key={note.id} className={styles.ledgerRow} data-task-note={note.id}>
-                <div className={styles.ledgerMain}>
-                  <div className={styles.ledgerTop}>
-                    <strong>{note.title}</strong>
-                    <span className={styles.badge}>{note.author}</span>
-                  </div>
-                  <div className={styles.ledgerMeta}>{note.content}</div>
-                </div>
-                <button type="button" className={styles.smallBtn} disabled={notesBusy} onClick={() => void removeTaskNote(note.id)}>
-                  {t('computer_use_notes_delete')}
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section aria-labelledby="screen-companion-routing-title" className={styles.section}>
-          <div className={styles.sectionHeader}>
-            <h2 id="screen-companion-routing-title">{t('computer_use_routing_title')}</h2>
-            <StorageButton
-              id="screen-companion-add-fallback"
-              disabled={!loaded || error || routingSaving || fallbackQueue.length >= MAX_FALLBACK_QUEUE}
-              onClick={() => { setFallbackInput(''); setFallbackError(false); setAddingFallback(true) }}
-            >
-              {t('computer_use_fallback_queue_add')}
-            </StorageButton>
-          </div>
-          <div className={styles.card}>
-            {hasFeatureModelsBridge() && <FastTrackFeatureModelRow />}
-            <div className={`${styles.speedRow} ${hasFeatureModelsBridge() ? styles.prefDivider : ''}`}>
-              <div className={styles.speedCopy}>
-                <h2 id="screen-companion-fallback-queue-title">{t('computer_use_fallback_queue_title')}</h2>
-                <p className={styles.speedDesc}>{t('computer_use_fallback_queue_desc')}</p>
-              </div>
-              <button
-                type="button"
-                id="screen-companion-fallback-queue-enabled"
-                role="switch"
-                data-fallback-queue-enabled="true"
-                className={styles.switch}
-                aria-labelledby="screen-companion-fallback-queue-title"
-                aria-checked={fallbackQueueEnabled}
-                disabled={!loaded || error || routingSaving}
-                onClick={() => void updateRouting({ fallbackQueueEnabled: !fallbackQueueEnabled })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={styles.queueList}>
-              {!loaded ? null
-                : !fallbackQueue.length ? (
-                  <div className={`${styles.message} ${styles.prefDivider}`}>{t('computer_use_fallback_queue_empty')}</div>
-                ) : fallbackQueue.map((item, idx) => (
-                  <div className={styles.queueItem} key={item} data-fallback-model={item}>
-                    <span className={styles.queueRef}>{idx + 1}. {item}</span>
-                    <div className={styles.queueActions}>
-                      <button
-                        type="button"
-                        className={styles.smallBtn}
-                        disabled={routingSaving || idx === 0}
-                        onClick={() => moveFallbackItem(idx, -1)}
-                      >
-                        {t('computer_use_fallback_queue_move_up')}
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.smallBtn}
-                        disabled={routingSaving || idx === fallbackQueue.length - 1}
-                        onClick={() => moveFallbackItem(idx, 1)}
-                      >
-                        {t('computer_use_fallback_queue_move_down')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`${styles.smallBtn} ${styles.dangerBtn}`}
-                        aria-label={t('computer_use_fallback_queue_remove')}
-                        disabled={routingSaving}
-                        onClick={() => removeFallbackItem(item)}
-                      >
-                        {t('computer_use_remove')}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-            </div>
-          </div>
-        </section>
-
-        <section aria-labelledby="screen-companion-archive-title" className={styles.section}>
-          <h2 id="screen-companion-archive-title">{t('computer_use_archive_title')}</h2>
-          <div className={styles.card}>
-            <div className={styles.speedRow}>
-              <div className={styles.speedCopy}>
-                <strong>{t('computer_use_archive_enable')}</strong>
-                <p className={styles.speedDesc}>{t('computer_use_archive_desc')}</p>
-              </div>
-              <button
-                type="button"
-                id="screen-companion-archive-enabled"
-                role="switch"
-                className={styles.switch}
-                aria-checked={reviewRecordingEnabled}
-                disabled={workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ reviewRecordingEnabled: !reviewRecordingEnabled })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{t('computer_use_archive_dir')}</strong>
-                <p className={styles.speedDesc}>{reviewRecordingDir || (isZh ? '默认目录' : 'Default folder')}</p>
-              </div>
-              <StorageButton disabled={workspaceSaving} onClick={() => void pickArchiveDir()}>
-                {t('computer_use_archive_pick_dir')}
+                {t('screen_companion_shortcut_restore_all')}
               </StorageButton>
             </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{t('computer_use_archive_retention')} / {t('computer_use_archive_max_mb')}</strong>
-                <p className={styles.speedDesc}>
-                  {isZh
-                    ? `${reviewRecordingRetentionMinutes} 分钟 · ${reviewRecordingMaxMb} MB`
-                    : `${reviewRecordingRetentionMinutes} min · ${reviewRecordingMaxMb} MB`}
-                </p>
-              </div>
-              <div className={styles.queueActions}>
-                {[30, 60, 240].map(mins => (
-                  <button
-                    key={mins}
-                    type="button"
-                    className={styles.speedOption}
-                    aria-checked={reviewRecordingRetentionMinutes === mins}
-                    disabled={workspaceSaving}
-                    onClick={() => void updateWorkspaceOptions({ reviewRecordingRetentionMinutes: mins })}
-                  >
-                    {isZh ? `${mins} 分钟` : `${mins}m`}
-                  </button>
-                ))}
-                {[100, 250, 500].map(mb => (
-                  <button
-                    key={mb}
-                    type="button"
-                    className={styles.speedOption}
-                    aria-checked={reviewRecordingMaxMb === mb}
-                    disabled={workspaceSaving}
-                    onClick={() => void updateWorkspaceOptions({ reviewRecordingMaxMb: mb })}
-                  >
-                    {mb}MB
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </section>
+          )}
+        </div>
+      </section>
 
-        <section aria-labelledby="screen-companion-diagnostics-title" className={styles.section}>
-          <div className={styles.sectionHeader}>
-            <h2 id="screen-companion-diagnostics-title">{t('computer_use_diagnostics_title')}</h2>
-            <StorageButton id="screen-companion-diagnostics-open" onClick={() => void openDiagnosticsDir()}>
-              {t('computer_use_diagnostics_open_dir')}
-            </StorageButton>
-          </div>
-          <div className={styles.card}>
-            <div className={styles.speedRow}>
-              <div className={styles.speedCopy}>
-                <strong>{t('computer_use_diagnostics_hud')}</strong>
-                <p className={styles.speedDesc}>{t('computer_use_diagnostics_desc')}</p>
+      <section
+        className={styles.disclosureCard}
+        data-screen-companion-options="true"
+        data-open={optionsOpen ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          id="screen-companion-options-toggle"
+          className={styles.disclosureTrigger}
+          aria-expanded={optionsOpen}
+          aria-controls="screen-companion-options-body"
+          onClick={() => setOptionsOpen(v => !v)}
+        >
+          <span className={styles.rowCopy}>
+            <span className={styles.rowTitle}>{t('screen_companion_options_title')}</span>
+            <span className={styles.rowDesc}>{t('screen_companion_options_desc')}</span>
+          </span>
+          <span
+            className={`${styles.disclosureChevron}${optionsOpen ? ` ${styles.disclosureChevronOpen}` : ''}`}
+            aria-hidden="true"
+          >
+            <Icon name="chevron-down" size={16} />
+          </span>
+        </button>
+
+        <div id="screen-companion-options-body" className={styles.disclosureBody} hidden={!optionsOpen}>
+          <section aria-labelledby="screen-companion-realtime-title" className={styles.section}>
+            <div className={styles.card} data-screen-companion-realtime-card="true">
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <h2 id="screen-companion-realtime-title" className={styles.rowTitle}>
+                    {t('screen_companion_realtime_title')}
+                  </h2>
+                  <p className={styles.rowDesc}>{t('screen_companion_realtime_desc')}</p>
+                </div>
+                <StorageButton tone="outline" onClick={openVoiceSettings}>
+                  {t('screen_companion_realtime_open_voice_settings')}
+                </StorageButton>
               </div>
-              <button
-                type="button"
-                id="screen-companion-diagnostics-hud"
-                role="switch"
-                className={styles.switch}
-                aria-checked={diagnosticsHudEnabled}
-                disabled={workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ diagnosticsHudEnabled: !diagnosticsHudEnabled })}
+
+              <div
+                className={`${styles.row} ${styles.divider}`}
+                data-companion-realtime-status={realtimeAvailability?.available ? 'ready' : 'fallback'}
               >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
-            </div>
-            <div className={`${styles.speedRow} ${styles.prefDivider}`}>
-              <div className={styles.speedCopy}>
-                <strong>{t('computer_use_diagnostics_trace')}</strong>
-                {diagnostics && (
-                  <p className={styles.speedDesc}>
-                    {t('computer_use_diagnostics_summary')
-                      .replace('{app}', diagnostics.foregroundApp || '-')
-                      .replace('{hitRate}', String(diagnostics.frameGate?.hitRatePct ?? 0))
-                      .replace('{yield}', diagnostics.softYieldState || 'idle')}
+                <div className={styles.rowCopy}>
+                  <p className={styles.rowTitle}>
+                    <span
+                      className={`${styles.statusDot} ${realtimeAvailability?.available ? styles.statusDotOk : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span id="screen-companion-realtime-status">
+                      {realtimeAvailability?.available
+                        ? t('screen_companion_realtime_status_ready').replace(
+                            '{source}',
+                            formatRealtimeSourceLabel(realtimeAvailability.sourceId, t),
+                          )
+                        : t('screen_companion_realtime_status_fallback')}
+                    </span>
                   </p>
-                )}
+                  {!realtimeAvailability?.available && (
+                    <p className={styles.rowDesc}>{t('screen_companion_realtime_status_fallback_desc')}</p>
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                id="screen-companion-drawing-trace"
-                role="switch"
-                className={styles.switch}
-                aria-checked={drawingTraceEnabled}
-                disabled={workspaceSaving}
-                onClick={() => void updateWorkspaceOptions({ drawingTraceEnabled: !drawingTraceEnabled })}
-              >
-                <span className={styles.switchThumb} aria-hidden="true" />
-              </button>
+
+              {realtimeAvailability?.available && (realtimeAvailability.voices?.length ?? 0) > 0 && (
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('screen_companion_realtime_voice_label')}</p>
+                  </div>
+                  <div
+                    id="screen-companion-realtime-voice"
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-label={t('screen_companion_realtime_voice_label')}
+                  >
+                    {(realtimeAvailability.voices ?? []).map(voiceOption => {
+                      const selectedVoice =
+                        realtimeAvailability.voice || realtimeAvailability.defaultVoice || realtimeAvailability.voices?.[0] || ''
+                      return (
+                        <button
+                          key={voiceOption}
+                          type="button"
+                          role="radio"
+                          data-realtime-voice={voiceOption}
+                          aria-checked={selectedVoice === voiceOption}
+                          className={styles.segBtn}
+                          disabled={realtimeVoiceSaving}
+                          onClick={() => void updateRealtimeVoice(voiceOption)}
+                        >
+                          {voiceOption}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
+          </section>
+
+          <section aria-labelledby="screen-companion-pointer-speed-title" className={styles.section}>
+            <div className={styles.card}>
+              <div className={styles.row}>
+                <div className={styles.rowCopy}>
+                  <h2 id="screen-companion-pointer-speed-title" className={styles.rowTitle}>
+                    {t('computer_use_pointer_speed_title')}
+                  </h2>
+                  <p className={styles.rowDesc}>{t('computer_use_pointer_speed_desc')}</p>
+                </div>
+                <div
+                  className={styles.segmented}
+                  role="radiogroup"
+                  aria-labelledby="screen-companion-pointer-speed-title"
+                >
+                  {POINTER_SPEEDS.map(option => (
+                    <button
+                      key={option}
+                      type="button"
+                      role="radio"
+                      className={styles.segBtn}
+                      data-pointer-speed={option}
+                      aria-checked={pointerSpeed === option}
+                      disabled={!loaded || error || speedSaving}
+                      onClick={() => void updatePointerSpeed(option)}
+                    >
+                      {t(`computer_use_pointer_speed_${option}`)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className={`${styles.row} ${styles.divider}`}>
+                <div className={styles.rowCopy}>
+                  <h2 id="screen-companion-onboarding-title" className={styles.rowTitle}>
+                    {t('screen_companion_onboarding_title')}
+                  </h2>
+                  <p className={styles.rowDesc}>{t('screen_companion_onboarding_desc')}</p>
+                </div>
+                <div className={styles.rowActions}>
+                  <StorageButton id="screen-companion-launch-onboarding" tone="outline" onClick={() => setOnboardingOpen(true)}>
+                    {companionOnboardingCompleted ? t('screen_companion_onboarding_replay') : t('screen_companion_onboarding_start')}
+                  </StorageButton>
+                  <StorageButton
+                    id="screen-companion-reset-tcc"
+                    tone="outline"
+                    disabled={workspaceSaving}
+                    onClick={async () => {
+                      await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
+                      setCompanionOnboardingCompleted(false)
+                      setOnboardingOpen(true)
+                    }}
+                  >
+                    {t('screen_companion_onboarding_reset')}
+                  </StorageButton>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section
+        className={styles.disclosureCard}
+        data-screen-companion-advanced="true"
+        data-developer-settings="true"
+        data-open={showDeveloperSettings ? 'true' : 'false'}
+      >
+        <button
+          type="button"
+          id="screen-companion-advanced-toggle"
+          className={styles.disclosureTrigger}
+          aria-expanded={showDeveloperSettings}
+          aria-controls="screen-companion-advanced-body"
+          onClick={() => setShowDeveloperSettings(v => !v)}
+        >
+          <span className={styles.rowCopy}>
+            <span className={styles.rowTitle}>{t('screen_companion_advanced_title')}</span>
+            <span className={styles.rowDesc}>{t('screen_companion_advanced_desc')}</span>
+          </span>
+          <span
+            className={`${styles.disclosureChevron}${showDeveloperSettings ? ` ${styles.disclosureChevronOpen}` : ''}`}
+            aria-hidden="true"
+          >
+            <Icon name="chevron-down" size={16} />
+          </span>
+        </button>
+
+        {showDeveloperSettings && (
+          <div id="screen-companion-advanced-body" className={styles.disclosureBody}>
+            <section aria-labelledby="screen-companion-dev-tuning-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-dev-tuning-title" className={styles.sectionTitle}>
+                  {t('screen_companion_dev_tuning_title')}
+                </h2>
+              </div>
+
+              <div className={styles.card}>
+                <div className={styles.row}>
+                  <div className={styles.rowCopy}>
+                    <h2 id="screen-companion-model-speed-title" className={styles.rowTitle}>
+                      {t('screen_companion_model_speed_title')}
+                    </h2>
+                    <p className={styles.rowDesc}>{t('screen_companion_model_speed_desc')}</p>
+                  </div>
+                  <div
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-labelledby="screen-companion-model-speed-title"
+                  >
+                    {MODEL_SPEEDS.map(option => (
+                      <button
+                        key={option}
+                        type="button"
+                        role="radio"
+                        className={styles.segBtn}
+                        data-companion-model-speed={option}
+                        aria-checked={companionModelSpeed === option}
+                        disabled={!loaded || error || workspaceSaving}
+                        onClick={() => void updateWorkspaceOptions({ companionModelSpeed: option })}
+                      >
+                        {t(`screen_companion_model_speed_${option}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <h2 id="screen-companion-sound-cue-title" className={styles.rowTitle}>
+                      {t('screen_companion_sound_cue_title')}
+                    </h2>
+                    <p className={styles.rowDesc}>{t('screen_companion_sound_cue_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-sound-cue"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-sound-cue-title"
+                    aria-checked={companionSoundCue}
+                    disabled={!loaded || error || workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ companionSoundCue: !companionSoundCue })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <h2 id="screen-companion-tts-summary-title" className={styles.rowTitle}>
+                      {t('screen_companion_tts_summary_title')}
+                    </h2>
+                    <p className={styles.rowDesc}>{t('screen_companion_tts_summary_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-tts-summary"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-tts-summary-title"
+                    aria-checked={companionTtsSummary}
+                    disabled={!loaded || error || workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ companionTtsSummary: !companionTtsSummary })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('screen_companion_voice_speed_title')}</p>
+                    <p className={styles.rowDesc}>{t('screen_companion_voice_speed_desc')}</p>
+                  </div>
+                  <div className={styles.sliderInline}>
+                    <SettingsSlider
+                      id="screen-companion-voice-speed"
+                      value={companionVoiceSpeed}
+                      min={0.8}
+                      max={1.4}
+                      step={0.05}
+                      disabled={workspaceSaving}
+                      ariaLabel={t('screen_companion_voice_speed_title')}
+                      formatValue={v => `${v.toFixed(2)}×`}
+                      onChange={setCompanionVoiceSpeed}
+                      onCommit={v => void updateWorkspaceOptions({ companionVoiceSpeed: v })}
+                    />
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <h2 id="screen-companion-focus-lock-title" className={styles.rowTitle}>
+                      {t('screen_companion_focus_lock_title')}
+                    </h2>
+                    <p className={styles.rowDesc}>{t('screen_companion_focus_lock_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-focus-lock"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-focus-lock-title"
+                    aria-checked={companionFocusLock}
+                    disabled={!loaded || error || workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ companionFocusLock: !companionFocusLock })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-cursor-style-label" className={styles.rowTitle}>
+                      {t('screen_companion_cursor_style_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_cursor_style_desc')}</p>
+                  </div>
+                  <DropdownSelect
+                    triggerId="screen-companion-cursor-style"
+                    className={styles.selectControl}
+                    size="xs"
+                    align="end"
+                    value={companionCursorStyle}
+                    items={cursorItems}
+                    disabled={workspaceSaving}
+                    ariaLabelledBy="screen-companion-cursor-style-label"
+                    onChange={val => void updateWorkspaceOptions({ companionCursorStyle: val as CompanionCursorStyle })}
+                  />
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-capture-quality-label" className={styles.rowTitle}>
+                      {t('screen_companion_capture_quality_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_capture_quality_desc')}</p>
+                  </div>
+                  <div
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-labelledby="screen-companion-capture-quality-label"
+                  >
+                    {CAPTURE_QUALITIES.map(q => (
+                      <button
+                        key={q}
+                        type="button"
+                        role="radio"
+                        className={styles.segBtn}
+                        data-capture-quality={q}
+                        aria-checked={companionCaptureQuality === q}
+                        disabled={workspaceSaving}
+                        onClick={() => void updateWorkspaceOptions({ companionCaptureQuality: q })}
+                      >
+                        {t(`screen_companion_capture_quality_${q}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-capture-fps-label" className={styles.rowTitle}>
+                      {t('screen_companion_capture_fps_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_capture_fps_desc')}</p>
+                  </div>
+                  <div
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-labelledby="screen-companion-capture-fps-label"
+                  >
+                    {CAPTURE_FPS_OPTIONS.map(fpsOpt => (
+                      <button
+                        key={fpsOpt}
+                        type="button"
+                        role="radio"
+                        className={styles.segBtn}
+                        data-capture-fps={fpsOpt}
+                        aria-checked={companionCaptureFps === fpsOpt}
+                        disabled={workspaceSaving}
+                        onClick={() => void updateWorkspaceOptions({ companionCaptureFps: fpsOpt })}
+                      >
+                        {t('screen_companion_capture_fps_unit').replace('{fps}', String(fpsOpt))}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-waveform-preset-label" className={styles.rowTitle}>
+                      {t('screen_companion_waveform_preset_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_waveform_preset_desc')}</p>
+                  </div>
+                  <DropdownSelect
+                    triggerId="screen-companion-waveform-preset"
+                    className={styles.selectControl}
+                    size="xs"
+                    align="end"
+                    value={companionWaveformPreset}
+                    items={waveformItems}
+                    disabled={workspaceSaving}
+                    ariaLabelledBy="screen-companion-waveform-preset-label"
+                    onChange={val => void updateWorkspaceOptions({ companionWaveformPreset: val as CompanionWaveformPreset })}
+                  />
+                </div>
+
+                <div className={`${styles.row} ${styles.rowTop} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('screen_companion_halo_timing_title')}</p>
+                    <p className={styles.rowDesc}>{t('screen_companion_halo_timing_desc')}</p>
+                  </div>
+                  <div className={styles.sliderStack}>
+                    <SettingsSlider
+                      id="screen-companion-halo-brighten"
+                      label={t('screen_companion_halo_brighten_label')}
+                      ariaLabel={t('screen_companion_halo_brighten_label')}
+                      value={companionHaloBrightenMs}
+                      min={80}
+                      max={800}
+                      step={20}
+                      disabled={workspaceSaving}
+                      formatValue={v => `${Math.round(v)} ms`}
+                      onChange={setCompanionHaloBrightenMs}
+                      onCommit={v => void updateWorkspaceOptions({ companionHaloBrightenMs: Math.round(v) })}
+                    />
+                    <SettingsSlider
+                      id="screen-companion-halo-dim"
+                      label={t('screen_companion_halo_dim_label')}
+                      ariaLabel={t('screen_companion_halo_dim_label')}
+                      value={companionHaloDimMs}
+                      min={120}
+                      max={1400}
+                      step={40}
+                      disabled={workspaceSaving}
+                      formatValue={v => `${Math.round(v)} ms`}
+                      onChange={setCompanionHaloDimMs}
+                      onCommit={v => void updateWorkspaceOptions({ companionHaloDimMs: Math.round(v) })}
+                    />
+                    <SettingsSlider
+                      id="screen-companion-waveform-fall"
+                      label={t('screen_companion_waveform_fall_label')}
+                      ariaLabel={t('screen_companion_waveform_fall_label')}
+                      value={companionWaveformFallSpeed}
+                      min={0.3}
+                      max={0.95}
+                      step={0.05}
+                      disabled={workspaceSaving}
+                      formatValue={v => v.toFixed(2)}
+                      onChange={setCompanionWaveformFallSpeed}
+                      onCommit={v => void updateWorkspaceOptions({ companionWaveformFallSpeed: v })}
+                    />
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.rowTop} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('screen_companion_soft_yield_title')}</p>
+                    <p className={styles.rowDesc}>{t('screen_companion_soft_yield_desc')}</p>
+                  </div>
+                  <div className={styles.sliderStack}>
+                    <SettingsSlider
+                      id="screen-companion-soft-yield-pointer"
+                      label={t('screen_companion_soft_yield_pointer')}
+                      ariaLabel={t('screen_companion_soft_yield_pointer')}
+                      value={softYieldPointerMs}
+                      min={0}
+                      max={3000}
+                      step={100}
+                      disabled={workspaceSaving}
+                      formatValue={v => `${(v / 1000).toFixed(1)}s`}
+                      onChange={setSoftYieldPointerMs}
+                      onCommit={v => void updateWorkspaceOptions({ softYieldPointerMs: Math.round(v) })}
+                    />
+                    <SettingsSlider
+                      id="screen-companion-soft-yield-keyboard"
+                      label={t('screen_companion_soft_yield_keyboard')}
+                      ariaLabel={t('screen_companion_soft_yield_keyboard')}
+                      value={softYieldKeyboardMs}
+                      min={0}
+                      max={5000}
+                      step={100}
+                      disabled={workspaceSaving}
+                      formatValue={v => `${(v / 1000).toFixed(1)}s`}
+                      onChange={setSoftYieldKeyboardMs}
+                      onCommit={v => void updateWorkspaceOptions({ softYieldKeyboardMs: Math.round(v) })}
+                    />
+                    <SettingsSlider
+                      id="screen-companion-soft-yield-click"
+                      label={t('screen_companion_soft_yield_click')}
+                      ariaLabel={t('screen_companion_soft_yield_click')}
+                      value={softYieldClickMs}
+                      min={0}
+                      max={3000}
+                      step={100}
+                      disabled={workspaceSaving}
+                      formatValue={v => `${(v / 1000).toFixed(1)}s`}
+                      onChange={setSoftYieldClickMs}
+                      onCommit={v => void updateWorkspaceOptions({ softYieldClickMs: Math.round(v) })}
+                    />
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-notes-top-label" className={styles.rowTitle}>
+                      {t('screen_companion_notes_top_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_notes_top_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-notes-always-on-top"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-notes-top-label"
+                    aria-checked={companionNotesAlwaysOnTop}
+                    disabled={workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ companionNotesAlwaysOnTop: !companionNotesAlwaysOnTop })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section aria-labelledby="screen-companion-custom-rules-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-custom-rules-title" className={styles.sectionTitle}>
+                  {t('computer_use_custom_rules_title')}
+                </h2>
+                <StorageButton
+                  id="screen-companion-reset-rules"
+                  tone="outline"
+                  disabled={!loaded || error || rulesSaving || (!savedCustomRules && !customRules)}
+                  onClick={() => void resetCustomRules()}
+                >
+                  {t('computer_use_custom_rules_reset')}
+                </StorageButton>
+              </div>
+              <div className={styles.card}>
+                <div className={styles.formBody}>
+                  <p className={styles.rowDesc}>{t('computer_use_custom_rules_desc')}</p>
+                  <textarea
+                    id="screen-companion-custom-rules-input"
+                    className={styles.textarea}
+                    aria-labelledby="screen-companion-custom-rules-title"
+                    placeholder={t('computer_use_custom_rules_placeholder')}
+                    value={customRules}
+                    disabled={!loaded || error || rulesSaving}
+                    onChange={event => setCustomRules(event.target.value)}
+                  />
+                  <div className={styles.formFooter}>
+                    <span className={`${styles.byteCounter}${rulesOverLimit ? ` ${styles.byteCounterOver}` : ''}`}>
+                      {formatBytesKb(currentRulesBytes)} / {formatBytesKb(CUSTOM_RULES_MAX_BYTES)}
+                    </span>
+                    <StorageButton
+                      id="screen-companion-save-rules"
+                      busy={rulesSaving}
+                      disabled={!loaded || error || rulesSaving || !rulesDirty || rulesOverLimit}
+                      onClick={() => void saveCustomRules()}
+                    >
+                      {t('computer_use_custom_rules_save')}
+                    </StorageButton>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section aria-labelledby="screen-companion-notes-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-notes-title" className={styles.sectionTitle}>
+                  {t('computer_use_notes_title')}
+                </h2>
+                <StorageButton
+                  id="screen-companion-clear-completed"
+                  tone="outline"
+                  disabled={notesBusy}
+                  onClick={() => void clearCompletedRecords()}
+                >
+                  {t('computer_use_clear_completed_btn')}
+                </StorageButton>
+              </div>
+              <div className={styles.card}>
+                <div className={styles.formBody}>
+                  <p className={styles.rowDesc}>{t('computer_use_notes_desc')}</p>
+                  <input
+                    id="screen-companion-note-title-input"
+                    type="text"
+                    className={styles.textInput}
+                    placeholder={t('computer_use_notes_add_placeholder')}
+                    value={noteTitle}
+                    disabled={notesBusy}
+                    onChange={e => setNoteTitle(e.target.value)}
+                  />
+                  <textarea
+                    id="screen-companion-note-content-input"
+                    className={styles.textarea}
+                    placeholder={t('computer_use_notes_content_placeholder')}
+                    value={noteContent}
+                    disabled={notesBusy}
+                    onChange={e => setNoteContent(e.target.value)}
+                  />
+                  <div className={styles.formFooter}>
+                    <span />
+                    <StorageButton
+                      id="screen-companion-note-save"
+                      disabled={notesBusy || !noteTitle.trim() || !noteContent.trim()}
+                      onClick={() => void saveNewTaskNote()}
+                    >
+                      {t('computer_use_notes_save')}
+                    </StorageButton>
+                  </div>
+                </div>
+                {!taskNotes.length ? (
+                  <div className={`${styles.emptyRow} ${styles.divider}`}>{t('computer_use_notes_empty')}</div>
+                ) : taskNotes.map(note => (
+                  <div key={note.id} className={styles.listItem} data-task-note={note.id}>
+                    <div className={styles.listMain}>
+                      <div className={styles.listTop}>
+                        <span className={styles.listTitle}>{note.title}</span>
+                        <span className={styles.badge}>
+                          {note.author === 'model' ? t('screen_companion_note_author_model') : t('screen_companion_note_author_user')}
+                        </span>
+                      </div>
+                      <div className={styles.listMeta}>{note.content}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`${styles.miniBtn} ${styles.miniBtnDanger}`}
+                      disabled={notesBusy}
+                      onClick={() => void removeTaskNote(note.id)}
+                    >
+                      {t('computer_use_notes_delete')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section aria-labelledby="screen-companion-routing-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-routing-title" className={styles.sectionTitle}>
+                  {t('computer_use_routing_title')}
+                </h2>
+                <StorageButton
+                  id="screen-companion-add-fallback"
+                  tone="outline"
+                  disabled={!loaded || error || routingSaving || fallbackQueue.length >= MAX_FALLBACK_QUEUE}
+                  onClick={() => { setFallbackInput(''); setFallbackError(false); setAddingFallback(true) }}
+                >
+                  {t('computer_use_fallback_queue_add')}
+                </StorageButton>
+              </div>
+              <div className={styles.card}>
+                {hasFeatureModelsBridge() && <FastTrackFeatureModelRow />}
+                <div className={`${styles.row}${hasFeatureModelsBridge() ? ` ${styles.divider}` : ''}`}>
+                  <div className={styles.rowCopy}>
+                    <h2 id="screen-companion-fallback-queue-title" className={styles.rowTitle}>
+                      {t('computer_use_fallback_queue_title')}
+                    </h2>
+                    <p className={styles.rowDesc}>{t('computer_use_fallback_queue_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-fallback-queue-enabled"
+                    role="switch"
+                    data-fallback-queue-enabled="true"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-fallback-queue-title"
+                    aria-checked={fallbackQueueEnabled}
+                    disabled={!loaded || error || routingSaving}
+                    onClick={() => void updateRouting({ fallbackQueueEnabled: !fallbackQueueEnabled })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+                {!loaded ? null
+                  : !fallbackQueue.length ? (
+                    <div className={`${styles.emptyRow} ${styles.divider}`}>{t('computer_use_fallback_queue_empty')}</div>
+                  ) : fallbackQueue.map((item, idx) => (
+                    <div className={styles.listItem} key={item} data-fallback-model={item}>
+                      <span className={styles.monoRef}>{idx + 1}. {item}</span>
+                      <div className={styles.rowActions}>
+                        <button
+                          type="button"
+                          className={styles.miniBtn}
+                          disabled={routingSaving || idx === 0}
+                          onClick={() => moveFallbackItem(idx, -1)}
+                        >
+                          {t('computer_use_fallback_queue_move_up')}
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.miniBtn}
+                          disabled={routingSaving || idx === fallbackQueue.length - 1}
+                          onClick={() => moveFallbackItem(idx, 1)}
+                        >
+                          {t('computer_use_fallback_queue_move_down')}
+                        </button>
+                        <button
+                          type="button"
+                          className={`${styles.miniBtn} ${styles.miniBtnDanger}`}
+                          aria-label={t('computer_use_fallback_queue_remove')}
+                          disabled={routingSaving}
+                          onClick={() => removeFallbackItem(item)}
+                        >
+                          {t('computer_use_remove')}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </section>
+
+            <section aria-labelledby="screen-companion-archive-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-archive-title" className={styles.sectionTitle}>
+                  {t('computer_use_archive_title')}
+                </h2>
+              </div>
+              <div className={styles.card}>
+                <div className={styles.row}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-archive-enable-label" className={styles.rowTitle}>
+                      {t('computer_use_archive_enable')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('computer_use_archive_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-archive-enabled"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-archive-enable-label"
+                    aria-checked={reviewRecordingEnabled}
+                    disabled={workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ reviewRecordingEnabled: !reviewRecordingEnabled })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('computer_use_archive_dir')}</p>
+                    <p className={styles.rowDesc}>{reviewRecordingDir || t('screen_companion_archive_default_dir')}</p>
+                  </div>
+                  <StorageButton
+                    id="screen-companion-archive-pick-dir"
+                    tone="outline"
+                    disabled={workspaceSaving}
+                    onClick={() => void pickArchiveDir()}
+                  >
+                    {t('computer_use_archive_pick_dir')}
+                  </StorageButton>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-archive-retention-label" className={styles.rowTitle}>
+                      {t('screen_companion_archive_retention_short')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_archive_retention_desc')}</p>
+                  </div>
+                  <div
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-labelledby="screen-companion-archive-retention-label"
+                  >
+                    {RETENTION_MINUTES_OPTIONS.map(mins => (
+                      <button
+                        key={mins}
+                        type="button"
+                        role="radio"
+                        className={styles.segBtn}
+                        data-archive-retention={mins}
+                        aria-checked={reviewRecordingRetentionMinutes === mins}
+                        disabled={workspaceSaving}
+                        onClick={() => void updateWorkspaceOptions({ reviewRecordingRetentionMinutes: mins })}
+                      >
+                        {t('screen_companion_archive_minutes_unit').replace('{mins}', String(mins))}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-archive-max-mb-label" className={styles.rowTitle}>
+                      {t('screen_companion_archive_max_mb_short')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_archive_max_mb_desc')}</p>
+                  </div>
+                  <div
+                    className={styles.segmented}
+                    role="radiogroup"
+                    aria-labelledby="screen-companion-archive-max-mb-label"
+                  >
+                    {ARCHIVE_MB_OPTIONS.map(mb => (
+                      <button
+                        key={mb}
+                        type="button"
+                        role="radio"
+                        className={styles.segBtn}
+                        data-archive-max-mb={mb}
+                        aria-checked={reviewRecordingMaxMb === mb}
+                        disabled={workspaceSaving}
+                        onClick={() => void updateWorkspaceOptions({ reviewRecordingMaxMb: mb })}
+                      >
+                        {mb} MB
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section aria-labelledby="screen-companion-diagnostics-title" className={styles.section}>
+              <div className={styles.sectionHeader}>
+                <h2 id="screen-companion-diagnostics-title" className={styles.sectionTitle}>
+                  {t('computer_use_diagnostics_title')}
+                </h2>
+                <StorageButton id="screen-companion-diagnostics-open" tone="outline" onClick={() => void openDiagnosticsDir()}>
+                  {t('computer_use_diagnostics_open_dir')}
+                </StorageButton>
+              </div>
+              <div className={styles.card}>
+                <div className={styles.row}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-diagnostics-hud-label" className={styles.rowTitle}>
+                      {t('computer_use_diagnostics_hud')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('computer_use_diagnostics_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-diagnostics-hud"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-diagnostics-hud-label"
+                    aria-checked={diagnosticsHudEnabled}
+                    disabled={workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ diagnosticsHudEnabled: !diagnosticsHudEnabled })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-drawing-trace-label" className={styles.rowTitle}>
+                      {t('computer_use_diagnostics_trace')}
+                    </p>
+                    {diagnostics && (
+                      <p className={styles.rowDesc}>
+                        {t('computer_use_diagnostics_summary')
+                          .replace('{app}', diagnostics.foregroundApp || '-')
+                          .replace('{hitRate}', String(diagnostics.frameGate?.hitRatePct ?? 0))
+                          .replace('{yield}', diagnostics.softYieldState || 'idle')}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-drawing-trace"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-drawing-trace-label"
+                    aria-checked={drawingTraceEnabled}
+                    disabled={workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ drawingTraceEnabled: !drawingTraceEnabled })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`}>
+                  <div className={styles.rowCopy}>
+                    <p id="screen-companion-allow-see-ui-label" className={styles.rowTitle}>
+                      {t('screen_companion_allow_see_ui_title')}
+                    </p>
+                    <p className={styles.rowDesc}>{t('screen_companion_allow_see_ui_desc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    id="screen-companion-allow-see-ui"
+                    role="switch"
+                    className={styles.switch}
+                    aria-labelledby="screen-companion-allow-see-ui-label"
+                    aria-checked={companionAllowModelSeeUi}
+                    disabled={workspaceSaving}
+                    onClick={() => void updateWorkspaceOptions({ companionAllowModelSeeUi: !companionAllowModelSeeUi })}
+                  >
+                    <span className={styles.switchThumb} aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className={`${styles.row} ${styles.divider}`} data-companion-hourly-stats="true">
+                  <div className={styles.rowCopy}>
+                    <p className={styles.rowTitle}>{t('screen_companion_hourly_stats_title')}</p>
+                    <p className={styles.rowDesc}>{hourlyStatsSummary}</p>
+                  </div>
+                  <StorageButton
+                    id="screen-companion-clear-hourly-stats"
+                    tone="outline"
+                    disabled={workspaceSaving}
+                    onClick={async () => {
+                      await (window as any).klaus?.settings?.computerUse?.clearHourlyStats?.()
+                      const fresh = await (window as any).klaus?.settings?.computerUse?.diagnosticsGet?.()
+                      if (fresh && alive.current) setDiagnostics(fresh)
+                    }}
+                  >
+                    {t('screen_companion_hourly_stats_clear')}
+                  </StorageButton>
+                </div>
+              </div>
+            </section>
           </div>
-        </section>
-      </div>
+        )}
+      </section>
+
+      {onboardingOpen && (
+        <Suspense fallback={null}>
+          <CompanionOnboardingModal
+            open={onboardingOpen}
+            isZh={isZh}
+            completedPreviously={companionOnboardingCompleted}
+            onClose={() => setOnboardingOpen(false)}
+            onComplete={() => void updateWorkspaceOptions({ companionOnboardingCompleted: true })}
+          />
+        </Suspense>
       )}
-    </details>
 
-    {onboardingOpen && (
-      <Suspense fallback={null}>
-        <CompanionOnboardingModal
-          open={onboardingOpen}
-          isZh={isZh}
-          completedPreviously={companionOnboardingCompleted}
-          onClose={() => setOnboardingOpen(false)}
-          onComplete={() => void updateWorkspaceOptions({ companionOnboardingCompleted: true })}
-        />
-      </Suspense>
-    )}
-
-    {addingFallback && <StorageDialog
-      title={t('computer_use_fallback_queue_add')}
-      description={t('computer_use_fallback_queue_add_desc')}
-      returnFocusId="screen-companion-add-fallback"
-      onClose={() => setAddingFallback(false)}
-      footer={<>
-        <StorageButton onClick={() => setAddingFallback(false)}>{t('cancel')}</StorageButton>
-        <StorageButton disabled={!fallbackInput.trim() || routingSaving} onClick={() => void submitFallbackAdd()}>
-          {t('computer_use_add')}
-        </StorageButton>
-      </>}
-    >
-      <form className={styles.addForm} onSubmit={event => { event.preventDefault(); void submitFallbackAdd() }}>
-        <input
-          data-storage-autofocus
-          autoFocus
-          autoComplete="off"
-          maxLength={256}
-          placeholder="source:modelId"
-          value={fallbackInput}
-          onChange={event => { setFallbackInput(event.target.value); setFallbackError(false) }}
-        />
-        {fallbackError && <p role="alert">{t('computer_use_fallback_queue_invalid')}</p>}
-      </form>
-    </StorageDialog>}
-  </SettingsPage>
+      {addingFallback && (
+        <StorageDialog
+          title={t('computer_use_fallback_queue_add')}
+          description={t('computer_use_fallback_queue_add_desc')}
+          returnFocusId="screen-companion-add-fallback"
+          onClose={() => setAddingFallback(false)}
+          footer={
+            <>
+              <StorageButton tone="outline" onClick={() => setAddingFallback(false)}>
+                {t('cancel')}
+              </StorageButton>
+              <StorageButton disabled={!fallbackInput.trim() || routingSaving} onClick={() => void submitFallbackAdd()}>
+                {t('computer_use_add')}
+              </StorageButton>
+            </>
+          }
+        >
+          <form className={styles.dialogForm} onSubmit={event => { event.preventDefault(); void submitFallbackAdd() }}>
+            <input
+              data-storage-autofocus
+              autoFocus
+              autoComplete="off"
+              maxLength={256}
+              className={styles.textInput}
+              placeholder="source:modelId"
+              value={fallbackInput}
+              onChange={event => { setFallbackInput(event.target.value); setFallbackError(false) }}
+            />
+            {fallbackError && <p role="alert" className={styles.dialogError}>{t('computer_use_fallback_queue_invalid')}</p>}
+          </form>
+        </StorageDialog>
+      )}
+    </SettingsPage>
+  )
 }

@@ -6,47 +6,63 @@ import { NAV_ENTRIES, visibleNavEntries } from './settings-nav-entries'
 import { SETTINGS_TAB_IDS } from './shell'
 import type { ControlStatusSnapshot } from '../../chat/panels/computer-use-status-pill'
 
-let ComputerUseSettingsTab: any
-let ScreenCompanionSettingsTab: any
-let CompanionOnboardingModal: any
-let mountComputerUseStatusPill: any
-
 describe('Screen Companion & Computer Use settings split (Plan A)', () => {
   const prevWindow = (globalThis as any).window
   const prevDocument = (globalThis as any).document
+  const prevHTMLElement = (globalThis as any).HTMLElement
+  const prevNode = (globalThis as any).Node
+  const prevEvent = (globalThis as any).Event
+  const prevCustomEvent = (globalThis as any).CustomEvent
+  const prevKeyboardEvent = (globalThis as any).KeyboardEvent
+  const prevMouseEvent = (globalThis as any).MouseEvent
   const prevIntersectionObserver = (globalThis as any).IntersectionObserver
   const prevRaf = (globalThis as any).requestAnimationFrame
   let domWindow: Window
+  let ComputerUseSettingsTab: typeof import('./computer-use-tab').ComputerUseSettingsTab
+  let ScreenCompanionSettingsTab: typeof import('./screen-companion-tab').ScreenCompanionSettingsTab
+  let CompanionOnboardingModal: typeof import('../companion-onboarding/CompanionOnboardingModal').default
+  let mountComputerUseStatusPill: typeof import('../../chat/panels/computer-use-status-pill').mountComputerUseStatusPill
 
   beforeAll(async () => {
     domWindow = new Window({ url: 'http://localhost/' })
     ;(globalThis as any).window = domWindow
     ;(globalThis as any).document = domWindow.document
     ;(globalThis as any).HTMLElement = domWindow.HTMLElement
+    ;(globalThis as any).Node = domWindow.Node
+    ;(globalThis as any).Event = domWindow.Event
+    ;(globalThis as any).CustomEvent = domWindow.CustomEvent
+    ;(globalThis as any).KeyboardEvent = domWindow.KeyboardEvent
+    ;(globalThis as any).MouseEvent = domWindow.MouseEvent
     ;(globalThis as any).requestAnimationFrame = (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0)
     ;(globalThis as any).IntersectionObserver = class {
       observe() {}
       unobserve() {}
       disconnect() {}
     }
-    ComputerUseSettingsTab = (await import('./computer-use-tab')).ComputerUseSettingsTab
-    ScreenCompanionSettingsTab = (await import('./screen-companion-tab')).ScreenCompanionSettingsTab
-    CompanionOnboardingModal = (await import('../companion-onboarding/CompanionOnboardingModal')).default
-    mountComputerUseStatusPill = (await import('../../chat/panels/computer-use-status-pill')).mountComputerUseStatusPill
+    ;({ ComputerUseSettingsTab } = await import('./computer-use-tab'))
+    ;({ ScreenCompanionSettingsTab } = await import('./screen-companion-tab'))
+    ;({ default: CompanionOnboardingModal } = await import('../companion-onboarding/CompanionOnboardingModal'))
+    ;({ mountComputerUseStatusPill } = await import('../../chat/panels/computer-use-status-pill'))
   })
 
   afterAll(async () => {
-    await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 25))
     await domWindow.happyDOM.cancelAsync()
     domWindow.close?.()
-    if (prevWindow === undefined) delete (globalThis as any).window
-    else (globalThis as any).window = prevWindow
-    if (prevDocument === undefined) delete (globalThis as any).document
-    else (globalThis as any).document = prevDocument
-    if (prevIntersectionObserver === undefined) delete (globalThis as any).IntersectionObserver
-    else (globalThis as any).IntersectionObserver = prevIntersectionObserver
-    if (prevRaf === undefined) delete (globalThis as any).requestAnimationFrame
-    else (globalThis as any).requestAnimationFrame = prevRaf
+    const restore = (key: string, prev: unknown) => {
+      if (prev === undefined) delete (globalThis as any)[key]
+      else (globalThis as any)[key] = prev
+    }
+    restore('window', prevWindow)
+    restore('document', prevDocument)
+    restore('HTMLElement', prevHTMLElement)
+    restore('Node', prevNode)
+    restore('Event', prevEvent)
+    restore('CustomEvent', prevCustomEvent)
+    restore('KeyboardEvent', prevKeyboardEvent)
+    restore('MouseEvent', prevMouseEvent)
+    restore('IntersectionObserver', prevIntersectionObserver)
+    restore('requestAnimationFrame', prevRaf)
   })
 
   test('registers screenCompanion tab beside computerUse in nav entries and SETTINGS_TAB_IDS across platforms', () => {
@@ -63,8 +79,12 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     }
   })
 
-  test('ComputerUseSettingsTab is streamlined (no onboarding, no companion/routing/archive/diagnostics) and ScreenCompanionSettingsTab collapses Advanced & Debug by default', async () => {
-    const state = {
+  test('ComputerUseSettingsTab is streamlined and ScreenCompanionSettingsTab uses unified non-native disclosures, keycaps, sliders, dropdowns, and switches', async () => {
+    const savedPatches: Array<Record<string, unknown>> = []
+    let openedCompanionCount = 0
+    let savedPointerSpeed = 'fast'
+    const navigatedTabs: string[] = []
+    const state: Record<string, unknown> = {
       enabled: true,
       managedDisabled: false,
       companionEnabled: true,
@@ -86,24 +106,36 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
       diagnosticsHudEnabled: false,
       drawingTraceEnabled: false,
     }
+    ;(domWindow as any).loadSettingsTab = (tab: string) => { navigatedTabs.push(tab) }
     ;(domWindow as any).settingsApi = {
       computerUse: {
         get: async () => state,
         setEnabled: async (next: boolean) => ({ ok: true, settings: { ...state, enabled: next } }),
         setYieldOnInput: async (next: boolean) => ({ ok: true, settings: { ...state, yieldOnInput: next } }),
-        setPointerSpeed: async (next: string) => ({ ok: true, settings: { ...state, pointerSpeed: next } }),
+        setPointerSpeed: async (next: string) => {
+          savedPointerSpeed = next
+          Object.assign(state, { pointerSpeed: next })
+          return { ok: true, settings: { ...state } }
+        },
         setQuotaGuard: async () => ({ ok: true, settings: state }),
         setRouting: async () => ({ ok: true, settings: state }),
         setCustomRules: async () => ({ ok: true, settings: state }),
         resetCustomRules: async () => ({ ok: true, settings: state }),
-        setWorkspaceOptions: async (patch: Record<string, unknown>) => ({ ok: true, settings: { ...state, ...patch } }),
+        setWorkspaceOptions: async (patch: Record<string, unknown>) => {
+          savedPatches.push(patch)
+          Object.assign(state, patch)
+          return { ok: true, settings: { ...state } }
+        },
         ledgerList: async () => ({ entries: [] }),
         ledgerClear: async () => ({ ok: true }),
         clearCompletedHistory: async () => ({ ok: true, removedNotes: 0, removedLedgerEntries: 0 }),
         taskNotesList: async () => ({ notes: [] }),
         shortcutConflicts: async () => ({ states: [{ slot: 'quickInput', effective: 'Option+Space', active: 'Option+Space' }] }),
         diagnosticsGet: async () => ({ foregroundApp: 'Notes', frameGate: { totalFrames: 0, skippedFrames: 0, hitRatePct: 0 }, softYieldState: 'idle' }),
-        openCompanion: async () => ({ ok: true }),
+        openCompanion: async () => {
+          openedCompanionCount += 1
+          return { ok: true }
+        },
         appDetails: async (app: string) => ({ name: app }),
         listApps: async () => ({ apps: [] }),
       },
@@ -137,7 +169,6 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     ).toBe(true)
     expect(cuHost.querySelector('#computer-use-apps-title')).not.toBeNull()
     expect(cuHost.querySelector('#computer-use-ledger-title')).not.toBeNull()
-    // Retired onboarding and migrated Screen Companion sections must NOT appear on Computer Use page!
     expect(cuHost.querySelector('#computer-use-launch-onboarding')).toBeNull()
     expect(cuHost.querySelector('#computer-use-custom-rules-input')).toBeNull()
     expect(cuHost.querySelector('#computer-use-diagnostics-hud')).toBeNull()
@@ -149,41 +180,99 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     domWindow.document.body.appendChild(scHost)
     const scRoot = createRoot(scHost as unknown as Element)
     flushSync(() => { scRoot.render(<ScreenCompanionSettingsTab />) })
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 25))
 
     expect(scHost.querySelector('#screen-companion-enabled-toggle')).not.toBeNull()
-    expect(scHost.querySelector('#screen-companion-open-bar')).not.toBeNull()
+    const openBarBtn = scHost.querySelector('#screen-companion-open-bar') as unknown as HTMLButtonElement | null
+    expect(Boolean(openBarBtn)).toBe(true)
+    expect(Boolean(openBarBtn?.closest('header'))).toBe(true)
+    expect(Boolean(openBarBtn?.closest('[aria-labelledby="screen-companion-enable-title"]'))).toBe(false)
+    openBarBtn?.click()
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(openedCompanionCount).toBe(1)
+
+    const manageShortcutsBtn = scHost.querySelector('#screen-companion-shortcut-manage') as unknown as HTMLButtonElement | null
+    expect(manageShortcutsBtn).not.toBeNull()
+    manageShortcutsBtn?.click()
+    expect(navigatedTabs).toContain('keyboard')
+
     expect(scHost.querySelector('#screen-companion-keep-active')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-shortcut-title')).not.toBeNull()
-    const options = scHost.querySelector('details[data-screen-companion-options]') as HTMLDetailsElement | null
-    expect(options?.open).toBe(false)
+
+    // Zero browser-native <details>, <summary>, <select>, or <input type="range">
+    expect(scHost.querySelectorAll('details, summary, select, input[type="range"]').length).toBe(0)
+
+    const options = scHost.querySelector('[data-screen-companion-options="true"]')
+    const optionsToggle = scHost.querySelector('#screen-companion-options-toggle') as unknown as HTMLButtonElement | null
+    const optionsBody = scHost.querySelector('#screen-companion-options-body')
+    expect(options).not.toBeNull()
+    expect(optionsToggle?.getAttribute('aria-expanded')).toBe('false')
+    expect(optionsBody?.hasAttribute('hidden')).toBe(true)
     expect(options?.querySelector('#screen-companion-pointer-speed-title')).toBeTruthy()
     expect(options?.querySelector('#screen-companion-realtime-title')).toBeTruthy()
-    expect(scHost.querySelector('#screen-companion-auto-voice')?.closest('details')).toBeNull()
+    expect(scHost.querySelector('#screen-companion-auto-voice')?.closest('[data-screen-companion-options]')).toBeNull()
     expect(scHost.querySelector('#screen-companion-default-input-title')).toBeNull()
-    // Top-level settings stay focused (<= 8 controls); internal/tuning knobs stay hidden under Developer Settings.
-    const advanced = scHost.querySelector('details[data-screen-companion-advanced="true"][data-developer-settings="true"]') as HTMLDetailsElement | null
+
+    // Expand Voice, Pointer & Permissions and verify pointer speed segmented radio
+    flushSync(() => { optionsToggle?.click() })
+    expect(optionsToggle?.getAttribute('aria-expanded')).toBe('true')
+    expect(optionsBody?.hasAttribute('hidden')).toBe(false)
+    ;(scHost.querySelector('[data-pointer-speed="medium"]') as unknown as HTMLButtonElement | null)?.click()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(savedPointerSpeed).toBe('medium')
+
+    // Developer Settings is collapsed by default
+    const advanced = scHost.querySelector('[data-screen-companion-advanced="true"][data-developer-settings="true"]')
+    const advancedToggle = scHost.querySelector('#screen-companion-advanced-toggle') as unknown as HTMLButtonElement | null
     expect(advanced).not.toBeNull()
-    expect(advanced?.open).toBe(false)
+    expect(advancedToggle?.getAttribute('aria-expanded')).toBe('false')
     expect(scHost.querySelector('#screen-companion-custom-rules-input')).toBeNull()
     expect(scHost.querySelector('#screen-companion-notes-title')).toBeNull()
     expect(scHost.querySelector('#screen-companion-focus-lock')).toBeNull()
     expect(scHost.textContent).not.toContain('Ambient Screen Veil')
     expect(scHost.textContent).not.toContain('屏幕边缘环境光蒙版')
-    // Must not carry onboarding or allowed-apps whitelist from Computer Use page.
     expect(scHost.querySelector('#computer-use-launch-onboarding')).toBeNull()
     expect(scHost.querySelector('#computer-use-apps-title')).toBeNull()
-    // Opening Developer Settings reveals the tuning & debug controls (including Focus Lock = true).
-    flushSync(() => {
-      advanced!.open = true
-      advanced!.dispatchEvent(new domWindow.Event('toggle') as unknown as Event)
-    })
+
+    // Opening Developer Settings reveals tuning & debug controls with ZERO native widgets
+    flushSync(() => { advancedToggle?.click() })
+    expect(advancedToggle?.getAttribute('aria-expanded')).toBe('true')
+    expect(scHost.querySelectorAll('details, summary, select, input[type="range"]').length).toBe(0)
+    expect(scHost.querySelectorAll('[title], [data-klaus-tip]').length).toBe(0)
     expect(scHost.querySelector('#screen-companion-custom-rules-input')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-notes-title')).not.toBeNull()
     expect(scHost.querySelector('#screen-companion-focus-lock')?.getAttribute('aria-checked')).toBe('true')
+
+    // Custom SettingsSlider keyboard step & commit
+    const voiceSlider = scHost.querySelector('#screen-companion-voice-speed') as unknown as HTMLElement | null
+    expect(voiceSlider?.getAttribute('role')).toBe('slider')
+    flushSync(() => {
+      voiceSlider?.dispatchEvent(new domWindow.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }) as unknown as Event)
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(savedPatches.some(p => p.companionVoiceSpeed === 1.05)).toBe(true)
+
+    // Custom DropdownSelect cursor style selection
+    const cursorTrigger = scHost.querySelector('#screen-companion-cursor-style') as unknown as HTMLButtonElement | null
+    expect(cursorTrigger).not.toBeNull()
+    flushSync(() => { cursorTrigger?.click() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const reticleOption = Array.from(domWindow.document.body.querySelectorAll('[role="option"]')).find(
+      el => (el.textContent ?? '').includes('十字准星') || (el.textContent ?? '').includes('Crosshair'),
+    ) as unknown as HTMLElement | undefined
+    expect(reticleOption).toBeDefined()
+    flushSync(() => { reticleOption?.click() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(savedPatches.some(p => p.companionCursorStyle === 'cua')).toBe(true)
+
+    // Developer diagnostics switch toggles cleanly
+    ;(scHost.querySelector('#screen-companion-diagnostics-hud') as unknown as HTMLButtonElement | null)?.click()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(savedPatches.some(p => p.diagnosticsHudEnabled === true)).toBe(true)
+
     scRoot.unmount()
 
-    // 3. Verify macOS vs Windows localized shortcut display on ScreenCompanionSettingsTab.
+    // 3. Verify macOS vs Windows localized <kbd> keycaps on ScreenCompanionSettingsTab.
     ;(domWindow as any).settingsApi.computerUse.shortcutConflicts = async () => ({
       states: [
         { slot: 'screenCompanion', effective: 'Alt+Space', active: 'Alt+Space' },
@@ -196,7 +285,9 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     const macRoot = createRoot(macHost as unknown as Element)
     flushSync(() => { macRoot.render(<ScreenCompanionSettingsTab />) })
     await new Promise(resolve => setTimeout(resolve, 20))
-    expect(macHost.querySelector('#screen-companion-shortcut-display')?.textContent).toBe('⌥Space · ⌘⇧.')
+    expect(macHost.querySelector('[data-shortcut-kbd="screenCompanion"]')?.tagName.toLowerCase()).toBe('kbd')
+    expect(macHost.querySelector('[data-shortcut-kbd="screenCompanion"]')?.textContent).toBe('⌥Space')
+    expect(macHost.querySelector('[data-shortcut-kbd="screenCompanionStop"]')?.textContent).toBe('⌘⇧.')
     macRoot.unmount()
 
     ;(domWindow as any).klaus = { platform: 'win32' }
@@ -207,7 +298,8 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     const winRoot = createRoot(winHost as unknown as Element)
     flushSync(() => { winRoot.render(<ScreenCompanionSettingsTab />) })
     await new Promise(resolve => setTimeout(resolve, 20))
-    expect(winHost.querySelector('#screen-companion-shortcut-display')?.textContent).toBe('Alt+Space · Ctrl+Shift+.')
+    expect(winHost.querySelector('[data-shortcut-kbd="screenCompanion"]')?.textContent).toBe('Alt+Space')
+    expect(winHost.querySelector('[data-shortcut-kbd="screenCompanionStop"]')?.textContent).toBe('Ctrl+Shift+.')
     winRoot.unmount()
 
     // 4. Verify Realtime Voice linkage card: ready state with voice picker, zero raw internal IDs, zero hover tooltips.
@@ -239,11 +331,9 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     const rtCard = rtHost.querySelector('[data-screen-companion-realtime-card="true"]')
     expect(rtCard).not.toBeNull()
     expect(rtHost.querySelector('#screen-companion-realtime-status')?.textContent).toContain('Codex')
-    // Must NEVER expose raw internal IDs or wire protocol names in UI copy.
     expect(rtCard?.textContent).not.toContain('subscription:codex')
     expect(rtCard?.textContent).not.toContain('frameless')
     expect(rtCard?.textContent).not.toContain('gpt-live')
-    // Zero hover tooltips on settings surface.
     expect(rtHost.querySelectorAll('[title], [data-klaus-tip]').length).toBe(0)
     const voiceGroup = rtHost.querySelector('#screen-companion-realtime-voice')
     expect(voiceGroup).not.toBeNull()
@@ -294,6 +384,7 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     await new Promise(resolve => setTimeout(resolve, 25))
     const conflictRow = borrowHost.querySelector('[data-shortcut-conflict="screenCompanion"]')
     expect(conflictRow).not.toBeNull()
+    expect(conflictRow?.textContent).not.toContain('screenCompanion:')
     const borrowBtn = conflictRow?.querySelector('button[data-borrow-source="raycast"]') as unknown as HTMLButtonElement | null
     expect(borrowBtn).not.toBeNull()
     borrowBtn?.click()
@@ -336,7 +427,6 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
       },
     }
 
-    // Mount status pill controller (real dispatcher of klaus:companion-practice-event)
     const pillBtn = domWindow.document.createElement('button')
     pillBtn.id = 'btn-rail-screen-companion'
     domWindow.document.body.appendChild(pillBtn)
@@ -349,7 +439,6 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
       openCompanion: async () => {},
     })
 
-    // Mount CompanionOnboardingModal
     const modalHost = domWindow.document.createElement('div')
     domWindow.document.body.appendChild(modalHost)
     const modalRoot = createRoot(modalHost as unknown as Element)
@@ -360,15 +449,12 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 30))
 
-    // Real status === 'controlling' (NOT nonexistent 'active') must unlock Step 1 Next button!
-    // StorageDialog renders via portal into document.body, so query from domWindow.document.body.
     const findBtn = (label: string) =>
       Array.from(domWindow.document.body.querySelectorAll('button')).find(b => (b.textContent ?? '').includes(label)) as unknown as HTMLButtonElement | undefined
     const nextBtn = findBtn('下一步')
     expect(nextBtn).toBeDefined()
     expect(nextBtn?.disabled).toBe(false)
 
-    // Advance to Step 2 and emit a real status transition via the status pill controller
     nextBtn?.click()
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(pushedControlHandler).not.toBeNull()
@@ -378,11 +464,9 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     expect(practicedEvents.length).toBeGreaterThan(0)
     expect(practicedEvents[0]?.detail?.status).toBe('guiding')
 
-    // Step 2 should now be completed by the real event!
     const step2Next = findBtn('下一步')
     expect(step2Next?.disabled).toBe(false)
 
-    // Verify genuine MP4 video asset rendered with zero hardcoded fake demo data
     const videoEl = domWindow.document.body.querySelector('video[data-onboarding-video="true"]')
     expect(videoEl).not.toBeNull()
     expect(videoEl?.getAttribute('src')).toMatch(/companion-onboarding\/companion-(welcome|stop)-(light|dark)\.mp4$/)

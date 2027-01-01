@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { StorageButton, StorageDialog } from '../settings/storage-dialog'
+import styles from './companion-onboarding.module.css'
 
 export interface CompanionOnboardingModalProps {
   open: boolean
@@ -21,26 +22,26 @@ interface OnboardingStepMeta {
 const ONBOARDING_STEPS: readonly OnboardingStepMeta[] = [
   {
     id: 1,
-    titleZh: '1. 唤出悬浮控制岛',
-    titleEn: '1. Summon the Floating Island',
-    subtitleZh: '按下 ⌥ Space 或点击下方按钮唤出原生悬浮控制岛；协作过程中可随时语音或文字转向。',
-    subtitleEn: 'Press ⌥ Space or click below to summon the native floating island; steer anytime by voice or text.',
+    titleZh: '1. 呼出伴随悬浮条',
+    titleEn: '1. Summon the Companion Bar',
+    subtitleZh: '按下 ⌥Space 或点击下方按钮呼出悬浮控制条；协作过程中可随时开口或打字转向。',
+    subtitleEn: 'Press ⌥Space or click below to summon the floating bar; steer anytime by voice or text.',
     videoKind: 'welcome',
   },
   {
     id: 2,
     titleZh: '2. 随时急停与原位确认',
     titleEn: '2. Instant Stop & In-Place Confirm',
-    subtitleZh: '连续按两次 Esc 或使用 ⌘⇧. 立即停止控屏；遇到原位确认药丸时按 Tab 放行或按 Esc 取消。',
-    subtitleEn: 'Double-press Esc or use ⌘⇧. to stop immediately; press Tab to allow or Esc to cancel a confirm pill.',
+    subtitleZh: '连续按两次 Esc 或使用 ⌘⇧. 立即停止控屏；遇到原位确认提示时按 Tab 放行或按 Esc 取消。',
+    subtitleEn: 'Double-press Esc or use ⌘⇧. to stop immediately; press Tab to allow or Esc to cancel a prompt.',
     videoKind: 'stop',
   },
   {
     id: 3,
     titleZh: '3. 系统权限与就绪检查',
     titleEn: '3. System Permissions & Ready',
-    subtitleZh: '确认录屏与辅助功能权限已开启，随后即可在任意桌面应用上方使用屏幕协作。',
-    subtitleEn: 'Verify Screen Recording and Accessibility permissions so Screen Companion can operate over any app.',
+    subtitleZh: '确认屏幕录制与辅助功能权限已开启，随后即可在任意桌面应用上方使用屏幕协作。',
+    subtitleEn: 'Verify Screen Recording and Accessibility permissions so Screen Companion can work over any app.',
     videoKind: 'welcome',
   },
 ]
@@ -242,220 +243,29 @@ export default function CompanionOnboardingModal({
 
   const permBadge = (state: 'granted' | 'denied' | 'unknown') => {
     if (state === 'granted') {
-      return { text: isZh ? '已授权' : 'Granted', color: '#059669', bg: 'rgba(16,185,129,0.14)' }
+      return { text: isZh ? '已授权' : 'Granted', className: `${styles.badge} ${styles.badgeGranted}` }
     }
     if (state === 'denied') {
-      return { text: isZh ? '未开启' : 'Off', color: '#d97706', bg: 'rgba(245,158,11,0.14)' }
+      return { text: isZh ? '未开启' : 'Off', className: `${styles.badge} ${styles.badgeDenied}` }
     }
-    return { text: isZh ? '待检测' : 'Pending', color: 'inherit', bg: 'rgba(148,163,184,0.14)' }
+    return { text: isZh ? '待检测' : 'Pending', className: styles.badge }
   }
 
   return (
     <StorageDialog
+      wide
       onClose={onClose}
-      title={isZh ? '屏幕协作新手引导' : 'Screen Companion Onboarding'}
-    >
-      <div
-        data-companion-onboarding-modal="true"
-        data-step={String(step)}
-        style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 440, maxWidth: 540 }}
-      >
-        <div style={{ display: 'flex', gap: 6 }}>
-          {ONBOARDING_STEPS.map(item => {
-            const active = item.id === step
-            const done =
-              (item.id === 1 && step1Done)
-              || (item.id === 2 && step2Done)
-              || (item.id === 3 && Boolean(completedPreviously))
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setStep(item.id)}
-                style={{
-                  flex: 1,
-                  padding: '6px 8px',
-                  borderRadius: 8,
-                  border: active ? '1.5px solid #0ea5e9' : '1px solid rgba(148,163,184,0.28)',
-                  background: done
-                    ? 'rgba(16,185,129,0.14)'
-                    : active
-                      ? 'rgba(14,165,233,0.12)'
-                      : 'transparent',
-                  color: 'inherit',
-                  fontSize: 12,
-                  fontWeight: active ? 700 : 500,
-                  cursor: 'pointer',
-                }}
-              >
-                {done ? '✓ ' : ''}{isZh ? `步骤 ${item.id}` : `Step ${item.id}`}
-              </button>
-            )
-          })}
-        </div>
-
-        <div
-          data-onboarding-media="true"
-          style={{
-            borderRadius: 12,
-            overflow: 'hidden',
-            border: '1px solid rgba(148,163,184,0.28)',
-            background: isDark ? '#0f1522' : '#f1f5fc',
-          }}
-        >
-          <video
-            key={videoSrc}
-            data-onboarding-video="true"
-            data-theme-variant={isDark ? 'dark' : 'light'}
-            src={videoSrc}
-            autoPlay
-            loop
-            muted
-            playsInline
-            style={{
-              display: 'block',
-              width: '100%',
-              aspectRatio: '2 / 1',
-              objectFit: 'cover',
-            }}
-          />
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <strong style={{ fontSize: 14 }}>{isZh ? meta.titleZh : meta.titleEn}</strong>
-          <p style={{ margin: 0, fontSize: 12.5, opacity: 0.8, lineHeight: 1.55 }}>
-            {isZh ? meta.subtitleZh : meta.subtitleEn}
-          </p>
-        </div>
-
-        {step === 1 && (
-          <div
-            data-onboarding-step="1"
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid rgba(148,163,184,0.25)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 10,
-            }}
-          >
-            <span style={{ fontSize: 12, opacity: 0.82 }}>
-              {liveIslandStatus === 'active'
-                ? (isZh ? '✓ 已检测到屏幕协作正在运行。' : '✓ Live Screen Companion activity detected.')
-                : liveIslandStatus === 'opened'
-                  ? (isZh ? '✓ 已唤出悬浮控制岛。' : '✓ Floating island summoned.')
-                  : (isZh ? '点击右侧按钮或按 ⌥ Space 体验原生悬浮控制岛。' : 'Click the button or press ⌥ Space to summon the floating island.')}
-            </span>
-            <StorageButton data-open-live-island="true" onClick={handleOpenLiveIsland}>
-              {isZh ? '唤出悬浮岛' : 'Open Island'}
-            </StorageButton>
-          </div>
-        )}
-
-        {step === 2 && (
-          <div
-            data-onboarding-step="2"
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid rgba(148,163,184,0.25)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12, fontWeight: 600 }}>
-                {isZh ? '交互演练：双击 Esc 急停 或 按 Tab 放行确认药丸' : 'Drill: Double-press Esc to stop or press Tab to confirm'}
-              </span>
-              <span style={{ fontSize: 11.5, color: step2Done ? '#059669' : 'inherit', fontWeight: 600 }}>
-                {step2Done
-                  ? (isZh ? '✓ 已完成' : '✓ Verified')
-                  : escCount === 1
-                    ? (isZh ? '再按一次 Esc…' : 'Press Esc once more…')
-                    : (isZh ? '等待按键' : 'Waiting for key')}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-              <StorageButton
-                onClick={() => {
-                  setConfirmDrillDone(true)
-                  setStep2Done(true)
-                }}
-              >
-                {confirmDrillDone
-                  ? (isZh ? '✓ 已演练 Tab 放行' : '✓ Tab Confirm Verified')
-                  : (isZh ? '演练 Tab 放行' : 'Practice Tab Confirm')}
-              </StorageButton>
-              <span style={{ fontSize: 11.5, opacity: 0.72 }}>
-                {isZh ? '移动物理鼠标或按键也会立即柔性让权。' : 'Moving your physical pointer or typing yields control immediately.'}
-              </span>
-            </div>
-          </div>
-        )}
-
-        {step === 3 && (
-          <div
-            data-onboarding-step="3"
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              border: '1px solid rgba(148,163,184,0.25)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }}
-          >
-            {(
-              [
-                { key: 'screenRecording' as const, label: isZh ? '录屏与系统录音' : 'Screen Recording', state: permissions.screenRecording },
-                { key: 'accessibility' as const, label: isZh ? '辅助功能' : 'Accessibility', state: permissions.accessibility },
-                { key: 'microphone' as const, label: isZh ? '麦克风（语音转向）' : 'Microphone (Voice)', state: permissions.microphone },
-              ]
-            ).map(row => {
-              const badge = permBadge(row.state)
-              return (
-                <div
-                  key={row.key}
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
-                >
-                  <span style={{ fontSize: 12.5, fontWeight: 500 }}>{row.label}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span
-                      style={{
-                        fontSize: 11,
-                        fontWeight: 600,
-                        padding: '2px 8px',
-                        borderRadius: 999,
-                        color: badge.color,
-                        background: badge.bg,
-                      }}
-                    >
-                      {badge.text}
-                    </span>
-                    {row.state !== 'granted' && (
-                      <StorageButton onClick={() => handleOpenPermissionGuide(row.key)}>
-                        {isZh ? '打开引导' : 'Open Guide'}
-                      </StorageButton>
-                    )}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        )}
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 6 }}>
-          <span style={{ fontSize: 11.5, opacity: 0.65 }}>
+      title={isZh ? '屏幕协作新手引导' : 'Screen Companion Guide'}
+      footer={
+        <div className={styles.footerBar}>
+          <span className={styles.progressNote}>
             {completedPreviously
-              ? (isZh ? '已完成过新手引导，可随时重看' : 'Previously completed — replay anytime')
-              : (isZh ? `进度 ${step} / ${ONBOARDING_STEPS.length}` : `Progress ${step} / ${ONBOARDING_STEPS.length}`)}
+              ? (isZh ? '已完成过引导，可随时重看' : 'Previously completed — replay anytime')
+              : (isZh ? `进度 ${step} / ${ONBOARDING_STEPS.length}` : `Step ${step} / ${ONBOARDING_STEPS.length}`)}
           </span>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className={styles.footerActions}>
             {step > 1 && (
-              <StorageButton onClick={() => setStep(s => Math.max(1, s - 1))}>
+              <StorageButton tone="outline" onClick={() => setStep(s => Math.max(1, s - 1))}>
                 {isZh ? '上一步' : 'Back'}
               </StorageButton>
             )}
@@ -470,6 +280,134 @@ export default function CompanionOnboardingModal({
             )}
           </div>
         </div>
+      }
+    >
+      <div
+        className={styles.body}
+        data-companion-onboarding-modal="true"
+        data-step={String(step)}
+      >
+        <div className={styles.stepper}>
+          {ONBOARDING_STEPS.map(item => {
+            const active = item.id === step
+            const done =
+              (item.id === 1 && step1Done)
+              || (item.id === 2 && step2Done)
+              || (item.id === 3 && Boolean(completedPreviously))
+            const btnClass = [
+              styles.stepBtn,
+              active ? styles.stepBtnActive : '',
+              done && !active ? styles.stepBtnDone : '',
+            ].filter(Boolean).join(' ')
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={btnClass}
+                aria-current={active ? 'step' : undefined}
+                onClick={() => setStep(item.id)}
+              >
+                {done ? '✓ ' : ''}{isZh ? `步骤 ${item.id}` : `Step ${item.id}`}
+              </button>
+            )
+          })}
+        </div>
+
+        <div className={styles.mediaFrame} data-onboarding-media="true">
+          <video
+            key={videoSrc}
+            className={styles.video}
+            data-onboarding-video="true"
+            data-theme-variant={isDark ? 'dark' : 'light'}
+            src={videoSrc}
+            autoPlay
+            loop
+            muted
+            playsInline
+          />
+        </div>
+
+        <div className={styles.copyBlock}>
+          <h3 className={styles.stepTitle}>{isZh ? meta.titleZh : meta.titleEn}</h3>
+          <p className={styles.stepSubtitle}>{isZh ? meta.subtitleZh : meta.subtitleEn}</p>
+        </div>
+
+        {step === 1 && (
+          <div className={styles.drillCard} data-onboarding-step="1">
+            <div className={styles.drillRow}>
+              <span className={styles.drillHint}>
+                {liveIslandStatus === 'active'
+                  ? (isZh ? '✓ 已检测到屏幕协作正在运行。' : '✓ Live Screen Companion activity detected.')
+                  : liveIslandStatus === 'opened'
+                    ? (isZh ? '✓ 已呼出伴随悬浮条。' : '✓ Companion bar summoned.')
+                    : (isZh ? '点击右侧按钮或按 ⌥Space 体验伴随悬浮条。' : 'Click the button or press ⌥Space to summon the companion bar.')}
+              </span>
+              <StorageButton tone="outline" data-open-live-island="true" onClick={handleOpenLiveIsland}>
+                {isZh ? '呼出悬浮条' : 'Open Bar'}
+              </StorageButton>
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <div className={styles.drillCard} data-onboarding-step="2">
+            <div className={styles.drillRow}>
+              <span className={styles.drillLabel}>
+                {isZh ? '交互演练：双击 Esc 急停，或按 Tab 放行确认提示' : 'Drill: Double-press Esc to stop, or press Tab to confirm'}
+              </span>
+              <span className={`${styles.drillStatus}${step2Done ? ` ${styles.drillStatusDone}` : ''}`}>
+                {step2Done
+                  ? (isZh ? '✓ 已完成' : '✓ Verified')
+                  : escCount === 1
+                    ? (isZh ? '再按一次 Esc…' : 'Press Esc once more…')
+                    : (isZh ? '等待按键' : 'Waiting for key')}
+              </span>
+            </div>
+            <div className={styles.drillRow}>
+              <span className={styles.drillHint}>
+                {isZh ? '移动物理鼠标或按键也会立即柔性让权。' : 'Moving your physical pointer or typing yields control immediately.'}
+              </span>
+              <StorageButton
+                tone="outline"
+                onClick={() => {
+                  setConfirmDrillDone(true)
+                  setStep2Done(true)
+                }}
+              >
+                {confirmDrillDone
+                  ? (isZh ? '✓ 已演练 Tab 放行' : '✓ Tab Confirm Verified')
+                  : (isZh ? '演练 Tab 放行' : 'Practice Tab Confirm')}
+              </StorageButton>
+            </div>
+          </div>
+        )}
+
+        {step === 3 && (
+          <div className={styles.drillCard} data-onboarding-step="3">
+            {(
+              [
+                { key: 'screenRecording' as const, label: isZh ? '屏幕录制' : 'Screen Recording', state: permissions.screenRecording },
+                { key: 'accessibility' as const, label: isZh ? '辅助功能' : 'Accessibility', state: permissions.accessibility },
+                { key: 'microphone' as const, label: isZh ? '麦克风（语音对话）' : 'Microphone (Voice)', state: permissions.microphone },
+              ]
+            ).map(row => {
+              const badge = permBadge(row.state)
+              return (
+                <div key={row.key} className={styles.permRow}>
+                  <span className={styles.permLabel}>{row.label}</span>
+                  <div className={styles.permActions}>
+                    <span className={badge.className}>{badge.text}</span>
+                    {row.state !== 'granted' && (
+                      <StorageButton tone="outline" onClick={() => handleOpenPermissionGuide(row.key)}>
+                        {isZh ? '打开设置' : 'Open Settings'}
+                      </StorageButton>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </div>
     </StorageDialog>
   )
