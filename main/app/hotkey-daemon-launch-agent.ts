@@ -25,6 +25,8 @@ export interface HotkeyWakeupIntent {
   atMs: number;
   coldStart: boolean;
   daemonPid?: number;
+  consumed?: boolean;
+  consumedHotkeyCount?: number;
 }
 
 export interface HotkeyDaemonStatus {
@@ -37,6 +39,8 @@ export interface HotkeyDaemonStatus {
   secureInputDegraded: boolean;
   listenerActive: boolean;
   listenerConsuming?: boolean;
+  osHotkeyCount?: number;
+  consumedHotkeyCount?: number;
   listenerBackend: string;
   listenerDegradedReason: string;
   pendingWakeups: number;
@@ -232,7 +236,7 @@ export interface HotkeyDaemonSupervisorOptions {
   restartWindowMs?: number;
   /** Maximum automatic restarts permitted within `restartWindowMs` before tripping circuit breaker (default 5). */
   maxRestartsInWindow?: number;
-  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean }): void | Promise<void>;
+  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean; consumedHotkeyCount?: number }): void | Promise<void>;
   onRecoveredFromCrash?(info: { previousPid: number | null; newPid: number | null; restartCount: number; backoffMs: number }): void;
   onCircuitBreakerTripped?(info: { restartCount: number; windowRestarts: number; reason: string }): void;
   onBorrowedRecoveryNeeded?(): Promise<void> | void;
@@ -633,6 +637,7 @@ export class HotkeyDaemonSupervisor {
               }
               void Promise.resolve().then(() => this.options.onHotkeyTriggered?.({
                 hotkey: intent.hotkey, atMs: intent.atMs, coldStart: true,
+                consumed: intent.consumed === true, consumedHotkeyCount: intent.consumedHotkeyCount,
               })).finally(() => {
                 if (this.socket === sock) return this.send('panelReady');
                 return undefined;
@@ -646,6 +651,7 @@ export class HotkeyDaemonSupervisor {
               atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
               coldStart: false,
               consumed: parsed.consumed === true,
+              consumedHotkeyCount: typeof parsed.consumedHotkeyCount === 'number' ? parsed.consumedHotkeyCount : 0,
             })).catch(error => this.options.log?.('hotkey-trigger', String(error)));
             continue;
           }
@@ -732,6 +738,8 @@ export class HotkeyDaemonSupervisor {
       secureInputDegraded: res.secureInputDegraded === true,
       listenerActive: res.listenerActive === true,
       listenerConsuming: res.listenerConsuming === true,
+      osHotkeyCount: typeof res.osHotkeyCount === 'number' ? res.osHotkeyCount : undefined,
+      consumedHotkeyCount: typeof res.consumedHotkeyCount === 'number' ? res.consumedHotkeyCount : undefined,
       listenerBackend: typeof res.listenerBackend === 'string' ? res.listenerBackend : this.lastStatus.listenerBackend,
       listenerDegradedReason: typeof res.listenerDegradedReason === 'string' ? res.listenerDegradedReason : this.lastStatus.listenerDegradedReason,
       pendingWakeups: typeof res.pendingWakeups === 'number' ? res.pendingWakeups : 0,

@@ -300,6 +300,8 @@ export interface QuickInputDependencies {
   onHide?(ownerId: number): void;
   /** Invoked when the macOS native companion capsule hides (releases active companion voice and stale buffers). */
   onNativeHide?(): void;
+  /** A local stop command has ended control; release the voice route without hiding the panel. */
+  onNativeCommandStop?(): void;
   onNativeInputStart?(): void;
   interruptSpeech?(): void;
   /** Invoked whenever the island window transitions between visible and hidden so secondary banners stay suppressed or re-arm safely. */
@@ -483,6 +485,8 @@ export class QuickInputRuntime {
   private hasNotice = false;
   private hasReceipt = false;
   private nativeVisible = false;
+  private manuallyHidden = false;
+  private panelEpoch = 0;
   private activeSurface: QuickInputSurface = 'quick-input';
   private nativeDraftText = '';
   private nativeReplyText = '';
@@ -840,12 +844,16 @@ export class QuickInputRuntime {
     if (this.closing) return Promise.resolve({ ok: false, error: 'quick-input-closed' });
     const surface: QuickInputSurface = options?.surface ?? 'quick-input';
     if (surface === 'companion' && this.isNativePanelAvailable()) {
+      // 0x10020c4bc: only an explicit summon clears a manual hide.
+      if (this.manuallyHidden && options?.inactive) return Promise.resolve({ ok: true });
       this.activeSurface = 'companion';
       const companion = this.deps.companionState?.();
       const isCompanion = companion?.mode === 'control-companion';
       this.lastMode = isCompanion ? 'control-companion' : 'new-conversation';
       this.currentForm = options?.inactive === true || (options?.focusInput !== true && this.deps.autoStartCall?.())
         ? 'collapsed' : 'expanded';
+      this.manuallyHidden = false;
+      ++this.panelEpoch;
       this.nativeVisible = true;
       try { this.deps.onShow?.(!options?.inactive); } catch { /* ignore best-effort prewarm */ }
       try { this.deps.onVisibilityChange?.(true); } catch { /* ignore */ }
@@ -1032,20 +1040,28 @@ export class QuickInputRuntime {
       || (surface === undefined && ownerId === undefined && this.activeSurface === 'companion');
     if (hideNative) {
       // A delayed native close must never cancel a separate Electron summon.
+      // 0x10021238c: commit the hide before control callbacks can synchronously refresh.
+      this.manuallyHidden = true;
       if (!this.nativeVisible) return { ok: true, complete: true };
+      const epoch = ++this.panelEpoch;
+      this.nativeVisible = false;
       const companion = this.deps.companionState?.();
       if (companion?.mode === 'control-companion' && companion.keepActiveOnHide === false && companion.sessionId && companion.status === 'controlling') {
         try { this.deps.onHidePauseRequested?.(companion.sessionId); } catch { /* ignore */ }
       }
-      this.nativeVisible = false;
       this.nativeDraftText = '';
       this.nativeReplyText = '';
       this.nativeVoiceTelemetry = undefined;
       clearTimeout(this.connectionTimer);
       this.slowConnection = false;
       this.clearedTranscript = undefined;
-      await this.pushNativeSync({ visible: false, dockFlight: !this.closing });
+      // 0x1004d780c / 0x1004d7938: release capture on intent, not on the
+      // later acknowledgement of the visual transition.
+      const hidden = this.pushNativeSync({ visible: false, dockFlight: !this.closing });
       try { this.deps.onNativeHide?.(); } catch { /* ignore */ }
+      const reply = await hidden;
+      if (this.panelEpoch !== epoch) return { ok: true, complete: true };
+      this.logPanelReceipt(reply, false);
       try { this.deps.onVisibilityChange?.(false); } catch { /* ignore */ }
       return { ok: true, complete: true };
     }
@@ -1131,6 +1147,51 @@ export class QuickInputRuntime {
     }));
     submission.done = done; return done;
   }
+  private logPanelReceipt(reply: unknown, expectedVisible: boolean): void {
+    const result = reply as { ok?: boolean; visible?: boolean; showsStop?: boolean } | null;
+    this.deps.log('composer receipt expectedVisible=' + expectedVisible + ' visible=' + (result?.visible ?? 'missing')
+      + ' stop=' + (result?.showsStop ?? 'missing') + ' ok=' + (result?.ok === true && result.visible === expectedVisible));
+  }
+
+  // 0x1001d9dd4 / 0x1003a18d0: stop work independently of visibility.
+  // 0x1003a1b04 / 0x1003a20b4: restore an existing editor without taking focus
+  // from a different application; a late hangup must not resurrect a hidden panel.
+  async nativeSessionAction(action: 'stopSession' | 'hangup' | 'close' | 'doubleEscape',
+    inputFocused: boolean, stop: () => void): Promise<void> {
+    if (!this.nativeVisible || this.closing) return;
+    const hide = action === 'close' || action === 'doubleEscape';
+    const keep = action === 'close' && this.deps.companionState?.().keepActiveOnHide === true;
+    this.deps.log('composer action=' + action + ' focused=' + inputFocused + ' keepTask=' + keep);
+    if (!keep) {
+      this.nativeSubmitAbort?.abort();
+      this.nativeSubmitAbort = undefined;
+      this.nativeSubmitting = false;
+    }
+    if (hide) {
+      // 0x1004ca91c / 0x1004d7938: keep-on-hide applies to background work,
+      // not to a capture device. onNativeHide always releases the latter.
+      const hidden = this.hide(undefined, undefined, 'companion');
+      if (!keep) stop();
+      await hidden;
+    } else {
+      stop();
+      await this.restoreNativeInput(inputFocused);
+    }
+    this.deps.log('composer settled action=' + action + ' visible=' + this.nativeVisible + ' hidden=' + this.manuallyHidden
+      + ' form=' + this.currentForm + ' phase=' + (this.nativeVoiceTelemetry?.phase ?? 'inactive'));
+  }
+
+  // 0x1003a20b4: a local stop command and the stop button return to the same editor.
+  private async restoreNativeInput(inputFocused: boolean): Promise<void> {
+    if (this.manuallyHidden || !this.nativeVisible || this.closing) return;
+    this.lastMode = 'new-conversation';
+    this.nativeReplyText = '';
+    this.currentForm = 'expanded';
+    this.setNativeVoiceTelemetry({ phase: 'inactive', muted: true, activity: 'idle' });
+    const reply = await this.pushNativeSync({ visible: true, focusInput: inputFocused, overridePhase: 'idle' });
+    this.logPanelReceipt(reply, true);
+  }
+
   setNativeForm(form: QuickInputGlassForm, options?: { focusInput?: boolean }): void {
     if (!this.isNativePanelAvailable() || this.closing) return;
     this.activeSurface = 'companion';
@@ -1154,6 +1215,7 @@ export class QuickInputRuntime {
     label?: string;
   }): void {
     if (!this.isNativePanelAvailable() || this.closing) return;
+    if (this.manuallyHidden) return;
     if (!params.visible) {
       if (this.nativeVisible && this.lastMode === 'control-companion') {
         this.nativeVisible = false;
@@ -1179,6 +1241,7 @@ export class QuickInputRuntime {
     }
   }
   setNativeVoiceTelemetry(telemetry: NativeCompanionVoiceTelemetry): void {
+    if (this.manuallyHidden && !this.nativeVisible) return;
     const previous = this.nativeVoiceTelemetry;
     this.nativeVoiceTelemetry = telemetry;
     if (previous?.phase !== telemetry.phase) {
@@ -1269,7 +1332,10 @@ export class QuickInputRuntime {
           if (fast.handled) {
             this.nativeRetry = undefined;
             if (fast.feedback) this.nativeReplyText = fast.feedback;
-            if (fast.action === 'stop') await this.hide(undefined, undefined, 'companion');
+            if (fast.action === 'stop') {
+              this.deps.onNativeCommandStop?.();
+              await this.restoreNativeInput(true);
+            }
             return { ok: true, handledFastCommand: true, ...(fast.action ? { action: fast.action } : {}), ...(fast.feedback ? { feedback: fast.feedback } : {}) };
           }
         }
@@ -1303,6 +1369,7 @@ export class QuickInputRuntime {
       await this.hide(undefined, undefined, 'companion');
       return { ok: true };
     }).catch(error => {
+      if (abort.signal.aborted || this.nativeSubmitAbort !== abort) return { ok: false, error: 'quick-input-cancelled' };
       const message = extractQuickInputErrorText(error, this.language());
       this.deps.log?.(`quick-input-native-submit-failed: ${JSON.stringify({ submissionId: id, message })}`);
       if (message !== 'quick-input-submission-unconfirmed' && this.nativeRetry?.id === id) {

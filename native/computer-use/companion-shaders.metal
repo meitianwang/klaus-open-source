@@ -307,18 +307,30 @@ struct InkUniforms {
     float2 _pad;
 };
 
-vertex QuadOut inkTrailVertex(uint vid [[vertex_id]]) {
-    constexpr float2 pos[6] = {
-        float2(-1.0, -1.0), float2( 1.0, -1.0), float2(-1.0,  1.0),
-        float2(-1.0,  1.0), float2( 1.0, -1.0), float2( 1.0,  1.0)
-    };
-    constexpr float2 uvs[6] = {
-        float2(0.0, 1.0), float2(1.0, 1.0), float2(0.0, 0.0),
-        float2(0.0, 0.0), float2(1.0, 1.0), float2(1.0, 0.0)
-    };
-    QuadOut out;
-    out.position = float4(pos[vid], 0.0, 1.0);
-    out.uv = uvs[vid];
+struct InkQuad {
+    float4 position [[position]];
+    float2 px;
+    uint index [[flat]];
+};
+
+// Restrict each ordered primitive to its own footprint. No full-screen
+// segment loop or lossy cap is needed for a long drawing.
+vertex InkQuad inkTrailVertex(uint vid [[vertex_id]], uint index [[instance_id]],
+                              constant InkUniforms &u [[buffer(0)]],
+                              const device InkSegmentGPU *segments [[buffer(1)]]) {
+    constexpr float2 corners[6] = {{0,0}, {1,0}, {0,1}, {0,1}, {1,0}, {1,1}};
+    InkSegmentGPU s = segments[index];
+    float2 lo = min(s.p0, s.p1), hi = max(s.p0, s.p1);
+    if (s.kind == 1.0) {
+        lo = s.p0 - max(4.0, s.p1.x);
+        hi = s.p0 + max(4.0, s.p1.x);
+    }
+    float margin = max(0.0, s.width * 0.5) + 24.0;
+    float2 px = mix(lo - margin, hi + margin, corners[vid]);
+    InkQuad out;
+    out.position = float4((px / u.resolution - 0.5) * float2(2.0, -2.0), 0, 1);
+    out.px = px;
+    out.index = index;
     return out;
 }
 
@@ -330,17 +342,23 @@ static inline float sdSegment(float2 p, float2 a, float2 b) {
     return length(pa - ba * h);
 }
 
+// 0x100b29d98 / 0x100aec2fc: subtract only the covered destination pixels.
+fragment float4 inkEraseFragment(InkQuad in [[stage_in]], const device InkSegmentGPU *segments [[buffer(1)]]) {
+    InkSegmentGPU s = segments[in.index];
+    float d = s.kind == 4.0 ? sdSegment(in.px, s.p0, s.p1) - s.width * 0.5
+                            : max(abs(in.px.x - (s.p0.x + s.p1.x) * 0.5) - abs(s.p1.x - s.p0.x) * 0.5,
+                                  abs(in.px.y - (s.p0.y + s.p1.y) * 0.5) - abs(s.p1.y - s.p0.y) * 0.5);
+    return float4(0, 0, 0, saturate(0.5 - d));
+}
+
 fragment float4 inkTrailFragment(
-    QuadOut in [[stage_in]],
+    InkQuad in [[stage_in]],
     constant InkUniforms &u [[buffer(0)]],
     const device InkSegmentGPU *segments [[buffer(1)]]
 ) {
-    float2 px = in.uv * u.resolution;
-    int count = clamp(int(u.segmentCount), 0, 256);
-    float4 outCol = float4(0.0);
-
-    for (int i = 0; i < count; i++) {
-        InkSegmentGPU seg = segments[i];
+    float2 px = in.px;
+    InkSegmentGPU seg = segments[in.index];
+    {
         float segAlpha = 0.0;
         float glowAlpha = 0.0;
 
@@ -376,19 +394,10 @@ fragment float4 inkTrailFragment(
         bool isDark = u.darkTheme > 0.5;
         float glowBoost = isDark ? 1.45 : 0.55;
         float a = clamp((segAlpha + glowAlpha * glowBoost) * seg.opacity * seg.fade, 0.0, 1.0);
-        if (a > 0.002) {
-            // Light theme deepens ink contrast; dark theme adds luminous specular lift.
-            float3 themedColor = isDark
-                ? mix(seg.color.rgb, float3(1.0, 1.0, 1.0), 0.18 * segAlpha)
-                : seg.color.rgb * 0.76;
-            float3 premulSrc = themedColor * a;
-            outCol.rgb = premulSrc + outCol.rgb * (1.0 - a);
-            outCol.a = a + outCol.a * (1.0 - a);
-        }
+        if (a <= 0.002) discard_fragment();
+        float3 themedColor = isDark ? mix(seg.color.rgb, float3(1.0), 0.18 * segAlpha) : seg.color.rgb * 0.76;
+        return float4(themedColor * a, a);
     }
-
-    if (outCol.a < 0.003) discard_fragment();
-    return outCol;
 }
 
 struct ReceiptUniforms {

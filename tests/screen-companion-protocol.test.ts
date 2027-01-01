@@ -1,4 +1,6 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { CompanionGuideLayers } from '../main/app/companion-guide-layers';
+import { screenPeerEvent, reconnectDelayMs } from '../main/app/screen-peer';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -391,16 +393,125 @@ h.test('Same-call fault recovery: unknown, invalid, and failed commands never lo
   confirmCmds.close();
 });
 
+type Wire = Record<string, unknown>;
+const lifecycle = JSON.parse(readFileSync(join(__dirname, '../../contracts/vectors/screen-session-lifecycle.json'), 'utf8')) as {
+  errors: Array<{ code: string; type?: string; disposition: string }>;
+  closures: Record<string, string>; retryMs: number[];
+  ink: { strokePoints: number; layerCount: number; gapsMs: number[] };
+};
+
+h.test('Peer failures classify by code, type, receipt identity and closure without logging wire prose', () => {
+  const input = { eventId: 'private-id', submissionId: 'private-turn' };
+  for (const { code, type, disposition } of lifecycle.errors) {
+    const event = { type: 'error', error: { code, type, message: 'private-text', event_id: code === 'input_too_large' ? input.eventId : undefined } };
+    const parsed = screenPeerEvent(event, input);
+    assertEqual(parsed.disposition, disposition, code);
+    assert(!JSON.stringify(parsed).includes('private'), 'no content or identifier in diagnostic');
+  }
+  for (const [reason, disposition] of Object.entries(lifecycle.closures)) {
+    assertEqual(screenPeerEvent({ type: 'session.closed', reason }).disposition, disposition, reason);
+  }
+  assertEqual(screenPeerEvent({ type: 'error', code: 'input_too_large', client_event_id: 'stale' }, input).disposition,
+    'protocol', 'unmatched oversized input cannot be attributed to the current request');
+  assertEqual(screenPeerEvent({ type: 'error', code: 'input_too_large', submission_id: input.submissionId }, input).disposition,
+    'protocol', 'the submission does not replace the required event receipt');
+  assertEqual(screenPeerEvent({ type: 'error', code: 'invalid_request', client_event_id: input.eventId }, input).disposition,
+    'conflict', 'pending event id is correlated');
+  const secret = screenPeerEvent({ type: 'error', error: { code: 'private-code', type: 'private-type', reason: 'private-reason' } });
+  assert(!JSON.stringify(secret).includes('private'), 'unrecognized fields are opaque');
+  lifecycle.retryMs.forEach((ms, index) => {
+    assertEqual(reconnectDelayMs(index + 1), ms, 'backoff interval');
+    const randomized = reconnectDelayMs(index + 1, true);
+    assert(randomized >= ms && randomized <= 2 * ms, 'jitter range');
+  });
+});
+
+h.test('A failed ready update discards its rendered preview, and eraser holds join across commands', async () => {
+  const actions: Wire[] = [];
+  const results: Wire[] = [];
+  let batch = 0;
+  const commands = new ScreenCommands({
+    send: event => { if (Array.isArray(event.results)) results.push(...event.results); },
+    label() {}, hangup() {}, execute: async action => {
+      actions.push(action.payload);
+      return action.payload.finishPreview !== 'draft';
+    },
+  });
+  const emit = async (id: string, op: string, command?: Wire) => {
+    commands.handle({ type: 'computer.commands', batch_seq: ++batch, updates: [{ command_id: id, op, command }] });
+    await sleep(5);
+  };
+  await emit('draft', 'begin', { type: 'computer.ink', tool: 'pen', points: ['1,1', '30,30'] });
+  await emit('draft', 'ready');
+  assertEqual(actions[0]?.previewId, 'draft', 'provisional layer');
+  assertEqual(actions.at(-1)?.cancelPreview, 'draft', 'rejected native commit retracts its preview');
+  assertEqual(results.at(-1)?.status, 'failed', 'render error is not acknowledged as success');
+  await emit('one', 'ready', { type: 'computer.ink', tool: 'eraser', gesture: 'down', points: ['5,5'] });
+  await emit('two', 'ready', { type: 'computer.ink', tool: 'eraser', gesture: 'hold', points: ['20,20'] });
+  await emit('end', 'ready', { type: 'computer.ink', tool: 'eraser', gesture: 'lift', points: ['40,20'] });
+  assertEqual(JSON.stringify(actions.at(-1)?.erasePoints), JSON.stringify([{ x: 20, y: 20 }, { x: 40, y: 20 }]), 'lift completes the path');
+  assertEqual(results.at(-1)?.status, 'succeeded', 'next valid command is not blocked');
+  commands.close();
+});
+
+h.test('Guide failures roll back, previews are transient and an ordered eraser preserves older geometry', async () => {
+  const log: string[] = [];
+  let shown: Wire[] = [];
+  let failure = '';
+  const layers = new CompanionGuideLayers({ guide: async args => {
+    if (failure === 'exception') throw new Error('private-payload');
+    if (failure === 'null') return null;
+    if (failure === 'invisible') return { ok: true, visible: false };
+    if (failure === 'gpu') return { ok: false, error: 'guide_render_failed' };
+    shown = args.items ?? [];
+    return { ok: true, visible: args.visible };
+  } }, message => log.push(message));
+  const apply = (payload: Wire, items: Wire[] = []) => layers.apply('s', payload, items,
+    (x, y) => ({ x: Number(x), y: Number(y) }), new AbortController().signal);
+  const count = lifecycle.ink.layerCount;
+  for (let i = 0; i < count; i++) await apply({}, [{ id: String(i), kind: 'stroke', points: [{ x: 0, y: i }, { x: 100, y: i }] }]);
+  await apply({}, [{ id: 'prior', kind: 'ink_platter' }]);
+  await apply({ replaceText: true, previewId: 'p' }, [{ id: 'p', kind: 'ink_platter' }]);
+  assertEqual(shown.at(-1)?.id, 'p', 'draft text is visible');
+  await apply({ cancelPreview: 'p' });
+  assertEqual(shown.at(-1)?.id, 'prior', 'cancelled preview restores committed text');
+  await apply({ replaceText: true }, [{ id: 'next', kind: 'ink_platter' }]);
+  assertEqual(shown.length, count + 1, 'text does not evict prior strokes');
+  for (const mode of ['exception', 'null', 'gpu', 'invisible']) {
+    failure = mode;
+    const error = await apply({}, [{ id: 'failed', kind: 'stroke' }]).then(() => '', err => String(err));
+    assert(error.includes('native_render_failed'), 'native failure reaches the executor: ' + mode);
+  }
+  failure = '';
+  await apply({ erasePoints: [{ x: 50, y: 1 }], eraseRadius: 6 });
+  assertEqual(shown.length, count + 2, 'no whole-stroke deletion or failed item committed');
+  assertEqual(shown[0]?.id, '0', 'oldest layer preserved');
+  assertEqual(shown.at(-1)?.kind, 'erase', 'local destination mask');
+  assertEqual(shown.at(-1)?.width, 12, 'diameter is twice radius');
+  assert(!log.join(' ').includes('private'), 'native failures never log payloads');
+  await apply({ clear: true });
+  assertEqual(shown.length, 0, 'explicit clear resets all layers');
+});
+
 h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activation metrics, and voice speech gate reset', async () => {
   const traces: Array<{ name: string; values?: Record<string, string | number | boolean> }> = [];
   const executed: string[] = [];
   let deliver: (row: Record<string, unknown>) => void = () => {};
+  const guides: Wire[] = [];
+  const submissions: Wire[] = [];
+  const issues: string[] = [];
+  let channels = 0;
+  let answers = 0;
+  let releaseTicket!: () => void;
+  const ticket = new Promise<void>(resolve => { releaseTicket = resolve; });
+  let aborts = 0;
   const serverExpiry = Date.now() + 90_000;
   let videoPackets = 0;
   let videoFrames = 0;
 
   const rtc = new ScreenRtc({
     openChannel(receive) {
+      channels++;
       deliver = receive;
       return {
         close() {},
@@ -410,6 +521,7 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
               receive({ type: 'offer', sdp: 'v=0\r\noffer' });
               break;
             case 'answer':
+              answers++;
               receive({ type: 'connected' });
               receive({ type: 'peer', payload: { type: 'session.created' } });
               break;
@@ -424,23 +536,31 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
             case 'microphone':
               receive({ type: 'microphone', enabled: msg.enabled });
               break;
-            case 'send':
+            case 'send': {
+              const data = msg.payload as Wire;
+              if (data.type === 'input.text.append') {
+                submissions.push(data);
+                receive({ type: 'peer', payload: { type: 'input.accepted', client_event_id: data.event_id } });
+              }
               receive({ type: 'submitted' });
               break;
+            }
           }
         },
       };
     },
-    negotiate: async (_sid, _sdp, reserve) => ({
-      sdp: 'v=0\r\nanswer',
-      ...(reserve ? { cacheExpiresAtMs: serverExpiry } : {}),
-    }),
+    negotiate: async (_sid, _sdp, reserve, signal) => {
+      signal.addEventListener('abort', () => { aborts++; });
+      if (reserve) await ticket;
+      return { sdp: 'v=0\r\nanswer', ...(reserve ? { cacheExpiresAtMs: serverExpiry } : {}) };
+    },
     subscribe: (_sid, send) => {
       void send('frame-ticket');
       return () => {};
     },
     execute: async (_sid, action) => {
       if (action.kind === 'confirm') return false;
+      if (action.kind === 'guide') guides.push(action.payload);
       executed.push(action.kind);
       return true;
     },
@@ -450,11 +570,24 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
     telemetry: () => {},
     current: () => true,
     trace: (name, values) => traces.push({ name, values }),
+    onInputIssue: issue => issues.push(issue),
   });
 
   try {
     rtc.reserve('companion-s1');
-    await sleep(30);
+    await sleep(1);
+    const withdrawn: Promise<boolean>[] = [];
+    for (let i = 0; i < 4; i++) {
+      withdrawn.push(rtc.command('companion-s1', { action: 'start' }).then(() => false, () => true));
+      rtc.stopActive();
+      rtc.reserve('companion-s1');
+    }
+    releaseTicket();
+    assert((await Promise.all(withdrawn)).every(Boolean), 'each cancelled activation drops its own waiter');
+    assertEqual(answers, 0, 'late ticket never connects after a cancelled summon');
+    assertEqual(rtc.active, false, 'retained reservation is not a live call');
+    assertEqual(aborts, 0, 'repeated hide does not cancel preparation');
+    assertEqual(channels, 1, 'one in-flight reservation');
     assertEqual(rtc.hasValidReservation('companion-s1'), true, 'reservation stays valid under server cacheExpiresAtMs');
     const answerTrace = traces.find(t => t.name === 'answer');
     assertEqual(answerTrace?.values?.serverExpiryHeader, true, 'server expiry header recorded in trace');
@@ -490,6 +623,82 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
     });
     await sleep(25);
     assertEqual(executed.includes('open_app'), true, 'new spoken audio unlocks denied confirmation gate');
+    // Voice activity is not a drawing reset or a new text submission.
+    const sendInk = (batch: number, tool: string, points: string[], text?: string) => deliver({ type: 'peer', payload: {
+      type: 'computer.commands', batch_seq: batch, updates: [{ command_id: 'ink-' + batch, op: 'ready',
+        command: { type: 'computer.ink', tool, points, ...(text ? { text } : {}) } }],
+    } });
+    sendInk(3, 'pen', ['15,30', '140,30']);
+    sendInk(4, 'text1', ['20,80'], 'first');
+    await sleep(lifecycle.ink.gapsMs[0]!);
+    deliver({ type: 'audio', direction: 'uplink', audio: loudPcm.toString('base64') });
+    sendInk(5, 'pen2', Array.from({ length: lifecycle.ink.strokePoints }, (_, i) => '40,' + i));
+    await sleep(lifecycle.ink.gapsMs[1]!);
+    deliver({ type: 'audio', direction: 'uplink', audio: loudPcm.toString('base64') });
+    sendInk(6, 'text1', ['30,90'], 'sibling');
+    await sleep(25);
+    assertEqual(guides.length, 4, 'no blanket replacement after a pause or a meter spike');
+    assertEqual((guides[2]!.items as Array<{points: unknown[]}>)[0]?.points.length, lifecycle.ink.strokePoints, 'all points survive');
+    assertEqual(guides[3]?.replaceText, undefined, 'audio alone does not replace text');
+    assert(!guides.some(item => item.clear || item.replace), 'voice never clears the board');
+    const peer = (payload: Wire) => deliver({ type: 'peer', payload });
+    peer({ type: 'input.accepted', submission_id: 'spoken-next' });
+    sendInk(7, 'text1', ['30,90'], 'next');
+    await sleep(25);
+    assertEqual(guides[4]?.replaceText, true, 'accepted speech is a text boundary');
+    for (const code of ['unrecognized', 'rate_limit_exceeded']) {
+      peer({ type: 'error', error: { code, message: 'private-test-content' } });
+    }
+    peer({ type: 'error', error: { type: 'service_unavailable_error', code: 'model_busy' } });
+    sendInk(8, 'pen3', ['30,90', '200,90']);
+    await sleep(40);
+    assertEqual(guides.length, 6, 'recoverable errors leave another drawing command usable');
+    assert(!JSON.stringify(traces).includes('private-test-content'), 'no private error body');
+    assertEqual(channels, 1, 'deferred busy response does not close the peer');
+    const firstChannel = deliver;
+    peer({ type: 'session.closed', reason: 'server_closed' });
+    firstChannel({ type: 'peer', payload: { type: 'session.closed', reason: 'expired' } });
+    await sleep(1250);
+    assertEqual(channels, 2, 'one replacement for a disconnected voice channel');
+    assertEqual(traces.filter(t => t.name === 'microphone' && t.values?.enabled).length, 2, 'microphone restored');
+    assert(traces.some(t => t.name === 'reconnect' && t.values?.cause === 'model_busy'), 'deferred reason survives close');
+    peer({ type: 'error', code: 'state_resync_required' });
+    assertEqual(rtc.active, true, 'resync is cancellable while reconnecting');
+    rtc.stopActive();
+    await sleep(1050);
+    assertEqual(channels, 2, 'stop cancels resync');
+    assertEqual(rtc.busy, false, 'no ghost call');
+    await rtc.submit('companion-s1', 'private request', new AbortController().signal, 'resume-me');
+    const previous = deliver;
+    peer({ type: 'computer.commands', batch_seq: 1, updates: [] });
+    peer({ type: 'computer.commands', batch_seq: 2, submission_id: 'stale', updates: [
+      { op: 'ready', command_id: 'outdated', command: { type: 'computer.click', at: [1, 1] } },
+    ] });
+    peer({ type: 'error', error: { code: 'history_store_unavailable' } });
+    await sleep(1250);
+    assertEqual(submissions.length, 2, 'unstarted input is restored once');
+    assertEqual(submissions[1]?.submission_id, 'resume-me', 'submission identity retained');
+    assert(submissions[1]?.event_id !== submissions[0]?.event_id, 'recovery requires a fresh event receipt');
+    const batch = { type: 'computer.commands', batch_seq: 1, submission_id: 'resume-me', updates: [
+      { op: 'ready', command_id: 'new-stroke', command: { type: 'computer.ink', tool: 'pen', points: ['15,30', '18,30'] } },
+    ] };
+    previous({ type: 'peer', payload: batch });
+    peer(batch);
+    await sleep(30);
+    assertEqual(guides.length, 7, 'only the replacement can perform the pending operation');
+    peer({ type: 'session.closed', reason: 'expired' });
+    assertEqual(rtc.active, false, 'never replay a started desktop action');
+    await rtc.command('companion-s1', { action: 'start' });
+    const beforeConflict = channels;
+    peer({ type: 'error', error: { code: 'task_state_conflict' } });
+    assertEqual(issues.at(-1), 'conflict', 'a task conflict is reported separately');
+    await sleep(1250);
+    assertEqual(channels, beforeConflict + 1, 'a voice conflict retires the stale stream once');
+    assertEqual(submissions.length, 2, 'conflict never replays the rejected task');
+    peer({ type: 'error', error: { code: 'forbidden' } });
+    assertEqual(issues.at(-1), 'denied', 'access refusal is not a transient connection problem');
+    assertEqual(rtc.busy, false, 'no reconnect on refused access');
+    assert(!JSON.stringify(traces).includes('private request'), 'retry diagnostics contain no prompt');
   } finally {
     rtc.stop();
   }
@@ -759,8 +968,7 @@ h.test('Full computer.ink 11-tool x 10-gesture matrix, streaming points/text del
   assertEqual(finalTxt3?.textColor, '#ff8800', '3-digit #f80 shorthand expanded to #ff8800');
   assertEqual(finalTxt3?.fontSizePx, 26, 'subsequent text1 inherits explicitly configured slot size');
 
-  const cancelRemove = executed.find(a => a.kind === 'guide' && a.payload.removeId === 'txt_cancel');
-  assert(Boolean(cancelRemove), 'cancelled streaming ink draft removes preview item');
+  assert(!guideItems.some(item => item.id === 'txt_cancel'), 'a same-batch cancellation never paints a speculative item');
 
   const penHoldStroke = guideItems.filter(i => i.id === 'p_down').at(-1);
   const penPts = penHoldStroke?.points as Array<{ x: number; y: number }>;
@@ -843,11 +1051,11 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
   });
   await sleep(40);
   assertEqual(guidePayloads.length, 2, 'two guide actions emitted in Turn 1');
-  assertEqual(guidePayloads[0]?.replace, true, 'first platter of Turn 1 carries replace: true');
-  assertEqual(guidePayloads[1]?.replace, undefined, 'sibling platter in same turn coexists without replace');
+  assertEqual(guidePayloads[0]?.replaceText, true, 'first platter replaces only older text');
+  assertEqual(guidePayloads[1]?.replaceText, undefined, 'sibling platter in same turn coexists without replace');
 
   // User speaks a follow-up question -> Turn 2 platter replaces Turn 1 platters atomically
-  commands.resetReviewGateOnUserSpeech(0.04);
+  commands.acceptSpokenInput('spoken-2');
   commands.handle({
     type: 'computer.commands',
     batch_seq: 2,
@@ -857,12 +1065,24 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
   });
   await sleep(40);
   assertEqual(guidePayloads.length, 3, 'Turn 2 guide action emitted');
-  assertEqual(guidePayloads[2]?.replace, true, 'Turn 2 platter carries replace: true after user speech');
+  assertEqual(guidePayloads[2]?.replaceText, true, 'Turn 2 platter atomically replaces Turn 1 text after accepted input');
 
-  // Typed prompt beginInput() clears active platter immediately
+  // Both batches arrive before the first native receipt. The next response
+  // replaces text once, even when only the update carries the submission id.
+  for (const seq of [3, 4]) {
+    commands.handle({ type: 'computer.commands', batch_seq: seq, updates: ['a', 'b'].map(part => ({
+      command_id: 'text-' + seq + part, op: 'ready', submission_id: 'voice-' + seq,
+      command: { type: 'computer.ink', tool: 'text1', points: ['640,560'], text: 'reply ' + part },
+    })) });
+  }
+  await sleep(40);
+  assertEqual(guidePayloads.slice(3).map(p => Boolean(p.replaceText)).join(','), 'true,false,true,false',
+    'queued receipts do not consume the next text boundary or erase a sibling');
+
+  // An input boundary is not an explicit board clear.
   commands.beginInput();
   await sleep(30);
-  assertEqual(guidePayloads.at(-1)?.clear, true, 'beginInput immediately clears previous turn platters');
+  assertEqual(guidePayloads.some(p => p.clear || p.replace), false, 'input changes preserve permanent drawing layers');
   commands.close();
 
   // Same-batch text1 + computer.hangup drains preceding guide execution BEFORE invoking hangup()

@@ -5,6 +5,7 @@ import { VoicePeer, type VoiceChannel, type VoiceCommand } from './native-compan
 import type { NativeCompanionVoiceTelemetry } from './quick-input';
 import { ScreenCommands, type InputBoundary, type ScreenCommandExecuteResult } from './screen-commands';
 import type { CompactDslActionDescriptor } from '../services/computer-use/streaming-dsl-executor';
+import { screenPeerEvent, reconnectDelayMs } from './screen-peer';
 import { VoiceReview } from './screen-voice-review';
 
 type Row = Record<string, unknown>;
@@ -13,7 +14,6 @@ const FIRST_COMMAND_MS = 7000;
 const VOICE_FRAME_INTERVAL_MS = 750;
 const VOICE_FRAME_TAIL_MS = 2200;
 const DEFAULT_RESERVE_TTL_MS = 55_000;
-const MIN_RESERVE_TTL_MS = 5_000;
 const MAX_RESERVE_TTL_MS = 300_000;
 const RESERVE_SAFETY_MARGIN_MS = 4_000;
 
@@ -47,13 +47,16 @@ interface Dependencies {
   telemetry(value: NativeCompanionVoiceTelemetry): void;
   current(): boolean;
   trace(name: string, values?: Record<string, string | number | boolean>): void;
+  onInterrupted?(session: string): void;
+  onReconnectWait?(seconds: number, attempt: number): void;
+  onInputIssue?(kind: 'reject' | 'limit' | 'conflict' | 'denied'): void;
   onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
 }
 
 function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
-  if (typeof cacheExpiresAtMs === 'number' && Number.isFinite(cacheExpiresAtMs) && cacheExpiresAtMs > Date.now()) {
+  if (typeof cacheExpiresAtMs === 'number' && Number.isFinite(cacheExpiresAtMs)) {
     const remaining = cacheExpiresAtMs - Date.now() - RESERVE_SAFETY_MARGIN_MS;
-    return Math.max(MIN_RESERVE_TTL_MS, Math.min(MAX_RESERVE_TTL_MS, Math.round(remaining)));
+    return Math.max(0, Math.min(MAX_RESERVE_TTL_MS, Math.round(remaining)));
   }
   return DEFAULT_RESERVE_TTL_MS;
 }
@@ -68,11 +71,14 @@ class ScreenCall {
   activation?: Promise<ScreenCall>;
   activatedAtMs?: number;
   private firstCommandLogged = false;
+  hasStartedCommand = false;
+  withdrawClaim?: () => void;
   private video?: Promise<void>;
   private priming = false;
   unsubscribe?: () => void;
   expiry?: NodeJS.Timeout;
-  expiresAtEpochMs = Date.now() + DEFAULT_RESERVE_TTL_MS;
+  // 0x100bdac64: preparation has its own RPC deadline; only a ticket can expire.
+  expiresAtEpochMs?: number;
   watchdog?: NodeJS.Timeout;
   microphone = false;
   changingMicrophone = false;
@@ -88,13 +94,16 @@ class ScreenCall {
   private meterAt = 0;
   private readonly bars = Array<number>(12).fill(0);
   private created = false;
+  private pendingError?: string;
+  private pendingRequest?: Submission;
   private ready?: () => void;
 
   constructor(
     readonly id: string,
     readonly reserved: boolean,
     private readonly deps: Dependencies,
-    private readonly terminate: (failed: boolean) => void,
+    private readonly terminate: (failed: boolean, terminal?: boolean) => void,
+    private readonly reconnect: (cause: string) => void,
     speak: (text: string) => void,
   ) {
     this.review = deps.review(id);
@@ -173,7 +182,7 @@ class ScreenCall {
       },
     });
     this.peer = new VoicePeer({ openChannel: deps.openChannel }, row => this.receive(row), error => {
-      deps.trace('peer-failed', { reason: error.message.slice(0, 120) });
+      deps.trace('peer-failed', { reason: this.pendingError ?? 'transport', messageBytes: Buffer.byteLength(error.message) });
       this.connectionFailed();
     });
     this.answer = this.negotiate();
@@ -182,7 +191,59 @@ class ScreenCall {
   private connectionFailed(): void {
     // Let the activation promise own the one permitted recovery attempt.
     if (!this.created && this.reserved && this.activation) this.close();
+    else if (this.created) this.reconnect(this.pendingError ?? 'transport');
     else this.terminate(true);
+  }
+
+  resumableInput(): { request: Submission; labelsOnly: boolean } | undefined {
+    if (!this.pendingRequest || this.pendingRequest.signal.aborted || this.hasStartedCommand || !this.submitted) return;
+    return { request: this.pendingRequest, labelsOnly: this.input?.labelsOnly === true };
+  }
+
+  private receivePeerStatus(event: Row): void {
+    const { disposition, diagnostic } = screenPeerEvent(event, this.input);
+    this.deps.trace(event.type === 'error' ? 'peer-error' : 'session-closed', {
+      ...diagnostic, ready: this.created, pending: this.submitted, deferred: this.pendingError ?? 'none',
+    });
+    switch (disposition) {
+      case 'continue': return;
+      case 'defer': this.pendingError = diagnostic.code; return;
+      case 'close': return this.terminate(false);
+      case 'denied':
+        this.terminate(true, true);
+        this.deps.onInputIssue?.(disposition);
+        return;
+      case 'protocol':
+        if (this.pendingError && event.type === 'session.closed') return this.reconnect(this.pendingError);
+        return this.terminate(true, true);
+      case 'reconnect':
+        if (!this.created) return this.connectionFailed();
+        return this.reconnect(this.pendingError ?? diagnostic.reason);
+      case 'resync':
+        if (!this.created) return this.connectionFailed();
+        return this.reconnect(diagnostic.code);
+      case 'conflict':
+      case 'reject':
+      case 'limit':
+        if (diagnostic.correlated && !diagnostic.matches) return;
+        this.clearWatchdog();
+        this.pendingRequest = undefined;
+        this.submitted = false;
+        this.input = undefined;
+        if (disposition === 'conflict') {
+          // 0x10036e99c -> 0x10036ea38: leave the stale stream. A rejected
+          // task must not be replayed as an unacknowledged submission.
+          if (this.created && this.microphone) this.reconnect(diagnostic.code);
+          else this.terminate(false);
+          this.deps.onInputIssue?.(disposition);
+          return;
+        }
+        this.commands.beginInput();
+        if (!this.microphone) this.endVideo();
+        this.update();
+        this.deps.onInputIssue?.(disposition);
+        return;
+    }
   }
 
   private async negotiate(): Promise<ResolvedAnswer> {
@@ -199,7 +260,7 @@ class ScreenCall {
     const sdp = typeof rawAnswer === 'string' ? rawAnswer : rawAnswer.sdp;
     const cacheExpiresAtMs = typeof rawAnswer === 'string' ? undefined : rawAnswer.cacheExpiresAtMs;
     const ttlMs = computeReservationTtlMs(cacheExpiresAtMs);
-    this.expiresAtEpochMs = Date.now() + ttlMs;
+    if (this.reserved) this.expiresAtEpochMs = Date.now() + ttlMs;
     this.deps.trace('answer', {
       negotiateMs: Math.round(performance.now() - negStart),
       totalHandshakeMs: Math.round(performance.now() - t0),
@@ -207,6 +268,10 @@ class ScreenCall {
       ...(this.reserved ? { ttlMs, serverExpiryHeader: cacheExpiresAtMs !== undefined } : {}),
     });
     return { sdp, cacheExpiresAtMs, ttlMs };
+  }
+
+  ticketExpired(): boolean {
+    return this.expiresAtEpochMs !== undefined && Date.now() >= this.expiresAtEpochMs;
   }
 
   async connect(): Promise<void> {
@@ -218,8 +283,17 @@ class ScreenCall {
       warmHit: this.reserved,
       reserveAgeMs: Math.round(activateStart - this.createdAtMs),
     });
-    const { sdp } = await this.answer;
+    // 0x100bdac64 / 0x100bdb078: withdrawing a waiter cannot cancel
+    // the independent preparation task, or claim its answer on a later show.
+    const { sdp } = this.reserved && this.expiresAtEpochMs === undefined
+      ? await new Promise<ResolvedAnswer>((resolve, reject) => {
+          this.withdrawClaim = () => reject(new Error('Screen reservation released'));
+          this.answer.then(resolve, reject);
+        })
+      : await this.answer;
+    this.withdrawClaim = undefined;
     this.abort.signal.throwIfAborted();
+    if (this.ticketExpired()) throw new Error('Screen reservation expired');
     await this.peer.request({ action: 'answer', sdp }, 'connected');
     this.abort.signal.throwIfAborted();
     this.deps.trace('channel', { dtlsMs: Math.round(performance.now() - activateStart) });
@@ -249,9 +323,7 @@ class ScreenCall {
     }
     const rms = Math.sqrt(energy / Math.max(1, pcm.length / 2));
     if (rms >= 0.004) {
-      if (now >= this.voicedUntil || rms >= 0.015) {
-        this.commands.resetReviewGateOnUserSpeech(rms);
-      }
+      if (now >= this.voicedUntil) this.commands.resetReviewGateOnUserSpeech();
       this.voicedUntil = now + VOICE_FRAME_TAIL_MS;
     }
     if (now >= this.meterAt && !this.submitted) {
@@ -295,11 +367,14 @@ class ScreenCall {
       this.created = true;
       this.ready?.();
     } else if (event.type === 'error' || event.type === 'session.closed') {
-      this.deps.trace(event.type === 'error' ? 'peer-error' : 'session-closed', {
-        ...(typeof event.code === 'string' ? { code: event.code } : {}),
-        ...(typeof event.reason === 'string' ? { reason: event.reason } : {}),
-      });
-      this.connectionFailed();
+      this.receivePeerStatus(event);
+    } else if (event.type === 'input.accepted' && this.microphone && !this.submitted) {
+      if (this.input) {
+        if (event.client_event_id === this.input.eventId || event.submission_id === this.input.submissionId) return;
+        this.input = undefined;
+        this.commands.beginInput();
+      }
+      this.commands.acceptSpokenInput(typeof event.submission_id === 'string' ? event.submission_id : undefined);
     } else if (event.type === 'input.accepted' && this.input && !this.input.accepted
         && event.client_event_id === this.input.eventId
         && (event.submission_id == null || event.submission_id === this.input.submissionId)) {
@@ -419,6 +494,10 @@ class ScreenCall {
       afterNtpMs: Date.now() + NTP_EPOCH_MS,
       requirePicture: reused, pictureReady: false,
       onProgress: () => this.clearFirstCommand(),
+      onReady: () => {
+        this.hasStartedCommand = true;
+        this.pendingRequest = undefined;
+      },
     };
     this.commands.beginInput(boundary);
     this.clearWatchdog();
@@ -426,6 +505,8 @@ class ScreenCall {
     this.firstCommandLogged = false;
     this.activatedAtMs = performance.now();
     this.input = boundary;
+    this.pendingRequest = request;
+    this.hasStartedCommand = false;
     this.submitted = true;
     this.update(true);
     // On a reused data channel, a new picture alone can prompt a response to
@@ -467,6 +548,7 @@ class ScreenCall {
     await this.peer.request({ action: 'send', payload: {
       type: 'input.text.append', event_id: boundary.eventId, submission_id: id, source: 'typed', text,
     } }, 'submitted');
+    this.abort.signal.throwIfAborted();
     this.deps.trace('submitted', { textBytes: Buffer.byteLength(text, 'utf8') });
   }
 
@@ -487,6 +569,9 @@ class ScreenCall {
 
   close(): void {
     this.abort.abort();
+    this.withdrawClaim?.();
+    this.withdrawClaim = undefined;
+    this.pendingRequest = undefined;
     this.ready?.();
     this.clearWatchdog();
     this.input = undefined;
@@ -501,20 +586,43 @@ class ScreenCall {
 
 export class ScreenRtc {
   private call?: ScreenCall;
+  private recovery?: {
+    id: string;
+    attempt: number;
+    audio: boolean;
+    input?: ReturnType<ScreenCall['resumableInput']>;
+    timer?: NodeJS.Timeout;
+  };
   private reader?: ChildProcess;
   private generation = 0;
   private wantsMicrophone = false;
   private submission = 0;
   speaker = false;
   constructor(private readonly deps: Dependencies) {}
-  get busy(): boolean { return !!this.call; }
+  get busy(): boolean { return !!this.call || !!this.recovery; }
+  get active(): boolean { return !!this.call?.activation || !!this.recovery; }
+
+  // 0x100bdac64: a prepared slot, including preparation in flight, belongs
+  // to the reservation, not to a completed or hidden call.
+  stopActive(): void {
+    const call = this.call;
+    if (call?.withdrawClaim && call.expiresAtEpochMs === undefined && !this.recovery) {
+      ++this.generation;
+      this.wantsMicrophone = false;
+      call.activation = undefined;
+      call.withdrawClaim();
+      call.withdrawClaim = undefined;
+      this.deps.telemetry({ phase: 'inactive', muted: true, activity: 'idle' });
+    } else if (this.active) return this.stop();
+    if (call) this.deps.trace('reservation-retained', { preparing: call.expiresAtEpochMs === undefined });
+  }
   canConfirm(id: string): boolean { return this.call?.id === id && this.call.microphone && this.call.review.available; }
 
   hasValidReservation(id?: string): boolean {
     if (!this.call || this.call.abort.signal.aborted) return false;
     if (id && this.call.id !== id) return false;
     if (this.call.activation) return true;
-    return Date.now() < this.call.expiresAtEpochMs;
+    return !this.call.ticketExpired();
   }
 
   setSpeaker(value: boolean): void {
@@ -532,17 +640,83 @@ export class ScreenRtc {
   }
 
   private create(id: string, reserve: boolean): ScreenCall {
-    const call = new ScreenCall(id, reserve, this.deps, failed => {
+    const call = new ScreenCall(id, reserve, this.deps, (failed, terminal) => {
       if (this.call !== call) return;
-      this.stop(failed && !!call.activation);
-    }, text => this.read(text));
+      if (failed && this.recovery && !terminal) call.close();
+      else this.stop(failed && !!call.activation);
+    }, cause => this.reconnect(call, cause), text => this.read(text));
     this.call = call;
     return call;
   }
 
+  // 0x1004e4d00 / 0x1004e870c: one reconnect owner, fenced against stop,
+  // superseding input, revoked capture and a changed session. An input that
+  // may have reached the peer must never execute a desktop action twice.
+  private reconnect(call: ScreenCall, cause: string): void {
+    if (this.call !== call) return;
+    if (this.recovery) { call.close(); return; }
+    const input = call.resumableInput();
+    if (!this.deps.current() || call.review.pending() || (!this.wantsMicrophone && !input)) {
+      this.stop(cause !== 'expired' && cause !== 'server_closed');
+      return;
+    }
+    const state: NonNullable<ScreenRtc['recovery']> = { id: call.id, attempt: 0, audio: this.wantsMicrophone, input };
+    this.recovery = state;
+    this.call = undefined;
+    ++this.generation;
+    this.reader?.kill();
+    call.close();
+    this.deps.onInterrupted?.(state.id);
+    const schedule = () => {
+      if (this.recovery !== state) return;
+      if (!this.deps.current() || (!state.audio && state.input?.request.signal.aborted)) return this.stop();
+      this.deps.telemetry({ phase: 'connecting', muted: true });
+      const waitMs = reconnectDelayMs(++state.attempt);
+      this.deps.trace('reconnect', { cause, attempt: state.attempt, waitMs, audio: state.audio, pending: !!state.input });
+      this.deps.onReconnectWait?.(Math.ceil(waitMs / 1000), state.attempt);
+      state.timer = setTimeout(() => { void resume(); }, waitMs);
+      state.timer.unref?.();
+    };
+    const resume = async () => {
+      if (this.recovery !== state) return;
+      if (!this.deps.current() || (!state.audio && state.input?.request.signal.aborted)) return this.stop();
+      try {
+        this.deps.onReconnectWait?.(0, state.attempt);
+        const next = await this.activate(state.id);
+        if (this.recovery !== state || next !== this.call) return;
+        if (state.audio) {
+          this.wantsMicrophone = false;
+          await this.command(state.id, { action: 'start' });
+        }
+        if (this.recovery !== state || next !== this.call) return;
+        const pending = state.input;
+        if (pending && !pending.request.signal.aborted) {
+          // 0x1004e92f8 / 0x1004e9458: retry only an unstarted submission,
+          // with the same submission ID and a fresh peer, frame and receipt.
+          await next.submit(pending.request, pending.labelsOnly ? undefined : () => void this.recover(next, pending.request));
+        }
+        next.abort.signal.throwIfAborted();
+        if (this.recovery !== state) return;
+        this.recovery = undefined;
+        this.deps.trace('reconnected', { audio: next.microphone, pending: !!pending, attempt: state.attempt });
+      } catch {
+        if (this.recovery !== state) return;
+        // The new peer can emit updates before its send acknowledgement.
+        if (state.input && this.call?.hasStartedCommand) state.input = undefined;
+        this.call?.close();
+        this.call = undefined;
+        if (!state.input && !state.audio) return this.stop(true);
+        this.wantsMicrophone = state.audio;
+        schedule();
+      }
+    };
+    schedule();
+  }
+
   reserve(id: string): void {
+    if (this.recovery) return;
     if (this.call) {
-      if (this.call.id === id && !this.call.activation && Date.now() >= this.call.expiresAtEpochMs) {
+      if (!this.call.activation && (this.call.id !== id || this.call.ticketExpired())) {
         this.stop();
       } else {
         return;
@@ -561,10 +735,9 @@ export class ScreenRtc {
       }, ttlMs);
       call.expiry.unref?.();
     };
-    armExpiry(DEFAULT_RESERVE_TTL_MS);
     void call.answer.then(resolved => {
       if (this.call === call && !call.activation) {
-        armExpiry(resolved.ttlMs);
+        armExpiry(Math.max(0, (call.expiresAtEpochMs ?? Date.now() + resolved.ttlMs) - Date.now()));
       }
     }).catch(() => {
       if (this.call === call && !call.activation) this.stop();
@@ -573,27 +746,29 @@ export class ScreenRtc {
 
   async activate(id: string): Promise<ScreenCall> {
     if (this.call && this.call.id !== id) this.stop();
-    if (this.call && !this.call.activation && Date.now() >= this.call.expiresAtEpochMs) {
+    if (this.call && !this.call.activation && this.call.ticketExpired()) {
       this.deps.trace('reservation-stale-replaced');
       this.stop();
     }
     const call = this.call ?? this.create(id, false);
-    if (!call.activation) {
+    let activation = call.activation;
+    if (!activation) {
       this.deps.telemetry({ phase: 'connecting', muted: true });
-      call.activation = call.connect().then(() => call).catch(error => {
-        if (this.call !== call || !call.reserved || !this.deps.current()) throw error;
+      activation = call.connect().then(() => call).catch(error => {
+        if (this.call !== call || call.activation !== activation || !call.reserved || !this.deps.current()) throw error;
         this.call = undefined;
         call.close();
         this.deps.trace('reservation-refused');
         return this.activate(id);
       });
+      call.activation = activation;
     }
     try {
-      const connected = await call.activation;
+      const connected = await activation;
       connected.abort.signal.throwIfAborted();
       return connected;
     } catch {
-      if (this.call === call) this.stop(true);
+      if (this.call === call && call.activation === activation && !this.recovery) this.stop(true);
       throw new Error('Screen connection unavailable');
     }
   }
@@ -623,13 +798,14 @@ export class ScreenRtc {
     signal.throwIfAborted();
     this.reader?.kill();
     if (Buffer.byteLength(text, 'utf8') > 8192) throw new Error('Screen input too long');
-    if (this.call?.submitted && !this.wantsMicrophone) this.stop();
+    if (this.recovery || (this.call?.submitted && !this.wantsMicrophone)) this.stop();
     const submission = ++this.submission;
     const call = await this.activate(id);
     if (submission !== this.submission) throw new Error('Screen input superseded');
     const request = { id: submissionId, text, signal };
     try { await call.submit(request, () => { void this.recover(call, request); }); }
     catch {
+      if (this.recovery?.input?.request === request) return;
       if (this.call === call) this.stop(!signal.aborted);
       throw new Error('Screen input unavailable');
     }
@@ -641,18 +817,20 @@ export class ScreenRtc {
   }
 
   async command(id: string, command: VoiceCommand & { primeFrame?: boolean }): Promise<void> {
-    if (command.action === 'stop') return this.stop();
+    if (command.action === 'stop') return this.stopActive();
     if (command.action === 'interrupt') {
       this.interrupt();
       return;
     }
     if (command.action === 'prewarm') {
+      if (this.recovery) return;
       const call = await this.activate(id);
       if (command.primeFrame && this.deps.current()) await call.prepareVideo(true);
       return;
     }
     const enable = command.action === 'toggleMute' ? !this.wantsMicrophone
       : command.action !== 'pttEnd' && command.muted !== true;
+    if (this.recovery && !enable) return this.stop();
     if (enable === this.wantsMicrophone) return;
     this.wantsMicrophone = enable;
     const generation = ++this.generation;
@@ -682,6 +860,7 @@ export class ScreenRtc {
       }
       if (generation !== this.generation || this.call !== call || !this.deps.current()) return;
       const result = await call.peer.request({ action: 'microphone', enabled: enable }, 'microphone');
+      if (generation !== this.generation || call !== this.call || call.abort.signal.aborted) return;
       if (result.enabled !== enable) throw new Error('Microphone unavailable');
       call.microphone = enable;
       this.deps.trace('microphone', {
@@ -697,6 +876,7 @@ export class ScreenRtc {
       }
       call.update();
     } catch {
+      if (this.recovery && this.call === call) throw new Error('Microphone reconnect failed');
       if (this.call === call) this.stop(true);
     } finally {
       call.changingMicrophone = false;
@@ -709,9 +889,14 @@ export class ScreenRtc {
     this.reader?.kill();
     const call = this.call;
     this.call = undefined;
-    const wasActive = !!call?.activation;
+    const recovery = this.recovery;
+    this.recovery = undefined;
+    clearTimeout(recovery?.timer);
+    if (recovery) this.deps.onReconnectWait?.(0, recovery.attempt);
+    const wasActive = !!call?.activation || !!recovery;
     call?.close();
     if (wasActive) this.deps.telemetry({ phase: failed ? 'error' : 'inactive', muted: true, activity: 'idle' });
-    if (call) this.deps.onCallEnded?.(call.id, failed, wasActive);
+    const session = call?.id ?? recovery?.id;
+    if (session) this.deps.onCallEnded?.(session, failed, wasActive);
   }
 }

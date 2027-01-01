@@ -9345,7 +9345,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
         return 3;
     }
 
-    // Real macOS global hotkey listener: prefer listen-only CGEventTap on a dedicated
+    // 0x1006304b8: distinguish registration from an active consuming tap on a dedicated
     // CFRunLoop thread; fall back to Carbon RegisterEventHotKey on the main RunLoop so
     // it still registers without Accessibility permission, or degrade gracefully.
     int wakeupPipe[2] = {-1, -1};
@@ -9451,7 +9451,10 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     __block BOOL hostAuthenticated = NO;
     __block uint64_t rejectedAuthCount = 0;
     __block uint64_t hostCrashRecoveries = 0;
+    // 0x1006304b8: a registered accelerator is not evidence of consumption.
+    // Only signal 2 from the active tap counts as a swallowed key-down.
     __block uint64_t osHotkeyCount = 0;
+    __block uint64_t consumedHotkeyCount = 0;
     double lastStateWriteMs = 0;
 
     HotkeyDaemonTapContext *tapCtxPtr = &tapCtx;
@@ -9478,6 +9481,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             @"listenerBackend": listenerBackend,
             @"listenerDegradedReason": listenerDegradedReason,
             @"osHotkeyCount": @(osHotkeyCount),
+            @"consumedHotkeyCount": @(consumedHotkeyCount),
             @"pendingWakeups": @(pendingWakeups.count),
             @"panelPid": @(coldPanel.processIdentifier),
             @"launchPid": @(launchingHost.processIdentifier),
@@ -9501,6 +9505,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                 @"atMs": @(NowMs()),
                 @"coldStart": @NO,
                 @"consumed": wasConsumed ? @YES : @NO,
+                @"consumedHotkeyCount": @(consumedHotkeyCount),
             };
             WriteFdJsonLine(hostFd, evt);
             return @{@"delivered": @YES, @"degraded": @NO, @"consumed": wasConsumed ? @YES : @NO};
@@ -9522,6 +9527,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             @"hotkey": hk,
             @"atMs": @(NowMs()),
             @"coldStart": @YES,
+            @"consumed": wasConsumed ? @YES : @NO,
+            @"consumedHotkeyCount": @(consumedHotkeyCount),
             @"daemonPid": @(getpid()),
         };
         if (pendingWakeups.count < 16) [pendingWakeups addObject:intent];
@@ -9579,8 +9586,12 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                     osHotkeyCount += (uint64_t)nread;
                     BOOL anyConsumed = NO;
                     for (ssize_t k = 0; k < nread; k++) {
-                        if (drain[k] == 2) anyConsumed = YES;
+                        if (drain[k] == 2) {
+                            anyConsumed = YES;
+                            consumedHotkeyCount++;
+                        }
                     }
+                    persistState();
                     (void)dispatchHotkeyTrigger(hotkeyLabel, NO, anyConsumed);
                 }
             }
@@ -9711,6 +9722,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         resp[@"listenerBackend"] = listenerBackend;
                         resp[@"listenerDegradedReason"] = listenerDegradedReason;
                         resp[@"osHotkeyCount"] = @(osHotkeyCount);
+                        resp[@"consumedHotkeyCount"] = @(consumedHotkeyCount);
                         resp[@"uptimeMs"] = @(round(NowMs() - startedAtMs));
                         resp[@"pendingWakeups"] = @(pendingWakeups.count);
                         resp[@"rejectedAuthCount"] = @(rejectedAuthCount);

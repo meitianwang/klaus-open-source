@@ -21,6 +21,7 @@ export interface CompanionGestureEvent {
 export interface NativeOverlayActionEvent {
   surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard' | 'notes' | 'diagnostics' | 'canvas' | 'guide';
   action: string;
+  inputFocused?: boolean;
   companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
   requestId?: string;
   method?: string;
@@ -153,6 +154,7 @@ export function parseOverlayActionLine(line: string): NativeOverlayActionEvent |
       return {
         surface: parsed.surface,
         action: parsed.action,
+        ...(typeof parsed.inputFocused === 'boolean' ? { inputFocused: parsed.inputFocused } : {}),
         ...(parsed.companionModelSpeed === 'fast' || parsed.companionModelSpeed === 'balanced' || parsed.companionModelSpeed === 'deliberate'
           ? { companionModelSpeed: parsed.companionModelSpeed } : {}),
         ...(typeof parsed.requestId === 'string' ? { requestId: parsed.requestId } : {}),

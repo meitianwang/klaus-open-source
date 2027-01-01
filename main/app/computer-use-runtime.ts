@@ -65,6 +65,7 @@ import { ComputerUseOverlay } from './computer-use-overlay';
 import { ComputerUseYieldBar } from './computer-use-yield-bar';
 import { DesktopCanvasWindowManager } from './desktop-canvas-windows';
 import { NativeOverlayBridge } from './native-overlay-bridge';
+import { CompanionGuideLayers } from './companion-guide-layers';
 import { ScreenGuideOverlay } from './screen-guide-overlay';
 import { bundleIconPathFromRoot, icnsIconDataUrl } from '../browser/site-open';
 import { ComputerUseTaskNotes, DEFAULT_CONTEXT_RESET_PERCENT } from '../services/computer-use/task-notes';
@@ -165,7 +166,7 @@ export interface ComputerUseRuntimeDependencies {
     label?: string;
   }): void;
   /** Invoked when the standalone native hotkey daemon delivers a live or cold-start wakeup trigger. */
-  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean }): void | Promise<void>;
+  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean; consumedHotkeyCount?: number }): void | Promise<void>;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -398,7 +399,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     };
   };
   const dslOwners = new Map<string, string>();
-  const activeGuideItemsBySession = new Map<string, Array<Record<string, unknown>>>();
+  const guideLayers = new CompanionGuideLayers(nativeOverlay, message => deps.log('companion-dsl', message));
   const streamingDslExecutor = new StreamingDslExecutor({
     executeAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const startedAt = Date.now();
@@ -439,107 +440,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         return;
       }
       if (action.kind === 'guide') {
-        if (p.clear === true) {
-          activeGuideItemsBySession.delete(sessionId);
-          screenGuide.clear(sessionId, {});
-          await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
-          deps.log('companion-dsl', `executed kind=guide op=clear session=${sessionId} durationMs=${Date.now() - startedAt}`);
-          return;
-        }
-        const itemHitsCircle = (existing: Record<string, unknown>, cx: number, cy: number, rad: number): boolean => {
-          const r2 = rad * rad;
-          const dist2 = (ax: number, ay: number) => (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy);
-          if (Array.isArray(existing.points)) {
-            return existing.points.some((pt: unknown) => {
-              if (!pt || typeof pt !== 'object') return false;
-              const rec = pt as Record<string, unknown>;
-              return dist2(Number(rec.x ?? 0), Number(rec.y ?? 0)) <= r2;
-            });
-          }
-          const ex = Number(existing.x ?? 0);
-          const ey = Number(existing.y ?? 0);
-          const ew = Number(existing.width ?? 0);
-          const eh = Number(existing.height ?? 0);
-          if (ew > 0 && eh > 0) {
-            const clampedX = Math.max(ex, Math.min(cx, ex + ew));
-            const clampedY = Math.max(ey, Math.min(cy, ey + eh));
-            return dist2(clampedX, clampedY) <= r2;
-          }
-          const er = Number(existing.radius ?? 16);
-          return Math.hypot(ex - cx, ey - cy) <= rad + er;
-        };
-        const itemHitsRect = (existing: Record<string, unknown>, rx0: number, ry0: number, rx1: number, ry1: number): boolean => {
-          const ptIn = (ax: number, ay: number) => ax >= rx0 && ax <= rx1 && ay >= ry0 && ay <= ry1;
-          if (Array.isArray(existing.points)) {
-            return existing.points.some((pt: unknown) => {
-              if (!pt || typeof pt !== 'object') return false;
-              const rec = pt as Record<string, unknown>;
-              return ptIn(Number(rec.x ?? 0), Number(rec.y ?? 0));
-            });
-          }
-          const ex = Number(existing.x ?? 0);
-          const ey = Number(existing.y ?? 0);
-          const ew = Number(existing.width ?? 0);
-          const eh = Number(existing.height ?? 0);
-          if (ew > 0 && eh > 0) {
-            return !(ex + ew < rx0 || ex > rx1 || ey + eh < ry0 || ey > ry1);
-          }
-          return ptIn(ex, ey);
-        };
-        if (typeof p.removeId === 'string' && p.removeId.length > 0) {
-          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
-          const remaining = prev.filter(item => item.id !== p.removeId);
-          if (remaining.length === 0) {
-            activeGuideItemsBySession.delete(sessionId);
-            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
-          } else {
-            activeGuideItemsBySession.set(sessionId, remaining);
-            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
-          }
-          deps.log('companion-dsl', `executed kind=guide op=remove session=${sessionId} durationMs=${Date.now() - startedAt}`);
-          return;
-        }
-        if (Array.isArray(p.erasePoints) && p.erasePoints.length > 0) {
-          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
-          const rawRad = typeof p.eraseRadius === 'number' && p.eraseRadius > 0 ? p.eraseRadius : 28;
-          const mappedCenters = p.erasePoints
-            .filter((v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
-            .map((v: Record<string, unknown>) => {
-              const center = mapPt(v.x, v.y);
-              const edge = mapPt(Number(v.x ?? 0) + rawRad, Number(v.y ?? 0));
-              return { x: center.x, y: center.y, r: Math.max(10, Math.hypot(edge.x - center.x, edge.y - center.y) || rawRad) };
-            });
-          const remaining = prev.filter(existing => !mappedCenters.some(c => itemHitsCircle(existing, c.x, c.y, c.r)));
-          if (remaining.length === 0) {
-            activeGuideItemsBySession.delete(sessionId);
-            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
-          } else {
-            activeGuideItemsBySession.set(sessionId, remaining);
-            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
-          }
-          deps.log('companion-dsl', `executed kind=guide op=erase session=${sessionId} durationMs=${Date.now() - startedAt}`);
-          return;
-        }
-        if (p.eraseRect && typeof p.eraseRect === 'object') {
-          const er = p.eraseRect as Record<string, unknown>;
-          const p0 = mapPt(er.minX, er.minY);
-          const p1 = mapPt(er.maxX, er.maxY);
-          const rx0 = Math.min(p0.x, p1.x);
-          const ry0 = Math.min(p0.y, p1.y);
-          const rx1 = Math.max(p0.x, p1.x);
-          const ry1 = Math.max(p0.y, p1.y);
-          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
-          const remaining = prev.filter(existing => !itemHitsRect(existing, rx0, ry0, rx1, ry1));
-          if (remaining.length === 0) {
-            activeGuideItemsBySession.delete(sessionId);
-            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
-          } else {
-            activeGuideItemsBySession.set(sessionId, remaining);
-            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
-          }
-          deps.log('companion-dsl', `executed kind=guide op=erase_rect session=${sessionId} durationMs=${Date.now() - startedAt}`);
-          return;
-        }
         const nextItems: Array<Record<string, unknown>> = [];
         const rawItems = Array.isArray(p.items) ? p.items : [p];
         for (const entry of rawItems) {
@@ -647,25 +547,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             });
           }
         }
-        if (nextItems.length > 0) {
-          const base = p.replace === true ? [] : [...(activeGuideItemsBySession.get(sessionId) ?? [])];
-          for (const next of nextItems) {
-            if (typeof next.id === 'string' && next.id.length > 0) {
-              const existingIdx = base.findIndex(entry => entry.id === next.id);
-              if (existingIdx >= 0) {
-                base[existingIdx] = next;
-              } else {
-                base.push(next);
-              }
-            } else {
-              base.push(next);
-            }
-          }
-          const merged = base.slice(-48);
-          activeGuideItemsBySession.set(sessionId, merged);
-          await nativeOverlay.guide({ visible: true, items: merged }).catch(() => {});
-        }
-        deps.log('companion-dsl', `executed kind=guide items=${nextItems.length} session=${sessionId} durationMs=${Date.now() - startedAt}`);
+        await guideLayers.apply(sessionId, p, nextItems, mapPt, signal);
+        if (p.clear === true) screenGuide.clear(sessionId, {});
         return;
       }
       if (action.kind === 'canvas') {
@@ -705,19 +588,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       }
       if (!connectorRef) {
         throw new Error('Computer Use connector is not initialized');
-      }
-      if (
-        action.kind !== 'move'
-        && action.kind !== 'wait'
-        && action.kind !== 'release_held'
-        && action.kind !== 'mouse_up'
-        && action.kind !== 'key_up'
-        && action.kind !== 'confirm'
-        && activeGuideItemsBySession.has(sessionId)
-      ) {
-        activeGuideItemsBySession.delete(sessionId);
-        screenGuide.clear(sessionId, {});
-        await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
       }
       try {
         await connectorRef.executeCompanionDslAction(sessionId, action, signal, dslTurnId);
@@ -1692,7 +1562,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     const feedback = resolvedLanguage() === 'zh' ? '已继续控制' : 'Control resumed';
     return { ok: true, resumed: true, sessionId: targetSessionId, feedback };
   };
-  const stopActiveControl = (requestedSessionId?: string): { ok: boolean; stopped: boolean; sessionId?: string; feedback?: string } => {
+  const stopActiveControl = (requestedSessionId?: string, transportEnded = false): { ok: boolean; stopped: boolean; sessionId?: string; feedback?: string } => {
     const targetSessionId = resolveActiveControlSession(requestedSessionId);
     const clearedGuides = targetSessionId
       ? screenGuide.clearSession(targetSessionId, { preserveInterrupt: true })
@@ -1711,29 +1581,46 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     if (hadCompanionSession && activeCompanionSessionId) {
       const interruptId = activeCompanionSessionId;
       activeCompanionSessionId = undefined;
-      try { void Promise.resolve(deps.interruptSession?.(interruptId)).catch(() => {}); } catch { /* ignore */ }
+      if (!transportEnded) {
+        try { void Promise.resolve(deps.interruptSession?.(interruptId)).catch(() => {}); } catch { /* ignore */ }
+      }
     }
-    const cancelledDsl = streamingDslExecutor.cancelAll('stop');
-    if (cancelledDsl > 0 || hadCompanionSession) {
+    let cancelledDsl = 0;
+    if (transportEnded) {
+      for (const [id, owner] of dslOwners) {
+        if (owner === targetSessionId && streamingDslExecutor.cancelResponse(id, 'stop')) cancelledDsl++;
+      }
+    } else cancelledDsl = streamingDslExecutor.cancelAll('stop');
+    if (!transportEnded && (cancelledDsl > 0 || hadCompanionSession)) {
       void deps.onCancelStreamingDsl?.(targetSessionId ?? prevCompanionSessionId ?? 'companion-dsl', 'stop');
     }
     void stopCompanionDeltaStream();
     if (targetSessionId) softYield.clearSession(targetSessionId);
     else softYield.clearAll();
     confirmCoordinator.cancelSession(targetSessionId, 'cancel');
-    cursorDepartedTurn = undefined;
-    aiCursorOverlay.returnToIsland(resolveIslandOrigin());
     if (targetSessionId) void sessionArchive.stopVideoSegment(targetSessionId);
-    overlayOwner = undefined;
-    overlayTurn = undefined;
-    yieldBarOwner = undefined;
-    overlay.hide();
-    yieldBar.hide();
-    void escapeWatcher.stop();
-    void userYieldWatcher.stop();
-    void lockedUseWatcher.stop();
-    native.invalidateCapture();
-    restrictedNative.invalidateCapture();
+    if (transportEnded && targetSessionId) {
+      guideLayers.pause(targetSessionId);
+      escapeWatcher.stopFor(targetSessionId);
+      userYieldWatcher.stopFor(targetSessionId);
+      lockedUseWatcher.stopFor(targetSessionId);
+      if (!overlayOwner) aiCursorOverlay.returnToIsland(resolveIslandOrigin());
+      hideOverlayFor(targetSessionId);
+      native.invalidateCapture();
+    } else {
+      cursorDepartedTurn = undefined;
+      aiCursorOverlay.returnToIsland(resolveIslandOrigin());
+      overlayOwner = undefined;
+      overlayTurn = undefined;
+      yieldBarOwner = undefined;
+      overlay.hide();
+      yieldBar.hide();
+      void escapeWatcher.stop();
+      void userYieldWatcher.stop();
+      void lockedUseWatcher.stop();
+      native.invalidateCapture();
+      restrictedNative.invalidateCapture();
+    }
     deps.onControlStateChange?.();
     const stopped = Boolean((targetSessionId && turnId) || clearedGuides > 0 || hadCompanionSession || cancelledDsl > 0);
     return {
@@ -2335,11 +2222,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   }
   nativeOverlay.onAction(ev => {
     if (ev.surface === 'guide' && ev.action === 'dismissPlatter' && typeof ev.requestId === 'string' && ev.requestId.length > 0) {
-      for (const [sid, list] of activeGuideItemsBySession.entries()) {
-        const filtered = list.filter(entry => entry.id !== ev.requestId);
-        if (filtered.length === 0) activeGuideItemsBySession.delete(sid);
-        else if (filtered.length !== list.length) activeGuideItemsBySession.set(sid, filtered);
-      }
+      guideLayers.dismiss(ev.requestId);
       return;
     }
     if (ev.surface === 'receiptCard' && (ev.action === 'dismiss' || ev.action === 'autoDismiss')) {
@@ -2375,18 +2258,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (nativeOverlay.available) void nativeOverlay.receiptCard({ visible: false });
     },
     clearCompanionGuides(sessionId?: string): void {
-      if (sessionId) {
-        activeGuideItemsBySession.delete(sessionId);
-        screenGuide.clear(sessionId, {});
-      } else {
-        for (const sid of activeGuideItemsBySession.keys()) {
-          screenGuide.clear(sid, {});
-        }
-        activeGuideItemsBySession.clear();
-      }
-      if (nativeOverlay.available) {
-        void nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
-      }
+      if (sessionId) screenGuide.clear(sessionId, {});
+      else for (const sid of guideLayers.sessions()) screenGuide.clear(sid, {});
+      guideLayers.reset(sessionId);
     },
     releaseCompanionCapture(): void {
       void stopCompanionDeltaStream();
@@ -2556,7 +2430,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           hotkey, language,
           onHotkeyTriggered: async event => {
             if (closing) return;
-            deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart} consumed=${event.consumed === true}`);
+            deps.log('hotkey-daemon', `triggered path=${event.coldStart ? 'cold' : 'daemon'} consumed=${event.consumed === true} count=${event.consumedHotkeyCount ?? 0}`);
             if (deps.onCompanionHotkeyTriggered) {
               await deps.onCompanionHotkeyTriggered(event);
             } else {
@@ -2720,6 +2594,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       lastMergedOverlaySignature = '';
       syncMergedExcludedWindowIds();
     },
+    // 0x10036ebc4 -> 0x1003a18d0: remote hangup owns the same control teardown,
+    // but must not send another transport stop or target an unrelated owner.
+    endRealtimeControl(sessionId: string): void {
+      if (activeCompanionSessionId !== sessionId) return;
+      activeStepLabels.delete(sessionId);
+      stopActiveControl(sessionId, true);
+      deps.log('companion-dsl', 'control ended transport=screen active=false');
+    },
     clearCompanionSession(sessionId?: string, options?: { keepDeltaStream?: boolean }): void {
       if (!activeCompanionSessionId) return;
       if (sessionId && activeCompanionSessionId !== sessionId) return;
@@ -2879,6 +2761,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       const task = (async () => {
         const results = await Promise.allSettled(tasks);
         await Promise.allSettled([...background]);
+        await guideLayers.drained();
         const reports = await Promise.allSettled([panel.shutdown(), connector.close(), audio.close(), escapeWatcher.close(), lockedUseWatcher.close(), userYieldWatcher.close()]);
         await pendingScreenshots;
         if (idleOverlayDisposeTimer) { clearTimeout(idleOverlayDisposeTimer); idleOverlayDisposeTimer = undefined; }

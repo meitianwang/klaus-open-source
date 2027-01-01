@@ -545,10 +545,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let screenRtc: ScreenRtc | undefined;
   let screenGeneration = 0;
   let lastCompanionHotkeyHandledAtMs = 0;
+  // 0x100bdac64: shutdown invalidates the slot, ordinary stop does not.
   const stopScreenRtc = () => {
     ++screenGeneration;
     screenRtc?.stop();
     computerUse?.clearCompanionGuides();
+  };
+  const stopActiveScreenCall = () => {
+    ++screenGeneration;
+    screenRtc?.stopActive();
   };
   let voicePresentation: VoiceChatPresentationRuntime | undefined;
   let chatVoiceOwnerId: number | undefined;
@@ -4153,9 +4158,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
     onActionStarted: (sid, dsl) => companionLatencyTracker.actionStarted(sid, dsl),
     onCancelStreamingDsl: (_sessionId, reason) => {
-      if (screenRtc?.busy) {
+      if (screenRtc?.active) {
         if (reason === 'preempt') screenRtc.interrupt();
-        else stopScreenRtc();
+        else stopActiveScreenCall();
       }
       else return companionRealtime?.cancelCompanionDsl(reason);
     },
@@ -4388,7 +4393,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     reserveAfterStop?: boolean;
     primeFrame?: boolean;
   }): boolean => {
-    if (command.action === 'stop') stopScreenRtc();
+    if (command.action === 'stop') stopActiveScreenCall();
     if (useScreenRtc() && screenRtc) {
       if (command.action === 'interrupt') {
         screenRtc.interrupt();
@@ -4637,9 +4642,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onNativeInputStart: () => {
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
-      computerUse?.clearCompanionGuides(lastCompanionSessionId);
+      if (!useScreenRtc()) computerUse?.clearCompanionGuides(lastCompanionSessionId);
       companionAssistantReplyBuffer.clear();
     },
+    onNativeCommandStop: () => { sendCompanionVoiceCommand({ action: 'stop' }); },
     onNativeHide: () => {
       computerUse?.releaseCompanionCapture();
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
@@ -4653,7 +4659,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       scheduleBackgroundScreenReservation(300);
     },
     onVisibilityChange: visible => {
-      if (!visible && !quickInputRef?.isNativePanelVisible()) { stopScreenRtc(); void nativeVoice?.stop(); }
+      if (!visible && !quickInputRef?.isNativePanelVisible()) { stopActiveScreenCall(); void nativeVoice?.stop(); }
       computerUse?.syncBannerVisibility();
       syncTrayStateRef?.();
     },
@@ -4685,11 +4691,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const form = ev.form === 'collapsed' || ev.form === 'expanded' ? ev.form : 'collapsed';
         quickInput.setNativeForm(form, { focusInput: form === 'expanded' });
         computerUse?.syncBannerVisibility();
-      } else if (ev.action === 'close') {
-        sendCompanionVoiceCommand({ action: 'stop' });
-        void quickInput.hide(undefined, undefined, 'companion').catch(error => log.write('quick-input-native-close', String(error)));
+      } else if (ev.action === 'close' || ev.action === 'doubleEscape' || ev.action === 'stopSession' || ev.action === 'hangup') {
+        const action = ev.action;
+        void quickInput.nativeSessionAction(action, ev.inputFocused === true, () => {
+          if (!screenRtc?.active && computerUse?.controlState().mode === 'control-companion') computerUse.stopTurn();
+          sendCompanionVoiceCommand({ action: 'stop', reserveAfterStop: action === 'hangup' });
+          if (action === 'hangup') {
+            computerUse?.releaseCompanionCapture();
+            void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-hangup', String(error)));
+          }
+        }).catch(error => log.write('quick-input-native-stop', String(error)));
       } else if (ev.action === 'escape') {
-        stopScreenRtc();
+        stopActiveScreenCall();
         if (computerUse?.controlState().mode === 'control-companion') {
           computerUse.stopTurn();
         } else {
@@ -4699,17 +4712,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'togglePlayback' && nativeVoice) {
         if (useScreenRtc() && screenRtc) screenRtc.setSpeaker(!screenRtc.speaker);
         else nativeVoice.setSpeakerEnabled(!nativeVoice.speakerEnabled);
-        quickInput.refreshCompanionState();
-      } else if (ev.action === 'doubleEscape' || ev.action === 'stopSession') {
-        computerUse?.stopTurn();
-        sendCompanionVoiceCommand({ action: 'stop' });
-        void quickInput.hide(undefined, undefined, 'companion').catch(() => {});
-      } else if (ev.action === 'hangup') {
-        computerUse?.releaseCompanionCapture();
-        computerUse?.stopTurn();
-        sendCompanionVoiceCommand({ action: 'stop', reserveAfterStop: true });
-        void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-hangup', String(error)));
-        quickInput.setNativeVoiceTelemetry({ phase: 'inactive', muted: false, activity: 'idle', audioLevel: 0 });
         quickInput.refreshCompanionState();
       } else if (ev.action === 'muteMicrophone' || ev.action === 'unmuteMicrophone') {
         // The connection may have changed while the menu was open.
@@ -4961,6 +4963,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     toggleMain: () => { const owner = focusedMainWindow(); if (owner.isVisible() && owner.isFocused()) owner.hide(); else show(); },
     toggleQuickInput: async () => { const result = await quickInput.toggle({ surface: 'quick-input' }); if (!result.ok) throw new Error(result.error); },
     toggleScreenCompanion: async () => {
+      // 0x1006304b8: registration fallback is not an active-tap consumption.
+      log.write('hotkey-daemon', 'triggered path=accelerator consumed=false');
       if (computerUse?.policy.get().companionEnabled === false) return;
       const nowMs = Date.now();
       if (nowMs - lastCompanionHotkeyHandledAtMs < 180) return;
@@ -4981,7 +4985,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     },
     stopScreenCompanion: async () => {
-      stopScreenRtc();
+      stopActiveScreenCall();
       const stateSnapshot = computerUse?.controlState();
       if (stateSnapshot?.mode === 'control-companion') {
         await computerUse?.stopTurn(stateSnapshot.sessionId);
@@ -6065,15 +6069,32 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (value.phase === 'error') showScreenError();
         },
         trace: (name, data) => log.write('screen-transport', JSON.stringify({ atMs: Date.now(), name, ...data })),
+        onInterrupted: sid => control.endRealtimeControl(sid),
+        // 0x1004e54cc / 0x1004e55a4: make the wait and cancellation path visible.
+        onReconnectWait: (seconds, attempt) => {
+          const zh = (setting('language') || app.getLocale()).startsWith('zh');
+          quickInput.setNativeReplyText(!seconds ? '' : zh
+            ? `${seconds} 秒后第 ${attempt} 次重连，按 Esc 取消。`
+            : `Reconnecting in ${seconds}s (attempt ${attempt}). Escape cancels.`);
+        },
+        onInputIssue: kind => {
+          const zh = (setting('language') || app.getLocale()).startsWith('zh');
+          const notices = {
+            denied: zh ? '当前账号无权使用屏幕协作。' : 'This account cannot use Screen Companion.',
+            reject: zh ? '输入过长，请缩短后重试。' : 'Shorten your input and try again.',
+            limit: zh ? '请求已达上限，请稍后重试。' : 'Request limit reached. Try again later.',
+            conflict: zh ? '任务状态已变化，请重新发送。' : 'Task state changed. Send your request again.',
+          };
+          quickInput.setNativeReplyText(notices[kind]);
+        },
         onCallEnded: (sid, failed, wasActive) => {
-          if (wasActive && !quickInput.isNativePanelVisible()) {
-            control.clearCompanionGuides(sid);
-          }
-          if (!failed && wasActive && !quickInput.isNativePanelVisible()) {
-            scheduleBackgroundScreenReservation(300);
-          } else if (!failed && !wasActive && focusedMainWindow()?.isFocused()) {
-            scheduleBackgroundScreenReservation(500);
-          }
+          if (!wasActive) return;
+          control.endRealtimeControl(sid);
+          const visible = quickInput.isNativePanelVisible();
+          log.write('screen-transport', JSON.stringify({ name: 'call-ended', failed, visible,
+            controlling: control.controlState(sid).mode === 'control-companion' }));
+          // Hide owns scheduling. Expiring an unclaimed offer must not reserve again.
+          if (visible) quickInput.refreshCompanionState();
         },
       });
       early.add(() => screenRtc?.stop());

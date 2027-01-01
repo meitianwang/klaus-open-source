@@ -540,10 +540,21 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   let controlReserved = false;
   let activeStepLabel: string | undefined;
   const userInputEvents: string[] = [];
+  let releases = 0;
+  let commandStops = 0;
+  let finishHide: (() => void) | undefined;
+  let deferHide = false;
   const darwinRuntime = new QuickInputRuntime({
     autoStartCall: () => true,
     interruptSpeech: () => userInputEvents.push('interrupt'),
     onNativeInputStart: () => userInputEvents.push('hide receipt'),
+    onNativeHide: () => { releases++; },
+    onNativeCommandStop: () => { commandStops++; },
+    fastCommand: async ({ text }) => {
+      if (text !== 'stop') return { handled: false };
+      controlReserved = false;
+      return { handled: true, action: 'stop' };
+    },
     platform: 'darwin',
     createWindow: () => {
       electronWindowsCreated += 1;
@@ -570,7 +581,10 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
     savePositionOffset: (mode, offset) => { savedOffsets.push({ mode, offset }); },
     nativePanel: {
       available: true,
-      sync: async args => { nativeSyncCalls.push(args as Record<string, unknown>); },
+      sync: async args => {
+        nativeSyncCalls.push(args as Record<string, unknown>);
+        if (deferHide && args.visible === false) await new Promise<void>(resolve => { finishHide = resolve; });
+      },
       dodgePoint: pt => { dodgedPoints.push(pt); },
     },
     log: () => {},
@@ -659,8 +673,41 @@ h.test('Batch D2: darwin nativePanel owns Screen Companion with 0 Electron Brows
   darwinRuntime.setNativeVoiceTelemetry({ ...listening, audioLevel: 0.25 });
   assertEqual(nativeSyncCalls.at(-1)?.meterOnly, true, 'The compact input receives real microphone levels');
 
-  await darwinRuntime.hide();
-  assertEqual(darwinRuntime.isVisible(), false, 'hide() hides native panel');
+  let stops = 0;
+  await darwinRuntime.nativeSessionAction('stopSession', true, () => { stops++; controlReserved = false; });
+  assertEqual(stops, 1, 'Stop ends work once');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'Stop returns to a visible editor');
+  assertEqual(nativeSyncCalls.at(-1)?.phase, 'idle', 'Stop removes the active voice state');
+  assertEqual(nativeSyncCalls.at(-1)?.focusInput, true, 'Stop restores prior focus');
+  controlReserved = true;
+  darwinRuntime.setNativeVoiceTelemetry(listening);
+  const commandStop = await darwinRuntime.submitNativeText('stop');
+  assertEqual(commandStop.ok, true, 'typed stop is handled locally');
+  assertEqual(commandStops, 1, 'typed stop releases the voice route');
+  assertEqual(releases, 0, 'typed stop does not trigger native hide');
+  assertEqual(darwinRuntime.isNativeComposerExpanded(), true, 'typed stop leaves the editor open');
+  assertEqual(nativeSyncCalls.at(-1)?.phase, 'idle', 'typed stop does not leave a stale voice state');
+  await darwinRuntime.nativeSessionAction('hangup', false, () => { stops++; });
+  assertEqual(nativeSyncCalls.at(-1)?.focusInput, undefined, 'hangup does not steal focus');
+  await darwinRuntime.nativeSessionAction('close', false, () => { stops++; });
+  const afterClose = nativeSyncCalls.length;
+  darwinRuntime.syncFromCompanionControl({ visible: true, phase: 'controlling' });
+  darwinRuntime.setNativeVoiceTelemetry({ ...listening, audioLevel: 0.9 });
+  await darwinRuntime.show({ surface: 'companion', inactive: true });
+  assertEqual(nativeSyncCalls.length, afterClose, 'late control, meter and inactive summon cannot reopen a closed panel');
+  assertEqual(darwinRuntime.isVisible(), false, 'close hides the native panel');
+  await darwinRuntime.show({ surface: 'companion' });
+  assertEqual(darwinRuntime.isVisible(), true, 'an explicit summon clears manual hide');
+  deferHide = true;
+  const beforeHide = releases;
+  const delayedHide = darwinRuntime.nativeSessionAction('close', false, () => { stops++; });
+  assertEqual(releases, beforeHide + 1, 'capture released before the panel animation acknowledges');
+  await darwinRuntime.show({ surface: 'companion' });
+  finishHide?.();
+  await delayedHide;
+  deferHide = false;
+  assertEqual(releases, beforeHide + 1, 'old acknowledgement cannot close a new call');
+  assertEqual(darwinRuntime.isVisible(), true, 'the explicit summon wins over a late hide acknowledgement');
   assertEqual(electronWindowsCreated, 0, 'entire darwin companion lifecycle creates 0 Electron BrowserWindows');
 
   // D2-FIX-07: Single source of truth — main-window control calls syncFromCompanionControl(),

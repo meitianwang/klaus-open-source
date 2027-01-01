@@ -783,7 +783,9 @@ export class StreamingDslExecutor {
   /** Emergency stop for a single response: aborts in-flight action and drops remaining queue. */
   cancelResponse(responseId: string, reason = 'emergency_stop'): boolean {
     const state = this.responses.get(responseId);
-    if (!state || state.cancelled) return false;
+    // Transport completion may precede the final queued action. Only a drained
+    // completed response is immutable (0x1003a18d0).
+    if (!state || state.cancelled || (state.responseCompletedAtMs !== null && state.records.length === state.seenActionIds.size)) return false;
     state.cancelled = true;
     state.buffer = '';
     state.discardingUntilNewline = false;
@@ -795,15 +797,8 @@ export class StreamingDslExecutor {
   /** Emergency stop for all active streaming responses (e.g. Esc key or session end). */
   cancelAll(reason = 'emergency_stop'): number {
     let count = 0;
-    for (const [id, state] of this.responses) {
-      if (!state.cancelled) {
-        state.cancelled = true;
-        state.buffer = '';
-        state.discardingUntilNewline = false;
-        state.controller.abort(new Error(`Streaming DSL cancelled: ${reason}`));
-        this.deps.onStatusChange?.({ phase: 'cancelled', responseId: id, reason });
-        count += 1;
-      }
+    for (const id of this.responses.keys()) {
+      if (this.cancelResponse(id, reason)) count++;
     }
     return count;
   }

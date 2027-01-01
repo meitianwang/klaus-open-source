@@ -628,6 +628,8 @@ h.test('isolated native hotkey daemon + LaunchAgent plist enforces auth, cold-st
     assert(hb1.rejectedAuthCount >= 1, 'daemon must record rejected unauthorized attempt');
     assertEqual(typeof hb1.secureInputActive, 'boolean', 'secureInputActive must be boolean');
     assertEqual(typeof hb1.listenerActive, 'boolean', 'listenerActive must be boolean');
+    assertEqual(hb1.osHotkeyCount, 0, 'tap readiness is not an OS key event');
+    assertEqual(hb1.consumedHotkeyCount, 0, 'registration alone never certifies consumption');
     assert(hb1.listenerBackend.length > 0 && hb1.listenerBackend !== 'uninitialized', `listenerBackend must report real backend, got "${hb1.listenerBackend}"`);
 
     // Atomic state JSON permissions must be 0600 with zero leftover temp files
@@ -640,6 +642,7 @@ h.test('isolated native hotkey daemon + LaunchAgent plist enforces auth, cold-st
     // Live hotkey delivery while host is attached
     const liveTrigger = await supervisor.simulateHotkey({ hotkey: 'Alt+Space' });
     assertEqual(liveTrigger.delivered, true, 'live hotkey must deliver when host attached');
+    assertEqual((await supervisor.heartbeat()).consumedHotkeyCount, 0, 'RPC simulation is not proof of tap interception');
     const waitEvtDeadline = Date.now() + 1500;
     while (triggeredEvents.length === 0 && Date.now() < waitEvtDeadline) await sleep(20);
     assert(triggeredEvents.length >= 1 && triggeredEvents[0]!.coldStart === false, 'host must receive live hotkeyTriggered event');

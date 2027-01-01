@@ -260,7 +260,6 @@ function parsePointArray(raw: unknown): Array<{ x: number; y: number }> {
   for (const item of raw) {
     const pt = point(item);
     if (pt) out.push(pt);
-    if (out.length >= 256) break;
   }
   return out;
 }
@@ -353,7 +352,7 @@ const INK_TOOLS = new Set([
 ]);
 
 const INK_GESTURES = new Set([
-  'stroke', 'hold', 'lift', 'up', 'move', 'down', 'on', 'off', 'copy', 'cut', 'paste',
+  'stroke', 'single', 'hold', 'lift', 'up', 'move', 'down', 'lower', 'on', 'off', 'copy', 'cut', 'paste',
 ]);
 
 const DRAWING_TEXT_STYLE_PX: Record<string, number> = {
@@ -474,7 +473,6 @@ function resolveInkPoints(
       out.push(pt);
       cursor = pt;
     }
-    if (out.length >= 1024) break;
   }
   return { ok: true, points: out, last: cursor };
 }
@@ -502,6 +500,7 @@ export interface InputBoundary {
   accepted: boolean;
   labelsOnly: boolean;
   onProgress(): void;
+  onReady?(): void;
 }
 
 export type ScreenCommandExecuteResult = boolean | {
@@ -573,9 +572,9 @@ export class ScreenCommands {
   private inkSelectionBounds?: { minX: number; minY: number; maxX: number; maxY: number };
   private inkClipboardItems: Row[] = [];
   private readonly inkRenderedItems = new Map<string, Row>();
-  private forceReplaceNextInkWave = true;
-  private userSpokeSinceLastInk = false;
-  private lastInkActivityAtMs = 0;
+  private replaceNextText = true;
+  private spokenSubmission?: string;
+  private readonly previewLayers = new Set<string>();
   private cursorAngleDegrees = 0;
   private liveInkPoints: Array<{ x: number; y: number }> = [];
   private tail = Promise.resolve();
@@ -599,12 +598,7 @@ export class ScreenCommands {
 
   beginInput(boundary?: InputBoundary): void {
     this.interruptPendingForNewInput();
-    for (const id of this.partial.keys()) this.retired.add(id);
-    const hadInk = this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0;
-    this.inkRenderedItems.clear();
-    this.previewInkIds.clear();
-    this.forceReplaceNextInkWave = true;
-    this.userSpokeSinceLastInk = false;
+    this.spokenSubmission = undefined;
     this.boundary = boundary;
     this.cursor = undefined;
     this.lastClick = undefined;
@@ -612,15 +606,49 @@ export class ScreenCommands {
     this.liveInkPoints = [];
     this.reviewBlocked = false;
     this.partial.clear();
-    if (!this.stopped && hadInk) {
-      this.tail = this.tail.then(async () => {
-        if (this.stopped) return;
-        await this.sink.execute(
-          { kind: 'guide', payload: { clear: true }, requiresConfirmation: false, rawLine: 'guide' },
-          new AbortController().signal,
-        ).catch(() => false);
-      });
+  }
+
+  // 0x100af7978 -> 0x100b3d5e0 -> 0x100b288c4: retire tool state, not
+  // raster layers. A paused pen cannot reuse a stale relative origin.
+  private pauseInk(): void {
+    this.inkTools.clear();
+    this.inkSelectionPoints = [];
+    this.inkSelectionBounds = undefined;
+    this.liveInkPoints = [];
+    for (const id of this.previewInkIds) this.cancelPreview(id);
+  }
+
+  private cancelPreview(id: string): void {
+    if (!this.previewInkIds.delete(id)) return;
+    this.tail = this.tail.then(async () => {
+      if (this.stopped) return;
+      await this.discardPreview(id);
+    });
+  }
+
+  private async discardPreview(id: string): Promise<void> {
+    if (!this.previewLayers.delete(id)) return;
+    await this.sink.execute({ kind: 'guide', payload: { cancelPreview: id }, requiresConfirmation: false, rawLine: 'guide' },
+      new AbortController().signal).catch(() => false);
+  }
+
+  private resetBoard(): void {
+    // 0x100b2adac / 0x1003557e8: a board reset also retires held tool state.
+    this.inkRenderedItems.clear();
+    this.inkTextBackground = { mode: 'system' };
+    this.inkTools.clear();
+    this.inkSelectionPoints = [];
+    this.inkSelectionBounds = undefined;
+    this.liveInkPoints = [];
+    this.previewLayers.clear();
+  }
+
+  private commitTextBoundary(): void {
+    if (!this.replaceNextText) return;
+    for (const [id, item] of this.inkRenderedItems) {
+      if (item.shape === 'ink_platter') this.inkRenderedItems.delete(id);
     }
+    this.replaceNextText = false;
   }
 
   /**
@@ -628,6 +656,8 @@ export class ScreenCommands {
    * during user barge-in / steering without tearing down the live WebRTC call.
    */
   interruptPendingForNewInput(): void {
+    this.pauseInk();
+    this.replaceNextText = true;
     for (const controller of this.pending.values()) controller.abort();
     this.pending.clear();
     for (const id of this.partial.keys()) this.retired.add(id);
@@ -651,44 +681,18 @@ export class ScreenCommands {
    * Resets a prior denied-confirmation gate when the user begins a new spoken
    * utterance in an ongoing voice session without clobbering active batches.
    */
-  resetReviewGateOnUserSpeech(speechRms = 0): void {
-    if (!this.confirmation) {
-      this.reviewBlocked = false;
-    }
-    if (
-      speechRms >= 0.015
-      && (this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0)
-      && this.partial.size === 0
-      && this.pending.size === 0
-      && !this.hasActiveDownStroke()
-    ) {
-      this.userSpokeSinceLastInk = true;
-    }
+  resetReviewGateOnUserSpeech(): void {
+    if (!this.confirmation) this.reviewBlocked = false;
   }
 
-  private hasActiveDownStroke(): boolean {
-    for (const slot of this.inkTools.values()) {
-      if (slot.down) return true;
-    }
-    return false;
-  }
-
-  private isAdditiveInkCommand(cmd: Row | undefined): boolean {
-    if (!cmd || normalizeScreenCommandType(cmd.type) !== 'computer.ink') return false;
-    const rawTool = typeof cmd.tool === 'string' ? cmd.tool.trim().toLowerCase() : '';
-    if (!rawTool || rawTool === 'eraser' || rawTool === 'selection') return false;
-    const gesture = typeof cmd.gesture === 'string' ? cmd.gesture.trim().toLowerCase() : '';
-    if (rawTool === 'bg' && (gesture === 'on' || gesture === 'off' || !gesture)) return false;
-    if (gesture === 'move' || gesture === 'lift' || gesture === 'up') return false;
-    return rawTool === 'text1' || rawTool === 'bg' || rawTool.startsWith('pen');
-  }
-
-  private consumeInkWaveReplaceFlag(): boolean {
-    if (!this.forceReplaceNextInkWave) return false;
-    this.forceReplaceNextInkWave = false;
-    this.userSpokeSinceLastInk = false;
-    this.inkRenderedItems.clear();
-    return true;
+  // A submission, not a meter sample or a gap between batches, owns text.
+  acceptSpokenInput(submissionId?: string): void {
+    if (submissionId && submissionId === this.spokenSubmission) return;
+    this.spokenSubmission = submissionId;
+    // 0x10037356c / 0x100b29914: order the boundary with the paint queue.
+    // A previous reply can still be waiting for the native commit receipt.
+    this.tail = this.tail.then(() => { this.replaceNextText = true; });
+    this.resetReviewGateOnUserSpeech();
   }
 
   isReviewBlocked(): boolean {
@@ -791,28 +795,6 @@ export class ScreenCommands {
     if (typeof event.batch_seq !== 'number' || !Number.isSafeInteger(event.batch_seq) || event.batch_seq <= this.lastBatch) return;
     const batchSeq = event.batch_seq;
     this.lastBatch = batchSeq;
-    if (
-      !this.forceReplaceNextInkWave
-      && (this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0)
-      && this.partial.size === 0
-      && this.pending.size === 0
-      && !this.hasActiveDownStroke()
-      && (this.userSpokeSinceLastInk || (this.lastInkActivityAtMs > 0 && Date.now() - this.lastInkActivityAtMs >= 1600))
-    ) {
-      const startsAdditiveInk = event.updates.some((u: unknown) => {
-        const uo = object(u);
-        if (!uo || (uo.op !== 'begin' && uo.op !== 'delta' && uo.op !== 'ready')) return false;
-        const candidate = object(uo.command) ?? object(uo.preview);
-        const mergedCandidate = candidate && uo.command_type && !candidate.type
-          ? { ...candidate, type: uo.command_type }
-          : candidate;
-        return this.isAdditiveInkCommand(mergedCandidate);
-      });
-      if (startsAdditiveInk) {
-        this.forceReplaceNextInkWave = true;
-        this.userSpokeSinceLastInk = false;
-      }
-    }
     for (const raw of event.updates) {
       const update = object(raw);
       const id = update?.command_id;
@@ -831,16 +813,7 @@ export class ScreenCommands {
         this.pending.get(id)?.abort();
         this.seen.add(id);
         if (this.preview === id) this.sink.label('', false);
-        if (this.previewInkIds.delete(id)) {
-          this.inkRenderedItems.delete(id);
-          this.tail = this.tail.then(async () => {
-            if (this.stopped) return;
-            await this.sink.execute(
-              { kind: 'guide', payload: { removeId: id }, requiresConfirmation: false, rawLine: 'guide' },
-              new AbortController().signal,
-            ).catch(() => false);
-          });
-        }
+        this.cancelPreview(id);
         this.emitTrace({ batchSeq, commandId: id, type: priorType ?? updateCmdType ?? 'unknown', op: 'cancelled', status: 'cancelled' });
         continue;
       }
@@ -850,7 +823,9 @@ export class ScreenCommands {
         ? { ...rawCommand, ...(normalizeScreenCommandType(rawCommand.type) ? { type: normalizeScreenCommandType(rawCommand.type) } : {}) }
         : undefined;
       const prior = this.partial.get(id);
-      const previewObj = object(update.preview);
+      // 0x10037356c: an ink preview is distinct from placement metadata.
+      const ink = object(update.ink_preview);
+      const previewObj = ink ? { ...ink, type: 'computer.ink' } : object(update.preview);
       const kind = normalizeScreenCommandType(command?.type ?? updateCmdType ?? prior?.type ?? previewObj?.type);
       if (this.retired.has(id) || this.outdated(event, update) || (this.boundary?.labelsOnly && kind !== 'computer.label')) {
         this.partial.delete(id);
@@ -865,6 +840,8 @@ export class ScreenCommands {
         continue;
       }
       if (!this.partial.has(id) && this.partial.size + this.pending.size >= 128) return this.sink.hangup();
+      const submission = update.submission_id ?? event.submission_id;
+      if (!this.boundary && typeof submission === 'string') this.acceptSpokenInput(submission);
       if (kind !== 'computer.clear' && kind !== 'computer.annotations.clear') this.boundary?.onProgress();
 
       if (update.op === 'begin' || update.op === 'delta') {
@@ -889,7 +866,6 @@ export class ScreenCommands {
             draft.points = [...basePts, ...deltaPts];
           }
         }
-        if (Array.isArray(draft.points) && draft.points.length > 4096) return this.sink.hangup();
         if (typeof update.append === 'string' && (!update.field || update.field === 'text')) {
           draft.text = String(draft.text ?? '') + update.append;
         }
@@ -925,6 +901,9 @@ export class ScreenCommands {
         continue;
       }
 
+      // 0x10037b4bc / 0x10037b58c: retire the replayable input only
+      // after the picture and receipt fences accept a ready command.
+      this.boundary?.onReady?.();
       if (readyType === 'computer.clear') {
         this.preview = undefined;
         this.sink.label('', false);
@@ -969,23 +948,7 @@ export class ScreenCommands {
       }
 
       if (readyType === 'computer.stop') {
-        // Reference stop aborts in-flight actions in the active batch and releases
-        // synthetic held inputs while keeping the live WebRTC call open.
-        for (const controller of this.pending.values()) controller.abort();
-        this.pending.clear();
-        this.partial.clear();
-        this.confirmation = undefined;
-        this.reviewBlocked = false;
-        const hadHeldInputs = this.heldKeys.size > 0 || this.heldButtons.size > 0;
-        this.clearAllHeldState();
-        if (hadHeldInputs) {
-          this.tail = this.tail.then(async () => {
-            await this.sink.execute(
-              { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
-              new AbortController().signal,
-            ).catch(() => false);
-          });
-        }
+        this.interruptPendingForNewInput();
         this.receipt(id, 'succeeded');
         this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'succeeded', durationMs: 0 });
         continue;
@@ -1127,6 +1090,7 @@ export class ScreenCommands {
             failureReason = 'aborted';
             break;
           }
+          if (action.kind === 'guide' && this.previewLayers.has(id)) action.payload.finishPreview = id;
           const execRes = await this.sink.execute(action, controller.signal).catch((err: unknown) => ({
             ok: false,
             reason: err instanceof Error ? err.message.slice(0, 160) : 'execute_threw',
@@ -1183,21 +1147,7 @@ export class ScreenCommands {
         }
 
         // Apply post-execution state transitions only after native execution succeeds.
-        if (translated.actions.some(a =>
-          a.kind !== 'guide'
-          && a.kind !== 'canvas'
-          && a.kind !== 'inspect'
-          && a.kind !== 'task'
-          && a.kind !== 'pointer_angle'
-          && a.kind !== 'move'
-          && a.kind !== 'wait'
-          && a.kind !== 'release_held'
-          && a.kind !== 'mouse_up'
-          && a.kind !== 'key_up'
-          && a.kind !== 'confirm')) {
-          this.inkRenderedItems.clear();
-          this.previewInkIds.clear();
-        }
+        if (translated.actions.some(action => action.kind === 'guide')) this.previewLayers.delete(id);
         translated.onCommit?.();
         if (readyType === 'computer.label' && 'at' in ready) {
           this.sink.send({ type: 'computer.label.updated', event_id: randomUUID(), command_id: id });
@@ -1218,6 +1168,7 @@ export class ScreenCommands {
           ...(translated.textBytes !== undefined ? { textBytes: translated.textBytes } : {}),
         });
       } finally {
+        if (this.previewLayers.has(id) && !this.stopped) await this.discardPreview(id);
         this.pending.delete(id);
       }
     });
@@ -1240,7 +1191,6 @@ export class ScreenCommands {
   private dispatchStreamingInkPreview(id: string, draft: Row): void {
     const rawTool = typeof draft.tool === 'string' ? draft.tool.trim().toLowerCase() : '';
     if (!rawTool || !INK_TOOLS.has(rawTool)) return;
-    this.lastInkActivityAtMs = Date.now();
     const slot = this.getInkToolSlot(rawTool);
     const normColor = normalizeInkColor(draft.color);
     const color = (normColor.ok && normColor.hex) ? normColor.hex : slot.color;
@@ -1266,14 +1216,10 @@ export class ScreenCommands {
         backgroundMode: bg.mode,
         ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
       };
-      const replace = this.consumeInkWaveReplaceFlag();
       this.previewInkIds.add(id);
       this.tail = this.tail.then(async () => {
         if (this.stopped || !this.previewInkIds.has(id)) return;
-        await this.sink.execute(
-          { kind: 'guide', payload: { items: [previewItem], ...(replace ? { replace: true } : {}) }, requiresConfirmation: false, rawLine: 'guide' },
-          new AbortController().signal,
-        ).catch(() => false);
+        await this.presentPreview(id, previewItem);
       });
       return;
     }
@@ -1311,11 +1257,17 @@ export class ScreenCommands {
       this.previewInkIds.add(id);
       this.tail = this.tail.then(async () => {
         if (this.stopped || !this.previewInkIds.has(id)) return;
-        await this.sink.execute(
-          { kind: 'guide', payload: { items: [previewItem] }, requiresConfirmation: false, rawLine: 'guide' },
-          new AbortController().signal,
-        ).catch(() => false);
+        await this.presentPreview(id, previewItem);
       });
+    }
+  }
+
+  private async presentPreview(id: string, item: Row): Promise<void> {
+    const replaceText = item.shape === 'ink_platter' && this.replaceNextText;
+    const result = await this.sink.execute({ kind: 'guide', payload: { previewId: id, items: [item], ...(replaceText ? { replaceText } : {}) },
+      requiresConfirmation: false, rawLine: 'guide' }, new AbortController().signal).catch(() => false);
+    if (typeof result === 'boolean' ? result : result.ok) {
+      this.previewLayers.add(id);
     }
   }
 
@@ -1336,7 +1288,8 @@ export class ScreenCommands {
     if (!INK_GESTURES.has(rawGesture)) {
       return { ok: false, status: 'failed', code: 'invalid_command', reason: 'unknown_ink_gesture' };
     }
-    const gesture = rawGesture === 'up' ? 'lift' : rawGesture;
+    // 0x100e80944: single, hold, lift, move and lower are separate phases.
+    const gesture = rawGesture === 'up' ? 'lift' : rawGesture === 'lower' ? 'down' : rawGesture;
 
     if (command.text !== undefined && rawTool !== 'text1') {
       return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_text_only_on_text1' };
@@ -1463,14 +1416,13 @@ export class ScreenCommands {
         backgroundMode: bg.mode,
         ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
       };
-      const replace = this.consumeInkWaveReplaceFlag();
       const textBytes = Buffer.byteLength(text, 'utf8');
       return {
         ok: true,
-        actions: [mk('guide', { items: [item], ...(replace ? { replace: true } : {}) })],
+        actions: [mk('guide', { items: [item], ...(this.replaceNextText ? { replaceText: true } : {}) })],
         textBytes,
         onCommit: () => {
-          this.lastInkActivityAtMs = Date.now();
+          this.commitTextBoundary();
           slot.position = anchor;
           if (explicitHex) slot.color = explicitHex;
           if (nextSize !== undefined) slot.size = nextSize;
@@ -1641,9 +1593,12 @@ export class ScreenCommands {
           },
         };
       }
+      // 0x100b29d58: eraser motion includes the previous held endpoint.
+      const path = slot.down && slot.position && ptsRes.points.length
+        ? [slot.position, ...ptsRes.points] : ptsRes.points;
       if (gesture === 'lift') {
-        const actions = ptsRes.points.length > 0
-          ? [mk('guide', { erasePoints: ptsRes.points, eraseRadius: nextSize ?? slot.size ?? 28 })]
+        const actions = path.length > 0
+          ? [mk('guide', { erasePoints: path, eraseRadius: nextSize ?? slot.size ?? 28 })]
           : [];
         return {
           ok: true,
@@ -1659,12 +1614,11 @@ export class ScreenCommands {
           ok: true,
           actions: [mk('guide', { clear: true })],
           onCommit: () => {
-            this.inkRenderedItems.clear();
-            slot.down = false;
+            this.resetBoard();
           },
         };
       }
-      const erasePts = ptsRes.points.length > 0 ? ptsRes.points : (slot.position ? [slot.position] : []);
+      const erasePts = path.length > 0 ? path : (slot.position ? [slot.position] : []);
       if (erasePts.length === 0) {
         return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_eraser_points' };
       }
@@ -1785,19 +1739,17 @@ export class ScreenCommands {
         width: effectiveWidth,
         ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
       };
-    const replace = this.consumeInkWaveReplaceFlag();
     return {
       ok: true,
-      actions: [mk('guide', { items: [item], ...(replace ? { replace: true } : {}) })],
+      actions: [mk('guide', { items: [item] })],
       onCommit: () => {
-        this.lastInkActivityAtMs = Date.now();
         slot.position = ptsRes.last ?? combinedPts[combinedPts.length - 1];
         slot.color = effectiveColor;
         slot.size = effectiveWidth;
         if (nextSpeed !== undefined) slot.speed = nextSpeed;
         slot.down = keepDown;
         slot.strokeId = keepDown ? strokeId : undefined;
-        slot.strokePoints = keepDown ? combinedPts.slice(-1024) : [];
+        slot.strokePoints = keepDown ? combinedPts : [];
         this.inkRenderedItems.set(strokeId, item);
       },
     };
@@ -2362,9 +2314,9 @@ export class ScreenCommands {
         const rawEvt = typeof (command.eventType ?? command.event_type ?? command.phase ?? command.action) === 'string'
           ? String(command.eventType ?? command.event_type ?? command.phase ?? command.action).toLowerCase()
           : '';
-        if (rawEvt === 'clear' || rawEvt === 'cancel' || command.clear === true) {
-          this.liveInkPoints = [];
-          return { ok: true, actions: [mk('guide', { clear: true })] };
+        if (rawEvt === 'cancel') return { ok: true, actions: [], onCommit: () => this.pauseInk() };
+        if (rawEvt === 'clear' || command.clear === true) {
+          return { ok: true, actions: [mk('guide', { clear: true })], onCommit: () => this.resetBoard() };
         }
 
         const items: Row[] = [];
@@ -2409,9 +2361,7 @@ export class ScreenCommands {
               ? command.marks
               : (Array.isArray(command.shapes) ? command.shapes : undefined)));
         if (rawStrokes) {
-          if (rawStrokes.length === 0) {
-            return { ok: true, actions: [mk('guide', { clear: true })] };
-          }
+          if (!rawStrokes.length) return { ok: true, actions: [] };
           for (const rawStroke of rawStrokes) {
             const strokeObj = object(rawStroke);
             const pts = parsePointArray(strokeObj ? (strokeObj.points ?? strokeObj.path) : rawStroke);
@@ -2447,7 +2397,6 @@ export class ScreenCommands {
             if (this.liveInkPoints.length > 0) pushPointsAsItem([...this.liveInkPoints]);
           } else if (rawEvt === 'move' || rawEvt === 'append' || rawEvt === 'update') {
             if (eventPt) this.liveInkPoints.push(eventPt);
-            if (this.liveInkPoints.length > 256) this.liveInkPoints.shift();
             if (this.liveInkPoints.length > 0) pushPointsAsItem([...this.liveInkPoints]);
           } else if (rawEvt === 'end' || rawEvt === 'up' || rawEvt === 'finish') {
             if (eventPt) this.liveInkPoints.push(eventPt);
@@ -2529,9 +2478,7 @@ export class ScreenCommands {
           ok: true,
           actions: [mk('guide', { clear: true })],
           onCommit: () => {
-            this.inkRenderedItems.clear();
-            this.inkSelectionPoints = [];
-            this.inkSelectionBounds = undefined;
+            this.resetBoard();
           },
         };
       }

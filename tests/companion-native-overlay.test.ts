@@ -925,6 +925,15 @@ h.test('Liquid-glass ink_platter renders NSGlassEffectView, hollow top-left anch
   let seq = 1;
   try {
     await native.initialize();
+    const path = Array.from({ length: 1400 }, (_, i) => ({ x: 100 + i * 0.3, y: 100 + i % 32 }));
+    const geometry = await native.request(req('overlayGuide', {
+      visible: true, items: [
+        { kind: 'stroke', points: path },
+        { kind: 'erase', points: [{ x: 250, y: 100 }, { x: 250, y: 130 }], width: 8 },
+        { kind: 'stroke', points: [{ x: 250, y: 90 }, { x: 250, y: 140 }] },
+      ],
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(geometry.segmentCount, path.length + 1, 'all stroke segments, the eraser and later ink reach the GPU');
     const inkCollideRes = await native.request(req('overlayGuide', {
       visible: true,
       theme: 'light',

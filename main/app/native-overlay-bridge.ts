@@ -84,7 +84,8 @@ export class NativeOverlayBridge {
       }, AbortSignal.timeout(timeoutMs));
       return (result && typeof result === 'object' && !Array.isArray(result)) ? result as Row : null;
     } catch (error) {
-      this.log?.(`native overlay ${method} failed: ${String(error)}`);
+      this.log?.(method === 'overlayGuide' ? 'native overlay overlayGuide failed: native_render_failed'
+        : `native overlay ${method} failed: ${String(error)}`);
       return null;
     }
   }

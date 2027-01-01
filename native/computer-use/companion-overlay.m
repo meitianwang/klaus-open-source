@@ -388,6 +388,7 @@ static CGPoint TopLeftPointFromScreenPoint(NSPoint cocoaPt) {
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> haloPipeline;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> motionBlurPipeline;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> inkTrailPipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> inkErasePipeline;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> receiptCardPipeline;
 @property(nonatomic, copy, nullable) NSString *compileError;
 @property(nonatomic, assign) BOOL ready;
@@ -432,6 +433,10 @@ static KlausMetalRegistry *loadedMetal;
     desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    if ([fName isEqualToString:@"inkEraseFragment"]) {
+        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorZero;
+        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    }
     return [self.device newRenderPipelineStateWithDescriptor:desc error:errorOut];
 }
 
@@ -453,7 +458,7 @@ static KlausMetalRegistry *loadedMetal;
 
 - (BOOL)buildAllPipelines {
     if (!self.device) return NO;
-    if (self.queue && self.haloPipeline && self.motionBlurPipeline && self.inkTrailPipeline && self.receiptCardPipeline) {
+    if (self.queue && self.haloPipeline && self.motionBlurPipeline && self.inkTrailPipeline && self.inkErasePipeline && self.receiptCardPipeline) {
         return YES;
     }
     @autoreleasepool {
@@ -483,7 +488,8 @@ static KlausMetalRegistry *loadedMetal;
         self.motionBlurPipeline = [self buildPipelineWithVertex:@"motionBlurVertex" fragment:@"motionBlurFragment" error:&err];
         if (!self.motionBlurPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
         self.inkTrailPipeline = [self buildPipelineWithVertex:@"inkTrailVertex" fragment:@"inkTrailFragment" error:&err];
-        if (!self.inkTrailPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
+        self.inkErasePipeline = [self buildPipelineWithVertex:@"inkTrailVertex" fragment:@"inkEraseFragment" error:&err];
+        if (!self.inkTrailPipeline || !self.inkErasePipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
         self.receiptCardPipeline = [self buildPipelineWithVertex:@"receiptCardVertex" fragment:@"receiptCardFragment" error:&err];
         if (!self.receiptCardPipeline) { self.compileError = err.localizedDescription; self.library = nil; return NO; }
         self.library = nil;
@@ -503,6 +509,7 @@ static KlausMetalRegistry *loadedMetal;
         self.haloPipeline = nil;
         self.motionBlurPipeline = nil;
         self.inkTrailPipeline = nil;
+        self.inkErasePipeline = nil;
         self.receiptCardPipeline = nil;
         self.library = nil;
         // Reuse the bounded queue across quick hide/show cycles. No command
@@ -686,6 +693,7 @@ static KlausMetalRegistry *loadedMetal;
             [self encodeIntoCommandBuffer:cmd texture:_singleTexture width:w height:h];
             [cmd commit];
             [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) return;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             self.layer.contentsScale = scale;
@@ -1044,6 +1052,7 @@ static BOOL DrawHeaderStrip(IOSurfaceRef surface, const KlausHaloUniforms *u) {
 @property(nonatomic, assign) BOOL darkTheme;
 @property(nonatomic, assign) BOOL reducedMotion;
 @property(nonatomic, strong) NSMutableData *segmentsBuffer;
+@property(nonatomic, assign) BOOL encoded;
 @property(nonatomic, assign) NSUInteger segmentCount;
 @property(nonatomic, strong, nullable) id<MTLBuffer> gpuSegmentBuffer;
 @end
@@ -1059,26 +1068,26 @@ static BOOL DrawHeaderStrip(IOSurfaceRef surface, const KlausHaloUniforms *u) {
 
 - (void)encodeIntoCommandBuffer:(id<MTLCommandBuffer>)cmd texture:(id<MTLTexture>)texture width:(NSUInteger)w height:(NSUInteger)h {
     KlausMetalRegistry *reg = [KlausMetalRegistry shared];
-    if (!reg.inkTrailPipeline) return;
+    self.encoded = NO;
+    if (!reg.inkTrailPipeline || !reg.inkErasePipeline) return;
     KlausInkUniforms u;
     memset(&u, 0, sizeof(u));
     u.resolution = simd_make_float2((float)self.bounds.size.width, (float)self.bounds.size.height);
     u.time = self.timeSec;
-    NSUInteger count = MIN(self.segmentCount, (NSUInteger)256);
+    NSUInteger count = self.segmentCount;
     u.segmentCount = (float)count;
     u.reducedMotion = self.reducedMotion ? 1.0f : 0.0f;
     u.darkTheme = self.darkTheme ? 1.0f : 0.0f;
 
-    NSUInteger maxBytes = 256 * sizeof(KlausInkSegmentGPU);
-    if (!self.gpuSegmentBuffer) {
-        self.gpuSegmentBuffer = [reg.device newBufferWithLength:maxBytes options:MTLResourceStorageModeShared];
+    // 0x100b288c4 / 0x100b29914: keep all committed geometry, in layer order.
+    if (count > reg.device.maxBufferLength / sizeof(KlausInkSegmentGPU)) return;
+    NSUInteger bytes = count * sizeof(KlausInkSegmentGPU);
+    if (bytes != self.segmentsBuffer.length) return;
+    if (bytes > self.gpuSegmentBuffer.length) {
+        self.gpuSegmentBuffer = [reg.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!self.gpuSegmentBuffer) return;
     }
-    if (!self.gpuSegmentBuffer) return;
-    if (count > 0 && self.segmentsBuffer.length >= count * sizeof(KlausInkSegmentGPU)) {
-        memcpy(self.gpuSegmentBuffer.contents, self.segmentsBuffer.bytes, count * sizeof(KlausInkSegmentGPU));
-    } else {
-        memset(self.gpuSegmentBuffer.contents, 0, sizeof(KlausInkSegmentGPU));
-    }
+    if (bytes) memcpy(self.gpuSegmentBuffer.contents, self.segmentsBuffer.bytes, bytes);
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = texture;
@@ -1086,11 +1095,24 @@ static BOOL DrawHeaderStrip(IOSurfaceRef surface, const KlausHaloUniforms *u) {
     rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
     rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    [enc setRenderPipelineState:reg.inkTrailPipeline];
-    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-    [enc setFragmentBuffer:self.gpuSegmentBuffer offset:0 atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    if (!enc) return;
+    if (count > 0) {
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setVertexBuffer:self.gpuSegmentBuffer offset:0 atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBuffer:self.gpuSegmentBuffer offset:0 atIndex:1];
+        const KlausInkSegmentGPU *segments = self.segmentsBuffer.bytes;
+        for (NSUInteger i = 0; i < count;) {
+            BOOL erase = segments[i].kind >= 4.0f;
+            NSUInteger end = i + 1;
+            while (end < count && (segments[end].kind >= 4.0f) == erase) end++;
+            [enc setRenderPipelineState:erase ? reg.inkErasePipeline : reg.inkTrailPipeline];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end-i baseInstance:i];
+            i = end;
+        }
+    }
     [enc endEncoding];
+    self.encoded = YES;
     (void)w; (void)h;
 }
 @end
@@ -3570,8 +3592,9 @@ static NSPoint DockAnchor(NSScreen *screen) {
 
 - (void)onIslandStopClicked:(id)sender {
     (void)sender;
-    NSString *action = @"stopSession";
-    EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": action});
+    // 0x10016a960 / 0x1003a1b04: sample focus before the stop transition.
+    EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": @"stopSession",
+                       @"inputFocused": @(self.islandTextField.inputFocused)});
 }
 
 - (void)onIslandCloseClicked:(id)sender {
@@ -4128,7 +4151,8 @@ static NSPoint DockAnchor(NSScreen *screen) {
             return @{@"ok": hit == self.islandHaloView ? @YES : @NO, @"height": @(NSHeight(bounds))};
         }
         if ([act isEqualToString:@"pause"] || [act isEqualToString:@"resume"]) [self onIslandPauseClicked:nil];
-        else if ([act isEqualToString:@"stop"] || [act isEqualToString:@"hangup"]) [self onIslandStopClicked:self.islandStopBtn];
+        else if ([act isEqualToString:@"stop"]) [self onIslandStopClicked:self.islandStopBtn];
+        else if ([act isEqualToString:@"hangup"]) EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"companionIsland", @"action": @"hangup"});
         else if ([act isEqualToString:@"toggleMute"]) [self onIslandMicClicked:self.islandMicBtn];
         else if ([act isEqualToString:@"close"]) [self onIslandCloseClicked:self.islandCloseBtn];
         else if ([act isEqualToString:@"send"]) [self onIslandSendClicked:nil];
@@ -5142,9 +5166,22 @@ static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *plac
         float opacity = [item[@"opacity"] isKindOfClass:NSNumber.class] ? [item[@"opacity"] floatValue] : 0.95f;
         float fade = [item[@"fade"] isKindOfClass:NSNumber.class] ? [item[@"fade"] floatValue] : 1.0f;
 
-        if ([kind isEqualToString:@"stroke"] || [kind isEqualToString:@"arrow"]) {
+        if ([kind isEqualToString:@"erase"] || [kind isEqualToString:@"eraseRect"]) {
+            // 0x100b29d58: masks do not enlarge the drawable or affect later layers.
+            NSArray *pts = item[@"points"];
+            for (NSUInteger i = pts.count == 1 ? 0 : 1; i < pts.count; i++) {
+                NSDictionary *a = pts[i ? i - 1 : 0], *b = pts[i];
+                KlausInkSegmentGPU seg = {0};
+                seg.p0 = simd_make_float2([a[@"x"] floatValue], [a[@"y"] floatValue]);
+                seg.p1 = simd_make_float2([b[@"x"] floatValue], [b[@"y"] floatValue]);
+                seg.width = width;
+                seg.kind = [kind isEqualToString:@"erase"] ? 4.0f : 5.0f;
+                [rawSegData appendBytes:&seg length:sizeof(seg)];
+                segCount++;
+            }
+        } else if ([kind isEqualToString:@"stroke"] || [kind isEqualToString:@"arrow"]) {
             NSArray *pts = [item[@"points"] isKindOfClass:NSArray.class] ? item[@"points"] : @[];
-            for (NSUInteger i = 1; i < pts.count && segCount < 256; i++) {
+            for (NSUInteger i = 1; i < pts.count; i++) {
                 NSDictionary *a = [pts[i - 1] isKindOfClass:NSDictionary.class] ? pts[i - 1] : nil;
                 NSDictionary *b = [pts[i] isKindOfClass:NSDictionary.class] ? pts[i] : nil;
                 if (!a || !b) continue;
@@ -5161,7 +5198,7 @@ static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *plac
                 includePt(seg.p1.x, seg.p1.y);
                 segCount++;
             }
-            if ([kind isEqualToString:@"arrow"] && pts.count >= 2 && segCount + 2 <= 256) {
+            if ([kind isEqualToString:@"arrow"] && pts.count >= 2) {
                 NSDictionary *a = pts[pts.count - 2];
                 NSDictionary *b = pts[pts.count - 1];
                 simd_float2 p0 = simd_make_float2([a[@"x"] floatValue], [a[@"y"] floatValue]);
@@ -5179,7 +5216,7 @@ static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *plac
                 includePt(wing2.p1.x, wing2.p1.y);
                 segCount += 2;
             }
-        } else if ([kind isEqualToString:@"ring"] && segCount < 256) {
+        } else if ([kind isEqualToString:@"ring"]) {
             float rx = [item[@"x"] floatValue];
             float ry = [item[@"y"] floatValue];
             float rad = [item[@"radius"] isKindOfClass:NSNumber.class] ? [item[@"radius"] floatValue] : 28.0f;
@@ -5195,7 +5232,7 @@ static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *plac
             includePt(rx - rad, ry - rad);
             includePt(rx + rad, ry + rad);
             segCount++;
-        } else if (([kind isEqualToString:@"box"] || [kind isEqualToString:@"marker"]) && segCount < 256) {
+        } else if (([kind isEqualToString:@"box"] || [kind isEqualToString:@"marker"])) {
             float x = [item[@"x"] floatValue];
             float y = [item[@"y"] floatValue];
             float bw = [item[@"width"] isKindOfClass:NSNumber.class] ? [item[@"width"] floatValue] : 160.0f;
@@ -5846,7 +5883,11 @@ static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *plac
     } else {
         [self stopGuideHoverMonitors];
     }
+    NSUInteger previousFrame = self.guideInkView.framesRendered;
     [self.guideInkView drawNow];
+    if (!self.guideInkView.encoded || self.guideInkView.framesRendered == previousFrame) {
+        return @{@"ok": @NO, @"error": @"guide_render_failed"};
+    }
     [self updateDisplayLinkState];
 
     return @{
@@ -6624,6 +6665,11 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     } mutableCopy];
     NSDictionary *bounds = self.islandActive ? [self islandVisibleBoundsTopLeft] : nil;
     if (bounds) st[@"islandBounds"] = bounds;
+    if (self.islandActive) {
+        st[@"islandPhase"] = self.islandPhase ?: @"idle";
+        st[@"stopVisible"] = self.islandStopBtn.hidden ? @NO : @YES;
+        st[@"inputFocused"] = @(self.islandTextField.inputFocused);
+    }
     return st;
 }
 

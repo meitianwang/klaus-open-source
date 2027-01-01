@@ -1,0 +1,86 @@
+{
+  "note": "Keep the transport open for input-local size and limit failures. A task conflict retires the stale stream without resending rejected work. Only a matching unavailable service error is deferred until shutdown. A fresh ticket cannot replay desktop effects.",
+  "errors": [
+    {
+      "code": "input_too_large",
+      "disposition": "reject"
+    },
+    {
+      "code": "rate_limit_exceeded",
+      "disposition": "limit"
+    },
+    {
+      "code": "model_busy",
+      "type": "service_unavailable_error",
+      "disposition": "defer"
+    },
+    {
+      "code": "internal_error",
+      "type": "service_unavailable_error",
+      "disposition": "defer"
+    },
+    {
+      "code": "internal_error",
+      "type": "server_error",
+      "disposition": "continue"
+    },
+    {
+      "code": "model_busy",
+      "disposition": "continue"
+    },
+    {
+      "code": "forbidden",
+      "disposition": "denied"
+    },
+    {
+      "code": "history_checkpoint_failed",
+      "disposition": "resync"
+    },
+    {
+      "code": "history_writer_fenced",
+      "disposition": "resync"
+    },
+    {
+      "code": "history_store_unavailable",
+      "disposition": "resync"
+    },
+    {
+      "code": "history_unavailable",
+      "disposition": "resync"
+    },
+    {
+      "code": "state_resync_required",
+      "disposition": "resync"
+    },
+    {
+      "code": "task_state_conflict",
+      "disposition": "conflict"
+    },
+    {
+      "code": "ignored",
+      "disposition": "continue"
+    }
+  ],
+  "closures": {
+    "client_closed": "close",
+    "expired": "reconnect",
+    "server_closed": "reconnect",
+    "protocol_error": "protocol"
+  },
+  "retryMs": [
+    1000,
+    2000,
+    4000,
+    8000,
+    10000,
+    10000
+  ],
+  "ink": {
+    "strokePoints": 1400,
+    "layerCount": 64,
+    "gapsMs": [
+      2250,
+      7050
+    ]
+  }
+}
