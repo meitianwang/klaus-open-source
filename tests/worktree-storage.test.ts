@@ -523,3 +523,118 @@ if (process.platform === 'win32') test('ntfs directory junctions inside a manage
     equal(await exists(join(direct.path, '.git')), true);
   } finally { await f.close(); }
 });
+
+test('snapshot compression runs outside the repository mutation lock and excludes rebuildable ignored directories while preserving user files', async () => {
+  let releaseCompression!: () => void;
+  const compressionGate = new Promise<void>(resolve => { releaseCompression = resolve; });
+  let compressionEntered = false;
+  let capturedExcluded = new Set<string>();
+  const timeline: string[] = [];
+
+  const f = await fixture({
+    beforeCompress: async (_worktreePath, excluded) => {
+      capturedExcluded = new Set(excluded);
+      compressionEntered = true;
+      timeline.push('compression:paused');
+      await compressionGate;
+      timeline.push('compression:resumed');
+    },
+  });
+  try {
+    await writeFile(join(f.repo, '.gitignore'), [
+      'node_modules/',
+      'target/',
+      'dist/',
+      '.env.local',
+      'ignored.txt',
+      '',
+    ].join('\n'));
+    await mkdir(join(f.repo, 'src'), { recursive: true });
+    await writeFile(join(f.repo, 'src', 'lib.ts'), 'export const version = 1;\n');
+    await mkdir(join(f.repo, 'tracked-dist', 'dist'), { recursive: true });
+    await writeFile(join(f.repo, 'tracked-dist', 'dist', 'manifest.json'), '{"v":1}\n');
+    await f.command(['add', '.gitignore', 'src/lib.ts']);
+    await f.command(['add', '-f', 'tracked-dist/dist/manifest.json']);
+    await f.command(['commit', '-m', 'add gitignore and tracked dist file']);
+
+    const owned = await f.create('off-lock-and-pruned');
+    f.setRows([{ id: 'owner-off-lock', cwd: owned.path }]);
+
+    // Populate rebuildable ignored directories that should be skipped by snapshot compression.
+    await mkdir(join(owned.path, 'node_modules', 'heavy-pkg'), { recursive: true });
+    await writeFile(join(owned.path, 'node_modules', 'heavy-pkg', 'index.js'), 'x'.repeat(256 * 1024));
+    await mkdir(join(owned.path, 'crates', 'engine', 'target', 'debug'), { recursive: true });
+    await writeFile(join(owned.path, 'crates', 'engine', 'target', 'debug', 'libengine.rlib'), 'y'.repeat(256 * 1024));
+    await mkdir(join(owned.path, 'packages', 'ui', 'dist'), { recursive: true });
+    await writeFile(join(owned.path, 'packages', 'ui', 'dist', 'bundle.js'), 'z'.repeat(128 * 1024));
+
+    // Populate user changes that MUST be preserved: unstaged tracked edits, staged new file,
+    // dirty tracked file inside a `dist/` folder, unignored untracked source, and valuable non-build ignored files.
+    await writeFile(join(owned.path, 'src', 'lib.ts'), 'export const version = 2;\n');
+    await writeFile(join(owned.path, 'tracked-dist', 'dist', 'manifest.json'), '{"v":2,"dirty":true}\n');
+    await writeFile(join(owned.path, 'src', 'staged.ts'), 'export const staged = true;\n');
+    await f.command(['add', 'src/staged.ts'], owned.path);
+    await writeFile(join(owned.path, 'src', 'untracked.ts'), 'export const draft = 42;\n');
+    await writeFile(join(owned.path, '.env.local'), 'LOCAL_FEATURE_FLAG=enabled\n');
+    await writeFile(join(owned.path, 'ignored.txt'), 'local scratch notes\n');
+
+    const deletion = f.service.deleteManaged(owned.path);
+    while (!compressionEntered) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+
+    // Foreground repository mutations and new worktree creations must NOT block while compression is in flight.
+    const foregroundMutation = await f.git.withRepositoryMutation(f.repo, async () => {
+      timeline.push('foreground:mutation');
+      return { ok: true };
+    });
+    deepEqual(foregroundMutation, { ok: true });
+    const foregroundWorktree = await f.create('foreground-unblocked');
+    timeline.push('foreground:worktree-created');
+    equal(await exists(join(foregroundWorktree.path, '.git')), true);
+    deepEqual(timeline, ['compression:paused', 'foreground:mutation', 'foreground:worktree-created']);
+
+    releaseCompression();
+    deepEqual(await deletion, { ok: true });
+    equal(await exists(owned.path), false);
+    const stagingLeftovers = await readdir(join(f.configRoot, 'worktree-staging')).catch(() => [] as string[]);
+    deepEqual(stagingLeftovers, []);
+
+    ok(capturedExcluded.has('node_modules'));
+    ok(capturedExcluded.has('crates/engine/target'));
+    ok(capturedExcluded.has('packages/ui/dist'));
+    equal(capturedExcluded.has('tracked-dist/dist'), false);
+
+    const rows = withSettingsDb(f.configRoot, db => db.prepare('SELECT state, record FROM managed_worktree_snapshots ORDER BY created_at DESC').all());
+    equal(rows[0]?.state, 'complete');
+    const saved = JSON.parse(String(rows[0]?.record)) as { id: string };
+    const manifest = JSON.parse(
+      await readFile(join(f.configRoot, 'worktree-snapshots', saved.id, 'files.json'), 'utf8'),
+    ) as { entries: Array<{ path: string; type: string }> };
+    const recordedPaths = manifest.entries.map(entry => entry.path);
+    equal(recordedPaths.some(item => item === 'node_modules' || item.startsWith('node_modules/')), false);
+    equal(recordedPaths.some(item => item === 'crates/engine/target' || item.startsWith('crates/engine/target/')), false);
+    equal(recordedPaths.some(item => item === 'packages/ui/dist' || item.startsWith('packages/ui/dist/')), false);
+    ok(recordedPaths.includes('tracked-dist/dist/manifest.json'));
+    ok(recordedPaths.includes('src/lib.ts'));
+    ok(recordedPaths.includes('src/staged.ts'));
+    ok(recordedPaths.includes('src/untracked.ts'));
+    ok(recordedPaths.includes('.env.local'));
+    ok(recordedPaths.includes('ignored.txt'));
+
+    deepEqual(await f.service.restore(owned.path), { ok: true, path: owned.path });
+    equal(await readFile(join(owned.path, 'src', 'lib.ts'), 'utf8'), 'export const version = 2;\n');
+    equal(await readFile(join(owned.path, 'tracked-dist', 'dist', 'manifest.json'), 'utf8'), '{"v":2,"dirty":true}\n');
+    equal(await readFile(join(owned.path, 'src', 'staged.ts'), 'utf8'), 'export const staged = true;\n');
+    equal(await f.command(['diff', '--cached', '--name-only'], owned.path), 'src/staged.ts');
+    equal(await readFile(join(owned.path, 'src', 'untracked.ts'), 'utf8'), 'export const draft = 42;\n');
+    equal(await readFile(join(owned.path, '.env.local'), 'utf8'), 'LOCAL_FEATURE_FLAG=enabled\n');
+    equal(await readFile(join(owned.path, 'ignored.txt'), 'utf8'), 'local scratch notes\n');
+    equal(await exists(join(owned.path, 'node_modules')), false);
+    equal(await exists(join(owned.path, 'crates', 'engine', 'target')), false);
+    equal(await exists(join(owned.path, 'packages', 'ui', 'dist')), false);
+  } finally {
+    releaseCompression();
+    await f.close();
+  }
+});

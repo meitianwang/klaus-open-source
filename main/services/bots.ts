@@ -1847,9 +1847,17 @@ export class BotsService {
     return join(this.botsRoot(), STANDING_APPROVALS_FILENAME);
   }
 
-  registerPendingWorkerSession(botId: string, threadId: string, title?: string): void {
+  registerPendingWorkerSession(botId: string, threadId: string, title?: string): (() => void) | void {
     if (!botId || !threadId || !this.get(botId)) return;
+    const previous = this.workerOwnerBySession.get(threadId);
     this.workerOwnerBySession.set(threadId, { botId, title: title?.trim() || 'Worker' });
+    return () => {
+      if (this.workerLifecycle.ownerForWorker(threadId)) return;
+      const current = this.workerOwnerBySession.get(threadId);
+      if (!current || current.botId !== botId) return;
+      if (previous) this.workerOwnerBySession.set(threadId, previous);
+      else this.workerOwnerBySession.delete(threadId);
+    };
   }
 
   workerBotForSession(sessionId: string | null | undefined): BotDetail | null {

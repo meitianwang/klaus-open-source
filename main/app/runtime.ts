@@ -1651,7 +1651,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     // `worktrees` is constructed further down this function, so read it lazily:
     // the closure runs only when a fork/create actually asks for a worktree,
     // long after the temporal dead zone has passed.
-    createWorktree: payload => worktrees.create(payload),
+    createWorktree: (payload, assertCurrent, signal) => worktrees.create(payload, assertCurrent, signal),
+    removeWorktree: payload => worktrees.remove(payload),
+    log: (kind, detail) => log.write(kind, detail),
     // `list_projects` needs to say whether each saved folder is a repository, and
     // `git` is constructed below this point, so read both lazily — the closure runs
     // only when the tool is actually called. `isGitRepository` uses the same

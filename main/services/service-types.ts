@@ -60,12 +60,78 @@ function describeError(error: unknown, depth: number): string {
   return String(error);
 }
 
+function toAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') return reason;
+  if (reason instanceof Error) {
+    return new DOMException(reason.message || 'The operation was aborted.', 'AbortError');
+  }
+  const detail = typeof reason === 'string' && reason.trim() ? reason.trim() : 'The operation was aborted.';
+  return new DOMException(detail, 'AbortError');
+}
+
+interface QueuedMutation {
+  cancelled: boolean;
+  detachAbort?: () => void;
+  start: () => Promise<void>;
+}
+
 /** Serializes asynchronous read-modify-write operations without poisoning later work. */
 export class SerialMutations {
-  private tail: Promise<unknown> = Promise.resolve();
-  run<T>(operation: () => Promise<T>): Promise<T> {
-    const pending = this.tail.then(operation);
-    this.tail = pending.catch(() => undefined);
-    return pending;
+  private readonly queue: QueuedMutation[] = [];
+  private active = false;
+
+  run<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(toAbortError(signal));
+    return new Promise<T>((resolve, reject) => {
+      const entry: QueuedMutation = {
+        cancelled: false,
+        start: async () => {
+          try {
+            resolve(await operation());
+          } catch (error) {
+            reject(error);
+          }
+        },
+      };
+      if (signal) {
+        const onAbort = () => {
+          entry.detachAbort = undefined;
+          if (entry.cancelled) return;
+          entry.cancelled = true;
+          const index = this.queue.indexOf(entry);
+          if (index >= 0) this.queue.splice(index, 1);
+          reject(toAbortError(signal));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        entry.detachAbort = () => signal.removeEventListener('abort', onAbort);
+      }
+      this.queue.push(entry);
+      if (!this.active) {
+        this.active = true;
+        queueMicrotask(() => { void this.drain(); });
+      }
+    });
+  }
+
+  private async drain(): Promise<void> {
+    try {
+      while (this.queue.length > 0) {
+        const next = this.queue.shift()!;
+        if (next.detachAbort) {
+          const detach = next.detachAbort;
+          next.detachAbort = undefined;
+          detach();
+        }
+        if (next.cancelled) continue;
+        await next.start();
+      }
+    } finally {
+      this.active = false;
+      if (this.queue.length > 0) {
+        this.active = true;
+        queueMicrotask(() => { void this.drain(); });
+      }
+    }
   }
 }

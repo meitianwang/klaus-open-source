@@ -11,7 +11,7 @@ export function registerWorktreeHandlers(registry: ChannelRegistry, deps: Worktr
   const storage = () => { if (!deps.storage) throw new IpcHandlerError('UNAVAILABLE', 'Worktree storage is unavailable'); return deps.storage; };
   const schedule = () => { void deps.storage?.scheduleCleanup().catch(() => {}); };
   registry.register('worktree:create-from-workdir', async ctx => {
-    const result = await worktrees.create(object(ctx.args[0]), ctx.assertCurrent);
+    const result = await worktrees.create(object(ctx.args[0]), ctx.assertCurrent, ctx.signal);
     if (object(result).ok === true) schedule();
     return result;
   }, 'worktrees');

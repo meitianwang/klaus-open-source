@@ -134,24 +134,30 @@ export class WorktreeService {
       await copyFile(source, destination);
     }
   }
-  create(payload: JsonObject, assertCurrent?: () => void): Promise<Json> {
-    return this.run(async (): Promise<Json> => {
+  create(payload: JsonObject, assertCurrent?: () => void, signal?: AbortSignal): Promise<Json> {
+    const checkCurrent = () => {
+      signal?.throwIfAborted();
       assertCurrent?.();
+    };
+    return this.run(async (): Promise<Json> => {
+      checkCurrent();
       const raw = string(payload.workdir).trim();
       if (raw.includes('\0') || raw.startsWith('ssh://')) throw new Error('invalid workdir');
       const base = raw ? resolve(raw) : string(payload.sessionId) ? await this.deps.workspaces.sessionDirectory(string(payload.sessionId)) : undefined;
       if (!base) throw new Error('invalid workdir');
       let info; try { info = await stat(base); } catch { throw new Error('workdir does not exist'); }
       if (!info.isDirectory()) throw new Error('workdir is not a directory');
+      checkCurrent();
       const top = await this.deps.git.process.run(base, ['rev-parse', '--show-toplevel']);
       if (top.code !== 0) throw new Error('not a git repository');
+      checkCurrent();
       const repoRoot = top.stdout.trim();
       return this.deps.git.withRepositoryMutation(repoRoot, async (): Promise<Json> => {
         if (this.closed) throw new Error('The worktree service is closed');
-        assertCurrent?.();
+        checkCurrent();
         if (readWorktreeStorageSettings(this.deps.workspaces.configRoot).upstreamRefreshMode === 'best-effort') {
           await this.deps.git.process.run(repoRoot, ['fetch', '--all', '--prune'], { timeoutMs: 60_000 });
-          assertCurrent?.();
+          checkCurrent();
         }
         const head = await this.deps.git.process.run(repoRoot, ['rev-parse', '--verify', 'HEAD']);
         if (head.code !== 0) throw new Error('repository has no commits yet');
@@ -169,7 +175,7 @@ export class WorktreeService {
           ensureOrigins(db); db.prepare('INSERT INTO managed_worktree_origins (path, repo_root, git_common_dir, created_at) VALUES (?, ?, ?, ?)').run(originPath, mainRoot, common, Date.now());
         });
         try {
-          assertCurrent?.();
+          checkCurrent();
           await this.command(repoRoot, ['worktree', 'add', '-b', branch, path, commit], 'git worktree add failed');
           // Only when the base IS the checkout's own HEAD: carrying a dirty tree onto
           // an explicitly chosen other commit or branch would mix two states, and the
@@ -178,7 +184,7 @@ export class WorktreeService {
           // A caller can stop or lose its engine while Git is creating this owned directory.
           // Check inside the rollback scope before the path leaves the service, so the router's
           // later ownership fence cannot turn a rejected creation into an orphaned worktree.
-          assertCurrent?.();
+          checkCurrent();
         } catch (error) {
           const created = await lstat(path).catch((failure: NodeJS.ErrnoException) => {
             if (failure.code !== 'ENOENT') throw failure;
@@ -192,7 +198,7 @@ export class WorktreeService {
           throw error;
         }
         return { ok: true, path, branch, repoRoot };
-      });
+      }, signal);
     });
   }
   status(payload: JsonObject): Promise<Json> {

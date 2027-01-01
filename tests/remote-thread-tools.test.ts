@@ -10,6 +10,10 @@ import type { RemoteThreadOperation } from '../main/services/remote-thread-clien
 import { object, type JsonObject } from '../main/services/service-types';
 import { ThreadToolsService, type ThreadCreateSessionOptions, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
 import { createSidebarOrganizationController } from '../main/services/sidebar-organization';
+import { BotsService } from '../main/services/bots';
+import { GitService } from '../main/services/git';
+import { withSettingsDb } from '../main/services/settings';
+import { WorktreeService } from '../main/services/worktrees';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { AttachmentService } from '../main/services/attachments';
 import { Harness, waitFor } from './harness';
@@ -1073,6 +1077,300 @@ h.test('continue_thread resumes locally and remotely without user bubbles, forma
   }, { accountId: 'acct-cont', localHostId: 'device-win', signal: new AbortController().signal, assertCurrent: () => {} });
   assert.equal(replayRes.ok, true);
   assert.equal(remoteContinuedCalls.length, 1, 'idempotency cache prevents duplicate remote continuation');
+});
+
+h.test('create_thread and fork_thread roll back newly created worktrees, empty sessions, and pending Bot ownership on cancellation or pre-delivery failure', async () => {
+  const isolatedRoot = mkdtempSync(join(tmpdir(), 'klaus-thread-rollback-'));
+  const rawProfile = join(isolatedRoot, 'profile');
+  mkdirSync(rawProfile, { recursive: true });
+  const configRoot = realpathSync(rawProfile);
+  const repo = join(isolatedRoot, 'repo');
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(join(repo, 'README.md'), 'baseline\n');
+
+  const workspaces = new WorkspaceStore({
+    configRoot,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  const git = new GitService({
+    workspaces,
+    openPath: async () => {},
+    revealPath: () => {},
+    sideQuestion: async () => ({ response: '' }),
+    push: () => {},
+    processOptions: {
+      env: {
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CEILING_DIRECTORIES: isolatedRoot,
+      },
+    },
+  });
+  const worktrees = new WorktreeService({
+    git,
+    workspaces,
+    openPath: async () => {},
+    beforeRemove: async () => {},
+    onRemoved: path => {
+      for (const sessionId of workspaces.sessionsInDirectory(path)) {
+        workspaces.forgetSession(sessionId);
+      }
+    },
+  });
+
+  const liveSessions = new Map<string, { id: string; cwd: string; title?: string }>();
+  const deletedSessionIds: string[] = [];
+  const rollbackLogs: Array<Record<string, unknown>> = [];
+  let nextId = 1;
+  let newSessionHook: ((id: string) => Promise<void> | void) | undefined;
+  let deliverHook: ((targetId: string, request: DelegationDeliveryRequest) => Promise<DelegationDeliveryResult>) | undefined;
+  let setWorkdirHook: ((payload: JsonObject) => Promise<Json>) | undefined;
+
+  const bots = new BotsService({
+    configRoot,
+    projectRoots: () => [repo],
+    sessions: {
+      async newSession(options) {
+        const id = `bot-home-${nextId++}`;
+        const cwd = options?.localWorkdir ?? repo;
+        liveSessions.set(id, { id, cwd, title: options?.title });
+        workspaces.bindSession(id, { workdir: cwd });
+        return { id };
+      },
+      async rename() { return null; },
+      async retireSession(id) {
+        liveSessions.delete(id);
+        workspaces.forgetSession(id);
+        return null;
+      },
+      async deliverDelegation() {
+        return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+      },
+    },
+  });
+
+  try {
+    assert.equal(object(await git.init({ workdir: repo })).ok, true);
+    for (const [key, value] of [['user.name', 'Fixture'], ['user.email', 'fixture@example.invalid'], ['commit.gpgSign', 'false']]) {
+      assert.equal((await git.process.run(repo, ['config', key!, value!])).code, 0);
+    }
+    const canonicalRepo = realpathSync(repo);
+    const bot = bots.get('default')!;
+    const { sessionId: botHomeId } = await bots.ensureHomeSession(bot.id);
+
+    // Pre-existing healthy worktree and session that rollback must never touch.
+    const untouchedWt = object(await worktrees.create({ workdir: canonicalRepo }));
+    assert.equal(untouchedWt.ok, true);
+    const untouchedWorktreePath = String(untouchedWt.path);
+    liveSessions.set('existing-healthy-worker', { id: 'existing-healthy-worker', cwd: untouchedWorktreePath, title: 'Healthy' });
+    workspaces.bindSession('existing-healthy-worker', { workdir: untouchedWorktreePath });
+
+    let createWorktreeHook: ((payload: JsonObject, assertCurrent?: () => void, signal?: AbortSignal) => Promise<Json>) | undefined;
+    const threadTools = new ThreadToolsService({
+      enabled: () => true,
+      isPrivateThread: () => false,
+      projectRoots: () => [canonicalRepo],
+      projects: async () => [{ path: canonicalRepo, isGitRepository: true }],
+      botAttribution: callerId => bots.attributionForCaller(callerId),
+      botStandingRulesProvenanceLines: botId => bots.standingRulesProvenanceLinesForBot(botId),
+      onBeforeBotWorkerInit: (botId, threadId, title) => bots.registerPendingWorkerSession(botId, threadId, title),
+      onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+      createWorktree: (payload, assertCurrent, signal) =>
+        createWorktreeHook ? createWorktreeHook(payload, assertCurrent, signal) : worktrees.create(payload, assertCurrent, signal),
+      removeWorktree: payload => worktrees.remove(payload),
+      setWorkdir: payload => setWorkdirHook ? setWorkdirHook(payload) : Promise.resolve(workspaces.setWorkdir(payload)),
+      log: (_kind, detail) => {
+        try { rollbackLogs.push(JSON.parse(detail) as Record<string, unknown>); } catch { /* ignore non-json */ }
+      },
+      sessions: {
+        request: async () => ({ thread: { id: botHomeId, turns: [] } }),
+        listSessions: async () => [...liveSessions.values()],
+        listArchivedSessions: async () => [],
+        newSession: async options => {
+          const id = `spawned-worker-${nextId++}`;
+          options.beforeInit?.(id);
+          const cwd = options.workdir ?? canonicalRepo;
+          liveSessions.set(id, { id, cwd, title: options.title });
+          workspaces.bindSession(id, { workdir: cwd, projectRoot: options.projectRoot });
+          await newSessionHook?.(id);
+          return { id };
+        },
+        forkSession: async source => {
+          const id = `forked-worker-${nextId++}`;
+          const sourceDir = liveSessions.get(source)?.cwd ?? canonicalRepo;
+          liveSessions.set(id, { id, cwd: sourceDir });
+          workspaces.bindSession(id, { workdir: sourceDir });
+          return { id };
+        },
+        deleteSession: async id => {
+          deletedSessionIds.push(id);
+          liveSessions.delete(id);
+          workspaces.forgetSession(id);
+          return { ok: true };
+        },
+        deliverDelegation: async (targetId, request) => {
+          if (deliverHook) return deliverHook(targetId, request);
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        rename: async () => null,
+        setPinned: async () => ({ ok: true }),
+        setArchived: async () => ({ ok: true }),
+        directory: async id => liveSessions.get(id)?.cwd ?? canonicalRepo,
+      },
+    });
+    services.push(threadTools);
+
+    const projectTarget = {
+      type: 'project',
+      projectId: JSON.stringify(['local', canonicalRepo]),
+      environment: { type: 'worktree' },
+    };
+    const originCount = () => Number(
+      withSettingsDb(configRoot, db => db.prepare('SELECT COUNT(*) AS count FROM managed_worktree_origins').get()?.count ?? 0),
+    );
+    const existsOnDisk = (targetPath: string) => {
+      try { realpathSync(targetPath); return true; } catch { return false; }
+    };
+
+    // Case 1: `createWorktree` finishes slowly after caller already aborted -> rolls back worktree and never creates an empty session.
+    const slowCreateAbort = new AbortController();
+    let lateCreatedPath = '';
+    let newSessionCalledOnSlowCreate = false;
+    createWorktreeHook = async payload => {
+      const created = object(await worktrees.create(payload));
+      lateCreatedPath = String(created.path);
+      slowCreateAbort.abort();
+      return created;
+    };
+    newSessionHook = () => { newSessionCalledOnSlowCreate = true; };
+    const case1 = object(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'Aborted during slow worktree create',
+      prompt: 'Should never create session',
+    }, {
+      sessionId: botHomeId,
+      unattended: false,
+      signal: slowCreateAbort.signal,
+      assertCurrent: () => slowCreateAbort.signal.throwIfAborted(),
+    }));
+    assert.equal(case1.success, false);
+    assert.equal(newSessionCalledOnSlowCreate, false, 'newSession must not run when aborted after slow createWorktree');
+    assert.ok(lateCreatedPath.length > 0);
+    assert.equal(existsOnDisk(lateCreatedPath), false, 'late worktree rolled back from disk');
+    assert.equal(originCount(), 1, 'only the pre-existing healthy worktree origin remains');
+    createWorktreeHook = undefined;
+    newSessionHook = undefined;
+
+    // Case 1b: `create_thread` queued behind a slow repository mutation exits immediately on abort without creating worktree or session.
+    const unlockRepo = deferred<void>();
+    let lockHeld = false;
+    const blockingMutation = git.withRepositoryMutation(canonicalRepo, async () => {
+      lockHeld = true;
+      await unlockRepo.promise;
+      return { ok: true };
+    });
+    await waitFor(() => lockHeld, 1000, 'repository lock held');
+    const queuedAbort = new AbortController();
+    const queuedExecution = threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'Queued behind slow mutation',
+      prompt: 'Abort while queued',
+    }, {
+      sessionId: botHomeId,
+      unattended: false,
+      signal: queuedAbort.signal,
+      assertCurrent: () => queuedAbort.signal.throwIfAborted(),
+    });
+    await nextTick();
+    queuedAbort.abort();
+    const queuedResult = object(await bounded(queuedExecution, 500));
+    assert.equal(queuedResult.success, false, 'aborted create_thread settles before blocking mutation releases');
+    unlockRepo.resolve();
+    await blockingMutation;
+    assert.equal(originCount(), 1, 'queued abort created no worktree');
+
+    // Case 2a: Abort occurs right after `newSession` returns and before `deliverDelegation` runs ->
+    // deletes empty session, clears `bots.workerOwnerBySession`, and removes newly created worktree.
+    const postSessionAbort = new AbortController();
+    let abortedWorkerId = '';
+    let abortedWorkerDir = '';
+    let deliverCalledAfterAbort = false;
+    newSessionHook = id => {
+      abortedWorkerId = id;
+      abortedWorkerDir = liveSessions.get(id)!.cwd;
+      // Verify pending Bot pre-registration was active during `newSession`.
+      assert.equal(bots.workerBotForSession(id)?.id, bot.id);
+      postSessionAbort.abort();
+    };
+    deliverHook = async () => {
+      deliverCalledAfterAbort = true;
+      return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+    };
+    const case2a = object(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'Aborted after newSession',
+      prompt: 'Never delivered',
+    }, {
+      sessionId: botHomeId,
+      unattended: false,
+      signal: postSessionAbort.signal,
+      assertCurrent: () => postSessionAbort.signal.throwIfAborted(),
+    }));
+    assert.equal(case2a.success, false);
+    assert.equal(deliverCalledAfterAbort, false, 'deliverDelegation skipped after post-newSession abort');
+    assert.ok(deletedSessionIds.includes(abortedWorkerId), 'empty session deleted on abort');
+    assert.equal(liveSessions.has(abortedWorkerId), false);
+    assert.equal(bots.workerBotForSession(abortedWorkerId), null, 'workerOwnerBySession pre-registration cleaned up');
+    assert.equal(existsOnDisk(abortedWorkerDir), false, 'newly created worktree removed on post-newSession abort');
+    assert.equal(originCount(), 1, 'only healthy worktree remains');
+    newSessionHook = undefined;
+
+    // Case 2b: `deliverDelegation` throws an exception -> rolls back empty session, pending Bot ownership, and worktree without masking error.
+    let failedDeliveryWorkerId = '';
+    let failedDeliveryDir = '';
+    newSessionHook = id => {
+      failedDeliveryWorkerId = id;
+      failedDeliveryDir = liveSessions.get(id)!.cwd;
+      assert.equal(bots.workerBotForSession(id)?.id, bot.id);
+    };
+    deliverHook = async () => {
+      throw new Error('simulated initial delivery crash');
+    };
+    const case2bText = responseText(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'Delivery throws',
+      prompt: 'Crash before turn starts',
+    }, context({ sessionId: botHomeId })), false);
+    assert.match(case2bText, /simulated initial delivery crash/);
+    assert.ok(deletedSessionIds.includes(failedDeliveryWorkerId), 'empty session deleted when deliverDelegation throws');
+    assert.equal(bots.workerBotForSession(failedDeliveryWorkerId), null, 'workerOwnerBySession cleaned when deliverDelegation throws');
+    assert.equal(existsOnDisk(failedDeliveryDir), false, 'newly created worktree removed when deliverDelegation throws');
+    assert.equal(originCount(), 1);
+    assert.ok(rollbackLogs.some(entry => entry.event === 'create-thread-rollback'), 'structured rollback log recorded');
+    newSessionHook = undefined;
+    deliverHook = undefined;
+
+    // Case 3: `fork_thread` in worktree mode rolls back both the forked session and new worktree if rebinding fails.
+    setWorkdirHook = async () => ({ error: 'rebind denied' });
+    const forkFailText = responseText(await threadTools.execute('fork_thread', {
+      threadId: 'existing-healthy-worker',
+      environment: { type: 'worktree' },
+    }, context({ sessionId: botHomeId })), false);
+    assert.match(forkFailText, /rebind denied/);
+    assert.equal(originCount(), 1, 'fork_thread rollback removed newly created worktree');
+    setWorkdirHook = undefined;
+
+    // Pre-existing healthy worktree and session remain completely untouched.
+    assert.equal(existsOnDisk(untouchedWorktreePath), true);
+    assert.equal(liveSessions.has('existing-healthy-worker'), true);
+  } finally {
+    await bots.close();
+    worktrees.close();
+    await git.close();
+    rmSync(isolatedRoot, { recursive: true, force: true });
+  }
 });
 
 void h.finish(join(root, 'result.json'), 'remote-thread-tools').then(async code => {

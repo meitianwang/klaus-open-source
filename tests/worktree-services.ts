@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { access, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Json } from '../main/ipc/contract';
@@ -6,7 +7,7 @@ import { registerWorktreeHandlers, WORKTREE_CHANNELS } from '../main/ipc/handler
 import { GitService } from '../main/services/git';
 import { WorkspaceStore } from '../main/services/workspaces';
 import { WorktreeService, type WorktreeDeps } from '../main/services/worktrees';
-import { object } from '../main/services/service-types';
+import { object, SerialMutations } from '../main/services/service-types';
 import { withSettingsDb } from '../main/services/settings';
 import { Harness, assert, assertDeepEqual, assertEqual, assertRejects, sleep, waitFor } from './harness';
 
@@ -266,5 +267,78 @@ export function registerWorktreeServiceTests(h: Harness, freshRoot: () => string
       assertEqual(await present(created.path), true, 'close retains directory');
       assertEqual(leased, false, 'close releases lease'); assertEqual(releases, 1, 'release happens once');
     } finally { unlock(); await Promise.allSettled([first, removal]); await f.close(); }
+  });
+  h.test('repository mutation queue evicts aborted waiters immediately and detaches abort listeners without blocking healthy work', async () => {
+    const serial = new SerialMutations();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assertRejects(() => serial.run(async () => 'never', preAborted.signal), 'AbortError');
+    assertEqual(getEventListeners(preAborted.signal, 'abort').length, 0, 'pre-aborted signal attaches no listener');
+
+    const f = await fixture(freshRoot());
+    let releaseBlocker!: () => void;
+    const blocker = new Promise<void>(resolve => { releaseBlocker = resolve; });
+    try {
+      const order: string[] = [];
+      let blockerEntered = false;
+      const first = f.git.withRepositoryMutation(f.repo, async () => {
+        blockerEntered = true;
+        order.push('blocker:start');
+        await blocker;
+        order.push('blocker:end');
+        return { ok: true };
+      });
+      await waitFor(() => blockerEntered, 1000, 'blocker holds repository lock');
+
+      const cancelMutation = new AbortController();
+      const cancelWorktree = new AbortController();
+      const healthySignal = new AbortController();
+
+      const abortedQueued = f.git.withRepositoryMutation(f.repo, async () => {
+        order.push('aborted:ran');
+        return { ok: true };
+      }, cancelMutation.signal);
+      const abortedCreate = f.worktrees.create(
+        { workdir: f.repo },
+        () => cancelWorktree.signal.throwIfAborted(),
+        cancelWorktree.signal,
+      );
+      const healthyQueued = f.git.withRepositoryMutation(f.repo, async () => {
+        order.push('healthy:ran');
+        return { ok: true };
+      }, healthySignal.signal);
+
+      await waitFor(() => getEventListeners(cancelMutation.signal, 'abort').length === 1, 1000, 'queued mutation registered abort listener');
+      await waitFor(() => getEventListeners(cancelWorktree.signal, 'abort').length === 1, 1000, 'queued worktree create registered abort listener');
+      assertEqual(getEventListeners(healthySignal.signal, 'abort').length, 1, 'healthy queued mutation registered abort listener');
+
+      // Abort both queued waiters while `first` is still holding the lock.
+      cancelMutation.abort();
+      cancelWorktree.abort();
+
+      await assertRejects(() => abortedQueued, 'AbortError');
+      const abortedCreateResult = object(await abortedCreate);
+      assertEqual(abortedCreateResult.ok, false, 'aborted queued worktree create resolves without waiting for lock holder');
+      assertEqual(getEventListeners(cancelMutation.signal, 'abort').length, 0, 'aborted mutation listener cleaned immediately');
+      assertEqual(getEventListeners(cancelWorktree.signal, 'abort').length, 0, 'aborted worktree listener cleaned immediately');
+      assertDeepEqual(order, ['blocker:start'], 'blocker is still running when aborted waiters exit');
+
+      releaseBlocker();
+      await Promise.all([first, healthyQueued]);
+      assertDeepEqual(order, ['blocker:start', 'blocker:end', 'healthy:ran'], 'aborted waiters never run and healthy waiter proceeds');
+      assertEqual(getEventListeners(healthySignal.signal, 'abort').length, 0, 'completed waiter detaches abort listener');
+      assertEqual(
+        withSettingsDb(f.root, db => {
+          const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'managed_worktree_origins'").get();
+          if (!table) return 0;
+          return Number(db.prepare('SELECT COUNT(*) AS count FROM managed_worktree_origins').get()?.count ?? 0);
+        }),
+        0,
+        'aborted worktree creation leaves zero origin records',
+      );
+    } finally {
+      releaseBlocker();
+      await f.close();
+    }
   });
 }

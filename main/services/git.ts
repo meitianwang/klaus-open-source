@@ -248,14 +248,28 @@ export class GitService {
     try { if (this.closed) throw new Error('The git service is closed'); return await operation(); }
     catch (error) { return { ok: false, error: errorMessage(error) }; }
   }
-  async withRepositoryMutation(root: string, operation: () => Promise<Json>): Promise<Json> {
+  async withRepositoryMutation(root: string, operation: () => Promise<Json>, signal?: AbortSignal): Promise<Json> {
+    signal?.throwIfAborted();
     const common = await this.process.run(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    signal?.throwIfAborted();
     const key = common.code === 0 ? await realpath(common.stdout.trim()) : join(await realpath(root), '.git');
+    signal?.throwIfAborted();
     let entry = this.mutations.get(key);
     if (!entry) { entry = { queue: new SerialMutations(), users: 0 }; this.mutations.set(key, entry); }
     entry.users++;
-    try { return await entry.queue.run(async () => { if (this.closed) throw new Error('The git service is closed'); return operation(); }); }
-    finally { this.invalidateSummary('', [root]); entry.users--; if (!entry.users) this.mutations.delete(key); }
+    let executed = false;
+    try {
+      return await entry.queue.run(async () => {
+        signal?.throwIfAborted();
+        if (this.closed) throw new Error('The git service is closed');
+        executed = true;
+        return operation();
+      }, signal);
+    } finally {
+      if (executed) this.invalidateSummary('', [root]);
+      entry.users--;
+      if (!entry.users) this.mutations.delete(key);
+    }
   }
   private workdir(payload: JsonObject): string | undefined {
     const raw = string(payload.workdir).trim();

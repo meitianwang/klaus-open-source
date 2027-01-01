@@ -26,6 +26,8 @@ export interface WorktreeStorageDeps {
   /** Fresh, complete active catalog, with host working/pinned metadata overlaid. */
   sessionRows(): Promise<Json[]>;
   archiveSession(id: string): Promise<Json>;
+  /** Optional hook invoked right before unlocked snapshot file compression begins. */
+  beforeCompress?(worktreePath: string, excludedDirectories: ReadonlySet<string>): Promise<void> | void;
   packaged: boolean;
   log(message: string): void;
 }
@@ -58,6 +60,30 @@ interface Snapshot {
 
 const NEWBORN_MS = 60 * 60 * 1000;
 const BATCH_LIMIT = 20;
+const REBUILDABLE_IGNORED_DIRECTORY_NAMES = new Set([
+  'node_modules',
+  'target',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.parcel-cache',
+  '.vite',
+  '.svelte-kit',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  '.venv',
+  'venv',
+  '.gradle',
+  'Pods',
+  'DerivedData',
+  'CMakeFiles',
+]);
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function ensureTables(db: DatabaseSync): void {
@@ -100,8 +126,36 @@ async function writeDurable(path: string, value: string): Promise<void> {
     throw error;
   }
 }
+async function makeTreeWritable(root: string): Promise<void> {
+  let info;
+  try { info = await lstat(root); } catch { return; }
+  if (info.isSymbolicLink()) return;
+  if (info.isDirectory()) {
+    await chmod(root, 0o700).catch(() => {});
+    let names: string[];
+    try { names = await readdir(root); } catch { return; }
+    for (const name of names) await makeTreeWritable(join(root, name));
+    return;
+  }
+  await chmod(root, 0o600).catch(() => {});
+}
+async function removeTreeForce(target: string): Promise<void> {
+  try {
+    await rm(target, { recursive: true, force: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw error;
+    await makeTreeWritable(target);
+    await rm(target, { recursive: true, force: true });
+  }
+}
 /** Hash actual files and links without following links; unsupported entries block deletion. */
-async function treeDigest(root: string, sync = false, skipGit = true): Promise<string> {
+async function treeDigest(
+  root: string,
+  sync = false,
+  skipGit = true,
+  excludedDirectories?: ReadonlySet<string>,
+): Promise<string> {
   const hash = createHash('sha256');
   async function visit(path: string, relative: string): Promise<void> {
     const info = await lstat(path);
@@ -109,8 +163,9 @@ async function treeDigest(root: string, sync = false, skipGit = true): Promise<s
     if (info.isDirectory()) {
       hash.update(JSON.stringify(['directory', relative, info.mode & 0o777]));
       for (const name of (await readdir(path)).sort()) {
-        if (!relative && skipGit && name === '.git') continue;
-        await visit(join(path, name), relative ? relative + '/' + name : name);
+        const childRelative = relative ? relative + '/' + name : name;
+        if ((!relative && skipGit && name === '.git') || excludedDirectories?.has(childRelative)) continue;
+        await visit(join(path, name), childRelative);
       }
       if (sync) await syncDirectory(path);
       return;
@@ -123,7 +178,11 @@ async function treeDigest(root: string, sync = false, skipGit = true): Promise<s
   await visit(root, ''); return hash.digest('hex');
 }
 /** Each payload is independently streamed and compressed; no full-sized staging copy is needed. */
-async function compressTree(root: string, directory: string): Promise<{ digest: string; manifestDigest: string }> {
+async function compressTree(
+  root: string,
+  directory: string,
+  excludedDirectories?: ReadonlySet<string>,
+): Promise<{ digest: string; manifestDigest: string }> {
   const entries: SnapshotEntry[] = [], blobs = join(directory, 'files');
   await mkdir(blobs, { mode: 0o700 });
   async function visit(path: string, relative: string): Promise<void> {
@@ -132,8 +191,9 @@ async function compressTree(root: string, directory: string): Promise<{ digest: 
     if (info.isDirectory()) {
       entries.push({ type: 'directory', path: relative, mode: info.mode & 0o777 });
       for (const name of (await readdir(path)).sort()) {
-        if (!relative && name === '.git') continue;
-        await visit(join(path, name), relative ? relative + '/' + name : name);
+        const childRelative = relative ? relative + '/' + name : name;
+        if ((!relative && name === '.git') || excludedDirectories?.has(childRelative)) continue;
+        await visit(join(path, name), childRelative);
       }
       return;
     }
@@ -210,6 +270,7 @@ function timestamp(value: unknown): number {
 /** Storage deletion is independent of the strict, session-bound worktree:remove capability. */
 export class WorktreeStorageService {
   private cleanup: Promise<void> | undefined;
+  private readonly activeStagingIds = new Set<string>();
   private closed = false;
   constructor(private readonly deps: WorktreeStorageDeps) {}
   private assertOpen(): void { if (this.closed) throw new Error('The worktree storage service is closed'); }
@@ -330,6 +391,114 @@ export class WorktreeStorageService {
     return false;
   }
   private snapshotDirectory(id: string): string { return join(this.deps.configRoot, 'worktree-snapshots', id); }
+  private stagingRoot(): string { return join(this.deps.configRoot, 'worktree-staging'); }
+  private stagingDirectory(id: string): string { return join(this.stagingRoot(), id); }
+  private async sweepOrphanedStaging(): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(this.stagingRoot(), { withFileTypes: true });
+    } catch (error) {
+      if (missing(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (this.activeStagingIds.has(entry.name)) continue;
+      await removeTreeForce(join(this.stagingRoot(), entry.name)).catch(error => {
+        this.deps.log('worktree-staging-sweep-failed ' + entry.name + ': ' + message(error));
+      });
+    }
+  }
+  private async isWorktreeLocked(repoRoot: string, worktreePath: string): Promise<boolean> {
+    const output = await this.command(repoRoot, ['worktree', 'list', '--porcelain', '-z']);
+    const records = output.split('\0\0').filter(Boolean).map(record => record.split('\0'));
+    for (const record of records) {
+      const listedPath = record.find(line => line.startsWith('worktree '))?.slice(9) ?? '';
+      if (!listedPath) continue;
+      if (await canonical(listedPath) !== worktreePath) continue;
+      return record.some(line => line === 'locked' || line.startsWith('locked '));
+    }
+    return false;
+  }
+  /**
+   * Identify rebuildable dependency/build directories (such as `node_modules` and `target`)
+   * that are ignored by Git and contain zero tracked or non-ignored files, including inside
+   * nested Git submodules. Protected tracked/untracked files and arbitrary ignored user files
+   * remain included in the snapshot.
+   */
+  private async collectExcludedBuildDirectories(worktreeRoot: string): Promise<Set<string>> {
+    const excluded = new Set<string>();
+    const protectedByGitRoot = new Map<string, Set<string> | null>();
+
+    const loadProtectedPaths = async (gitRoot: string): Promise<Set<string> | null> => {
+      if (protectedByGitRoot.has(gitRoot)) return protectedByGitRoot.get(gitRoot) ?? null;
+      const listed = await this.deps.git.process.run(gitRoot, ['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+      if (listed.code !== 0 || listed.truncated) {
+        protectedByGitRoot.set(gitRoot, null);
+        return null;
+      }
+      const protectedPaths = new Set<string>();
+      for (const raw of listed.stdout.split('\0')) {
+        if (!raw) continue;
+        const normalized = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+        if (!normalized) continue;
+        protectedPaths.add(normalized);
+        const parts = normalized.split('/');
+        for (let index = 1; index < parts.length; index++) {
+          protectedPaths.add(parts.slice(0, index).join('/'));
+        }
+      }
+      protectedByGitRoot.set(gitRoot, protectedPaths);
+      return protectedPaths;
+    };
+
+    const isIgnoredDirectory = async (gitRoot: string, relativeToGitRoot: string): Promise<boolean> => {
+      const probe = relativeToGitRoot + '/';
+      const checked = await this.deps.git.process.run(
+        gitRoot,
+        ['--no-literal-pathspecs', 'check-ignore', '--stdin', '-z'],
+        { stdin: probe + '\0' },
+      );
+      return checked.code === 0 && !checked.truncated && checked.stdout.split('\0').includes(probe);
+    };
+
+    const walk = async (
+      directoryPath: string,
+      relativeToWorktree: string,
+      activeGitRoot: string,
+      relativeToGitRoot: string,
+    ): Promise<void> => {
+      let currentGitRoot = activeGitRoot;
+      let currentRelativeToGit = relativeToGitRoot;
+      if (relativeToWorktree && await exists(join(directoryPath, '.git'))) {
+        currentGitRoot = directoryPath;
+        currentRelativeToGit = '';
+      }
+      let entries;
+      try {
+        entries = await readdir(directoryPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name === '.git') continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const childPath = join(directoryPath, entry.name);
+        const childRelWorktree = relativeToWorktree ? relativeToWorktree + '/' + entry.name : entry.name;
+        const childRelGit = currentRelativeToGit ? currentRelativeToGit + '/' + entry.name : entry.name;
+        if (REBUILDABLE_IGNORED_DIRECTORY_NAMES.has(entry.name)) {
+          const protectedPaths = await loadProtectedPaths(currentGitRoot);
+          if (protectedPaths && !protectedPaths.has(childRelGit) && await isIgnoredDirectory(currentGitRoot, childRelGit)) {
+            excluded.add(childRelWorktree);
+            continue;
+          }
+        }
+        await walk(childPath, childRelWorktree, currentGitRoot, childRelGit);
+      }
+    };
+
+    await walk(worktreeRoot, '', worktreeRoot, '');
+    return excluded;
+  }
   private async saveSnapshot(snapshot: Snapshot): Promise<void> {
     await writeDurable(join(this.snapshotDirectory(snapshot.id), 'snapshot.json'), JSON.stringify(snapshot, null, 2));
     withSettingsTransaction(this.deps.configRoot, db => {
@@ -338,7 +507,20 @@ export class WorktreeStorageService {
         .run(snapshot.id, snapshot.path, snapshot.createdAt, snapshot.state, JSON.stringify(snapshot));
     });
   }
-  private async snapshot(context: Context, owners: Array<Record<string, Json>>): Promise<Snapshot> {
+  private async prepareSnapshotGitState(
+    context: Context,
+    owners: Array<Record<string, Json>>,
+  ): Promise<{
+    id: string;
+    directory: string;
+    ref: string;
+    head: string;
+    branch: string;
+    sharedIndex: string;
+    indexDigest: string;
+    sessions: string[];
+    worktreeCreatedAt: number;
+  }> {
     const id = randomUUID(), directory = this.snapshotDirectory(id);
     if (pathInside(await canonical(directory), context.path)) throw new Error('Snapshot directory is inside the worktree');
     await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
@@ -361,14 +543,20 @@ export class WorktreeStorageService {
       const sharedPath = await this.command(context.path, ['rev-parse', '--shared-index-path']);
       const sharedIndex = sharedPath ? basename(sharedPath) : '';
       if (sharedIndex) await copyDurable(resolve(context.path, sharedPath), join(directory, sharedIndex));
-      const { digest, manifestDigest } = await compressTree(context.path, directory);
-      if (await treeDigest(context.path) !== digest) throw new Error('Worktree changed during snapshot');
-      const snapshot: Snapshot = { version: 2, id, path: context.path, repoRoot: context.repoRoot, common: context.common, createdAt: Date.now(),
-        worktreeCreatedAt: context.origin?.created_at ?? Date.now(), head, branch, ref, digest, sharedIndex,
-        indexDigest: createHash('sha256').update(await readFile(join(directory, 'index'))).digest('hex'), manifestDigest, sessions: owners.map(row => string(row.id)), state: 'prepared' };
-      await this.saveSnapshot(snapshot); return snapshot;
+      const indexDigest = createHash('sha256').update(await readFile(join(directory, 'index'))).digest('hex');
+      return {
+        id,
+        directory,
+        ref,
+        head,
+        branch,
+        sharedIndex,
+        indexDigest,
+        sessions: owners.map(row => string(row.id)),
+        worktreeCreatedAt: context.origin?.created_at ?? Date.now(),
+      };
     } catch (error) {
-      if (refCreated) await this.deps.git.process.run(context.path, ['update-ref', '-d', ref]).catch(() => {});
+      if (refCreated) await this.deps.git.process.run(context.repoRoot, ['update-ref', '-d', ref]).catch(() => {});
       await rm(directory, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
@@ -379,8 +567,11 @@ export class WorktreeStorageService {
     this.assertUnprotected(await this.owners(initial.path));
     // Reservations must be acquired before Git's mutex: draining existing readers may need it.
     const release = await this.deps.beforeRemove(initial.path);
+    let retiredStagingPath: string | undefined;
+    let stagingId: string | undefined;
     try {
-      const result = await this.deps.git.withRepositoryMutation(initial.repoRoot, async (): Promise<Json> => {
+      // Phase 1 (short repository lock): verify safety invariants and export Git refs/bundle/index.
+      const prepared = await this.deps.git.withRepositoryMutation(initial.repoRoot, async (): Promise<Json> => {
         const current = await this.context(initial.path);
         if (current.path !== initial.path || current.repoRoot !== initial.repoRoot || current.common !== initial.common) throw new Error('Worktree changed during removal');
         const owners = await this.owners(current.path); this.assertUnprotected(owners);
@@ -391,14 +582,100 @@ export class WorktreeStorageService {
           if (!this.deps.packaged || !settings.autoCleanupEnabled || inventory.worktrees.length <= settings.keepCount
             || Date.now() - row.createdAt < NEWBORN_MS || await this.protectedRoot(current.path)) throw new Error('Worktree is protected from automatic deletion');
         }
-        await assertUnmounted(path, current.path);
-        const snapshot = await this.snapshot(current, owners);
+        await assertUnmounted(path, current.path, 'root');
+        const gitState = await this.prepareSnapshotGitState(current, owners);
+        return {
+          ok: true,
+          currentPath: current.path,
+          repoRoot: current.repoRoot,
+          common: current.common,
+          ...gitState,
+        } as unknown as Json;
+      }) as unknown as {
+        ok: true;
+        currentPath: string;
+        repoRoot: string;
+        common: string;
+        id: string;
+        directory: string;
+        ref: string;
+        head: string;
+        branch: string;
+        sharedIndex: string;
+        indexDigest: string;
+        sessions: string[];
+        worktreeCreatedAt: number;
+      };
+
+      // Phase 2 (unlocked): exclude rebuildable ignored artifact trees and stream-compress user files
+      // without holding the repository mutation lock, so foreground worktree creation never blocks.
+      let snapshot: Snapshot;
+      let excludedDirectories: Set<string>;
+      try {
+        this.assertOpen();
+        await assertUnmounted(path, prepared.currentPath);
+        excludedDirectories = await this.collectExcludedBuildDirectories(prepared.currentPath);
+        await this.deps.beforeCompress?.(prepared.currentPath, excludedDirectories);
+        const { digest, manifestDigest } = await compressTree(prepared.currentPath, prepared.directory, excludedDirectories);
+        if (await treeDigest(prepared.currentPath, false, true, excludedDirectories) !== digest) {
+          throw new Error('Worktree changed during snapshot');
+        }
+        const liveHead = await this.command(prepared.currentPath, ['rev-parse', '--verify', 'HEAD']);
+        const liveBranch = await this.command(prepared.currentPath, ['branch', '--show-current']);
+        const liveIndexPath = await this.command(prepared.currentPath, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+        const liveIndexDigest = createHash('sha256').update(await readFile(liveIndexPath)).digest('hex');
+        if (liveHead !== prepared.head || liveBranch !== prepared.branch || liveIndexDigest !== prepared.indexDigest) {
+          throw new Error('Worktree changed during snapshot');
+        }
+        snapshot = {
+          version: 2,
+          id: prepared.id,
+          path: prepared.currentPath,
+          repoRoot: prepared.repoRoot,
+          common: prepared.common,
+          createdAt: Date.now(),
+          worktreeCreatedAt: prepared.worktreeCreatedAt,
+          head: prepared.head,
+          branch: prepared.branch,
+          ref: prepared.ref,
+          digest,
+          sharedIndex: prepared.sharedIndex,
+          indexDigest: prepared.indexDigest,
+          manifestDigest,
+          sessions: prepared.sessions,
+          state: 'prepared',
+        };
+        await this.saveSnapshot(snapshot);
+      } catch (error) {
+        await this.deps.git.withRepositoryMutation(prepared.repoRoot, async () => {
+          await this.deps.git.process.run(prepared.repoRoot, ['update-ref', '-d', prepared.ref]).catch(() => {});
+          return { ok: true };
+        }).catch(() => {});
+        await rm(prepared.directory, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
+
+      // Phase 3 (short repository lock): archive sessions, re-verify snapshot consistency,
+      // atomically rename the worktree out of the active directory, and prune Git's worktree entry.
+      const result = await this.deps.git.withRepositoryMutation(initial.repoRoot, async (): Promise<Json> => {
         try {
+          const current = await this.context(prepared.currentPath);
+          if (current.path !== prepared.currentPath || current.repoRoot !== prepared.repoRoot || current.common !== prepared.common) {
+            throw new Error('Worktree changed during removal');
+          }
           // Read again after the durable copy; archive only owners that are still active.
           const fresh = await this.owners(current.path); this.assertUnprotected(fresh);
+          if (automatic) {
+            const settings = readWorktreeStorageSettings(this.deps.configRoot), inventory = await this.list();
+            const row = inventory.worktrees.find(item => item.path === current.path);
+            if (!row) throw new Error('Worktree changed during removal');
+            if (expectedOwners !== undefined && this.ownerSignature(fresh) !== expectedOwners) throw new Error('Worktree owners changed since cleanup selection');
+            if (!this.deps.packaged || !settings.autoCleanupEnabled || inventory.worktrees.length <= settings.keepCount
+              || Date.now() - row.createdAt < NEWBORN_MS || await this.protectedRoot(current.path)) throw new Error('Worktree is protected from automatic deletion');
+          }
           snapshot.sessions = [...new Set([...snapshot.sessions, ...fresh.map(owner => string(owner.id))])];
           await this.saveSnapshot(snapshot);
-          if (fresh.length) await assertUnmounted(path, current.path);
+          if (fresh.length) await assertUnmounted(path, current.path, 'root');
           for (const owner of fresh) {
             this.assertUnprotected(await this.owners(current.path));
             const archived = object(await this.deps.archiveSession(string(owner.id)));
@@ -410,13 +687,52 @@ export class WorktreeStorageService {
           const final = await this.context(current.path);
           if (final.repoRoot !== current.repoRoot || final.common !== current.common || await this.command(final.path, ['rev-parse', 'HEAD']) !== snapshot.head
             || await this.command(final.path, ['branch', '--show-current']) !== snapshot.branch
-            || await treeDigest(final.path) !== snapshot.digest) throw new Error('Worktree changed after snapshot');
+            || await treeDigest(final.path, false, true, excludedDirectories) !== snapshot.digest) throw new Error('Worktree changed after snapshot');
           const index = await this.command(final.path, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
           if (!(await readFile(index)).equals(await readFile(join(this.snapshotDirectory(snapshot.id), 'index')))) throw new Error('Worktree index changed after snapshot');
           snapshot.state = 'removing'; await this.saveSnapshot(snapshot);
-          await assertUnmounted(path, current.path);
+          await assertUnmounted(path, current.path, 'root');
           this.assertOpen();
-          await this.command(current.repoRoot, ['worktree', 'remove', '--force', current.path]);
+          if (await this.isWorktreeLocked(current.repoRoot, current.path)) {
+            await assertUnmounted(path, current.path, 'tree');
+            await this.command(current.repoRoot, ['worktree', 'remove', '--force', current.path]);
+          } else {
+            const candidateStagingPath = this.stagingDirectory(snapshot.id);
+            if (pathInside(await canonical(candidateStagingPath), current.path)) {
+              throw new Error('Staging directory is inside the worktree');
+            }
+            await mkdir(this.stagingRoot(), { recursive: true, mode: 0o700 });
+            this.activeStagingIds.add(snapshot.id);
+            stagingId = snapshot.id;
+            let renamed = false;
+            try {
+              await rename(current.path, candidateStagingPath);
+              renamed = true;
+            } catch (renameError) {
+              const code = (renameError as NodeJS.ErrnoException).code ?? '';
+              if (code !== 'EXDEV') {
+                this.activeStagingIds.delete(snapshot.id);
+                stagingId = undefined;
+                throw renameError;
+              }
+              // Cross-filesystem worktree root: fall back to direct removal when atomic rename cannot cross volumes.
+              this.activeStagingIds.delete(snapshot.id);
+              stagingId = undefined;
+              await assertUnmounted(path, current.path, 'tree');
+              await this.command(current.repoRoot, ['worktree', 'remove', '--force', current.path]);
+            }
+            if (renamed) {
+              try {
+                await this.command(current.repoRoot, ['worktree', 'prune', '--expire=now']);
+                retiredStagingPath = candidateStagingPath;
+              } catch (pruneError) {
+                await rename(candidateStagingPath, current.path).catch(() => {});
+                this.activeStagingIds.delete(snapshot.id);
+                stagingId = undefined;
+                throw pruneError;
+              }
+            }
+          }
           snapshot.state = 'removed'; await this.saveSnapshot(snapshot);
           await this.deps.onRemoved(current.path);
           withSettingsTransaction(this.deps.configRoot, db => { ensureTables(db); db.prepare('DELETE FROM managed_worktree_origins WHERE path = ?').run(current.path); });
@@ -430,7 +746,20 @@ export class WorktreeStorageService {
       });
       if (object(result).ok !== true) throw new Error('Worktree removal failed');
       return { ok: true };
-    } finally { release?.(); }
+    } finally {
+      // Phase 4 (unlocked): reclaim the detached worktree directory outside the repository mutex.
+      if (retiredStagingPath) {
+        await (async () => {
+          const realStaging = await realpath(retiredStagingPath);
+          await assertUnmounted(retiredStagingPath, realStaging, 'tree');
+          await removeTreeForce(realStaging);
+        })().catch(error => {
+          this.deps.log('worktree-staging-remove-failed: ' + message(error));
+        });
+      }
+      if (stagingId) this.activeStagingIds.delete(stagingId);
+      release?.();
+    }
   }
   private savedSnapshot(path: string): unknown {
     return withSettingsDb(this.deps.configRoot, db => {
@@ -507,6 +836,7 @@ export class WorktreeStorageService {
     return this.cleanup;
   }
   private async cleanupRound(): Promise<void> {
+    await this.sweepOrphanedStaging();
     if (!this.deps.packaged) return;
     const inventory = await this.list();
     if (!inventory.settings.autoCleanupEnabled || inventory.worktrees.length <= inventory.settings.keepCount) return;

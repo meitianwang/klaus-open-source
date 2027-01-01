@@ -86,6 +86,7 @@ export interface ThreadToolsDeps {
     continueDelegation?(targetId: string, request: DelegationContinueRequest): Promise<DelegationContinueResult>;
     newSession(options: ThreadCreateSessionOptions): Promise<Json>;
     forkSession(rendererId: string, beforeMessageUuid?: string): Promise<Json>;
+    deleteSession?(rendererId: string): Promise<Json>;
     rename(id: string, title: string): Promise<null>;
     setPinned(id: string, pinned: boolean): Promise<Json>;
     setArchived(id: string, archived: boolean): Promise<Json>;
@@ -128,7 +129,11 @@ export interface ThreadToolsDeps {
   /** Registered project roots; `create_thread` validates a target against these. */
   projectRoots?(): string[];
   /** Create a managed worktree, returning `{ ok, path?, branch?, repoRoot?, error? }`. */
-  createWorktree?(payload: JsonObject): Promise<Json>;
+  createWorktree?(payload: JsonObject, assertCurrent?: () => void, signal?: AbortSignal): Promise<Json>;
+  /** Remove a newly created managed worktree during rollback, returning `{ ok, error? }`. */
+  removeWorktree?(payload: JsonObject): Promise<Json>;
+  /** Optional structured diagnostic sink for partial-creation rollback events. */
+  log?(kind: string, message: string): void;
   /**
    * Rebind a conversation's working directory, returning `{ ok }` or `{ error }`.
    * This is `WorkspaceStore.setWorkdir`, not a SessionService method: directory
@@ -1872,7 +1877,7 @@ export class ThreadToolsService {
       case 'fork_thread': {
         const source = args.threadId ?? caller;
         if (source !== caller) this.assertTarget(source, caller);
-        return this.forkThread(source, args.environment);
+        return this.forkThread(source, args.environment, check, context.signal);
       }
       case 'set_thread_pinned': {
         this.assertTarget(args.threadId, caller);
@@ -2026,28 +2031,6 @@ export class ThreadToolsService {
     // A repository-free target has no environment to speak of, so its creation
     // always runs in the session's default directory.
     const environment: ParsedEnvironment = args.target.kind === 'project' ? args.target.environment : { kind: null };
-    if (environment.kind === 'worktree') {
-      if (targetWorkspaceId && !workdir) throw new Error('A project without folders cannot use a worktree environment.');
-      if (!this.deps.createWorktree) throw new Error('Worktree support is not available.');
-      const source = workdir ?? await this.deps.sessions.directory(context.sessionId);
-      const created = object(await this.deps.createWorktree({ workdir: source,
-        // The caller's ref, when it named one. The worktree service resolves it
-        // against the repository and refuses an unknown one, so this is never a
-        // silent no-op: a bad ref fails the call rather than quietly using HEAD.
-        ...(environment.baseRef === undefined ? {} : { baseRef: environment.baseRef }) }));
-      if (created.ok !== true) throw new Error(string(created.error, 'The worktree could not be created.'));
-      const path = string(created.path);
-      if (!path) throw new Error('The worktree returned no path.');
-      workdir = path;
-      // Membership follows the origin repository, not the worktree, so the new
-      // conversation still belongs to the project the user sees in the sidebar.
-      projectRoot = string(created.repoRoot) || source;
-    } else if (workdir !== undefined && !targetWorkspaceId) {
-      const roots = this.deps.projectRoots?.() ?? [];
-      if (roots.length && !roots.some(root => root === workdir)) {
-        throw new Error('Unknown projectId. Call list_projects to find available projects.');
-      }
-    }
     const configuredBotThinkingSupported = Boolean(configuredBotWorkerThinking) && (
       resolvedSupportedThinkingLevels === undefined
       || (resolvedSupportedThinkingLevels.length > 1 && resolvedSupportedThinkingLevels.includes(configuredBotWorkerThinking!))
@@ -2057,57 +2040,169 @@ export class ThreadToolsService {
         ? persistedThinkingLevel(configuredBotWorkerThinking)
         : undefined);
     const shouldInheritCallerModel = isLocalCaller && !pinnedModelOverride && args.model === undefined && Boolean(context.sessionId);
-    const row = object(await this.deps.sessions.newSession({
-      ...(workdir === undefined ? {} : { workdir }),
-      ...(targetWorkspaceId === undefined ? {} : { workspaceId: targetWorkspaceId }),
-      ...(args.title === undefined ? {} : { title: args.title }),
-      ...(projectRoot === undefined || targetWorkspaceId !== undefined ? {} : { projectRoot }),
-      ...(pinnedModelOverride ? { modelOverride: pinnedModelOverride } : {}),
-      ...(shouldInheritCallerModel ? {
-        inheritModelFromSessionId: context.sessionId,
-        ...(attribution?.homeSessionId && attribution.homeSessionId !== context.sessionId
-          ? { inheritModelFallbackSessionId: attribution.homeSessionId }
-          : {}),
-      } : {}),
-      ...(thinkingOverride ? { thinkingOverride, preserveThinkingDefault: true } : {}),
-      ...(attribution && this.deps.onBeforeBotWorkerInit ? {
-        beforeInit: (rendererId: string) => this.deps.onBeforeBotWorkerInit!(attribution.botId, rendererId, args.title),
-      } : {}),
-      hostMetadata: {
-        delegatedFrom: context.sessionId,
-        ...(attribution ? {
-          initiatedByBotId: attribution.botId,
-          initiatedByBotName: attribution.botName,
-          initiatedByBotTone: attribution.botTone,
-          initiatedByBotGlyph: attribution.botGlyph,
+
+    let createdWorktreePath: string | undefined;
+    let createdThreadId: string | undefined;
+    let pendingBotThreadId: string | undefined;
+    let cleanupPendingBotWorker: (() => void) | undefined;
+    const rollbackCreatedResources = async (cause: unknown): Promise<void> => {
+      const steps: Array<{ step: string; target: string; ok: boolean; error?: string }> = [];
+      if (cleanupPendingBotWorker) {
+        const undo = cleanupPendingBotWorker;
+        cleanupPendingBotWorker = undefined;
+        const target = createdThreadId ?? pendingBotThreadId ?? 'pending';
+        try {
+          undo();
+          steps.push({ step: 'cleanupPendingBotWorker', target, ok: true });
+        } catch (rollbackError) {
+          steps.push({ step: 'cleanupPendingBotWorker', target, ok: false, error: errorMessage(rollbackError) });
+        }
+      }
+      if (createdThreadId) {
+        const sessionToDelete = createdThreadId;
+        createdThreadId = undefined;
+        if (this.deps.sessions.deleteSession) {
+          try {
+            const deleted = object(await this.deps.sessions.deleteSession(sessionToDelete));
+            const ok = deleted.error === undefined && deleted.ok !== false;
+            steps.push({
+              step: 'deleteSession',
+              target: sessionToDelete,
+              ok,
+              ...(ok ? {} : { error: string(deleted.error, 'session delete refused') }),
+            });
+          } catch (rollbackError) {
+            steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: errorMessage(rollbackError) });
+          }
+        }
+      }
+      if (createdWorktreePath) {
+        const worktreeToRemove = createdWorktreePath;
+        createdWorktreePath = undefined;
+        if (this.deps.removeWorktree) {
+          try {
+            const removed = object(await this.deps.removeWorktree({ path: worktreeToRemove }));
+            const ok = removed.ok === true;
+            steps.push({
+              step: 'removeWorktree',
+              target: worktreeToRemove,
+              ok,
+              ...(ok ? {} : { error: string(removed.error, 'worktree remove refused') }),
+            });
+          } catch (rollbackError) {
+            steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: errorMessage(rollbackError) });
+          }
+        }
+      }
+      if (steps.length > 0) {
+        try {
+          this.deps.log?.('thread-tools', JSON.stringify({
+            event: 'create-thread-rollback',
+            callerSessionId: context.sessionId,
+            cause: errorMessage(cause),
+            steps,
+          }));
+        } catch {
+          // Diagnostic logging must never mask the original creation failure.
+        }
+      }
+    };
+
+    let threadId = '';
+    let delivered!: DelegationDeliveryResult;
+    try {
+      if (environment.kind === 'worktree') {
+        if (targetWorkspaceId && !workdir) throw new Error('A project without folders cannot use a worktree environment.');
+        if (!this.deps.createWorktree) throw new Error('Worktree support is not available.');
+        const source = workdir ?? await this.deps.sessions.directory(context.sessionId);
+        check();
+        const created = object(await this.deps.createWorktree({ workdir: source,
+          // The caller's ref, when it named one. The worktree service resolves it
+          // against the repository and refuses an unknown one, so this is never a
+          // silent no-op: a bad ref fails the call rather than quietly using HEAD.
+          ...(environment.baseRef === undefined ? {} : { baseRef: environment.baseRef }) }, check, context.signal));
+        if (created.ok !== true) {
+          check();
+          throw new Error(string(created.error, 'The worktree could not be created.'));
+        }
+        const path = string(created.path);
+        if (!path) throw new Error('The worktree returned no path.');
+        createdWorktreePath = path;
+        workdir = path;
+        // Membership follows the origin repository, not the worktree, so the new
+        // conversation still belongs to the project the user sees in the sidebar.
+        projectRoot = string(created.repoRoot) || source;
+      } else if (workdir !== undefined && !targetWorkspaceId) {
+        const roots = this.deps.projectRoots?.() ?? [];
+        if (roots.length && !roots.some(root => root === workdir)) {
+          throw new Error('Unknown projectId. Call list_projects to find available projects.');
+        }
+      }
+      check();
+      const row = object(await this.deps.sessions.newSession({
+        ...(workdir === undefined ? {} : { workdir }),
+        ...(targetWorkspaceId === undefined ? {} : { workspaceId: targetWorkspaceId }),
+        ...(args.title === undefined ? {} : { title: args.title }),
+        ...(projectRoot === undefined || targetWorkspaceId !== undefined ? {} : { projectRoot }),
+        ...(pinnedModelOverride ? { modelOverride: pinnedModelOverride } : {}),
+        ...(shouldInheritCallerModel ? {
+          inheritModelFromSessionId: context.sessionId,
+          ...(attribution?.homeSessionId && attribution.homeSessionId !== context.sessionId
+            ? { inheritModelFallbackSessionId: attribution.homeSessionId }
+            : {}),
         } : {}),
-      },
-    }));
-    check();
-    const threadId = string(row.id);
-    if (!threadId) throw new Error('The engine returned no conversation identity.');
-    // Delivery is a separate step from creation: a created conversation that
-    // could not be started is still created, and the result must say which half
-    // happened rather than reporting a single undifferentiated failure.
-    const delivered = await this.deps.sessions.deliverDelegation(threadId, {
-      text: encodeDelegationEnvelope(args.prompt, context.sessionId, context.sourceHostId, staged),
-      ...(staged.length ? { attachments: staged } : {}),
-      displayText: args.prompt,
-      initialInput: true,
-      ...(attribution ? {
-        senderBot: { id: attribution.botId, name: attribution.botName, role: 'coordinator' as const },
-        systemReminders: [buildBotDelegationProvenanceReminder({
-          botId: attribution.botId,
-          botName: attribution.botName,
-          sourceThreadId: context.sessionId,
-          unattended: Boolean(context.unattended),
-          channel: 'coordinator',
-          standingRulesLines: this.deps.botStandingRulesProvenanceLines?.(attribution.botId),
-        })],
-      } : {}),
-      ...(args.model === undefined || modelPinnedOnSession ? {} : { model: args.model }),
-      ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
-    });
+        ...(thinkingOverride ? { thinkingOverride, preserveThinkingDefault: true } : {}),
+        ...(attribution && this.deps.onBeforeBotWorkerInit ? {
+          beforeInit: (rendererId: string) => {
+            pendingBotThreadId = rendererId;
+            const undo = this.deps.onBeforeBotWorkerInit!(attribution.botId, rendererId, args.title);
+            if (typeof undo === 'function') cleanupPendingBotWorker = undo;
+            return undo;
+          },
+        } : {}),
+        hostMetadata: {
+          delegatedFrom: context.sessionId,
+          ...(attribution ? {
+            initiatedByBotId: attribution.botId,
+            initiatedByBotName: attribution.botName,
+            initiatedByBotTone: attribution.botTone,
+            initiatedByBotGlyph: attribution.botGlyph,
+          } : {}),
+        },
+      }));
+      threadId = string(row.id);
+      if (threadId) createdThreadId = threadId;
+      check();
+      if (!threadId) throw new Error('The engine returned no conversation identity.');
+      // Delivery is a separate step from creation: a created conversation that
+      // could not be started is still created, and the result must say which half
+      // happened rather than reporting a single undifferentiated failure.
+      delivered = await this.deps.sessions.deliverDelegation(threadId, {
+        text: encodeDelegationEnvelope(args.prompt, context.sessionId, context.sourceHostId, staged),
+        ...(staged.length ? { attachments: staged } : {}),
+        displayText: args.prompt,
+        initialInput: true,
+        ...(attribution ? {
+          senderBot: { id: attribution.botId, name: attribution.botName, role: 'coordinator' as const },
+          systemReminders: [buildBotDelegationProvenanceReminder({
+            botId: attribution.botId,
+            botName: attribution.botName,
+            sourceThreadId: context.sessionId,
+            unattended: Boolean(context.unattended),
+            channel: 'coordinator',
+            standingRulesLines: this.deps.botStandingRulesProvenanceLines?.(attribution.botId),
+          })],
+        } : {}),
+        ...(args.model === undefined || modelPinnedOnSession ? {} : { model: args.model }),
+        ...(args.thinking === undefined ? {} : { effort: effortLevel(args.thinking) }),
+      });
+      if (!delivered.ok && !delivered.unconfirmed) {
+        check();
+      }
+    } catch (error) {
+      await rollbackCreatedResources(error);
+      throw error;
+    }
     if (attribution) {
       this.deps.onBotThreadDispatched?.(attribution.botId, {
         callerSessionId: context.sessionId,
@@ -2123,33 +2218,99 @@ export class ThreadToolsService {
       ...(delivered.ok ? {} : { error: delivered.error }) };
   }
 
-  private async forkThread(source: string, environment: ParsedEnvironment): Promise<JsonObject> {
-    const row = object(await this.deps.sessions.forkSession(source));
-    const threadId = string(row.id);
-    if (!threadId) throw new Error('The engine returned no forked conversation identity.');
-    if (environment.kind !== 'worktree') return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'same-directory' };
+  private async forkThread(source: string, environment: ParsedEnvironment, check: () => void, signal: AbortSignal): Promise<JsonObject> {
+    check();
+    if (environment.kind !== 'worktree') {
+      const row = object(await this.deps.sessions.forkSession(source));
+      const threadId = string(row.id);
+      if (!threadId) throw new Error('The engine returned no forked conversation identity.');
+      try {
+        check();
+      } catch (error) {
+        if (this.deps.sessions.deleteSession) {
+          await this.deps.sessions.deleteSession(threadId).catch(() => {});
+        }
+        throw error;
+      }
+      return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'same-directory' };
+    }
     if (!this.deps.createWorktree || !this.deps.setWorkdir) throw new Error('Worktree support is not available.');
-    const origin = await this.deps.sessions.directory(source);
-    const created = object(await this.deps.createWorktree({ workdir: origin,
-      ...(environment.baseRef === undefined ? {} : { baseRef: environment.baseRef }) }));
-    if (created.ok !== true) throw new Error(string(created.error, 'The worktree could not be created.'));
-    const path = string(created.path);
-    if (!path) throw new Error('The worktree returned no path.');
-    // Rebind the FORK onto the worktree. Creating a second conversation here
-    // instead would leave the fork behind as an orphan in the source directory and
-    // return an id whose directory is not the one reported — a caller would then
-    // message a conversation that is not in the worktree it was told about.
-    // `setWorkdir` is the same path the UI's directory change uses, so the fork is
-    // marked for rebuild and picks the worktree up as its own cwd.
-    //
-    // No projectRoot is passed: `setWorkdir` does not read one, and it does not need
-    // to. `bindSession` resolves membership from the directory, and a managed
-    // worktree maps back to its origin repository (`workspaces.ts:324-330`), so the
-    // fork stays in the project the user sees in the sidebar. Passing the field
-    // would be a silently dropped argument that reads like it did something.
-    const rebound = object(await this.deps.setWorkdir({ sessionId: threadId, dir: path }));
-    if (rebound.error !== undefined) throw new Error(`The worktree was created but the fork could not be moved into it: ${string(rebound.error)}. The fork is still at its original directory.`);
-    return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'worktree', workdir: path };
+    let createdWorktreePath: string | undefined;
+    let createdThreadId: string | undefined;
+    try {
+      const origin = await this.deps.sessions.directory(source);
+      check();
+      const created = object(await this.deps.createWorktree({ workdir: origin,
+        ...(environment.baseRef === undefined ? {} : { baseRef: environment.baseRef }) }, check, signal));
+      if (created.ok !== true) {
+        check();
+        throw new Error(string(created.error, 'The worktree could not be created.'));
+      }
+      const path = string(created.path);
+      if (!path) throw new Error('The worktree returned no path.');
+      createdWorktreePath = path;
+      check();
+      const row = object(await this.deps.sessions.forkSession(source));
+      const threadId = string(row.id);
+      if (threadId) createdThreadId = threadId;
+      check();
+      if (!threadId) throw new Error('The engine returned no forked conversation identity.');
+      // Rebind the FORK onto the worktree. Creating a second conversation here
+      // instead would leave the fork behind as an orphan in the source directory and
+      // return an id whose directory is not the one reported — a caller would then
+      // message a conversation that is not in the worktree it was told about.
+      // `setWorkdir` is the same path the UI's directory change uses, so the fork is
+      // marked for rebuild and picks the worktree up as its own cwd.
+      //
+      // No projectRoot is passed: `setWorkdir` does not read one, and it does not need
+      // to. `bindSession` resolves membership from the directory, and a managed
+      // worktree maps back to its origin repository (`workspaces.ts:324-330`), so the
+      // fork stays in the project the user sees in the sidebar. Passing the field
+      // would be a silently dropped argument that reads like it did something.
+      const rebound = object(await this.deps.setWorkdir({ sessionId: threadId, dir: path }));
+      if (rebound.error !== undefined) {
+        throw new Error(`The worktree was created but the fork could not be moved into it: ${string(rebound.error)}.`);
+      }
+      check();
+      return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'worktree', workdir: path };
+    } catch (error) {
+      const steps: Array<{ step: string; target: string; ok: boolean; error?: string }> = [];
+      if (createdThreadId && this.deps.sessions.deleteSession) {
+        const sessionToDelete = createdThreadId;
+        createdThreadId = undefined;
+        try {
+          const deleted = object(await this.deps.sessions.deleteSession(sessionToDelete));
+          const ok = deleted.error === undefined && deleted.ok !== false;
+          steps.push({ step: 'deleteSession', target: sessionToDelete, ok, ...(ok ? {} : { error: string(deleted.error, 'session delete refused') }) });
+        } catch (rollbackError) {
+          steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: errorMessage(rollbackError) });
+        }
+      }
+      if (createdWorktreePath && this.deps.removeWorktree) {
+        const worktreeToRemove = createdWorktreePath;
+        createdWorktreePath = undefined;
+        try {
+          const removed = object(await this.deps.removeWorktree({ path: worktreeToRemove }));
+          const ok = removed.ok === true;
+          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok, ...(ok ? {} : { error: string(removed.error, 'worktree remove refused') }) });
+        } catch (rollbackError) {
+          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: errorMessage(rollbackError) });
+        }
+      }
+      if (steps.length > 0) {
+        try {
+          this.deps.log?.('thread-tools', JSON.stringify({
+            event: 'fork-thread-rollback',
+            sourceSessionId: source,
+            cause: errorMessage(error),
+            steps,
+          }));
+        } catch {
+          // Diagnostic logging must never mask the original fork failure.
+        }
+      }
+      throw error;
+    }
   }
   private async read(args: Arguments, check: () => void): Promise<JsonObject> {
     const id = args.threadId!;
