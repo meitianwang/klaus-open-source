@@ -297,6 +297,7 @@ typedef struct {
 @property(atomic, strong) id<DeviceCallbacks> callbacks;
 @property(atomic) BOOL isRecording, isPlaying, isRecordingInitialized, isPlayoutInitialized;
 @property(nonatomic, strong) NSMutableData *remote;
+@property(nonatomic, strong) NSMutableData *injectedInput;
 @property(nonatomic, strong) NSMutableData *uplink;
 @property(nonatomic, strong) NSMutableData *downlink;
 @property(nonatomic) BOOL socketAudio;
@@ -376,6 +377,15 @@ typedef struct {
     [self.remote appendData:chunk];
 }
 
+- (void)appendInjectedInput:(NSString *)encoded {
+    if (![encoded isKindOfClass:NSString.class]) return;
+    NSData *chunk = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    if (!chunk.length || chunk.length % 2) return;
+    if (!self.injectedInput) self.injectedInput = [NSMutableData data];
+    if (self.injectedInput.length + chunk.length > Rate * 2 * 30) { [self fail:@"Capture queue overflow"]; return; }
+    [self.injectedInput appendData:chunk];
+}
+
 - (void)emitAudio:(NSMutableData *)data direction:(NSString *)direction {
     if (data.length < (self.socketAudio ? 1600 : 4800)) return;
     [self emit:@{@"type": @"audio", @"direction": direction, @"audio": [data base64EncodedStringWithOptions:0]}];
@@ -400,6 +410,12 @@ typedef struct {
         else if (_capturePrimed) {
             atomic_fetch_add(&_capture.missing, Packet);
             _capturePrimed = NO;
+        }
+        if (self.injectedInput.length > 0) {
+            NSUInteger take = MIN(self.injectedInput.length, sizeof(input));
+            memset(input, 0, sizeof(input));
+            memcpy(input, self.injectedInput.bytes, take);
+            [self.injectedInput replaceBytesInRange:NSMakeRange(0, take) withBytes:NULL length:0];
         }
     }
     if (self.socketAudio && _playback) {
@@ -450,7 +466,7 @@ typedef struct {
 - (void)reportAudio {
     [self emit:@{@"type": @"audioStats", @"inputHz": @(round(_input.step * Rate)), @"outputHz": @(_playback ? round(Rate / _playback->route.step) : 0),
            @"rtcInputChannels": @(self.inputNumberOfChannels), @"rtcOutputChannels": @(self.outputNumberOfChannels),
-           @"outputStarts": @(_outputStarts), @"playoutPulls": @(_pulls), @"playbackAllocated": @(_playback != NULL),
+           @"outputStarts": @(_outputStarts), @"playoutPulls": @(_pulls), @"playbackAllocated": _playback ? @YES : @NO,
            @"samples": @(_clock), @"clipped": @(_clipped), @"catchUpPackets": @(_catchUp),
            @"renderedNonSilent": @(_playback ? atomic_load(&_playback->speaker.nonSilentFrames) : 0),
            @"outputMissing": @(_playback ? atomic_load(&_playback->speaker.missing) : 0), @"outputDropped": @(_playback ? atomic_load(&_playback->speaker.overflow) : 0),
@@ -529,6 +545,7 @@ typedef struct {
 - (void)stop {
     [self.timer invalidate];
     self.timer = nil;
+    self.injectedInput = nil;
     CloseRoute(&_input);
     [self releasePlayback];
 }
@@ -572,7 +589,9 @@ typedef struct {
     self.mixer.connection = self.peer;
     RTCDataChannelConfiguration *data = [PeerClass(RTCDataChannelConfiguration) new];
     if (screen) {
-        // A disabled audio track still generates RTP. Attach only on explicit mic use.
+        // A disabled audio track still generates RTP. Attach only on explicit mic use;
+        // keep the transceiver in default sendrecv direction for SDP compatibility while
+        // local playback stays silenced unless explicitly enabled.
         self.audioSender = [self.peer addTransceiverOfType:RTCRtpMediaTypeAudio].sender;
         self.screen = [self.factory videoSourceForScreenCast:YES];
         self.capturer = [[PeerClass(RTCVideoCapturer) alloc] initWithDelegate:self.screen];
@@ -665,7 +684,7 @@ typedef struct {
         [self.mixer silence:![message[@"speakerMuted"] isEqual:@NO]];
         if (![self.mixer start:socket]) { [self fail:@"Audio input or output is unavailable"]; return; }
         self.track.isEnabled = !muted;
-        [self emit:@{@"type": @"active", @"voiceProcessing": @(!socket && self.track != nil)}];
+        [self emit:@{@"type": @"active", @"voiceProcessing": (!socket && self.track != nil) ? @YES : @NO}];
     } else if ([command isEqual:@"mute"]) {
         BOOL muted = [message[@"muted"] boolValue];
         [self.mixer setMuted:muted];
@@ -692,6 +711,7 @@ typedef struct {
         else if (self.screen && [message[@"payload"][@"type"] isEqual:@"input.text.append"]) [self emit:@{@"type":@"submitted"}];
     } else if ([command isEqual:@"silence"]) [self.mixer silence:[message[@"value"] boolValue]];
     else if ([command isEqual:@"play"]) [self.mixer appendRemote:message[@"audio"]];
+    else if ([command isEqual:@"injectInput"]) [self.mixer appendInjectedInput:message[@"audio"]];
 }
 - (void)peerConnection:(RTCPeerConnection *)peer didChangeIceGatheringState:(RTCIceGatheringState)state {
     if (state == RTCIceGatheringStateComplete) dispatch_async(dispatch_get_main_queue(), ^{ [self publishOffer]; });

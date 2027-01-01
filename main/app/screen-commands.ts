@@ -12,41 +12,70 @@ function finiteNumber(value: unknown): number | undefined {
 }
 
 export const SYMBOLIC_HOTKEY_NAMES = new Set<string>([
+  'focus_menu_bar',
+  'focus_dock',
+  'focus_floating_window',
+  'focus_toolbar',
+  'toggle_full_keyboard_access',
+  'focus_next_control',
+  'toggle_zoom',
+  'zoom_in',
+  'zoom_out',
+  'invert_screen',
+  'toggle_zoom_smoothing',
+  'increase_contrast',
+  'decrease_contrast',
+  'focus_next_window',
+  'screenshot',
+  'screenshot_to_clipboard',
+  'screenshot_region',
+  'screenshot_region_to_clipboard',
   'mission_control',
   'application_windows',
   'show_desktop',
-  'launchpad',
-  'notification_center',
-  'do_not_disturb',
-  'stage_manager',
+  'focus_application_window',
+  'toggle_dock_autohide',
+  'focus_status_items',
+  'toggle_voice_over',
+  'previous_input_source',
+  'next_input_source',
   'spotlight',
   'spotlight_window',
-  'siri',
-  'dictation',
-  'character_viewer',
-  'quick_note',
+  'look_up_word',
   'space_left',
   'space_right',
-  'switch_to_desktop_1',
-  'switch_to_desktop_2',
-  'switch_to_desktop_3',
-  'switch_to_desktop_4',
-  'move_focus_to_menu_bar',
-  'move_focus_to_dock',
-  'move_focus_to_active_or_next_window',
-  'move_focus_to_window_toolbar',
-  'move_focus_to_floating_window',
-  'move_focus_to_next_window',
-  'move_focus_to_status_menus',
-  'change_the_way_tab_moves_focus',
-  'turn_keyboard_access_on_or_off',
-  'screenshot_full',
-  'screenshot_full_clipboard',
-  'screenshot_selection',
-  'screenshot_selection_clipboard',
-  'screenshot_options',
-  'look_up_word',
+  'help',
+  'character_viewer',
 ]);
+
+const LEGACY_SYMBOLIC_HOTKEY_ALIASES: Record<string, string> = {
+  move_focus_to_menu_bar: 'focus_menu_bar',
+  move_focus_to_dock: 'focus_dock',
+  move_focus_to_floating_window: 'focus_floating_window',
+  move_focus_to_window_toolbar: 'focus_toolbar',
+  change_the_way_tab_moves_focus: 'toggle_full_keyboard_access',
+  turn_keyboard_access_on_or_off: 'toggle_full_keyboard_access',
+  move_focus_to_next_window: 'focus_next_window',
+  move_focus_to_active_or_next_window: 'focus_application_window',
+  move_focus_to_status_menus: 'focus_status_items',
+  screenshot_full: 'screenshot',
+  screenshot_full_clipboard: 'screenshot_to_clipboard',
+  screenshot_selection: 'screenshot_region',
+  screenshot_selection_clipboard: 'screenshot_region_to_clipboard',
+  launchpad: 'launchpad',
+  notification_center: 'notification_center',
+  do_not_disturb: 'do_not_disturb',
+  stage_manager: 'stage_manager',
+  siri: 'siri',
+  dictation: 'dictation',
+  quick_note: 'quick_note',
+};
+
+function resolveSymbolicHotkeyName(raw: string): string | undefined {
+  const norm = normalizeSymbolicHotkeyName(raw);
+  if (SYMBOLIC_HOTKEY_NAMES.has(norm)) return norm;
+  return LEGACY_SYMBOLIC_HOTKEY_ALIASES[norm];
+}
 
 function normalizeSymbolicHotkeyName(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -97,6 +126,20 @@ export function normalizeScreenCommandType(raw: unknown): string | undefined {
 }
 
 function point(value: unknown): { x: number; y: number } | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const comma = trimmed.indexOf(',');
+    if (comma > 0 && trimmed.indexOf(',', comma + 1) === -1) {
+      const sx = trimmed.slice(0, comma).trim();
+      const sy = trimmed.slice(comma + 1).trim();
+      if (sx && sy) {
+        const px = Number(sx);
+        const py = Number(sy);
+        if (Number.isFinite(px) && Number.isFinite(py)) return { x: px, y: py };
+      }
+    }
+    return undefined;
+  }
   if (Array.isArray(value) && value.length >= 2) {
     const px = finiteNumber(object(value[0])?.absolute ?? value[0]);
     const py = finiteNumber(object(value[1])?.absolute ?? value[1]);
@@ -173,8 +216,8 @@ function parseRectGeometry(command: Row): { x: number; y: number; width: number;
   const y = finiteNumber(src.y) ?? atPt?.y;
   const sizeArr = Array.isArray(src.size) ? src.size : undefined;
   const sizeObj = object(src.size);
-  const w = finiteNumber(src.width ?? src.w ?? sizeObj?.width ?? sizeObj?.w ?? sizeArr?.[0]);
-  const h = finiteNumber(src.height ?? src.h ?? sizeObj?.height ?? sizeObj?.h ?? sizeArr?.[1]);
+  const w = finiteNumber(src.width ?? src.w ?? sizeObj?.width ?? sizeObj?.w ?? sizeObj?.x ?? sizeArr?.[0]);
+  const h = finiteNumber(src.height ?? src.h ?? sizeObj?.height ?? sizeObj?.h ?? sizeObj?.y ?? sizeArr?.[1]);
   if (x !== undefined && y !== undefined && w !== undefined && h !== undefined && w > 0 && h > 0) {
     return { x, y, width: w, height: h };
   }
@@ -269,6 +312,187 @@ function extractKeyList(raw: unknown): string[] | undefined {
   return undefined;
 }
 
+const INK_NAMED_COLORS: Record<string, string> = {
+  red: '#ff3b30',
+  orange: '#ff9500',
+  yellow: '#ffcc00',
+  green: '#34c759',
+  mint: '#00c7be',
+  teal: '#30b0c7',
+  cyan: '#32ade6',
+  sky: '#38bdf8',
+  blue: '#007aff',
+  indigo: '#5856d6',
+  purple: '#af52de',
+  violet: '#8b5cf6',
+  magenta: '#ff2d55',
+  pink: '#ff2d55',
+  brown: '#a2845e',
+  white: '#ffffff',
+  black: '#000000',
+  gray: '#8e8e93',
+  grey: '#8e8e93',
+  silver: '#c7c7cc',
+  gold: '#ffd60a',
+  accent: '#007aff',
+};
+
+const PEN_DEFAULT_COLORS: Record<string, string> = {
+  pen: '#007aff',
+  pen2: '#ff3b30',
+  pen3: '#34c759',
+  pen4: '#ff9500',
+  pen5: '#af52de',
+  pen6: '#ffcc00',
+  pen7: '#ffffff',
+};
+
+const INK_TOOLS = new Set([
+  'pen', 'pen2', 'pen3', 'pen4', 'pen5', 'pen6', 'pen7',
+  'bg', 'eraser', 'selection', 'text1',
+]);
+
+const INK_GESTURES = new Set([
+  'stroke', 'hold', 'lift', 'up', 'move', 'down', 'on', 'off', 'copy', 'cut', 'paste',
+]);
+
+const DRAWING_TEXT_STYLE_PX: Record<string, number> = {
+  large_title: 34,
+  title1: 28,
+  title2: 22,
+  title3: 20,
+  headline: 17,
+  body: 17,
+  callout: 16,
+  subheadline: 15,
+  footnote: 13,
+  caption1: 12,
+  caption2: 11,
+};
+
+function normalizeInkColor(raw: unknown): { ok: true; hex?: string; system?: boolean; clear?: boolean } | { ok: false } {
+  if (raw === undefined || raw === null || raw === '') return { ok: true };
+  if (typeof raw !== 'string') return { ok: false };
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return { ok: true };
+  if (clean === 'system' || clean === 'default' || clean === 'auto') return { ok: true, system: true };
+  if (clean === 'clear' || clean === 'transparent' || clean === 'none') return { ok: true, clear: true };
+  const named = INK_NAMED_COLORS[clean];
+  if (named) return { ok: true, hex: named };
+  if (clean.startsWith('#')) {
+    const body = clean.slice(1);
+    if (/^[0-9a-f]{3}$/.test(body)) {
+      return { ok: true, hex: `#${body[0]}${body[0]}${body[1]}${body[1]}${body[2]}${body[2]}` };
+    }
+    if (/^[0-9a-f]{4}$/.test(body)) {
+      return { ok: true, hex: `#${body[0]}${body[0]}${body[1]}${body[1]}${body[2]}${body[2]}${body[3]}${body[3]}` };
+    }
+    if (/^[0-9a-f]{6}$/.test(body) || /^[0-9a-f]{8}$/.test(body)) {
+      return { ok: true, hex: `#${body}` };
+    }
+  }
+  return { ok: false };
+}
+
+function extractDrawingStyle(command: Row): {
+  id?: string;
+  color?: string;
+  strokeColor?: string;
+  fillColor?: string;
+  width?: number;
+  opacity?: number;
+  fontSizePx?: number;
+} {
+  const style = object(command.style);
+  const rawId = command.drawing_id ?? command.id;
+  const id = typeof rawId === 'string' && rawId.trim() ? rawId.trim().slice(0, 128) : undefined;
+  const rawStroke = command.strokeColor ?? command.stroke_color ?? style?.stroke ?? command.color ?? style?.color;
+  const rawFill = command.fillColor ?? command.fill_color ?? style?.fill ?? command.color ?? style?.color;
+  const rawPrimary = command.color ?? style?.color ?? style?.stroke ?? style?.fill ?? command.strokeColor ?? command.stroke_color ?? command.fillColor ?? command.fill_color;
+  const normPrimary = normalizeInkColor(rawPrimary);
+  const normStroke = normalizeInkColor(rawStroke);
+  const normFill = normalizeInkColor(rawFill);
+  const width = finiteNumber(command.stroke_width ?? command.strokeWidth ?? command.width_px ?? command.width ?? style?.width);
+  const opacity = finiteNumber(command.opacity ?? style?.opacity);
+  const textStyleRaw = typeof (style?.text_style ?? style?.textStyle ?? command.text_style ?? command.textStyle) === 'string'
+    ? String(style?.text_style ?? style?.textStyle ?? command.text_style ?? command.textStyle).trim().toLowerCase()
+    : undefined;
+  const fontSizePx = finiteNumber(command.font_size ?? command.fontSize ?? style?.font_size ?? style?.fontSize)
+    ?? (textStyleRaw ? DRAWING_TEXT_STYLE_PX[textStyleRaw] : undefined);
+  return {
+    ...(id ? { id } : {}),
+    ...(normPrimary.ok && normPrimary.hex ? { color: normPrimary.hex } : (typeof rawPrimary === 'string' ? { color: rawPrimary } : {})),
+    ...(normStroke.ok && normStroke.hex ? { strokeColor: normStroke.hex } : (typeof rawStroke === 'string' ? { strokeColor: rawStroke } : {})),
+    ...(normFill.ok && normFill.hex ? { fillColor: normFill.hex } : (typeof rawFill === 'string' ? { fillColor: rawFill } : {})),
+    ...(width !== undefined ? { width } : {}),
+    ...(opacity !== undefined ? { opacity } : {}),
+    ...(fontSizePx !== undefined ? { fontSizePx } : {}),
+  };
+}
+
+function resolveInkPoints(
+  rawPoints: unknown,
+  initialOrigin?: { x: number; y: number },
+): { ok: true; points: Array<{ x: number; y: number }>; last?: { x: number; y: number } } | { ok: false; reason: string } {
+  if (rawPoints === undefined || rawPoints === null) {
+    return { ok: true, points: [], last: initialOrigin };
+  }
+  if (!Array.isArray(rawPoints)) {
+    return { ok: false, reason: 'invalid_ink_points_type' };
+  }
+  const out: Array<{ x: number; y: number }> = [];
+  let cursor = initialOrigin;
+  for (const entry of rawPoints) {
+    if (typeof entry === 'string') {
+      const trimmed = entry.trim();
+      const comma = trimmed.indexOf(',');
+      if (comma <= 0 || trimmed.indexOf(',', comma + 1) !== -1) {
+        return { ok: false, reason: 'malformed_ink_point_string' };
+      }
+      const sx = trimmed.slice(0, comma).trim();
+      const sy = trimmed.slice(comma + 1).trim();
+      if (!sx || !sy) return { ok: false, reason: 'malformed_ink_point_string' };
+      const nx = Number(sx);
+      const ny = Number(sy);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+        return { ok: false, reason: 'non_finite_ink_point' };
+      }
+      const relX = sx.startsWith('+') || sx.startsWith('-');
+      const relY = sy.startsWith('+') || sy.startsWith('-');
+      if ((relX || relY) && !cursor) {
+        return { ok: false, reason: 'relative_ink_point_without_origin' };
+      }
+      const resolved = {
+        x: relX ? cursor!.x + nx : nx,
+        y: relY ? cursor!.y + ny : ny,
+      };
+      out.push(resolved);
+      cursor = resolved;
+    } else {
+      const pt = point(entry);
+      if (!pt) return { ok: false, reason: 'malformed_ink_point_item' };
+      out.push(pt);
+      cursor = pt;
+    }
+    if (out.length >= 1024) break;
+  }
+  return { ok: true, points: out, last: cursor };
+}
+
+interface InkToolSlotState {
+  position?: { x: number; y: number };
+  color?: string;
+  size?: number;
+  speed?: number;
+  down: boolean;
+  strokeId?: string;
+  strokePoints: Array<{ x: number; y: number }>;
+}
+
+type InkTextBackgroundState =
+  | { mode: 'system' }
+  | { mode: 'off' }
+  | { mode: 'color'; color: string };
 export interface InputBoundary {
   eventId: string;
   afterNtpMs: number;
@@ -312,6 +536,7 @@ export interface CanvasSurfaceRecord {
 
 interface CommandSink {
   label(text: string, final: boolean): void;
+  inkText?(text: string): void;
   execute(action: CompactDslActionDescriptor, signal: AbortSignal): Promise<ScreenCommandExecuteResult>;
   send(payload: Row): void;
   hangup(): void;
@@ -341,6 +566,14 @@ export class ScreenCommands {
   private readonly heldModifiers: string[] = [];
   private readonly heldButtons = new Set<string>();
   private readonly canvases = new Map<string, CanvasSurfaceRecord>();
+  private readonly inkTools = new Map<string, InkToolSlotState>();
+  private readonly previewInkIds = new Set<string>();
+  private inkTextBackground: InkTextBackgroundState = { mode: 'system' };
+  private inkSelectionPoints: Array<{ x: number; y: number }> = [];
+  private inkSelectionBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  private inkClipboardItems: Row[] = [];
+  private readonly inkRenderedItems = new Map<string, Row>();
+  private cursorAngleDegrees = 0;
   private liveInkPoints: Array<{ x: number; y: number }> = [];
   private tail = Promise.resolve();
   private lastBatch = -1;
@@ -524,12 +757,22 @@ export class ScreenCommands {
         this.pending.get(id)?.abort();
         this.seen.add(id);
         if (this.preview === id) this.sink.label('', false);
+        if (this.previewInkIds.delete(id)) {
+          this.inkRenderedItems.delete(id);
+          this.tail = this.tail.then(async () => {
+            if (this.stopped) return;
+            await this.sink.execute(
+              { kind: 'guide', payload: { removeId: id }, requiresConfirmation: false, rawLine: 'guide' },
+              new AbortController().signal,
+            ).catch(() => false);
+          });
+        }
         this.emitTrace({ batchSeq, commandId: id, type: priorType ?? updateCmdType ?? 'unknown', op: 'cancelled', status: 'cancelled' });
         continue;
       }
       if (this.seen.has(id) || (update.op !== 'begin' && update.op !== 'delta' && update.op !== 'ready')) continue;
       const rawCommand = object(update.command);
-      const command = rawCommand
+      const command: Row | undefined = rawCommand
         ? { ...rawCommand, ...(normalizeScreenCommandType(rawCommand.type) ? { type: normalizeScreenCommandType(rawCommand.type) } : {}) }
         : undefined;
       const prior = this.partial.get(id);
@@ -551,12 +794,28 @@ export class ScreenCommands {
       if (kind !== 'computer.clear' && kind !== 'computer.annotations.clear') this.boundary?.onProgress();
 
       if (update.op === 'begin' || update.op === 'delta') {
-        const draft: Row = { ...prior, ...(command ?? previewObj) };
+        const incoming = command ?? previewObj;
+        const draft: Row = { ...prior, ...incoming };
         if (updateCmdType) {
           draft.type = updateCmdType;
         } else if (draft.type) {
           draft.type = normalizeScreenCommandType(draft.type);
         }
+        if (Array.isArray(prior?.points) && incoming?.points === undefined) {
+          draft.points = [...prior.points];
+        }
+        if (update.field === 'points' || Array.isArray(update.points)) {
+          const deltaPts = Array.isArray(update.points)
+            ? update.points
+            : (Array.isArray(update.append) ? update.append : undefined);
+          if (deltaPts) {
+            const basePts = Array.isArray(prior?.points)
+              ? prior.points
+              : (Array.isArray(incoming?.points) ? incoming.points : []);
+            draft.points = [...basePts, ...deltaPts];
+          }
+        }
+        if (Array.isArray(draft.points) && draft.points.length > 4096) return this.sink.hangup();
         if (typeof update.append === 'string' && (!update.field || update.field === 'text')) {
           draft.text = String(draft.text ?? '') + update.append;
         }
@@ -565,21 +824,30 @@ export class ScreenCommands {
         if (draft.type === 'computer.label' && typeof draft.text === 'string' && !('at' in draft)) {
           this.preview = id;
           this.sink.label(draft.text, false);
+        } else if (draft.type === 'computer.ink' && !this.boundary?.labelsOnly) {
+          this.dispatchStreamingInkPreview(id, draft);
         }
         continue;
       }
 
       // op === 'ready'
       this.partial.delete(id);
+      this.previewInkIds.delete(id);
       this.seen.add(id);
       const mergedReady: Row | undefined = command && prior
-        ? { ...prior, ...command, type: normalizeScreenCommandType(command.type ?? prior.type) }
+        ? {
+          ...prior,
+          ...command,
+          ...(Array.isArray(prior.points) && command.points === undefined ? { points: prior.points } : {}),
+          ...(typeof prior.text === 'string' && command.text === undefined ? { text: prior.text } : {}),
+          type: normalizeScreenCommandType(command.type ?? prior.type),
+        }
         : (command ?? (prior ? { ...prior, type: normalizeScreenCommandType(prior.type) } : undefined));
       const readyType = normalizeScreenCommandType(mergedReady?.type);
 
       if (!mergedReady || !readyType) {
         this.receipt(id, 'failed', { code: 'invalid_command' });
-        this.emitTrace({ batchSeq, commandId: id, type: 'unknown', op: 'ready', status: 'failed', code: 'invalid_command' });
+        this.emitTrace({ batchSeq, commandId: id, type: 'unknown', op: 'ready', status: 'failed', code: 'invalid_command', reason: 'missing_command_type' });
         continue;
       }
 
@@ -608,7 +876,7 @@ export class ScreenCommands {
       if (readyType === 'computer.label' && !('at' in mergedReady)) {
         if (typeof mergedReady.text !== 'string') {
           this.receipt(id, 'failed', { code: 'invalid_command' });
-          this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'failed', code: 'invalid_command' });
+          this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'failed', code: 'invalid_command', reason: 'missing_label_text' });
           continue;
         }
         this.preview = undefined;
@@ -754,7 +1022,7 @@ export class ScreenCommands {
           return;
         }
 
-        const translated = this.translateCommand(readyType, ready);
+        const translated = this.translateCommand(readyType, ready, id);
         if (!translated.ok) {
           if (this.confirmation === controller) this.confirmation = undefined;
           this.receipt(id, translated.status, { code: translated.code });
@@ -765,6 +1033,7 @@ export class ScreenCommands {
             op: 'ready',
             status: translated.status,
             code: translated.code,
+            ...(translated.reason ? { reason: translated.reason } : {}),
             durationMs: Date.now() - startedAt,
           });
           return;
@@ -859,9 +1128,584 @@ export class ScreenCommands {
     });
   }
 
+  private getInkToolSlot(tool: string): InkToolSlotState {
+    let slot = this.inkTools.get(tool);
+    if (!slot) {
+      slot = {
+        color: PEN_DEFAULT_COLORS[tool],
+        size: tool === 'bg' ? 20 : (tool === 'text1' ? 22 : 4),
+        down: false,
+        strokePoints: [],
+      };
+      this.inkTools.set(tool, slot);
+    }
+    return slot;
+  }
+
+  private dispatchStreamingInkPreview(id: string, draft: Row): void {
+    const rawTool = typeof draft.tool === 'string' ? draft.tool.trim().toLowerCase() : '';
+    if (!rawTool || !INK_TOOLS.has(rawTool)) return;
+    const slot = this.getInkToolSlot(rawTool);
+    const normColor = normalizeInkColor(draft.color);
+    const color = (normColor.ok && normColor.hex) ? normColor.hex : slot.color;
+    const size = finiteNumber(draft.size) ?? slot.size;
+
+    if (rawTool === 'text1') {
+      const text = typeof draft.text === 'string' ? draft.text : '';
+      if (!text) return;
+      const ptsRes = resolveInkPoints(draft.points, slot.position);
+      const anchor = (ptsRes.ok && ptsRes.points.length > 0 ? ptsRes.points[0] : undefined)
+        ?? point(draft.at ?? draft.point)
+        ?? slot.position;
+      if (!anchor) return;
+      const bg = this.inkTextBackground;
+      const previewItem: Row = {
+        id,
+        shape: 'ink_platter',
+        x: anchor.x,
+        y: anchor.y,
+        label: text.slice(0, 4000),
+        fontSizePx: size && size > 0 ? size : 22,
+        ...(color ? { textColor: color } : {}),
+        backgroundMode: bg.mode,
+        ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
+      };
+      this.previewInkIds.add(id);
+      this.tail = this.tail.then(async () => {
+        if (this.stopped || !this.previewInkIds.has(id)) return;
+        await this.sink.execute(
+          { kind: 'guide', payload: { items: [previewItem] }, requiresConfirmation: false, rawLine: 'guide' },
+          new AbortController().signal,
+        ).catch(() => false);
+      });
+      return;
+    }
+
+    if (rawTool.startsWith('pen') || rawTool === 'bg') {
+      const gesture = typeof draft.gesture === 'string' ? draft.gesture.trim().toLowerCase() : 'stroke';
+      if (gesture === 'on' || gesture === 'off' || gesture === 'move' || gesture === 'lift' || gesture === 'up') return;
+      const ptsRes = resolveInkPoints(draft.points, slot.position);
+      if (!ptsRes.ok || ptsRes.points.length === 0) return;
+      const combined = slot.down && slot.strokePoints.length > 0
+        ? [...slot.strokePoints, ...ptsRes.points]
+        : ptsRes.points;
+      const strokeId = slot.down && slot.strokeId ? slot.strokeId : id;
+      const width = size && size > 0 ? size : (rawTool === 'bg' ? 20 : 4);
+      const opacity = rawTool === 'bg' ? 0.34 : undefined;
+      const previewItem: Row = combined.length === 1
+        ? {
+          id: strokeId,
+          shape: 'ring',
+          x: combined[0]!.x,
+          y: combined[0]!.y,
+          radius: Math.max(3, width),
+          ...(color ? { color } : {}),
+          width,
+          ...(opacity !== undefined ? { opacity } : {}),
+        }
+        : {
+          id: strokeId,
+          shape: 'stroke',
+          points: combined,
+          ...(color ? { color } : {}),
+          width,
+          ...(opacity !== undefined ? { opacity } : {}),
+        };
+      this.previewInkIds.add(id);
+      this.tail = this.tail.then(async () => {
+        if (this.stopped || !this.previewInkIds.has(id)) return;
+        await this.sink.execute(
+          { kind: 'guide', payload: { items: [previewItem] }, requiresConfirmation: false, rawLine: 'guide' },
+          new AbortController().signal,
+        ).catch(() => false);
+      });
+    }
+  }
+
+  private translateInkToolCommand(
+    commandId: string,
+    command: Row,
+    mk: (kind: CompactDslActionDescriptor['kind'], payload: Row, requiresConfirmation?: boolean) => CompactDslActionDescriptor,
+  ):
+    | { ok: true; actions: CompactDslActionDescriptor[]; textBytes?: number; onCommit?: () => void }
+    | { ok: false; status: CommandReceiptStatus; code: string; reason: string } {
+    const rawTool = typeof command.tool === 'string' ? command.tool.trim().toLowerCase() : '';
+    if (!rawTool || !INK_TOOLS.has(rawTool)) {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'unknown_ink_tool' };
+    }
+    const rawGesture = command.gesture !== undefined && command.gesture !== null
+      ? (typeof command.gesture === 'string' ? command.gesture.trim().toLowerCase() : '__invalid__')
+      : 'stroke';
+    if (!INK_GESTURES.has(rawGesture)) {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'unknown_ink_gesture' };
+    }
+    const gesture = rawGesture === 'up' ? 'lift' : rawGesture;
+
+    if (command.text !== undefined && rawTool !== 'text1') {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_text_only_on_text1' };
+    }
+    if (command.color !== undefined) {
+      const checkColor = normalizeInkColor(command.color);
+      if (!checkColor.ok) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_ink_color' };
+      }
+    }
+    if (command.size !== undefined) {
+      const sz = finiteNumber(command.size);
+      if (sz === undefined || sz <= 0 || sz > 512) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_ink_size' };
+      }
+    }
+    if (command.speed !== undefined) {
+      const spd = finiteNumber(command.speed);
+      if (spd === undefined || spd < 1 || spd > 10000) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_ink_speed' };
+      }
+    }
+
+    const slot = this.getInkToolSlot(rawTool);
+    const normColor = normalizeInkColor(command.color);
+    const explicitHex = normColor.ok ? normColor.hex : undefined;
+    const explicitSystem = normColor.ok && normColor.system === true;
+    const explicitClear = normColor.ok && normColor.clear === true;
+    const nextSize = finiteNumber(command.size);
+    const nextSpeed = finiteNumber(command.speed);
+
+    // 1. Background state & highlighter (`tool: "bg"`)
+    if (rawTool === 'bg') {
+      if (gesture === 'on') {
+        if (Array.isArray(command.points) && command.points.length > 0) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_bg_toggle_forbids_points' };
+        }
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            if (explicitClear) {
+              this.inkTextBackground = { mode: 'off' };
+            } else if (explicitHex && !explicitSystem) {
+              this.inkTextBackground = { mode: 'color', color: explicitHex };
+            } else {
+              this.inkTextBackground = { mode: 'system' };
+            }
+          },
+        };
+      }
+      if (gesture === 'off') {
+        if (Array.isArray(command.points) && command.points.length > 0) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_bg_toggle_forbids_points' };
+        }
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            this.inkTextBackground = { mode: 'off' };
+          },
+        };
+      }
+      if (gesture === 'copy' || gesture === 'cut' || gesture === 'paste') {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'unsupported_bg_gesture' };
+      }
+    } else if (gesture === 'on' || gesture === 'off') {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_on_off_only_for_bg' };
+    }
+
+    // 2. Floating screen text platter (`tool: "text1"`)
+    if (rawTool === 'text1') {
+      if (gesture === 'move') {
+        const ptsRes = resolveInkPoints(command.points, slot.position);
+        if (!ptsRes.ok) return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
+        if (ptsRes.points.length !== 1) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_move_requires_single_point' };
+        }
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            slot.position = ptsRes.last;
+            if (explicitHex) slot.color = explicitHex;
+            if (nextSize !== undefined) slot.size = nextSize;
+          },
+        };
+      }
+      if (gesture === 'lift') {
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            slot.down = false;
+          },
+        };
+      }
+      const text = typeof command.text === 'string' ? command.text : '';
+      if (!text.trim()) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_ink_text' };
+      }
+      const ptsRes = resolveInkPoints(command.points, slot.position);
+      if (!ptsRes.ok) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
+      }
+      if (ptsRes.points.length > 1) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_text1_requires_single_point' };
+      }
+      const anchor = ptsRes.points[0] ?? point(command.at ?? command.point) ?? slot.position;
+      if (!anchor) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_ink_text1_anchor' };
+      }
+      const effectiveColor = explicitSystem ? undefined : (explicitHex ?? (command.color === undefined ? undefined : slot.color));
+      const effectiveSize = nextSize ?? slot.size ?? 22;
+      const bg = this.inkTextBackground;
+      const item: Row = {
+        id: commandId,
+        shape: 'ink_platter',
+        x: anchor.x,
+        y: anchor.y,
+        label: text.slice(0, 4000),
+        fontSizePx: effectiveSize,
+        ...(effectiveColor ? { textColor: effectiveColor } : {}),
+        backgroundMode: bg.mode,
+        ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
+      };
+      const textBytes = Buffer.byteLength(text, 'utf8');
+      return {
+        ok: true,
+        actions: [mk('guide', { items: [item] })],
+        textBytes,
+        onCommit: () => {
+          slot.position = anchor;
+          if (explicitHex) slot.color = explicitHex;
+          if (nextSize !== undefined) slot.size = nextSize;
+          this.inkRenderedItems.set(commandId, item);
+          this.sink.inkText?.(text);
+        },
+      };
+    }
+
+    // 3. Selection tool (`tool: "selection"`)
+    if (rawTool === 'selection') {
+      const ptsRes = resolveInkPoints(command.points, slot.position);
+      if (!ptsRes.ok) return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
+
+      if (gesture === 'move') {
+        if (ptsRes.points.length !== 1) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_move_requires_single_point' };
+        }
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            slot.position = ptsRes.last;
+            slot.down = false;
+          },
+        };
+      }
+      if (gesture === 'lift') {
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            if (ptsRes.points.length > 0) {
+              this.inkSelectionPoints.push(...ptsRes.points);
+              slot.position = ptsRes.last;
+            }
+            slot.down = false;
+            if (this.inkSelectionPoints.length > 0) {
+              let minX = Infinity;
+              let minY = Infinity;
+              let maxX = -Infinity;
+              let maxY = -Infinity;
+              for (const p of this.inkSelectionPoints) {
+                if (p.x < minX) minX = p.x;
+                if (p.y < minY) minY = p.y;
+                if (p.x > maxX) maxX = p.x;
+                if (p.y > maxY) maxY = p.y;
+              }
+              this.inkSelectionBounds = { minX: minX - 12, minY: minY - 12, maxX: maxX + 12, maxY: maxY + 12 };
+            }
+          },
+        };
+      }
+      if (gesture === 'copy' || gesture === 'cut') {
+        if (ptsRes.points.length > 0) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_selection_clipboard_forbids_points' };
+        }
+        const bounds = this.inkSelectionBounds;
+        const selected: Row[] = [];
+        if (bounds) {
+          for (const item of this.inkRenderedItems.values()) {
+            const pts = Array.isArray(item.points) ? (item.points as Array<{ x: number; y: number }>) : undefined;
+            const hit = pts
+              ? pts.some(p => p.x >= bounds.minX && p.x <= bounds.maxX && p.y >= bounds.minY && p.y <= bounds.maxY)
+              : (typeof item.x === 'number' && typeof item.y === 'number'
+                && item.x >= bounds.minX && item.x <= bounds.maxX
+                && item.y >= bounds.minY && item.y <= bounds.maxY);
+            if (hit) selected.push({ ...item });
+          }
+        }
+        const actions = gesture === 'cut' && bounds
+          ? [mk('guide', { eraseRect: bounds })]
+          : [];
+        return {
+          ok: true,
+          actions,
+          onCommit: () => {
+            this.inkClipboardItems = selected;
+            if (gesture === 'cut' && bounds) {
+              for (const s of selected) {
+                if (typeof s.id === 'string') this.inkRenderedItems.delete(s.id);
+              }
+            }
+          },
+        };
+      }
+      if (gesture === 'paste') {
+        if (ptsRes.points.length > 1) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_paste_accepts_at_most_one_point' };
+        }
+        const targetPt = ptsRes.points[0] ?? slot.position;
+        const bounds = this.inkSelectionBounds;
+        const originX = bounds ? (bounds.minX + bounds.maxX) * 0.5 : (targetPt?.x ?? 0);
+        const originY = bounds ? (bounds.minY + bounds.maxY) * 0.5 : (targetPt?.y ?? 0);
+        const dx = targetPt ? targetPt.x - originX : 24;
+        const dy = targetPt ? targetPt.y - originY : 24;
+        const pasted: Row[] = this.inkClipboardItems.map((orig, idx) => {
+          const newId = `${commandId}_p${idx}`;
+          if (Array.isArray(orig.points)) {
+            return {
+              ...orig,
+              id: newId,
+              points: (orig.points as Array<{ x: number; y: number }>).map(p => ({ x: p.x + dx, y: p.y + dy })),
+            };
+          }
+          return {
+            ...orig,
+            id: newId,
+            ...(typeof orig.x === 'number' ? { x: orig.x + dx } : {}),
+            ...(typeof orig.y === 'number' ? { y: orig.y + dy } : {}),
+          };
+        });
+        return {
+          ok: true,
+          actions: pasted.length > 0 ? [mk('guide', { items: pasted })] : [],
+          onCommit: () => {
+            if (targetPt) slot.position = targetPt;
+            for (const item of pasted) {
+              if (typeof item.id === 'string') this.inkRenderedItems.set(item.id, item);
+            }
+          },
+        };
+      }
+      if (ptsRes.points.length === 0) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_selection_points' };
+      }
+      return {
+        ok: true,
+        actions: [],
+        onCommit: () => {
+          const nextPts = slot.down ? [...this.inkSelectionPoints, ...ptsRes.points] : [...ptsRes.points];
+          this.inkSelectionPoints = nextPts;
+          slot.position = ptsRes.last;
+          slot.down = gesture === 'down' || gesture === 'hold';
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const p of nextPts) {
+            if (p.x < minX) minX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y > maxY) maxY = p.y;
+          }
+          this.inkSelectionBounds = { minX: minX - 12, minY: minY - 12, maxX: maxX + 12, maxY: maxY + 12 };
+        },
+      };
+    }
+
+    if (gesture === 'copy' || gesture === 'cut' || gesture === 'paste') {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_clipboard_only_for_selection' };
+    }
+
+    // 4. Eraser (`tool: "eraser"`)
+    if (rawTool === 'eraser') {
+      const ptsRes = resolveInkPoints(command.points, slot.position);
+      if (!ptsRes.ok) return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
+      if (gesture === 'move') {
+        if (ptsRes.points.length !== 1) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_move_requires_single_point' };
+        }
+        return {
+          ok: true,
+          actions: [],
+          onCommit: () => {
+            slot.position = ptsRes.last;
+            slot.down = false;
+          },
+        };
+      }
+      if (gesture === 'lift') {
+        const actions = ptsRes.points.length > 0
+          ? [mk('guide', { erasePoints: ptsRes.points, eraseRadius: nextSize ?? slot.size ?? 28 })]
+          : [];
+        return {
+          ok: true,
+          actions,
+          onCommit: () => {
+            if (ptsRes.last) slot.position = ptsRes.last;
+            slot.down = false;
+          },
+        };
+      }
+      if (command.clear === true) {
+        return {
+          ok: true,
+          actions: [mk('guide', { clear: true })],
+          onCommit: () => {
+            this.inkRenderedItems.clear();
+            slot.down = false;
+          },
+        };
+      }
+      const erasePts = ptsRes.points.length > 0 ? ptsRes.points : (slot.position ? [slot.position] : []);
+      if (erasePts.length === 0) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_eraser_points' };
+      }
+      const eraseRadius = nextSize ?? slot.size ?? 28;
+      return {
+        ok: true,
+        actions: [mk('guide', { erasePoints: erasePts, eraseRadius })],
+        onCommit: () => {
+          slot.position = ptsRes.last ?? slot.position;
+          if (nextSize !== undefined) slot.size = nextSize;
+          slot.down = gesture === 'down' || gesture === 'hold';
+        },
+      };
+    }
+
+    // 5. Drawing pens (`pen` .. `pen7` and `bg` highlighter strokes)
+    const ptsRes = resolveInkPoints(command.points, slot.position);
+    if (!ptsRes.ok) {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
+    }
+    const effectiveColor = explicitHex ?? slot.color ?? PEN_DEFAULT_COLORS[rawTool] ?? '#007aff';
+    const effectiveWidth = nextSize ?? slot.size ?? (rawTool === 'bg' ? 20 : 4);
+    const effectiveOpacity = rawTool === 'bg' ? 0.34 : undefined;
+
+    if (gesture === 'move') {
+      if (ptsRes.points.length !== 1) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_move_requires_single_point' };
+      }
+      return {
+        ok: true,
+        actions: [],
+        onCommit: () => {
+          slot.position = ptsRes.last;
+          slot.color = effectiveColor;
+          slot.size = effectiveWidth;
+          if (nextSpeed !== undefined) slot.speed = nextSpeed;
+          slot.down = false;
+          slot.strokeId = undefined;
+          slot.strokePoints = [];
+        },
+      };
+    }
+
+    if (gesture === 'lift') {
+      if (ptsRes.points.length > 1) {
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'ink_lift_accepts_at_most_one_point' };
+      }
+      const finalPts = slot.down && slot.strokePoints.length > 0
+        ? [...slot.strokePoints, ...ptsRes.points]
+        : ptsRes.points;
+      const strokeId = slot.strokeId ?? commandId;
+      const actions: CompactDslActionDescriptor[] = [];
+      let committedItem: Row | undefined;
+      if (finalPts.length === 1) {
+        committedItem = {
+          id: strokeId,
+          shape: 'ring',
+          x: finalPts[0]!.x,
+          y: finalPts[0]!.y,
+          radius: Math.max(3, effectiveWidth),
+          color: effectiveColor,
+          width: effectiveWidth,
+          ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
+        };
+        actions.push(mk('guide', { items: [committedItem] }));
+      } else if (finalPts.length >= 2) {
+        committedItem = {
+          id: strokeId,
+          shape: 'stroke',
+          points: finalPts,
+          color: effectiveColor,
+          width: effectiveWidth,
+          ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
+        };
+        actions.push(mk('guide', { items: [committedItem] }));
+      }
+      return {
+        ok: true,
+        actions,
+        onCommit: () => {
+          if (ptsRes.last) slot.position = ptsRes.last;
+          slot.color = effectiveColor;
+          slot.size = effectiveWidth;
+          if (nextSpeed !== undefined) slot.speed = nextSpeed;
+          slot.down = false;
+          slot.strokeId = undefined;
+          slot.strokePoints = [];
+          if (committedItem) this.inkRenderedItems.set(strokeId, committedItem);
+        },
+      };
+    }
+
+    // `stroke` | `down` | `hold`
+    const combinedPts = slot.down && slot.strokePoints.length > 0
+      ? [...slot.strokePoints, ...ptsRes.points]
+      : (ptsRes.points.length > 0 ? ptsRes.points : (slot.position && (gesture === 'down' || gesture === 'hold') ? [slot.position] : []));
+    if (combinedPts.length === 0) {
+      return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_ink_points' };
+    }
+    const keepDown = gesture === 'down' || gesture === 'hold';
+    const strokeId = (slot.down && slot.strokeId) ? slot.strokeId : commandId;
+    const item: Row = combinedPts.length === 1
+      ? {
+        id: strokeId,
+        shape: 'ring',
+        x: combinedPts[0]!.x,
+        y: combinedPts[0]!.y,
+        radius: Math.max(3, effectiveWidth),
+        color: effectiveColor,
+        width: effectiveWidth,
+        ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
+      }
+      : {
+        id: strokeId,
+        shape: 'stroke',
+        points: combinedPts,
+        color: effectiveColor,
+        width: effectiveWidth,
+        ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
+      };
+    return {
+      ok: true,
+      actions: [mk('guide', { items: [item] })],
+      onCommit: () => {
+        slot.position = ptsRes.last ?? combinedPts[combinedPts.length - 1];
+        slot.color = effectiveColor;
+        slot.size = effectiveWidth;
+        if (nextSpeed !== undefined) slot.speed = nextSpeed;
+        slot.down = keepDown;
+        slot.strokeId = keepDown ? strokeId : undefined;
+        slot.strokePoints = keepDown ? combinedPts.slice(-1024) : [];
+        this.inkRenderedItems.set(strokeId, item);
+      },
+    };
+  }
+
   private translateCommand(
     readyType: string,
     command: Row,
+    commandId = '',
   ):
     | {
       ok: true;
@@ -874,6 +1718,7 @@ export class ScreenCommands {
       ok: false;
       status: CommandReceiptStatus;
       code: string;
+      reason?: string;
     } {
     const mk = (
       kind: CompactDslActionDescriptor['kind'],
@@ -893,7 +1738,7 @@ export class ScreenCommands {
       case 'computer.move': {
         const resolved = resolveMovePoint(command, this.cursor);
         if (!resolved.point || resolved.invalid) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_move_coordinates' };
         }
         const target = resolved.point;
         const dragButton = this.heldButtons.values().next().value;
@@ -920,15 +1765,15 @@ export class ScreenCommands {
         const target = hasExplicitCoords ? explicitPt : this.cursor;
         if (!target) {
           return hasExplicitCoords
-            ? { ok: false, status: 'failed', code: 'invalid_command' }
-            : { ok: false, status: 'skipped', code: 'cancelled' };
+            ? { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_click_coordinates' }
+            : { ok: false, status: 'skipped', code: 'cancelled', reason: 'missing_cursor_position' };
         }
         const defaultButton = readyType === 'computer.right_click'
           ? 'right'
           : (readyType === 'computer.middle_click' ? 'middle' : 'left');
         const button = typeof command.button === 'string' ? command.button.toLowerCase() : defaultButton;
         if (button !== 'left' && button !== 'right' && button !== 'middle') {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_mouse_button' };
         }
         const forcedCount = readyType === 'computer.double_click'
           ? 2
@@ -947,7 +1792,7 @@ export class ScreenCommands {
         if ('from' in command || 'to' in command) {
           const from = point(command.from) ?? this.cursor;
           const to = point(command.to);
-          if (!from || !to) return { ok: false, status: 'failed', code: 'invalid_command' };
+          if (!from || !to) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_drag_endpoints' };
           return {
             ok: true,
             actions: [mk('drag', { fromX: from.x, fromY: from.y, toX: to.x, toY: to.y })],
@@ -1028,12 +1873,10 @@ export class ScreenCommands {
       }
 
       case 'computer.scroll': {
-        const target = hasExplicitCoords ? explicitPt : this.cursor;
-        if (!target) {
-          return hasExplicitCoords
-            ? { ok: false, status: 'failed', code: 'invalid_command' }
-            : { ok: false, status: 'skipped', code: 'cancelled' };
+        if (hasExplicitCoords && !explicitPt) {
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_scroll_coordinates' };
         }
+        const target = hasExplicitCoords ? explicitPt : this.cursor;
         let dx = finiteNumber(command.dx ?? command.delta_x ?? 0);
         let dy = finiteNumber(command.dy ?? command.delta_y ?? 0);
         if (typeof command.direction === 'string') {
@@ -1045,20 +1888,20 @@ export class ScreenCommands {
           else if (dir === 'left') dx = amount;
         }
         if (dx === undefined || dy === undefined) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_scroll_delta' };
         }
         return {
           ok: true,
-          actions: [mk('scroll', { x: target.x, y: target.y, deltaX: dx, deltaY: dy })],
+          actions: [mk('scroll', { ...(target ? { x: target.x, y: target.y } : {}), deltaX: dx, deltaY: dy })],
           onCommit: () => {
-            this.cursor = target;
+            if (target) this.cursor = target;
           },
         };
       }
 
       case 'computer.hold': {
         const keys = extractKeyList(command.key ?? command.keys ?? command.modifier ?? command.character);
-        if (!keys) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (!keys) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_hold_key' };
         for (const k of keys) {
           if (this.heldKeys.has(k.toLowerCase())) {
             return { ok: false, status: 'failed', code: 'key_already_held' };
@@ -1075,7 +1918,7 @@ export class ScreenCommands {
 
       case 'computer.press': {
         const keys = extractKeyList(command.key ?? command.character ?? command.combo ?? command.keys);
-        if (!keys) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (!keys) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_press_key' };
         if (keys.length === 1 && this.heldKeys.has(keys[0]!.toLowerCase())) {
           return { ok: false, status: 'failed', code: 'key_already_held' };
         }
@@ -1128,11 +1971,11 @@ export class ScreenCommands {
         }
         const raw = command.name ?? command.hotkey ?? command.key ?? command.combo ?? command.keys;
         if (typeof raw === 'string' && raw.trim() && raw.length <= 100) {
-          const normalizedSymbolic = normalizeSymbolicHotkeyName(raw);
-          if (SYMBOLIC_HOTKEY_NAMES.has(normalizedSymbolic)) {
+          const resolvedSymbolic = resolveSymbolicHotkeyName(raw);
+          if (resolvedSymbolic) {
             return {
               ok: true,
-              actions: [mk('symbolic_hotkey', { hotkey: normalizedSymbolic, name: normalizedSymbolic })],
+              actions: [mk('symbolic_hotkey', { hotkey: resolvedSymbolic, name: resolvedSymbolic })],
             };
           }
           return {
@@ -1148,7 +1991,7 @@ export class ScreenCommands {
             actions: [mk('key', { combo: joined })],
           };
         }
-        return { ok: false, status: 'failed', code: 'invalid_command' };
+        return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_hotkey' };
       }
 
       case 'computer.text':
@@ -1157,7 +2000,7 @@ export class ScreenCommands {
           return { ok: false, status: 'failed', code: 'input_held' };
         }
         if (typeof command.text !== 'string' || command.text.length > 8192) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_text_payload' };
         }
         const textBytes = Buffer.byteLength(command.text, 'utf8');
         if (command.text.length === 0) {
@@ -1175,7 +2018,7 @@ export class ScreenCommands {
       case 'computer.focus_app': {
         const appName = command.name ?? command.app ?? command.bundle_id ?? command.target;
         if (typeof appName !== 'string' || !appName.trim() || appName.length > 256) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_app_target' };
         }
         const kind = readyType === 'computer.focus_app' ? 'focus_app' : 'open_app';
         return {
@@ -1188,7 +2031,7 @@ export class ScreenCommands {
         const rawMs = finiteNumber(command.ms ?? command.duration_ms)
           ?? (finiteNumber(command.seconds) !== undefined ? finiteNumber(command.seconds)! * 1000 : undefined);
         if (rawMs === undefined || rawMs < 0 || rawMs > 10_000) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'sleep_duration_out_of_range' };
         }
         return {
           ok: true,
@@ -1212,7 +2055,7 @@ export class ScreenCommands {
         }
         if (durationMs === undefined) durationMs = 250;
         if (durationMs < 0 || durationMs > 10_000) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'wait_duration_out_of_range' };
         }
         return {
           ok: true,
@@ -1226,7 +2069,7 @@ export class ScreenCommands {
         }
         const label = command.text ?? command.title ?? command.action ?? command.label;
         if (typeof label !== 'string' || !label.trim()) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_confirm_label' };
         }
         const at = explicitPt ?? this.cursor;
         const timeoutMs = typeof command.ms === 'number' && command.ms > 0 ? Math.min(15_000, command.ms) : 10_000;
@@ -1254,17 +2097,20 @@ export class ScreenCommands {
         const at = point(command.at);
         const text = typeof command.text === 'string' ? command.text : '';
         if (!at || !text.trim() || text.length > 1000) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: !at ? 'missing_label_at' : 'invalid_label_text' };
         }
+        const ds = extractDrawingStyle(command);
         return {
           ok: true,
           actions: [
             mk('guide', {
-              shape: 'label',
+              ...(ds.id ? { id: ds.id } : {}),
+              shape: ds.fontSizePx ? 'ink_platter' : 'label',
               x: at.x,
               y: at.y,
               label: text.slice(0, 300),
-              ...(typeof command.color === 'string' ? { color: command.color } : {}),
+              ...(ds.color ? { color: ds.color, textColor: ds.color } : {}),
+              ...(ds.fontSizePx ? { fontSizePx: ds.fontSizePx, backgroundMode: 'system' } : {}),
             }),
           ],
           textBytes: Buffer.byteLength(text, 'utf8'),
@@ -1274,18 +2120,19 @@ export class ScreenCommands {
       case 'computer.box':
       case 'computer.rect': {
         const geom = parseRectGeometry(command);
-        if (!geom) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (!geom) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_rect_geometry' };
+        const ds = extractDrawingStyle(command);
+        const color = ds.strokeColor ?? ds.color;
         return {
           ok: true,
           actions: [
             mk('guide', {
+              ...(ds.id ? { id: ds.id } : {}),
               shape: 'box',
               ...geom,
-              ...(typeof command.color === 'string' ? { color: command.color } : {}),
-              ...(finiteNumber(command.stroke_width ?? command.strokeWidth ?? command.width_px) !== undefined
-                ? { strokeWidth: finiteNumber(command.stroke_width ?? command.strokeWidth ?? command.width_px) }
-                : {}),
-              ...(finiteNumber(command.opacity) !== undefined ? { opacity: finiteNumber(command.opacity) } : {}),
+              ...(color ? { color } : {}),
+              ...(ds.width !== undefined ? { strokeWidth: ds.width } : {}),
+              ...(ds.opacity !== undefined ? { opacity: ds.opacity } : {}),
               ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
             }),
           ],
@@ -1295,15 +2142,18 @@ export class ScreenCommands {
       case 'computer.fill':
       case 'computer.platter': {
         const geom = parseRectGeometry(command);
-        if (!geom) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (!geom) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_fill_geometry' };
+        const ds = extractDrawingStyle(command);
+        const color = ds.fillColor ?? ds.color;
         return {
           ok: true,
           actions: [
             mk('guide', {
+              ...(ds.id ? { id: ds.id } : {}),
               shape: 'marker',
               ...geom,
-              ...(typeof command.color === 'string' ? { color: command.color } : {}),
-              opacity: finiteNumber(command.opacity) ?? (readyType === 'computer.platter' ? 0.45 : 0.28),
+              ...(color ? { color } : {}),
+              opacity: ds.opacity ?? (readyType === 'computer.platter' ? 0.45 : 0.28),
               ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
             }),
           ],
@@ -1317,18 +2167,19 @@ export class ScreenCommands {
           const p1 = point(command.to ?? command.end ?? { x: command.x2, y: command.y2 });
           if (p0 && p1) pts = [p0, p1];
         }
-        if (pts.length < 2) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (pts.length < 2) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_line_endpoints' };
+        const ds = extractDrawingStyle(command);
+        const color = ds.strokeColor ?? ds.color;
         return {
           ok: true,
           actions: [
             mk('guide', {
+              ...(ds.id ? { id: ds.id } : {}),
               shape: command.arrow === true ? 'arrow' : 'stroke',
               points: pts,
-              ...(typeof command.color === 'string' ? { color: command.color } : {}),
-              ...(finiteNumber(command.width ?? command.stroke_width) !== undefined
-                ? { width: finiteNumber(command.width ?? command.stroke_width) }
-                : {}),
-              ...(finiteNumber(command.opacity) !== undefined ? { opacity: finiteNumber(command.opacity) } : {}),
+              ...(color ? { color } : {}),
+              ...(ds.width !== undefined ? { width: ds.width } : {}),
+              ...(ds.opacity !== undefined ? { opacity: ds.opacity } : {}),
               ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
             }),
           ],
@@ -1339,21 +2190,22 @@ export class ScreenCommands {
         const center = point(command.at ?? command.center ?? command);
         const radius = finiteNumber(command.radius ?? command.r);
         if (!center || radius === undefined || radius <= 0) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_circle_geometry' };
         }
+        const ds = extractDrawingStyle(command);
+        const color = ds.strokeColor ?? ds.color;
         return {
           ok: true,
           actions: [
             mk('guide', {
+              ...(ds.id ? { id: ds.id } : {}),
               shape: 'ring',
               x: center.x,
               y: center.y,
               radius,
-              ...(typeof command.color === 'string' ? { color: command.color } : {}),
-              ...(finiteNumber(command.width ?? command.stroke_width) !== undefined
-                ? { width: finiteNumber(command.width ?? command.stroke_width) }
-                : {}),
-              ...(finiteNumber(command.opacity) !== undefined ? { opacity: finiteNumber(command.opacity) } : {}),
+              ...(color ? { color } : {}),
+              ...(ds.width !== undefined ? { width: ds.width } : {}),
+              ...(ds.opacity !== undefined ? { opacity: ds.opacity } : {}),
               ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
             }),
           ],
@@ -1363,28 +2215,33 @@ export class ScreenCommands {
       case 'computer.arc': {
         const center = point(command.at ?? command.center ?? command);
         const radius = finiteNumber(command.radius ?? command.r);
-        const startAngle = finiteNumber(command.start_angle ?? command.startAngle ?? command.from_angle) ?? 0;
+        const hasExplicitDeg = command.start_degrees !== undefined
+          || command.end_degrees !== undefined
+          || command.startDegrees !== undefined
+          || command.endDegrees !== undefined;
+        const startAngle = finiteNumber(
+          command.start_degrees ?? command.startDegrees ?? command.start_angle ?? command.startAngle ?? command.from_angle,
+        ) ?? 0;
         const sweep = finiteNumber(command.sweep ?? command.angle);
-        const endAngle = finiteNumber(command.end_angle ?? command.endAngle ?? command.to_angle)
-          ?? (sweep !== undefined ? startAngle + sweep : undefined);
+        const endAngle = finiteNumber(
+          command.end_degrees ?? command.endDegrees ?? command.end_angle ?? command.endAngle ?? command.to_angle,
+        ) ?? (sweep !== undefined ? startAngle + sweep : undefined);
         if (!center || radius === undefined || radius <= 0 || endAngle === undefined) {
-          return { ok: false, status: 'failed', code: 'invalid_command' };
+          return { ok: false, status: 'failed', code: 'invalid_command', reason: 'invalid_arc_geometry' };
         }
-        const points = discretizeArc(center.x, center.y, radius, startAngle, endAngle, command.degrees === true);
-        const arcColor = typeof (command.color ?? command.strokeColor ?? command.stroke_color) === 'string'
-          ? String(command.color ?? command.strokeColor ?? command.stroke_color)
-          : undefined;
+        const points = discretizeArc(center.x, center.y, radius, startAngle, endAngle, hasExplicitDeg || command.degrees === true);
+        const ds = extractDrawingStyle(command);
+        const arcColor = ds.strokeColor ?? ds.color;
         return {
           ok: true,
           actions: [
             mk('guide', {
+              ...(ds.id ? { id: ds.id } : {}),
               shape: 'stroke',
               points,
               ...(arcColor ? { color: arcColor } : {}),
-              ...(finiteNumber(command.width ?? command.stroke_width) !== undefined
-                ? { width: finiteNumber(command.width ?? command.stroke_width) }
-                : {}),
-              ...(finiteNumber(command.opacity) !== undefined ? { opacity: finiteNumber(command.opacity) } : {}),
+              ...(ds.width !== undefined ? { width: ds.width } : {}),
+              ...(ds.opacity !== undefined ? { opacity: ds.opacity } : {}),
               ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
             }),
           ],
@@ -1393,10 +2250,13 @@ export class ScreenCommands {
 
       case 'computer.polyline':
       case 'computer.ink': {
-        const rawColor = command.color ?? command.strokeColor ?? command.stroke_color ?? command.fillColor ?? command.fill_color;
-        const baseColor = typeof rawColor === 'string' ? rawColor : undefined;
-        const baseWidth = finiteNumber(command.width ?? command.stroke_width);
-        const baseOpacity = finiteNumber(command.opacity);
+        if (readyType === 'computer.ink' && command.tool !== undefined) {
+          return this.translateInkToolCommand(commandId || randomUUID(), command, mk);
+        }
+        const ds = extractDrawingStyle(command);
+        const baseColor = ds.strokeColor ?? ds.color;
+        const baseWidth = ds.width;
+        const baseOpacity = ds.opacity;
 
         const rawEvt = typeof (command.eventType ?? command.event_type ?? command.phase ?? command.action) === 'string'
           ? String(command.eventType ?? command.event_type ?? command.phase ?? command.action).toLowerCase()
@@ -1497,7 +2357,10 @@ export class ScreenCommands {
           }
         }
 
-        if (items.length === 0) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (items.length === 0) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_polyline_points' };
+        if (ds.id && items.length === 1) {
+          items[0]!.id = ds.id;
+        }
         return {
           ok: true,
           actions: [mk('guide', { items })],
@@ -1505,6 +2368,24 @@ export class ScreenCommands {
       }
 
       case 'computer.angle': {
+        if (typeof command.degrees === 'number' || (command.degrees !== undefined && typeof command.degrees !== 'boolean')) {
+          const degVal = finiteNumber(command.degrees);
+          if (degVal === undefined || degVal < -360 || degVal > 360) {
+            return { ok: false, status: 'failed', code: 'invalid_command', reason: 'angle_out_of_range' };
+          }
+          return {
+            ok: true,
+            actions: [
+              mk('pointer_angle', {
+                degrees: degVal,
+                ...(this.cursor ? { x: this.cursor.x, y: this.cursor.y } : {}),
+              }),
+            ],
+            onCommit: () => {
+              this.cursorAngleDegrees = degVal;
+            },
+          };
+        }
         const vertex = point(command.vertex ?? command.at ?? command.center ?? command);
         let p1 = point(command.from ?? command.p1 ?? command.ray1 ?? command.a);
         let p2 = point(command.to ?? command.p2 ?? command.ray2 ?? command.b);
@@ -1518,13 +2399,14 @@ export class ScreenCommands {
           p1 = { x: vertex.x + Math.cos(r1) * radius * 1.8, y: vertex.y + Math.sin(r1) * radius * 1.8 };
           p2 = { x: vertex.x + Math.cos(r2) * radius * 1.8, y: vertex.y + Math.sin(r2) * radius * 1.8 };
         }
-        if (!vertex || !p1 || !p2) return { ok: false, status: 'failed', code: 'invalid_command' };
+        if (!vertex || !p1 || !p2) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_angle_parameters' };
         const a1 = Math.atan2(p1.y - vertex.y, p1.x - vertex.x);
         const a2 = Math.atan2(p2.y - vertex.y, p2.x - vertex.x);
         const arcRadius = Math.max(12, Math.min(radius, Math.hypot(p1.x - vertex.x, p1.y - vertex.y) * 0.45));
         const arcPts = discretizeArc(vertex.x, vertex.y, arcRadius, a1, a2, false);
         const deg = Math.round((Math.abs(a2 - a1) * 180) / Math.PI);
-        const color = typeof command.color === 'string' ? command.color : undefined;
+        const ds = extractDrawingStyle(command);
+        const color = ds.strokeColor ?? ds.color;
         const label = typeof command.label === 'string' ? command.label.slice(0, 120) : `${deg}°`;
         return {
           ok: true,
@@ -1545,6 +2427,11 @@ export class ScreenCommands {
         return {
           ok: true,
           actions: [mk('guide', { clear: true })],
+          onCommit: () => {
+            this.inkRenderedItems.clear();
+            this.inkSelectionPoints = [];
+            this.inkSelectionBounds = undefined;
+          },
         };
       }
 
@@ -1601,7 +2488,10 @@ export class ScreenCommands {
       case 'computer.task.dismiss':
       case 'computer.task.finish': {
         const taskOp = readyType.slice('computer.task.'.length);
-        const taskId = typeof (command.task_id ?? command.id) === 'string' ? String(command.task_id ?? command.id).slice(0, 120) : undefined;
+        const rawTaskId = command.task_id ?? command.id;
+        const taskId = typeof rawTaskId === 'number' && Number.isFinite(rawTaskId)
+          ? String(Math.trunc(rawTaskId))
+          : (typeof rawTaskId === 'string' && rawTaskId.trim() ? rawTaskId.trim().slice(0, 120) : undefined);
         return {
           ok: true,
           actions: [mk('task', { taskOp, ...(taskId ? { taskId } : {}) })],
@@ -1609,7 +2499,7 @@ export class ScreenCommands {
       }
 
       default:
-        return { ok: false, status: 'failed', code: 'unsupported_command' };
+        return { ok: false, status: 'failed', code: 'unsupported_command', reason: 'unsupported_command_type' };
     }
   }
 

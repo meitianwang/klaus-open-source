@@ -4079,7 +4079,12 @@ export class ComputerUseConnector {
           const from = map(p.fromX, p.fromY), to = map(p.toX, p.toY);
           return { kind: 'drag', path: [from, to], from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y };
         }
-        case 'scroll': return { kind: 'scroll', ...map(p.x, p.y), delta_x: p.deltaX ?? 0, delta_y: p.deltaY ?? 0 };
+        case 'scroll': {
+          const fallbackFrame = turnId && this.resolveTurnDesktop(sessionId, owner, turnId);
+          const sx = typeof p.x === 'number' ? p.x : (fallbackFrame ? fallbackFrame.screenshot.width * 0.5 : 0);
+          const sy = typeof p.y === 'number' ? p.y : (fallbackFrame ? fallbackFrame.screenshot.height * 0.5 : 0);
+          return { kind: 'scroll', ...map(sx, sy), delta_x: p.deltaX ?? 0, delta_y: p.deltaY ?? 0 };
+        }
         case 'type': return { kind: 'type', text: p.text ?? '' };
         case 'key': return { kind: 'key', key: p.combo ?? p.key ?? '' };
         case 'key_down': return { kind: 'key_down', key: p.combo ?? p.key ?? '' };
@@ -4270,14 +4275,16 @@ export class ComputerUseConnector {
         sequence: 1,
         method: 'foregroundWindow',
         args: { contextOnly: true },
-      }, AbortSignal.timeout(800)));
+      }, AbortSignal.timeout(5000)));
       if (this.closing) return undefined;
       if (revision !== this.foregroundRevision) {
         if (!frame && this.cachedForeground && (Date.now() - this.cachedForeground.atMs) <= 300) {
           const { atMs: _atMs, ...snapshot } = this.cachedForeground;
           return snapshot;
         }
-        return undefined;
+        if (!frame || (this.cachedForeground?.pid && this.cachedForeground.pid !== result.pid)) {
+          return undefined;
+        }
       }
       // A cached frame must still belong to the foreground being authorized.
       if (frame && (!frame.foregroundPid || frame.foregroundPid !== result.pid ||
@@ -4451,7 +4458,7 @@ export class ComputerUseConnector {
         sequence: ++owner.sequence,
         method: 'releaseAxAssertions',
         args: {},
-      }, AbortSignal.timeout(500)).catch(() => {});
+      }, AbortSignal.timeout(3000)).catch(() => {});
     }
     return { complete };
   }

@@ -25,7 +25,8 @@ export interface CompactDslActionDescriptor {
     | 'guide'
     | 'canvas'
     | 'inspect'
-    | 'task';
+    | 'task'
+    | 'pointer_angle';
   payload: Row;
   requiresConfirmation: boolean;
   rawLine: string;

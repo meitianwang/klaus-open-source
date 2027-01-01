@@ -363,8 +363,17 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
         if (!frame?.videoTicket || frame.windowId || frame.streamId !== 'companion:' + sessionId || !allowed()) return;
         const display = screen?.getAllDisplays?.().find(item => item.id === frame.displayId);
         if (!display || !await connector.captureForegroundContext(frame)) return;
-        if (!allowed() || deltaFrameStream.getFreshFrame(1500, true) !== frame) return;
-        if (await send(frame.videoTicket) && allowed()) connector.primeCompanionFrame(sessionId, frame, display.bounds);
+        if (!allowed()) return;
+        const latest = deltaFrameStream.getFreshFrame(1500, true);
+        const targetFrame = (
+          latest?.videoTicket
+          && !latest.windowId
+          && latest.streamId === 'companion:' + sessionId
+          && latest.displayId === frame.displayId
+          && latest.foregroundPid === frame.foregroundPid
+        ) ? latest : (latest === frame ? frame : undefined);
+        if (!targetFrame?.videoTicket) return;
+        if (await send(targetFrame.videoTicket) && allowed()) connector.primeCompanionFrame(sessionId, targetFrame, display.bounds);
       } catch {
         if (!disposed) deps.log('delta-frame-stream', 'Screen frame delivery failed');
       } finally {
@@ -413,8 +422,21 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           height: mh >= 1 ? mh : Math.max(8, h),
         };
       };
-      if (action.kind !== 'guide' && action.kind !== 'canvas' && action.kind !== 'inspect' && action.kind !== 'task') {
+      if (action.kind !== 'guide' && action.kind !== 'canvas' && action.kind !== 'inspect' && action.kind !== 'task' && action.kind !== 'pointer_angle') {
         escapeWatcher.ensure(sessionId, dslTurnId);
+      }
+      if (action.kind === 'pointer_angle') {
+        if (typeof p.x === 'number' && typeof p.y === 'number') {
+          const pt = mapPt(p.x, p.y);
+          await nativeOverlay.pointer({
+            visible: true,
+            x: pt.x,
+            y: pt.y,
+            phase: 'moving',
+          }).catch(() => {});
+        }
+        deps.log('companion-dsl', `executed kind=pointer_angle session=${sessionId} durationMs=${Date.now() - startedAt}`);
+        return;
       }
       if (action.kind === 'guide') {
         if (p.clear === true) {
@@ -424,22 +446,137 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           deps.log('companion-dsl', `executed kind=guide op=clear session=${sessionId} durationMs=${Date.now() - startedAt}`);
           return;
         }
+        const itemHitsCircle = (existing: Record<string, unknown>, cx: number, cy: number, rad: number): boolean => {
+          const r2 = rad * rad;
+          const dist2 = (ax: number, ay: number) => (ax - cx) * (ax - cx) + (ay - cy) * (ay - cy);
+          if (Array.isArray(existing.points)) {
+            return existing.points.some((pt: unknown) => {
+              if (!pt || typeof pt !== 'object') return false;
+              const rec = pt as Record<string, unknown>;
+              return dist2(Number(rec.x ?? 0), Number(rec.y ?? 0)) <= r2;
+            });
+          }
+          const ex = Number(existing.x ?? 0);
+          const ey = Number(existing.y ?? 0);
+          const ew = Number(existing.width ?? 0);
+          const eh = Number(existing.height ?? 0);
+          if (ew > 0 && eh > 0) {
+            const clampedX = Math.max(ex, Math.min(cx, ex + ew));
+            const clampedY = Math.max(ey, Math.min(cy, ey + eh));
+            return dist2(clampedX, clampedY) <= r2;
+          }
+          const er = Number(existing.radius ?? 16);
+          return Math.hypot(ex - cx, ey - cy) <= rad + er;
+        };
+        const itemHitsRect = (existing: Record<string, unknown>, rx0: number, ry0: number, rx1: number, ry1: number): boolean => {
+          const ptIn = (ax: number, ay: number) => ax >= rx0 && ax <= rx1 && ay >= ry0 && ay <= ry1;
+          if (Array.isArray(existing.points)) {
+            return existing.points.some((pt: unknown) => {
+              if (!pt || typeof pt !== 'object') return false;
+              const rec = pt as Record<string, unknown>;
+              return ptIn(Number(rec.x ?? 0), Number(rec.y ?? 0));
+            });
+          }
+          const ex = Number(existing.x ?? 0);
+          const ey = Number(existing.y ?? 0);
+          const ew = Number(existing.width ?? 0);
+          const eh = Number(existing.height ?? 0);
+          if (ew > 0 && eh > 0) {
+            return !(ex + ew < rx0 || ex > rx1 || ey + eh < ry0 || ey > ry1);
+          }
+          return ptIn(ex, ey);
+        };
+        if (typeof p.removeId === 'string' && p.removeId.length > 0) {
+          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
+          const remaining = prev.filter(item => item.id !== p.removeId);
+          if (remaining.length === 0) {
+            activeGuideItemsBySession.delete(sessionId);
+            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
+          } else {
+            activeGuideItemsBySession.set(sessionId, remaining);
+            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
+          }
+          deps.log('companion-dsl', `executed kind=guide op=remove session=${sessionId} durationMs=${Date.now() - startedAt}`);
+          return;
+        }
+        if (Array.isArray(p.erasePoints) && p.erasePoints.length > 0) {
+          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
+          const rawRad = typeof p.eraseRadius === 'number' && p.eraseRadius > 0 ? p.eraseRadius : 28;
+          const mappedCenters = p.erasePoints
+            .filter((v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+            .map((v: Record<string, unknown>) => {
+              const center = mapPt(v.x, v.y);
+              const edge = mapPt(Number(v.x ?? 0) + rawRad, Number(v.y ?? 0));
+              return { x: center.x, y: center.y, r: Math.max(10, Math.hypot(edge.x - center.x, edge.y - center.y) || rawRad) };
+            });
+          const remaining = prev.filter(existing => !mappedCenters.some(c => itemHitsCircle(existing, c.x, c.y, c.r)));
+          if (remaining.length === 0) {
+            activeGuideItemsBySession.delete(sessionId);
+            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
+          } else {
+            activeGuideItemsBySession.set(sessionId, remaining);
+            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
+          }
+          deps.log('companion-dsl', `executed kind=guide op=erase session=${sessionId} durationMs=${Date.now() - startedAt}`);
+          return;
+        }
+        if (p.eraseRect && typeof p.eraseRect === 'object') {
+          const er = p.eraseRect as Record<string, unknown>;
+          const p0 = mapPt(er.minX, er.minY);
+          const p1 = mapPt(er.maxX, er.maxY);
+          const rx0 = Math.min(p0.x, p1.x);
+          const ry0 = Math.min(p0.y, p1.y);
+          const rx1 = Math.max(p0.x, p1.x);
+          const ry1 = Math.max(p0.y, p1.y);
+          const prev = activeGuideItemsBySession.get(sessionId) ?? [];
+          const remaining = prev.filter(existing => !itemHitsRect(existing, rx0, ry0, rx1, ry1));
+          if (remaining.length === 0) {
+            activeGuideItemsBySession.delete(sessionId);
+            await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
+          } else {
+            activeGuideItemsBySession.set(sessionId, remaining);
+            await nativeOverlay.guide({ visible: true, items: remaining }).catch(() => {});
+          }
+          deps.log('companion-dsl', `executed kind=guide op=erase_rect session=${sessionId} durationMs=${Date.now() - startedAt}`);
+          return;
+        }
         const nextItems: Array<Record<string, unknown>> = [];
         const rawItems = Array.isArray(p.items) ? p.items : [p];
         for (const entry of rawItems) {
           if (!entry || typeof entry !== 'object') continue;
           const item = entry as Record<string, unknown>;
+          const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
           const shape = typeof item.shape === 'string' ? item.shape : (typeof item.kind === 'string' ? item.kind : '');
           const color = typeof item.color === 'string' ? item.color : undefined;
           const label = typeof item.label === 'string' ? item.label : '';
           const opacity = typeof item.opacity === 'number' ? item.opacity : undefined;
           const width = typeof item.width === 'number' ? item.width : undefined;
-          if (shape === 'ring' || shape === 'circle') {
+          if (shape === 'ink_platter' && label) {
+            const rawX = Number(item.x ?? 0);
+            const rawY = Number(item.y ?? 0);
+            const pt = mapPt(rawX, rawY);
+            const rawFontPx = typeof item.fontSizePx === 'number' && Number.isFinite(item.fontSizePx) ? item.fontSizePx : 22;
+            const edge = mapPt(rawX, rawY + rawFontPx);
+            const mappedFont = Math.abs(edge.y - pt.y) >= 1 ? Math.abs(edge.y - pt.y) : rawFontPx;
+            const fontSize = Math.max(13, Math.min(42, Math.round(mappedFont)));
+            nextItems.push({
+              ...(itemId ? { id: itemId } : {}),
+              kind: 'ink_platter',
+              x: pt.x,
+              y: pt.y,
+              label,
+              fontSize,
+              ...(typeof item.textColor === 'string' ? { textColor: item.textColor } : {}),
+              ...(typeof item.backgroundMode === 'string' ? { backgroundMode: item.backgroundMode } : {}),
+              ...(typeof item.backgroundColor === 'string' ? { backgroundColor: item.backgroundColor } : {}),
+            });
+          } else if (shape === 'ring' || shape === 'circle') {
             const pt = mapPt(item.x, item.y);
             const rawR = Number(item.radius ?? 36);
             const edge = mapPt(Number(item.x ?? 0) + rawR, Number(item.y ?? 0));
             const mappedR = Math.max(6, Math.hypot(edge.x - pt.x, edge.y - pt.y) || rawR);
             nextItems.push({
+              ...(itemId ? { id: itemId } : {}),
               kind: 'ring',
               x: pt.x,
               y: pt.y,
@@ -457,6 +594,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             const pt = mapPt(rx, ry);
             const sz = mapScale(rw, rh, rx, ry);
             nextItems.push({
+              ...(itemId ? { id: itemId } : {}),
               kind: shape,
               x: pt.x,
               y: pt.y,
@@ -476,6 +614,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             if (pts.length >= 2) {
               const last = pts[pts.length - 1]!;
               nextItems.push({
+                ...(itemId ? { id: itemId } : {}),
                 kind: shape,
                 points: pts,
                 ...(color ? { color } : {}),
@@ -487,6 +626,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           } else if (shape === 'label' && label) {
             const pt = mapPt(item.x, item.y);
             nextItems.push({
+              ...(itemId ? { id: itemId } : {}),
               kind: 'ring',
               x: pt.x,
               y: pt.y,
@@ -500,8 +640,20 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           }
         }
         if (nextItems.length > 0) {
-          const prev = p.replace === true ? [] : (activeGuideItemsBySession.get(sessionId) ?? []);
-          const merged = [...prev, ...nextItems].slice(-32);
+          const base = p.replace === true ? [] : [...(activeGuideItemsBySession.get(sessionId) ?? [])];
+          for (const next of nextItems) {
+            if (typeof next.id === 'string' && next.id.length > 0) {
+              const existingIdx = base.findIndex(entry => entry.id === next.id);
+              if (existingIdx >= 0) {
+                base[existingIdx] = next;
+              } else {
+                base.push(next);
+              }
+            } else {
+              base.push(next);
+            }
+          }
+          const merged = base.slice(-48);
           activeGuideItemsBySession.set(sessionId, merged);
           await nativeOverlay.guide({ visible: true, items: merged }).catch(() => {});
         }

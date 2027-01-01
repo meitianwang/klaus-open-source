@@ -5576,7 +5576,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!engineId) throw new Error('The Screen Companion session is not active.');
       const cuSettings = computerUse?.policy.get();
       const instructions = buildCompanionRealtimeInstructions({
-        textReplies: !!nativeVoice && !nativeVoice.speakerEnabled,
+        textReplies: companionRealtime ? companionRealtime.snapshot().speakerMuted : (!!nativeVoice && !nativeVoice.speakerEnabled),
         appName: fgContext?.appName,
         windowTitle: fgContext?.windowTitle,
         language: menuChinese() ? 'zh' : 'en',

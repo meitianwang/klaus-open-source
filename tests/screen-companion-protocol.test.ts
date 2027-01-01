@@ -592,10 +592,203 @@ h.test('Compiled darwin helper renders connecting status and lightweight custom 
     );
     assert(peakZhMenuRss > 0 && peakZhMenuRss <= 49.5 * 1024 * 1024, `Chinese context menu peak RSS must stay <= 49.5 MiB (got ${(peakZhMenuRss / 1048576).toFixed(2)} MiB)`);
     assert(cycleDriftMiB <= 2.0, `warm-cycle context menu RSS drift must stay <= 2.0 MiB (got ${cycleDriftMiB.toFixed(2)} MiB)`);
+
+    // 3. Verify native InkPlatter floating text bubble rendering across system, custom color, and off backgrounds
+    const inkGuideRes = await native.request(req('overlayGuide', {
+      visible: true,
+      items: [
+        {
+          id: 'ink-hello',
+          kind: 'ink_platter',
+          x: 420,
+          y: 280,
+          label: '你好！有什么可以帮你的？\n可以直接告诉我你想查什么或打开哪个应用。',
+          fontSize: 18,
+          backgroundMode: 'system',
+        },
+        {
+          id: 'ink-tinted',
+          kind: 'ink_platter',
+          x: 420,
+          y: 380,
+          label: 'Custom background platter',
+          fontSize: 16,
+          backgroundMode: 'color',
+          backgroundColor: 'indigo',
+        },
+        {
+          id: 'ink-bare',
+          kind: 'ink_platter',
+          x: 420,
+          y: 450,
+          label: 'Unbacked ink caption',
+          fontSize: 15,
+          backgroundMode: 'off',
+          textColor: '#007aff',
+        },
+      ],
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(inkGuideRes.ok, true, 'native overlayGuide renders InkPlatter items');
+    assertEqual(inkGuideRes.visible, true, 'native InkPlatter guide panel is visible');
+    assertEqual(inkGuideRes.platterCount, 3, 'all 3 InkPlatter variants (system, color, off) mounted');
+    assertEqual(inkGuideRes.sharingNone, true, 'InkPlatter guide panel remains excluded from screen capture');
+    assertEqual(inkGuideRes.ignoresMouseEvents, true, 'InkPlatter guide panel remains non-blocking');
+    await native.request(req('overlayGuide', { visible: false, clear: true }, seq++), AbortSignal.timeout(5000));
   } finally {
     await native.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+h.test('Full computer.ink 11-tool x 10-gesture matrix, streaming points/text deltas, horizontal drawing wire fields, and sanitized failure reasons', async () => {
+  const executed: CompactDslActionDescriptor[] = [];
+  const receipts: Array<Record<string, unknown>> = [];
+  const traces: ScreenCommandTraceEntry[] = [];
+  const inkReplies: string[] = [];
+
+  const commands = new ScreenCommands({
+    label: () => {},
+    inkText: text => inkReplies.push(text),
+    execute: async action => {
+      executed.push(action);
+      return true;
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results' && Array.isArray(payload.results)) {
+        for (const r of payload.results) receipts.push(r as Record<string, unknown>);
+      }
+    },
+    hangup: () => {},
+    trace: entry => traces.push(entry),
+  });
+
+  const sensitiveGreeting = '你好！私人日程提醒 987654';
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      // 1) bg on (default system) + streaming text1 greeting with compact coordinate string
+      { command_id: 'bg_sys', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'on' } },
+      { command_id: 'txt_1', op: 'begin', command_type: 'computer.ink', command: { type: 'computer.ink', tool: 'text1', points: ['640,360'], text: '你好！' } },
+      { command_id: 'txt_1', op: 'delta', field: 'text', append: '私人日程提醒 987654' },
+      { command_id: 'txt_1', op: 'ready' },
+
+      // 2) bg on with named color + text1 custom size, then bg off + text1 bare
+      { command_id: 'bg_col', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'on', color: 'indigo' } },
+      { command_id: 'txt_2', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['640,440'], size: 26, text: 'Colored card' } },
+      { command_id: 'bg_off', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'off' } },
+      { command_id: 'txt_3', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['640,500'], color: '#f80', text: 'Bare caption' } },
+
+      // 3) Cancelled streaming text1 removes preview cleanly
+      { command_id: 'txt_cancel', op: 'begin', command_type: 'computer.ink', command: { type: 'computer.ink', tool: 'text1', points: ['300,200'], text: 'Draft...' } },
+      { command_id: 'txt_cancel', op: 'cancelled' },
+
+      // 4) Stateful pen..pen7 with compact & signed relative points + streaming points delta + 0-point lift
+      { command_id: 'p_down', op: 'begin', command_type: 'computer.ink', command: { type: 'computer.ink', tool: 'pen2', gesture: 'down', color: 'red', size: 6, speed: 1200, points: ['200,200'] } },
+      { command_id: 'p_down', op: 'delta', field: 'points', points: ['+40,+10', '+20,-30'] },
+      { command_id: 'p_down', op: 'ready' },
+      { command_id: 'p_hold', op: 'ready', command: { type: 'computer.ink', tool: 'pen2', gesture: 'hold', points: ['+15,+25'] } },
+      { command_id: 'p_lift', op: 'ready', command: { type: 'computer.ink', tool: 'pen2', gesture: 'lift' } },
+      { command_id: 'p_move', op: 'ready', command: { type: 'computer.ink', tool: 'pen3', gesture: 'move', points: ['500,300'] } },
+      { command_id: 'p_rel_stroke', op: 'ready', command: { type: 'computer.ink', tool: 'pen3', gesture: 'stroke', points: ['+0,+0', '+50,+50'] } },
+      { command_id: 'bg_hl', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'stroke', color: 'yellow', points: ['120,180', '320,180'] } },
+
+      // 5) Selection (stroke -> lift -> copy -> paste -> cut) & eraser (stroke -> lift)
+      { command_id: 'sel_1', op: 'ready', command: { type: 'computer.ink', tool: 'selection', gesture: 'stroke', points: ['180,150', '300,150', '300,260', '180,260'] } },
+      { command_id: 'sel_lift', op: 'ready', command: { type: 'computer.ink', tool: 'selection', gesture: 'lift' } },
+      { command_id: 'sel_copy', op: 'ready', command: { type: 'computer.ink', tool: 'selection', gesture: 'copy' } },
+      { command_id: 'sel_paste', op: 'ready', command: { type: 'computer.ink', tool: 'selection', gesture: 'paste', points: ['700,300'] } },
+      { command_id: 'sel_cut', op: 'ready', command: { type: 'computer.ink', tool: 'selection', gesture: 'cut' } },
+      { command_id: 'er_1', op: 'ready', command: { type: 'computer.ink', tool: 'eraser', gesture: 'stroke', size: 32, points: ['520,320'] } },
+      { command_id: 'er_lift', op: 'ready', command: { type: 'computer.ink', tool: 'eraser', gesture: 'lift' } },
+
+      // 6) Validation rejections with sanitized field-level reasons MUST NOT lock subsequent commands
+      { command_id: 'bad_tool', op: 'ready', command: { type: 'computer.ink', tool: 'spraycan', points: ['10,10'] } },
+      { command_id: 'bad_color', op: 'ready', command: { type: 'computer.ink', tool: 'pen', color: 'not-a-color', points: ['10,10', '20,20'] } },
+      { command_id: 'bad_text_pen', op: 'ready', command: { type: 'computer.ink', tool: 'pen4', points: ['10,10'], text: sensitiveGreeting } },
+      { command_id: 'bad_angle', op: 'ready', command: { type: 'computer.angle', degrees: 540 } },
+
+      // 7) Horizontal wire fields: scroll without prior move, arc start_degrees/end_degrees + style, angle degrees, canvas Point size, numeric task_id, legacy symbolic alias
+      { command_id: 'scr_first', op: 'ready', command: { type: 'computer.scroll', dy: -180 } },
+      { command_id: 'arc_deg', op: 'ready', command: { type: 'computer.arc', center: { x: 400, y: 400 }, radius: 75, start_degrees: 0, end_degrees: 180, drawing_id: 'arc-main', style: { stroke: 'orange', width: 5 } } },
+      { command_id: 'ang_deg', op: 'ready', command: { type: 'computer.angle', degrees: -45 } },
+      { command_id: 'cv_pt_size', op: 'ready', command: { type: 'computer.canvas', canvas_id: 'notes-1', origin: { x: 90, y: 70 }, size: { x: 420, y: 280 }, title: 'Notes' } },
+      { command_id: 'task_num', op: 'ready', command: { type: 'computer.task.activate', task_id: 7 } },
+      { command_id: 'hk_legacy', op: 'ready', command: { type: 'computer.hotkey', name: 'move_focus_to_menu_bar' } },
+      { command_id: 'hk_canon', op: 'ready', command: { type: 'computer.hotkey', name: 'focus_menu_bar' } },
+    ],
+  });
+  await sleep(80);
+
+  const byId = new Map(receipts.map(r => [String(r.command_id), r]));
+  for (const okId of [
+    'bg_sys', 'txt_1', 'bg_col', 'txt_2', 'bg_off', 'txt_3',
+    'p_down', 'p_hold', 'p_lift', 'p_move', 'p_rel_stroke', 'bg_hl',
+    'sel_1', 'sel_lift', 'sel_copy', 'sel_paste', 'sel_cut', 'er_1', 'er_lift',
+    'scr_first', 'arc_deg', 'ang_deg', 'cv_pt_size', 'task_num', 'hk_legacy', 'hk_canon',
+  ]) {
+    assertEqual(byId.get(okId)?.status, 'succeeded', `${okId} must succeed without error`);
+  }
+
+  for (const badId of ['bad_tool', 'bad_color', 'bad_text_pen', 'bad_angle']) {
+    assertEqual(byId.get(badId)?.status, 'failed', `${badId} rejected cleanly`);
+    assertEqual(byId.get(badId)?.code, 'invalid_command', `${badId} returns invalid_command`);
+  }
+
+  assertEqual(inkReplies[0], sensitiveGreeting, 'streaming text1 delivers assembled reply to ScreenRtc sink');
+
+  // Verify InkPlatter background state transitions (system -> indigo -> off)
+  const guideItems = executed
+    .filter(a => a.kind === 'guide' && Array.isArray(a.payload.items))
+    .flatMap(a => a.payload.items as Array<Record<string, unknown>>);
+  const finalTxt1 = guideItems.filter(i => i.id === 'txt_1').at(-1);
+  assertEqual(finalTxt1?.shape, 'ink_platter', 'text1 emits ink_platter guide item');
+  assertEqual(finalTxt1?.backgroundMode, 'system', 'bg on without color sets system background');
+  assertEqual(finalTxt1?.fontSizePx, 22, 'text1 defaults to 22 picture px');
+  assertEqual(finalTxt1?.x, 640, 'compact coordinate X parsed');
+  assertEqual(finalTxt1?.y, 360, 'compact coordinate Y parsed');
+
+  const finalTxt2 = guideItems.filter(i => i.id === 'txt_2').at(-1);
+  assertEqual(finalTxt2?.backgroundMode, 'color', 'bg on with color sets colored background');
+  assertEqual(finalTxt2?.backgroundColor, '#5856d6', 'named color indigo normalized to hex');
+
+  const finalTxt3 = guideItems.filter(i => i.id === 'txt_3').at(-1);
+  assertEqual(finalTxt3?.backgroundMode, 'off', 'bg off disables platter background');
+  assertEqual(finalTxt3?.textColor, '#ff8800', '3-digit #f80 shorthand expanded to #ff8800');
+
+  const cancelRemove = executed.find(a => a.kind === 'guide' && a.payload.removeId === 'txt_cancel');
+  assert(Boolean(cancelRemove), 'cancelled streaming ink draft removes preview item');
+
+  const penHoldStroke = guideItems.filter(i => i.id === 'p_down').at(-1);
+  const penPts = penHoldStroke?.points as Array<{ x: number; y: number }>;
+  assertEqual(penPts?.length, 4, 'down + streaming points delta + hold accumulates 4 points under same stroke id');
+  assertEqual(JSON.stringify(penPts?.[3]), JSON.stringify({ x: 275, y: 205 }), 'signed relative offsets accumulate accurately');
+
+  const pastedStroke = guideItems.find(i => typeof i.id === 'string' && String(i.id).startsWith('sel_paste_p'));
+  assert(Boolean(pastedStroke), 'selection copy + paste duplicates selected stroke at target offset');
+
+  const angleAction = executed.find(a => a.kind === 'pointer_angle');
+  assertEqual(angleAction?.payload.degrees, -45, 'computer.angle degrees emits pointer_angle');
+
+  const canvasAction = executed.find(a => a.kind === 'canvas' && a.payload.id === 'notes-1');
+  assertEqual(canvasAction?.payload.width, 420, 'computer.canvas Point-shaped size.x parsed as width');
+  assertEqual(canvasAction?.payload.height, 280, 'computer.canvas Point-shaped size.y parsed as height');
+
+  const taskAction = executed.find(a => a.kind === 'task' && a.payload.taskOp === 'activate');
+  assertEqual(taskAction?.payload.taskId, '7', 'numeric task_id preserved');
+
+  const menuHotkeys = executed.filter(a => a.kind === 'symbolic_hotkey' && a.payload.hotkey === 'focus_menu_bar');
+  assertEqual(menuHotkeys.length, 2, 'both legacy alias and canonical focus_menu_bar resolve to canonical helper name');
+
+  // Verify field-level sanitized reasons and strict zero-PII logging
+  const traceById = new Map(traces.filter(t => t.op === 'ready').map(t => [t.commandId, t]));
+  assertEqual(traceById.get('bad_tool')?.reason, 'unknown_ink_tool', 'trace logs unknown_ink_tool');
+  assertEqual(traceById.get('bad_color')?.reason, 'invalid_ink_color', 'trace logs invalid_ink_color');
+  assertEqual(traceById.get('bad_text_pen')?.reason, 'ink_text_only_on_text1', 'trace logs ink_text_only_on_text1');
+  assertEqual(traceById.get('bad_angle')?.reason, 'angle_out_of_range', 'trace logs angle_out_of_range');
+  const serializedTraces = JSON.stringify(traces);
+  assert(!serializedTraces.includes('私人日程提醒') && !serializedTraces.includes('987654'), 'trace logs never leak text1 content even on invalid_command');
+  commands.close();
 });
 
 void h.finish(join(__dirname, 'screen-companion-protocol-results.json'), 'screen-companion-protocol').then(code => {

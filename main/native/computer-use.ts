@@ -666,11 +666,17 @@ export class NativeComputerUse implements ComputerUseBackend {
     return session;
   }
   private runOnPersistent(item: Queued, payload: string, command: ComputerUseHelperCommand): void {
+    if (item.signal.aborted && !this.closing) {
+      item.reject(new Error('Computer Use native operation was cancelled'));
+      this.pump();
+      return;
+    }
     let session: NonNullable<NativeComputerUse['persistent']>;
     try { session = this.ensurePersistentSession(command); }
     catch (error) { item.reject(error instanceof Error ? error : new Error('Computer Use helper failed to spawn')); this.pump(); return; }
     let broken: Error | undefined;
     let settled = false;
+    let dispatched = false;
     const finish = (fn: () => void): void => {
       if (settled) return;
       settled = true;
@@ -684,7 +690,9 @@ export class NativeComputerUse implements ComputerUseBackend {
     };
     const cancel = (reason: Error): void => {
       broken ??= reason;
-      this.killPersistent(session, false);
+      if (dispatched || this.closing) {
+        this.killPersistent(session, false);
+      }
       finish(() => item.reject(broken!));
     };
     this.active = { child: session.child, cancel };
@@ -729,8 +737,14 @@ export class NativeComputerUse implements ComputerUseBackend {
 
     void session.ready.then(() => {
       if (settled || broken || session.closed) return;
-      try { session.child.stdin.write(`${payload}\n`); }
-      catch (err) { cancel(err instanceof Error ? err : new Error('Computer Use helper write failed')); }
+      if (item.signal.aborted && !this.closing) {
+        finish(() => item.reject(new Error('Computer Use native operation was cancelled')));
+        return;
+      }
+      try {
+        dispatched = true;
+        session.child.stdin.write(`${payload}\n`);
+      } catch (err) { cancel(err instanceof Error ? err : new Error('Computer Use helper write failed')); }
     }, err => {
       cancel(err instanceof Error ? err : new Error(String(err)));
     });

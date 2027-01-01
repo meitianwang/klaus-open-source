@@ -121,9 +121,33 @@ class ScreenCall {
           }
         }
       },
+      inkText: text => {
+        this.clearWatchdog();
+        deps.trace('ink-reply', { textBytes: Buffer.byteLength(text, 'utf8') });
+        this.submitted = false;
+        this.update();
+        speak(text);
+        if (!this.microphone && !this.changingMicrophone) {
+          this.endVideo();
+        }
+      },
       send: payload => this.peer.send({ action: 'send', payload }),
       hangup: () => this.terminate(false),
-      execute: (action, signal) => deps.execute(id, action, signal),
+      execute: async (action, signal) => {
+        const outcome = await deps.execute(id, action, signal);
+        if (action.kind !== 'guide' && action.kind !== 'canvas' && this.deps.refreshVideo && !this.abort.signal.aborted) {
+          void this.deps.refreshVideo(this.id).catch(() => {});
+          for (const delayMs of [220, 620]) {
+            const timer = setTimeout(() => {
+              if (!this.abort.signal.aborted && this.video && this.deps.current()) {
+                void this.deps.refreshVideo?.(this.id).catch(() => {});
+              }
+            }, delayMs);
+            timer.unref?.();
+          }
+        }
+        return outcome;
+      },
       inspect: async () => {
         if (this.deps.refreshVideo) {
           await this.deps.refreshVideo(this.id);
@@ -148,7 +172,10 @@ class ScreenCall {
         });
       },
     });
-    this.peer = new VoicePeer({ openChannel: deps.openChannel }, row => this.receive(row), () => this.connectionFailed());
+    this.peer = new VoicePeer({ openChannel: deps.openChannel }, row => this.receive(row), error => {
+      deps.trace('peer-failed', { reason: error.message.slice(0, 120) });
+      this.connectionFailed();
+    });
     this.answer = this.negotiate();
   }
 
