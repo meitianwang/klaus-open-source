@@ -270,8 +270,8 @@ export const BOT_MANAGE_ITEM_TOOL_SPEC: JsonObject = {
         description: 'Current status: needs_you, working, waiting, planned, done, or canceled.',
       },
       question: {
-        type: 'string',
-        description: 'Concrete decision, confirmation, or choice prompt needed from the user when status is needs_you.',
+        description: 'Concrete decision, confirmation, or choice prompt needed from the user when status is needs_you, or null to clear it (automatically cleared when status leaves needs_you).',
+        anyOf: [{ type: 'string' }, { type: 'null' }],
       },
       options: {
         type: 'array',
@@ -4347,7 +4347,7 @@ export class BotsService {
           : '';
         return `- \`${item.id}\` — "${item.title}"${prompt ? `: ${prompt}` : ''}${optionsHint}${linked}`;
       }),
-      'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: close only the answered decision with `bot_manage_item({ action: "upsert", id: "<itemId>", status: "done" | "canceled", question: null, note: "<user decision>" })`. Forward answers to a waiting Worker via `send_message_to_thread`. Leave execution status to the host.',
+      'Resolution rule: If the user\'s message answers, approves, resolves, or cancels one of these `needs_you` items: close only the answered decision with `bot_manage_item({ action: "upsert", id: "<itemId>", status: "done" | "canceled", note: "<user decision>" })`. Forward answers to a waiting Worker via `send_message_to_thread`. Leave execution status to the host.',
       '</system-reminder>',
     ].join('\n');
   }

@@ -8270,4 +8270,210 @@ test('memory tidy-up unifies bots/<id>/memory and projects/<slug>/memory topic v
   }
 });
 
+test('bot_manage_item schema and needs_you Resolution rule stay aligned for closing decision cards', async () => {
+  await withTempEnv(async configRoot => {
+    let seq = 0;
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() {
+          return { id: `home-res-${++seq}` };
+        },
+        async rename() { return null; },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    try {
+      const { bot } = await bots.create({ name: 'Resolution Rule Bot', autonomy: 'ask' });
+      const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+      // 1. Schema contract: `question` is optional and accepts both string and null.
+      const inputSchema = BOT_MANAGE_ITEM_TOOL_SPEC.inputSchema as {
+        properties: Record<string, Record<string, unknown>>;
+        required?: string[];
+        additionalProperties?: boolean;
+      };
+      assert.deepEqual(inputSchema.required, ['action']);
+      assert.equal(inputSchema.additionalProperties, false);
+      assert.deepEqual(inputSchema.properties.question?.anyOf, [
+        { type: 'string' },
+        { type: 'null' },
+      ]);
+
+      const matchesPropertySchema = (propSchema: Record<string, unknown>, value: unknown): boolean => {
+        if (Array.isArray(propSchema.anyOf)) {
+          return (propSchema.anyOf as Array<Record<string, unknown>>).some(branch => matchesPropertySchema(branch, value));
+        }
+        const expectedType = propSchema.type;
+        if (expectedType === 'null') return value === null;
+        if (expectedType === 'string') {
+          if (typeof value !== 'string') return false;
+          if (Array.isArray(propSchema.enum)) return propSchema.enum.includes(value);
+          return true;
+        }
+        if (expectedType === 'boolean') return typeof value === 'boolean';
+        if (expectedType === 'array') return Array.isArray(value);
+        return false;
+      };
+      const matchesManageItemSchema = (candidate: Record<string, unknown>): boolean => {
+        for (const reqKey of inputSchema.required ?? []) {
+          if (!(reqKey in candidate) || candidate[reqKey] === undefined) return false;
+        }
+        for (const [key, val] of Object.entries(candidate)) {
+          if (val === undefined) continue;
+          const propSchema = inputSchema.properties[key];
+          if (!propSchema || !matchesPropertySchema(propSchema, val)) return false;
+        }
+        return true;
+      };
+
+      // 2. Prompt contract: every field and status literal in `Resolution rule` validates against `BOT_MANAGE_ITEM_TOOL_SPEC`.
+      const card1 = bots.upsertItem({
+        botId: bot.id,
+        title: 'Approve production deploy',
+        status: 'needs_you',
+        needsYouReason: 'decision',
+        question: 'Deploy v1.2 tonight?',
+        options: [
+          { label: 'Deploy tonight', recommended: true },
+          { label: 'Hold until Monday' },
+        ],
+      }).item;
+
+      const reminder = bots.turnRoutingContextForSession('Deploy tonight', {}, homeId);
+      const resolutionMatch = reminder.match(/Resolution rule:[^\n]*`bot_manage_item\(\{\s*([^}]+?)\s*\}\)`/);
+      assert.ok(resolutionMatch, 'expected Resolution rule with bot_manage_item call example');
+      const snippetFields = resolutionMatch[1]!.split(',').map(part => part.trim()).filter(Boolean);
+      const snippetKeys = snippetFields.map(entry => entry.split(':')[0]!.trim());
+      assert.deepEqual(snippetKeys, ['action', 'id', 'status', 'note']);
+      for (const key of snippetKeys) {
+        assert.ok(key in inputSchema.properties, `Resolution rule key "${key}" must exist in BOT_MANAGE_ITEM_TOOL_SPEC`);
+      }
+
+      for (const terminalStatus of ['done', 'canceled'] as const) {
+        assert.equal(
+          matchesManageItemSchema({
+            action: 'upsert',
+            id: card1.id,
+            status: terminalStatus,
+            note: 'User decision recorded',
+          }),
+          true,
+          `Resolution rule payload with status="${terminalStatus}" must satisfy BOT_MANAGE_ITEM_TOOL_SPEC`,
+        );
+        assert.equal(
+          matchesManageItemSchema({
+            action: 'upsert',
+            id: card1.id,
+            status: terminalStatus,
+            question: null,
+            note: 'User decision recorded',
+          }),
+          true,
+          `Explicit question: null with status="${terminalStatus}" must also satisfy BOT_MANAGE_ITEM_TOOL_SPEC`,
+        );
+      }
+      assert.equal(
+        matchesManageItemSchema({ action: 'upsert', id: card1.id, question: 123 }),
+        false,
+        'non-string non-null question remains rejected by schema',
+      );
+
+      // 3. Closing a `needs_you` decision card while omitting `question` clears question/options/multiSelect and removes reminder.
+      const closedDoneRaw = await bots.executeManageItemTool(
+        {
+          action: 'upsert',
+          id: card1.id,
+          status: 'done',
+          note: 'Approved deploy tonight',
+        },
+        homeId,
+        () => {},
+      ) as { contentItems: Array<{ text: string }> };
+      const closedDone = JSON.parse(closedDoneRaw.contentItems[0]!.text) as {
+        ok: boolean;
+        item: import('../shared/bots').BotItem;
+      };
+      assert.equal(closedDone.ok, true);
+      assert.equal(closedDone.item.status, 'done');
+      assert.equal(closedDone.item.question, null);
+      assert.equal(closedDone.item.options, undefined);
+      assert.equal(closedDone.item.multiSelect, undefined);
+      assert.equal(closedDone.item.notes.at(-1)?.role, 'bot');
+      assert.equal(closedDone.item.notes.at(-1)?.text, 'Approved deploy tonight');
+      assert.doesNotMatch(
+        bots.turnRoutingContextForSession('Thanks', {}, homeId),
+        /Open `needs_you` board items awaiting the user's decision/,
+      );
+
+      // 4. Closing a `needs_you` decision card with explicit `question: null` also succeeds and clears the prompt.
+      const card2 = bots.upsertItem({
+        botId: bot.id,
+        title: 'Run backfill migration',
+        status: 'needs_you',
+        needsYouReason: 'decision',
+        question: 'Proceed with historical backfill?',
+      }).item;
+      assert.match(
+        bots.turnRoutingContextForSession('Cancel the backfill', {}, homeId),
+        new RegExp(card2.id),
+      );
+      const closedCanceledRaw = await bots.executeManageItemTool(
+        {
+          action: 'upsert',
+          id: card2.id,
+          status: 'canceled',
+          question: null,
+          note: 'Canceled by user',
+        },
+        homeId,
+        () => {},
+      ) as { contentItems: Array<{ text: string }> };
+      const closedCanceled = JSON.parse(closedCanceledRaw.contentItems[0]!.text) as {
+        ok: boolean;
+        item: import('../shared/bots').BotItem;
+      };
+      assert.equal(closedCanceled.ok, true);
+      assert.equal(closedCanceled.item.status, 'canceled');
+      assert.equal(closedCanceled.item.question, null);
+      assert.equal(closedCanceled.item.notes.at(-1)?.text, 'Canceled by user');
+      assert.doesNotMatch(
+        bots.turnRoutingContextForSession('All clear', {}, homeId),
+        /Open `needs_you` board items awaiting the user's decision/,
+      );
+
+      // 5. Explicit `question: null` also clears `question` in place when an item remains in `needs_you`.
+      const card3 = bots.upsertItem({
+        botId: bot.id,
+        title: 'Awaiting token setup',
+        summary: 'User is generating token externally',
+        status: 'needs_you',
+        question: 'Paste confirmation once ready',
+      }).item;
+      const clearedInPlaceRaw = await bots.executeManageItemTool(
+        {
+          action: 'upsert',
+          id: card3.id,
+          question: null,
+        },
+        homeId,
+        () => {},
+      ) as { contentItems: Array<{ text: string }> };
+      const clearedInPlace = JSON.parse(clearedInPlaceRaw.contentItems[0]!.text) as {
+        ok: boolean;
+        item: import('../shared/bots').BotItem;
+      };
+      assert.equal(clearedInPlace.ok, true);
+      assert.equal(clearedInPlace.item.status, 'needs_you');
+      assert.equal(clearedInPlace.item.question, null);
+    } finally {
+      await bots.close();
+    }
+  });
+});
+
+
 
