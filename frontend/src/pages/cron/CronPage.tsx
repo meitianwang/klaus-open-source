@@ -7,6 +7,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom'
 import { ensureFloatingRoot, positionFloatingRect } from '../../app/floating-position'
 import { useT } from '../../i18n'
+import { AsyncButtonContent, ButtonSpinner } from '../../components/AsyncAction'
 import { PageHeader } from '../../components/PageHeader'
 import { ModalPortal } from '../../components/ModalPortal'
 import { rawIconHtml } from '../../components/Icon'
@@ -118,6 +119,8 @@ export function CronPage() {
   const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set())
   const pendingTaskIdsRef = useRef(new Set<string>())
   const pendingEditTaskIdRef = useRef<string | null>(null)
+  const [runningNowIds, setRunningNowIds] = useState<Set<string>>(() => new Set())
+  const runningNowIdsRef = useRef<Set<string>>(new Set())
   const visibleTasksRef = useRef<CronTask[]>([])
   const visibleRef = useRef(true)
   const stateRef = useRef({ statusFilter, selectedId, tasksData })
@@ -303,11 +306,20 @@ export function CronPage() {
 
   const toggleTaskEnabled = async (task: CronTask) => {
     if (!beginTaskOperation(task.id)) return
+    const nextEnabled = !task.enabled
+    setTasksData(prev => ({
+      ...prev,
+      tasks: prev.tasks.map(item => (item.id === task.id ? { ...item, enabled: nextEnabled } : item)),
+    }))
     try {
-      const result = await api().upsert({ ...task, enabled: !task.enabled, updatedAt: Date.now() })
+      const result = await api().upsert({ ...task, enabled: nextEnabled, updatedAt: Date.now() })
       if (result?.ok === false) throw new Error(result.error || t('settings_failed'))
       await loadTasks()
     } catch (error: any) {
+      setTasksData(prev => ({
+        ...prev,
+        tasks: prev.tasks.map(item => (item.id === task.id ? { ...item, enabled: task.enabled } : item)),
+      }))
       w().showToast?.(error?.message || t('settings_failed'))
     } finally {
       endTaskOperation(task.id)
@@ -317,6 +329,8 @@ export function CronPage() {
   // Shared by the detail panel, the kebab menu, and the retry buttons.
   const runTaskNow = async (task: CronTask) => {
     if (!beginTaskOperation(task.id)) return
+    runningNowIdsRef.current.add(task.id)
+    setRunningNowIds(new Set(runningNowIdsRef.current))
     try {
       const res = await api().runNow(task.id)
       if (!res?.ok) {
@@ -332,6 +346,8 @@ export function CronPage() {
       w().showToast?.(raw ? cronRunErrorText(raw, t, { model: task.model }) : t('cron_run_failed'), { tone: 'danger' })
       void loadTasks()
     } finally {
+      runningNowIdsRef.current.delete(task.id)
+      setRunningNowIds(new Set(runningNowIdsRef.current))
       endTaskOperation(task.id)
     }
   }
@@ -580,8 +596,14 @@ export function CronPage() {
             )}
           </div>
           <div className={styles['cron-detail-actions']}>
-            <button type="button" className="kls-btn" disabled={pendingTaskIds.has(task.id)} onClick={() => { void runTaskNow(task) }}>
-              <Raw name="cron-empty-new" />
+            <button
+              type="button"
+              className="kls-btn"
+              aria-busy={runningNowIds.has(task.id) || undefined}
+              disabled={pendingTaskIds.has(task.id)}
+              onClick={() => { void runTaskNow(task) }}
+            >
+              {runningNowIds.has(task.id) ? <ButtonSpinner /> : <Raw name="cron-empty-new" />}
               <span>{t('cron_run_now')}</span>
             </button>
             <button type="button" className="kls-pill-btn" disabled={pendingTaskIds.has(task.id)} onClick={() => { void toggleTaskEnabled(task) }}>

@@ -1,6 +1,7 @@
 import { resolveFileCardBadge } from '../composer/file-card-visuals'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { ButtonSpinner } from '../../components/AsyncAction'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import { chatStreamStore, resolveLiveApproval, saveQuestionDraft, updateAsyncQuestionUi, useChatStream } from '../stream-store'
@@ -530,11 +531,11 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
       }} />
       {(uploading || draft.uploading || draft.readingClipboard) && <span role="status" className={styles['question-uploading']}>{t(uploading || draft.uploading ? 'question_uploading' : 'question_reading_clipboard')}</span>}
       {!asynchronous && <button type="button" className={styles['question-btn']} disabled={busy} onClick={() => { clearTimer(); update(recommendedQuestionDraft(questions, draft)) }}>{t('spec_question_recommend')}</button>}
-      {!asynchronous && <button type="button" className={styles['question-btn']} data-planning-submit={adapter ? '' : undefined} disabled={busy || !questionBatchReady(questions, draft)} aria-keyshortcuts={active ? 'Meta+Enter Control+Enter' : undefined} onClick={() => void respond(draft)}>{pending || adapter?.submitting ? t('question_sending') : t('question_submit')}{active && <span className="kbd"> ⌘ / Ctrl ↵</span>}</button>}
+      {!asynchronous && <button type="button" className={styles['question-btn']} data-planning-submit={adapter ? '' : undefined} aria-busy={(pending || adapter?.submitting) || undefined} disabled={busy || !questionBatchReady(questions, draft)} aria-keyshortcuts={active ? 'Meta+Enter Control+Enter' : undefined} onClick={() => void respond(draft)}>{(pending || adapter?.submitting) && <ButtonSpinner />}{pending || adapter?.submitting ? t('question_sending') : t('question_submit')}{active && <span className="kbd"> ⌘ / Ctrl ↵</span>}</button>}
     </div>
     {!attachmentsSupported && !adapter && <div className={styles['question-uploading']}>{t('question_attachments_unavailable')}</div>}
     {attachmentError && <div role="alert" className={styles['question-error']}>{attachmentError}</div>}
-    {(error || interaction?.error || adapter?.failed) && <div role="alert" className={styles['question-error']}>{error || (adapter?.failed ? t('question_send_failed') : `${t('question_send_failed')} ${interaction?.error}`)}<button type="button" className={styles['question-btn']} onClick={() => void respond(draft, retryDeclined.current)}>{t('question_retry')}</button></div>}
+    {(error || interaction?.error || adapter?.failed) && <div role="alert" className={styles['question-error']}>{error || (adapter?.failed ? t('question_send_failed') : `${t('question_send_failed')} ${interaction?.error}`)}<button type="button" className={styles['question-btn']} aria-busy={(pending || adapter?.submitting) || undefined} disabled={busy} onClick={() => void respond(draft, retryDeclined.current)}>{(pending || adapter?.submitting) && <ButtonSpinner />}{t('question_retry')}</button></div>}
   </div>
   return composer ? createPortal(panel, composer) : panel
 }

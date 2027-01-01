@@ -7777,6 +7777,7 @@ single repository — `disabled` + `disabledReason`). The row keeps its
 .btn-danger:hover:not(:disabled) { background: var(--danger-bg); }
 .btn-sm:disabled, .btn-xs:disabled { opacity: .45; cursor: default; }
 :is(.btn-sm, .btn-xs).is-busy:disabled { opacity: 1; cursor: progress; }
+button[aria-busy="true"]:disabled { cursor: progress; }
 .btn-spinner {
   display: inline-block;
   width: 11px;

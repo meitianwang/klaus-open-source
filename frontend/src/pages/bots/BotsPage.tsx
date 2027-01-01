@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import { useState } from 'react'
+import { AsyncButtonContent, ButtonSpinner } from '../../components/AsyncAction'
 import { Icon } from '../../components/Icon'
 import { t as tGlobal, useT } from '../../i18n'
 import {
@@ -42,6 +43,7 @@ import {
   getBotsState,
   handleBotGroupPushEvent,
   isBotHomeSession,
+  notifyBotActionErrorOnce,
   formatBotUserFacingError,
   jumpFromBotToSession,
   openBotCreateView,
@@ -89,6 +91,8 @@ export function BotHeaderBar() {
     setResetting(true)
     try {
       await resetBotHomeChat(activeBot.id)
+    } catch (error) {
+      notifyBotActionErrorOnce(error)
     } finally {
       setResetting(false)
     }
@@ -105,11 +109,12 @@ export function BotHeaderBar() {
           type="button"
           className={styles.headerNewChatBtn}
           data-bot-new-chat={activeBot.id}
+          aria-busy={resetting || undefined}
           disabled={resetting}
           onClick={() => void handleResetChat()}
         >
-          <Icon name="plus" size={12} />
-          <span>{t('bots_header_new_chat')}</span>
+          {resetting ? <ButtonSpinner /> : <Icon name="plus" size={12} />}
+          <span>{resetting ? t('bots_header_new_chat_creating') : t('bots_header_new_chat')}</span>
         </button>
       </div>
     </div>
@@ -548,10 +553,13 @@ export function BotCreateView({ initialTemplateId, hasExistingBots }: {
         <button
           type="button"
           className={styles.primaryBtn}
+          aria-busy={submitting || undefined}
           disabled={submitting || !name.trim()}
           onClick={() => void handleSubmit()}
         >
-          {t('bots_create_submit')}
+          <AsyncButtonContent busy={submitting} busyLabel={t('bots_create_submitting')}>
+            {t('bots_create_submit')}
+          </AsyncButtonContent>
         </button>
       </div>
     </div>

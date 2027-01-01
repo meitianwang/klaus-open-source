@@ -1,4 +1,5 @@
-import { Fragment, useState } from 'react'
+import { Fragment } from 'react'
+import { AsyncButtonContent, useAsyncKeySet } from '../../components/AsyncAction'
 import { intlLocale, useT } from '../../i18n'
 import '../../i18n/bot-followup-check-messages'
 import type {
@@ -62,24 +63,16 @@ export function BotFollowupChecksSection({
   onError,
 }: BotFollowupChecksSectionProps) {
   const t = useT()
-  const [cancelingIds, setCancelingIds] = useState<Record<string, boolean>>({})
+  const cancelActions = useAsyncKeySet()
   const pending = followupChecks?.pending ?? []
   const referenceNow = nowMs ?? Date.now()
 
-  const handleCancel = async (item: BotFollowupCheckSummary) => {
-    if (cancelingIds[item.id]) return
-    setCancelingIds(prev => ({ ...prev, [item.id]: true }))
-    try {
-      await onCancelCheck(bot.id, item.id)
-    } catch (error) {
-      onError?.(error)
-    } finally {
-      setCancelingIds(prev => {
-        const next = { ...prev }
-        delete next[item.id]
-        return next
-      })
-    }
+  const handleCancel = (item: BotFollowupCheckSummary) => {
+    return cancelActions.run(
+      item.id,
+      () => onCancelCheck(bot.id, item.id),
+      { onError },
+    )
   }
 
   return (
@@ -103,7 +96,7 @@ export function BotFollowupChecksSection({
         <div className={styles.stack}>
           {pending.map(item => {
             const isRunning = item.status === 'running'
-            const isCanceling = Boolean(cancelingIds[item.id])
+            const isCanceling = cancelActions.isPending(item.id)
             const statusClass = isRunning
               ? `${styles.statusTag} ${styles.statusRunning}`
               : bot.paused
@@ -158,12 +151,15 @@ export function BotFollowupChecksSection({
                   <button
                     type="button"
                     className={styles.cancelBtn}
+                    aria-busy={isCanceling || undefined}
                     disabled={isCanceling}
                     aria-label={fmt(t('bots_followup_cancel_aria'), { title: item.title })}
                     data-followup-cancel-btn={item.id}
                     onClick={() => void handleCancel(item)}
                   >
-                    {t(isCanceling ? 'bots_followup_canceling' : 'bots_followup_cancel')}
+                    <AsyncButtonContent busy={isCanceling} busyLabel={t('bots_followup_canceling')}>
+                      {t('bots_followup_cancel')}
+                    </AsyncButtonContent>
                   </button>
                 </div>
 

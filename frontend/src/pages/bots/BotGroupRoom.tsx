@@ -37,6 +37,7 @@ import {
   type BotGroupTurnRecord,
   type BotTone,
 } from '../../../../shared/bots'
+import { AsyncButtonContent, useAsyncFlag } from '../../components/AsyncAction'
 import { BotGroupAvatarPicker } from './BotAppearancePicker'
 import { BOT_TONE_COLORS, BotAvatar, BotGroupAvatar } from './BotAvatar'
 import { FieldInfoButton } from './FieldInfoButton'
@@ -49,6 +50,7 @@ import {
   getBotGroupDraft,
   jumpFromBotToSession,
   loadBotGroupRoom,
+  notifyBotActionErrorOnce,
   openBotCreateView,
   openBotGroupSettingsInPanel,
   resolveBotCardStatusBadge,
@@ -151,6 +153,8 @@ export function BotGroupCreateView() {
         ...(avatarDataUrl ? { avatarDataUrl } : {}),
         replyMode,
       })
+    } catch (error) {
+      notifyBotActionErrorOnce(error)
     } finally {
       setSubmitting(false)
     }
@@ -380,10 +384,13 @@ export function BotGroupCreateView() {
             <button
               type="button"
               className={styles.primaryBtn}
+              aria-busy={submitting || undefined}
               disabled={submitting || selectedBotIds.length < BOT_GROUP_MEMBER_MIN}
               onClick={() => void handleSubmit()}
             >
-              {t('bots_group_create_submit')}
+              <AsyncButtonContent busy={submitting} busyLabel={t('bots_group_create_submitting')}>
+                {t('bots_group_create_submit')}
+              </AsyncButtonContent>
             </button>
           </div>
         </>
@@ -718,11 +725,15 @@ function GroupMemberTurnBubble({
     }).catch(() => {})
   }
 
+  const { busy: stoppingTurn, run: runStopTurn } = useAsyncFlag()
+
   const handleRetry = async () => {
     if (retrying) return
     setRetrying(true)
     try {
       await retryBotGroupTurn(groupId, messageId, turn.botId)
+    } catch (error) {
+      notifyBotActionErrorOnce(error)
     } finally {
       setRetrying(false)
     }
@@ -734,6 +745,8 @@ function GroupMemberTurnBubble({
     try {
       await updateBotProfile({ id: turn.botId, paused: false })
       await retryBotGroupTurn(groupId, messageId, turn.botId)
+    } catch (error) {
+      notifyBotActionErrorOnce(error)
     } finally {
       setRetrying(false)
     }
@@ -761,9 +774,13 @@ function GroupMemberTurnBubble({
             <button
               type="button"
               className={styles.groupTurnStopMini}
-              onClick={() => void stopBotGroupExecution(groupId, turn.botId)}
+              aria-busy={stoppingTurn || undefined}
+              disabled={stoppingTurn}
+              onClick={() => void runStopTurn(() => stopBotGroupExecution(groupId, turn.botId), { onError: notifyBotActionErrorOnce })}
             >
-              {t('bots_group_stop')}
+              <AsyncButtonContent busy={stoppingTurn} busyLabel={t('bots_group_stopping')}>
+                {t('bots_group_stop')}
+              </AsyncButtonContent>
             </button>
           )}
         </div>
@@ -858,21 +875,27 @@ function GroupMemberTurnBubble({
               <button
                 type="button"
                 className={styles.groupTurnActionBtn}
+                aria-busy={retrying || undefined}
                 disabled={retrying}
                 data-group-turn-retry={turn.turnId}
                 onClick={() => void handleRetry()}
               >
-                <span>{t('bots_group_turn_retry')}</span>
+                <AsyncButtonContent busy={retrying} busyLabel={t('bots_group_turn_retrying')}>
+                  <span>{t('bots_group_turn_retry')}</span>
+                </AsyncButtonContent>
               </button>
             )}
             {canResumeAndRetry && (
               <button
                 type="button"
                 className={styles.groupTurnActionBtn}
+                aria-busy={retrying || undefined}
                 disabled={retrying}
                 onClick={() => void handleResumeAndRetry()}
               >
-                <span>{t('bots_group_turn_resume_bot')}</span>
+                <AsyncButtonContent busy={retrying} busyLabel={t('bots_group_turn_retrying')}>
+                  <span>{t('bots_group_turn_resume_bot')}</span>
+                </AsyncButtonContent>
               </button>
             )}
           </div>

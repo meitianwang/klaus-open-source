@@ -18,6 +18,7 @@ import {
   type NetworkProxyTestResult,
   type NetworkProxyUpdatePatch,
 } from '../../../../contracts/network-proxy-settings'
+import { AsyncButtonContent } from '../../components/AsyncAction'
 import { useT } from '../../i18n'
 import { SettingsPage } from './kv'
 import { modelSourceIconHtml, sourceLabel } from './model-shared'
@@ -729,10 +730,13 @@ export function NetworkProxySection({
                         type="button"
                         data-proxy-redetect-btn
                         className={showEmptySystemHint ? proxyStyles['action-btn'] : proxyStyles['ghost-btn']}
+                        aria-busy={detectingSystem || scanningLocal || undefined}
                         disabled={detectingSystem || scanningLocal}
                         onClick={() => { void handleDetectSystem() }}
                       >
-                        {detectingSystem || scanningLocal ? t('network_proxy_detecting') : t('network_proxy_redetect')}
+                        <AsyncButtonContent busy={detectingSystem || scanningLocal} busyLabel={t('network_proxy_detecting')}>
+                          {t('network_proxy_redetect')}
+                        </AsyncButtonContent>
                       </button>
                       <button
                         type="button"
@@ -835,19 +839,25 @@ export function NetworkProxySection({
                       id="klaus-proxy-test-btn"
                       data-proxy-test-btn
                       className={proxyStyles['action-btn']}
+                      aria-busy={testing || undefined}
                       disabled={testing}
                       onClick={() => { void handleTestConnection() }}
                     >
-                      {testing ? t('network_proxy_testing') : t('network_proxy_test_btn')}
+                      <AsyncButtonContent busy={testing} busyLabel={t('network_proxy_testing')}>
+                        {t('network_proxy_test_btn')}
+                      </AsyncButtonContent>
                     </button>
                     <button
                       type="button"
                       id="klaus-proxy-scan-btn"
                       className={proxyStyles['ghost-btn']}
+                      aria-busy={scanningLocal || undefined}
                       disabled={scanningLocal}
                       onClick={() => { void handleScanLocal() }}
                     >
-                      {scanningLocal ? t('network_proxy_scanning') : t('network_proxy_scan_local_btn')}
+                      <AsyncButtonContent busy={scanningLocal} busyLabel={t('network_proxy_scanning')}>
+                        {t('network_proxy_scan_local_btn')}
+                      </AsyncButtonContent>
                     </button>
                   </div>
 

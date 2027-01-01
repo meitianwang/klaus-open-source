@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { AsyncButtonContent, useAsyncKeySet } from '../../components/AsyncAction'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import '../../i18n/bot-proactive-watch-messages'
@@ -17,6 +18,7 @@ import {
 import { FieldInfoButton } from './FieldInfoButton'
 import {
   muteBotProactiveWatch,
+  notifyBotActionErrorOnce,
   runBotProactiveWatchNow,
   stopBotProactiveWatch,
 } from './store'
@@ -98,6 +100,8 @@ export function BotProactiveWatchSection({
   const t = useT()
   const config = normalizeBotProactiveWatch(bot.proactiveWatch ?? DEFAULT_BOT_PROACTIVE_WATCH)
   const [runBusy, setRunBusy] = useState(false)
+  const [stopBusy, setStopBusy] = useState(false)
+  const unmuteActions = useAsyncKeySet()
   const [moreOpen, setMoreOpen] = useState(initialMoreOpen)
   const [extrasOpen, setExtrasOpen] = useState(initialExtrasOpen)
   const [customQuery, setCustomQuery] = useState('')
@@ -168,13 +172,23 @@ export function BotProactiveWatchSection({
 
   const handleRunOrStop = async () => {
     if (running) {
-      await onStopRun(bot.id).catch(() => {})
-      setRunBusy(false)
+      if (stopBusy) return
+      setStopBusy(true)
+      try {
+        await onStopRun(bot.id)
+      } catch (error) {
+        notifyBotActionErrorOnce(error)
+      } finally {
+        setStopBusy(false)
+        setRunBusy(false)
+      }
       return
     }
     setRunBusy(true)
     try {
       await onRunNow(bot.id)
+    } catch (error) {
+      notifyBotActionErrorOnce(error)
     } finally {
       setRunBusy(false)
     }
@@ -408,25 +422,36 @@ export function BotProactiveWatchSection({
                       <div className={styles.subSection}>
                         <span className={styles.subLabel}>{t('bots_watch_mutes_heading')}</span>
                         <div className={styles.muteRow}>
-                          {activeMutes.map(entry => (
-                            <span key={`${entry.kind}:${entry.value}`} className={styles.mutePill}>
-                              <span>{entry.label || entry.value}</span>
-                              <button
-                                type="button"
-                                className={styles.muteRestoreBtn}
-                                onClick={() => {
-                                  void onMute({
-                                    botId: bot.id,
-                                    kind: entry.kind,
-                                    value: entry.value,
-                                    unmute: true,
-                                  })
-                                }}
-                              >
-                                {t('bots_watch_unmute')}
-                              </button>
-                            </span>
-                          ))}
+                          {activeMutes.map(entry => {
+                            const muteKey = `${entry.kind}:${entry.value}`
+                            const isUnmuting = unmuteActions.isPending(muteKey)
+                            return (
+                              <span key={muteKey} className={styles.mutePill}>
+                                <span>{entry.label || entry.value}</span>
+                                <button
+                                  type="button"
+                                  className={styles.muteRestoreBtn}
+                                  aria-busy={isUnmuting || undefined}
+                                  disabled={isUnmuting}
+                                  onClick={() => {
+                                    void unmuteActions.run(
+                                      muteKey,
+                                      () =>
+                                        onMute({
+                                          botId: bot.id,
+                                          kind: entry.kind,
+                                          value: entry.value,
+                                          unmute: true,
+                                        }),
+                                      { onError: notifyBotActionErrorOnce },
+                                    )
+                                  }}
+                                >
+                                  {t('bots_watch_unmute')}
+                                </button>
+                              </span>
+                            )
+                          })}
                         </div>
                       </div>
                     )}
@@ -497,12 +522,15 @@ export function BotProactiveWatchSection({
                 type="button"
                 className={styles.subtleBtn}
                 data-proactive-watch-action={running ? 'stop' : 'run'}
-                disabled={!running && !active}
+                aria-busy={stopBusy || undefined}
+                disabled={stopBusy || (!running && !active)}
                 onClick={() => {
                   void handleRunOrStop()
                 }}
               >
-                {running ? t('bots_watch_stop') : t('bots_watch_run_now')}
+                <AsyncButtonContent busy={stopBusy} busyLabel={t('bots_watch_stopping')}>
+                  {running ? t('bots_watch_stop') : t('bots_watch_run_now')}
+                </AsyncButtonContent>
               </button>
               {!running && snapshot?.nextAt && (
                 <span className={styles.metaText}>

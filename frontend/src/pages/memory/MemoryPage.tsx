@@ -3,6 +3,7 @@
 // （无限滚动 + 时间筛选 + 三档鲜明度 + synapse 覆盖层）+ 文件/技能预览路由。
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useT } from '../../i18n'
+import { AsyncButtonContent } from '../../components/AsyncAction'
 import { PageHeader } from '../../components/PageHeader'
 import { rawIconHtml } from '../../components/Icon'
 import { icon } from '../../icons/registry'
@@ -85,6 +86,7 @@ export function MemoryPage() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   // taskId → path → frontmatter description（懒取：展开才付 IPC 往返）。
   const [detailInfo, setDetailInfo] = useState<Map<string, Map<string, MemoryFileInfo>>>(new Map())
+  const [stoppingDreamTaskId, setStoppingDreamTaskId] = useState<string | null>(null)
   const [, setTick] = useState(0)
   const visibleRef = useRef(true)
   const historyGenerationRef = useRef(0)
@@ -460,18 +462,22 @@ export function MemoryPage() {
     if ((d.sessionsReviewing ?? 0) > 0) subtitleParts.push(`${t('memory_dream_reviewing')} ${d.sessionsReviewing} ${sessionsLabel}`)
     if (fileCount > 0) subtitleParts.push(`${t('memory_dream_touched')} ${fileCount} ${filesLabel}`)
 
+    const isStopping = Boolean(d.taskId && stoppingDreamTaskId === d.taskId)
     const stop = async () => {
-      if (!d.taskId) return
+      if (!d.taskId || isStopping) return
       const ok = await w().klausDialog?.confirm({
         message: t('memory_dream_stop_confirm'),
         danger: true,
       })
       if (!ok) return
+      setStoppingDreamTaskId(d.taskId)
       try {
         const r = await w().klaus.dream.stop(d.taskId)
         if (!r?.ok) await w().klausDialog?.alert(t('memory_dream_stop_failed'))
       } catch (err) {
         await w().klausDialog?.alert(err instanceof Error ? err.message : t('memory_dream_stop_failed'))
+      } finally {
+        setStoppingDreamTaskId(prev => (prev === d.taskId ? null : prev))
       }
     }
 
@@ -488,7 +494,17 @@ export function MemoryPage() {
               <span>{t('memory_dream_status_' + d.status)}</span>
             </span>
             {isRunning && d.stoppable !== false && (
-              <button className={styles['memory-current-stop']} onClick={() => { void stop() }}>{t('memory_dream_stop')}</button>
+              <button
+                type="button"
+                className={styles['memory-current-stop']}
+                aria-busy={isStopping || undefined}
+                disabled={isStopping}
+                onClick={() => { void stop() }}
+              >
+                <AsyncButtonContent busy={isStopping}>
+                  {t('memory_dream_stop')}
+                </AsyncButtonContent>
+              </button>
             )}
           </div>
         </div>

@@ -221,6 +221,26 @@ function notifyBadgesAndStrip(): void {
   win()?.KlausPanelTabs?.syncBotScope?.()
 }
 
+const toastedBotErrors = new WeakSet<object>()
+let lastPrimitiveToastKey = ''
+let lastPrimitiveToastAt = 0
+
+export function notifyBotActionErrorOnce(error: unknown): void {
+  if (error && typeof error === 'object') {
+    if (toastedBotErrors.has(error)) return
+    toastedBotErrors.add(error)
+  } else {
+    const now = Date.now()
+    const key = String(error ?? '').trim()
+    if (key && key === lastPrimitiveToastKey && now - lastPrimitiveToastAt < 300) return
+    lastPrimitiveToastKey = key
+    lastPrimitiveToastAt = now
+  }
+  const message = formatBotUserFacingError(error)
+  if (!message) return
+  win()?.showToast?.(message)
+}
+
 export function applyBotsSnapshot(snapshot: BotListSnapshot): void {
   const nextActive = state.activeBotId && snapshot.bots.some(b => b.id === state.activeBotId)
     ? state.activeBotId
@@ -779,27 +799,141 @@ export async function triggerBotLookNow(botId: string): Promise<void> {
   }
 }
 
+const stoppingLookBotIds = new Set<string>()
+const dismissingSuggestionKeys = new Set<string>()
+
 export async function stopBotLookRun(botId: string): Promise<void> {
+  if (stoppingLookBotIds.has(botId)) return
   clearManualLookTimersAndWatch(botId)
-  if (state.manualLookFeedbackByBotId[botId]) {
+  const existing = state.activityByBotId[botId]
+  const prevUpNextState = existing?.upNext?.state
+  const hadFeedback = Boolean(state.manualLookFeedbackByBotId[botId])
+  const shouldOptimisticallyStop = Boolean(prevUpNextState?.running)
+  if (hadFeedback || shouldOptimisticallyStop) {
     state = {
       ...state,
-      manualLookFeedbackByBotId: {
-        ...state.manualLookFeedbackByBotId,
-        [botId]: undefined,
-      },
+      ...(shouldOptimisticallyStop && existing?.upNext
+        ? {
+            activityByBotId: {
+              ...state.activityByBotId,
+              [botId]: {
+                ...existing,
+                upNext: {
+                  ...existing.upNext,
+                  state: {
+                    ...existing.upNext.state,
+                    running: false,
+                    runningTrigger: undefined,
+                  },
+                },
+              },
+            },
+          }
+        : {}),
+      ...(hadFeedback
+        ? {
+            manualLookFeedbackByBotId: {
+              ...state.manualLookFeedbackByBotId,
+              [botId]: undefined,
+            },
+          }
+        : {}),
     }
     emit()
+    notifyBadgesAndStrip()
   }
   if (!win()?.klaus?.bots?.stopLook) return
-  const upNext = await win().klaus.bots.stopLook({ botId })
-  applyUpNextForBot(botId, upNext)
+  stoppingLookBotIds.add(botId)
+  try {
+    const upNext = await win().klaus.bots.stopLook({ botId })
+    applyUpNextForBot(botId, upNext)
+  } catch (error) {
+    if (shouldOptimisticallyStop && prevUpNextState) {
+      const cur = state.activityByBotId[botId]
+      if (cur?.upNext && !cur.upNext.state.running) {
+        state = {
+          ...state,
+          activityByBotId: {
+            ...state.activityByBotId,
+            [botId]: {
+              ...cur,
+              upNext: {
+                ...cur.upNext,
+                state: prevUpNextState,
+              },
+            },
+          },
+        }
+        emit()
+        notifyBadgesAndStrip()
+      }
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  } finally {
+    stoppingLookBotIds.delete(botId)
+  }
 }
 
 export async function dismissBotSuggestion(botId: string, suggestionId: string): Promise<void> {
   if (!win()?.klaus?.bots?.dismissSuggestion) return
-  const upNext = await win().klaus.bots.dismissSuggestion({ botId, suggestionId })
-  applyUpNextForBot(botId, upNext)
+  const lockKey = `${botId}:${suggestionId}`
+  if (dismissingSuggestionKeys.has(lockKey)) return
+  dismissingSuggestionKeys.add(lockKey)
+
+  const existing = state.activityByBotId[botId]
+  const prevItem = existing?.upNext?.items?.find(item => item.id === suggestionId) ?? null
+  if (existing?.upNext && prevItem && prevItem.status === 'open') {
+    state = {
+      ...state,
+      activityByBotId: {
+        ...state.activityByBotId,
+        [botId]: {
+          ...existing,
+          upNext: {
+            ...existing.upNext,
+            items: existing.upNext.items.map(item =>
+              item.id === suggestionId ? { ...item, status: 'dismissed' as const } : item,
+            ),
+          },
+        },
+      },
+    }
+    emit()
+    notifyBadgesAndStrip()
+  }
+
+  try {
+    const upNext = await win().klaus.bots.dismissSuggestion({ botId, suggestionId })
+    applyUpNextForBot(botId, upNext)
+  } catch (error) {
+    if (prevItem) {
+      const cur = state.activityByBotId[botId]
+      if (cur?.upNext) {
+        state = {
+          ...state,
+          activityByBotId: {
+            ...state.activityByBotId,
+            [botId]: {
+              ...cur,
+              upNext: {
+                ...cur.upNext,
+                items: cur.upNext.items.map(item =>
+                  item.id === suggestionId ? prevItem : item,
+                ),
+              },
+            },
+          },
+        }
+        emit()
+        notifyBadgesAndStrip()
+      }
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  } finally {
+    dismissingSuggestionKeys.delete(lockKey)
+  }
 }
 
 export async function cancelBotFollowupCheck(
@@ -868,6 +1002,8 @@ export async function stopBotProactiveWatch(
   return res?.proactiveWatch ?? null
 }
 
+const mutingWatchKeys = new Set<string>()
+
 export async function muteBotProactiveWatch(args: {
   botId: string
   kind: 'topic' | 'domain'
@@ -876,9 +1012,39 @@ export async function muteBotProactiveWatch(args: {
   unmute?: boolean
 }): Promise<BotProactiveWatchSnapshot | null> {
   if (!win()?.klaus?.bots?.muteProactiveWatch) return null
-  const res = await win().klaus.bots.muteProactiveWatch(args)
-  applyProactiveWatchForBot(args.botId, res?.proactiveWatch)
-  return res?.proactiveWatch ?? null
+  const lockKey = `${args.botId}:${args.kind}:${args.value}:${Boolean(args.unmute)}`
+  if (mutingWatchKeys.has(lockKey)) return state.activityByBotId[args.botId]?.proactiveWatch ?? null
+  mutingWatchKeys.add(lockKey)
+
+  const existingWatch = state.activityByBotId[args.botId]?.proactiveWatch
+  const prevActiveMutes = existingWatch?.activeMutes
+  if (args.unmute && existingWatch && Array.isArray(prevActiveMutes)) {
+    const filteredActive = prevActiveMutes.filter(entry => !(entry.kind === args.kind && entry.value === args.value))
+    if (filteredActive.length !== prevActiveMutes.length) {
+      applyProactiveWatchForBot(args.botId, {
+        ...existingWatch,
+        activeMutes: filteredActive,
+      })
+    }
+  }
+
+  try {
+    const res = await win().klaus.bots.muteProactiveWatch(args)
+    applyProactiveWatchForBot(args.botId, res?.proactiveWatch)
+    return res?.proactiveWatch ?? null
+  } catch (error) {
+    const curWatch = state.activityByBotId[args.botId]?.proactiveWatch
+    if (args.unmute && curWatch && Array.isArray(prevActiveMutes)) {
+      applyProactiveWatchForBot(args.botId, {
+        ...curWatch,
+        activeMutes: prevActiveMutes,
+      })
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  } finally {
+    mutingWatchKeys.delete(lockKey)
+  }
 }
 
 function nextClientMessageUuid(): string {
@@ -1136,11 +1302,31 @@ export async function triggerBotMemoryTidyNow(botId: string): Promise<BotMemoryS
   }
 }
 
+const stoppingTidyBotIds = new Set<string>()
+
 export async function stopBotMemoryTidyRun(botId: string): Promise<BotMemorySnapshot | null> {
   if (!win()?.klaus?.bots?.writeMemory) return null
-  const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-stop' })
-  applyTidyUpForBot(botId, mem.tidyUp)
-  return mem
+  if (stoppingTidyBotIds.has(botId)) return null
+  stoppingTidyBotIds.add(botId)
+
+  const prevTidy = state.activityByBotId[botId]?.tidyUp
+  if (prevTidy?.running) {
+    applyTidyUpForBot(botId, { ...prevTidy, running: false })
+  }
+
+  try {
+    const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-stop' })
+    applyTidyUpForBot(botId, mem.tidyUp)
+    return mem
+  } catch (error) {
+    if (prevTidy?.running && state.activityByBotId[botId]?.tidyUp && !state.activityByBotId[botId]?.tidyUp?.running) {
+      applyTidyUpForBot(botId, prevTidy)
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  } finally {
+    stoppingTidyBotIds.delete(botId)
+  }
 }
 
 export function findLinkedItemForDispatchedSession(
@@ -1875,9 +2061,38 @@ export async function createBotGroupAndOpen(input: BotGroupCreateInput): Promise
 
 export async function updateBotGroupProfile(input: BotGroupUpdateInput): Promise<BotGroupSummary | null> {
   if (!win()?.klaus?.bots?.updateGroup) return null
-  const updated = await win().klaus.bots.updateGroup(input)
-  applyBotGroupsSnapshot(updated.snapshot)
-  return updated.group
+  const prevGroup = state.groups.find(g => g.id === input.id) ?? null
+  if (prevGroup && (input.name !== undefined || input.avatarDataUrl !== undefined || input.replyMode !== undefined)) {
+    state = {
+      ...state,
+      groups: state.groups.map(g =>
+        g.id === input.id
+          ? {
+              ...g,
+              ...(input.name !== undefined ? { name: input.name } : {}),
+              ...(input.avatarDataUrl !== undefined ? { avatarDataUrl: input.avatarDataUrl ?? undefined } : {}),
+              ...(input.replyMode !== undefined ? { replyMode: input.replyMode } : {}),
+            }
+          : g,
+      ),
+    }
+    emit()
+  }
+  try {
+    const updated = await win().klaus.bots.updateGroup(input)
+    applyBotGroupsSnapshot(updated.snapshot)
+    return updated.group
+  } catch (error) {
+    if (prevGroup) {
+      state = {
+        ...state,
+        groups: state.groups.map(g => (g.id === input.id ? prevGroup : g)),
+      }
+      emit()
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  }
 }
 
 export async function deleteBotGroupRoom(groupId: string): Promise<void> {
@@ -2011,10 +2226,35 @@ export async function retryBotGroupTurn(
   return null
 }
 
+function reorderByIds<T extends { id: string }>(items: T[], order: string[]): T[] {
+  if (!items.length || !order.length) return items
+  const byId = new Map(items.map(item => [item.id, item]))
+  const ordered: T[] = []
+  for (const id of order) {
+    const found = byId.get(id)
+    if (found) {
+      ordered.push(found)
+      byId.delete(id)
+    }
+  }
+  for (const remaining of byId.values()) ordered.push(remaining)
+  return ordered
+}
+
 export async function reorderBotGroupsList(order: string[]): Promise<void> {
   if (!win()?.klaus?.bots?.reorderGroups) return
-  const snapshot = await win().klaus.bots.reorderGroups({ order })
-  applyBotGroupsSnapshot(snapshot)
+  const prevGroups = state.groups
+  state = { ...state, groups: reorderByIds(prevGroups, order) }
+  emit()
+  try {
+    const snapshot = await win().klaus.bots.reorderGroups({ order })
+    applyBotGroupsSnapshot(snapshot)
+  } catch (error) {
+    state = { ...state, groups: prevGroups }
+    emit()
+    notifyBotActionErrorOnce(error)
+    throw error
+  }
 }
 
 export async function sendBotGroupMessage(input: BotGroupSendInput): Promise<BotGroupMessage | null> {
@@ -2041,10 +2281,52 @@ export async function stopBotGroupExecution(groupId: string, botId?: string): Pr
 
 export async function updateBotProfile(input: BotUpdateInput): Promise<BotDetail | null> {
   if (!win()?.klaus?.bots?.update) return null
-  const updated = await win().klaus.bots.update(input)
-  applyBotsSnapshot(updated.snapshot)
-  await refreshBotActivity(updated.bot.id)
-  return updated.bot
+  const prevBot = state.bots.find(b => b.id === input.id) ?? null
+  const hasOptimisticField = Boolean(
+    prevBot && (
+      input.paused !== undefined
+      || input.name !== undefined
+      || input.description !== undefined
+      || input.tone !== undefined
+      || input.glyph !== undefined
+    ),
+  )
+  if (hasOptimisticField && prevBot) {
+    state = {
+      ...state,
+      bots: state.bots.map(b =>
+        b.id === input.id
+          ? {
+              ...b,
+              ...(input.paused !== undefined ? { paused: input.paused } : {}),
+              ...(input.name !== undefined ? { name: input.name } : {}),
+              ...(input.description !== undefined ? { description: input.description } : {}),
+              ...(input.tone !== undefined ? { tone: input.tone } : {}),
+              ...(input.glyph !== undefined ? { glyph: input.glyph } : {}),
+            }
+          : b,
+      ),
+    }
+    emit()
+    notifyBadgesAndStrip()
+  }
+  try {
+    const updated = await win().klaus.bots.update(input)
+    applyBotsSnapshot(updated.snapshot)
+    await refreshBotActivity(updated.bot.id)
+    return updated.bot
+  } catch (error) {
+    if (hasOptimisticField && prevBot) {
+      state = {
+        ...state,
+        bots: state.bots.map(b => (b.id === input.id ? prevBot : b)),
+      }
+      emit()
+      notifyBadgesAndStrip()
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  }
 }
 
 export async function deleteBotProfile(botId: string): Promise<void> {
@@ -2109,29 +2391,92 @@ export async function confirmAndDeleteBot(bot: Pick<BotDetail, 'id' | 'name'>): 
 
 export async function reorderBotsList(order: string[]): Promise<void> {
   if (!win()?.klaus?.bots?.reorder) return
-  const snapshot = await win().klaus.bots.reorder({ order })
-  applyBotsSnapshot(snapshot)
+  const prevBots = state.bots
+  state = { ...state, bots: reorderByIds(prevBots, order) }
+  emit()
+  try {
+    const snapshot = await win().klaus.bots.reorder({ order })
+    applyBotsSnapshot(snapshot)
+  } catch (error) {
+    state = { ...state, bots: prevBots }
+    emit()
+    notifyBotActionErrorOnce(error)
+    throw error
+  }
 }
 
-export async function upsertBotItem(input: BotItemUpsertInput): Promise<BotItem | null> {
+export async function upsertBotItem(
+  input: BotItemUpsertInput,
+  options?: { silentErrorToast?: boolean },
+): Promise<BotItem | null> {
   if (!win()?.klaus?.bots?.upsertItem) return null
   const before = state.activityByBotId[input.botId]?.items
-  const res = await win().klaus.bots.upsertItem(input)
-  const existing = state.activityByBotId[input.botId]
-  if (existing) {
+  const prevItem = input.id && before ? (before.find(item => item.id === input.id) ?? null) : null
+  if (prevItem && state.activityByBotId[input.botId]) {
+    const curActivity = state.activityByBotId[input.botId]!
+    const optimisticItem: BotItem = {
+      ...prevItem,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.summary !== undefined ? { summary: input.summary } : {}),
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.question !== undefined ? { question: input.question } : {}),
+      ...(input.options !== undefined ? { options: input.options ?? undefined } : {}),
+      ...(input.multiSelect !== undefined ? { multiSelect: input.multiSelect ?? undefined } : {}),
+      ...(input.needsYouReason !== undefined ? { needsYouReason: input.needsYouReason } : {}),
+      ...(input.snoozedUntil !== undefined ? { snoozedUntil: input.snoozedUntil } : {}),
+    }
     state = {
       ...state,
       activityByBotId: {
         ...state.activityByBotId,
-        [input.botId]: { ...existing, items: reconcileBotItems(input.botId, before, res.items) },
+        [input.botId]: {
+          ...curActivity,
+          items: curActivity.items.map(item => (item.id === prevItem.id ? optimisticItem : item)),
+        },
       },
     }
     emit()
     notifyBadgesAndStrip()
-  } else {
-    void refreshBotActivity(input.botId)
   }
-  return res.item
+
+  try {
+    const res = await win().klaus.bots.upsertItem(input)
+    const existing = state.activityByBotId[input.botId]
+    if (existing) {
+      state = {
+        ...state,
+        activityByBotId: {
+          ...state.activityByBotId,
+          [input.botId]: { ...existing, items: reconcileBotItems(input.botId, before, res.items) },
+        },
+      }
+      emit()
+      notifyBadgesAndStrip()
+    } else {
+      void refreshBotActivity(input.botId)
+    }
+    return res.item
+  } catch (error) {
+    if (prevItem && state.activityByBotId[input.botId]) {
+      const curActivity = state.activityByBotId[input.botId]!
+      state = {
+        ...state,
+        activityByBotId: {
+          ...state.activityByBotId,
+          [input.botId]: {
+            ...curActivity,
+            items: curActivity.items.map(item => (item.id === prevItem.id ? prevItem : item)),
+          },
+        },
+      }
+      emit()
+      notifyBadgesAndStrip()
+    }
+    if (!options?.silentErrorToast) {
+      notifyBotActionErrorOnce(error)
+    }
+    throw error
+  }
 }
 
 function isSessionNotFoundError(error: unknown): boolean {
@@ -2270,7 +2615,7 @@ export async function replyToBotNeedsYouItem(
           note: retryPrompt,
           noteRole: 'user',
           replyTargetSessionId: quickAction.targetSessionId,
-        })
+        }, { silentErrorToast: true })
         return {
           targetSessionId: quickAction.targetSessionId,
           sentToWorker: true,
@@ -2351,7 +2696,7 @@ export async function replyToBotNeedsYouItem(
       note: effectiveReply,
       noteRole: 'user',
       replyTargetSessionId: null,
-    })
+    }, { silentErrorToast: true })
   } catch (error) {
     // A bookkeeping failure after acceptance must not invite a duplicate send.
     if (!decision) throw error
@@ -2360,21 +2705,72 @@ export async function replyToBotNeedsYouItem(
   return { targetSessionId, sentToWorker: false, ...(queued ? { queued: true } : {}) }
 }
 
+const deletingItemKeys = new Set<string>()
+
 export async function deleteBotItem(botId: string, itemId: string): Promise<void> {
   if (!win()?.klaus?.bots?.deleteItem) return
+  const lockKey = `${botId}:${itemId}`
+  if (deletingItemKeys.has(lockKey)) return
+  deletingItemKeys.add(lockKey)
+
   const before = state.activityByBotId[botId]?.items
-  const res = await win().klaus.bots.deleteItem({ botId, id: itemId })
-  const existing = state.activityByBotId[botId]
-  if (existing) {
+  const removedIndex = before ? before.findIndex(item => item.id === itemId) : -1
+  const removedItem = removedIndex >= 0 && before ? before[removedIndex]! : null
+  if (removedItem && state.activityByBotId[botId]) {
+    const curActivity = state.activityByBotId[botId]!
     state = {
       ...state,
       activityByBotId: {
         ...state.activityByBotId,
-        [botId]: { ...existing, items: reconcileBotItems(botId, before, res.items) },
+        [botId]: {
+          ...curActivity,
+          items: curActivity.items.filter(item => item.id !== itemId),
+        },
       },
     }
     emit()
     notifyBadgesAndStrip()
+  }
+
+  try {
+    const res = await win().klaus.bots.deleteItem({ botId, id: itemId })
+    const existing = state.activityByBotId[botId]
+    if (existing) {
+      state = {
+        ...state,
+        activityByBotId: {
+          ...state.activityByBotId,
+          [botId]: { ...existing, items: reconcileBotItems(botId, before, res.items) },
+        },
+      }
+      emit()
+      notifyBadgesAndStrip()
+    }
+  } catch (error) {
+    if (removedItem && state.activityByBotId[botId]) {
+      const curActivity = state.activityByBotId[botId]!
+      if (!curActivity.items.some(item => item.id === itemId)) {
+        const nextItems = [...curActivity.items]
+        const insertAt = Math.min(Math.max(0, removedIndex), nextItems.length)
+        nextItems.splice(insertAt, 0, removedItem)
+        state = {
+          ...state,
+          activityByBotId: {
+            ...state.activityByBotId,
+            [botId]: {
+              ...curActivity,
+              items: nextItems,
+            },
+          },
+        }
+        emit()
+        notifyBadgesAndStrip()
+      }
+    }
+    notifyBotActionErrorOnce(error)
+    throw error
+  } finally {
+    deletingItemKeys.delete(lockKey)
   }
 }
 

@@ -1,6 +1,7 @@
 // Sources configures provider accounts and endpoints.
 import { useEffect, useRef, useState } from 'react'
 import { useT, t as tGlobal } from '../../i18n'
+import { AsyncButtonContent, useAsyncKeySet } from '../../components/AsyncAction'
 import { ModalPortal } from '../../components/ModalPortal'
 import { settingsErrorText } from './settings-error-text'
 import type { GlobalModelTierMapping } from '../../../bridge/types'
@@ -541,6 +542,7 @@ function CustomModelsBody({ reloadSeq, reload, mapping, form, setForm }: { reloa
   // model list it had; the read below refreshes it on every mount and reload.
   const [data, setData] = useState<{ models: any[] } | null>(customModelsCache)
   const [loadError, setLoadError] = useState('')
+  const modelActions = useAsyncKeySet()
 
   useEffect(() => {
     let cancelled = false
@@ -564,27 +566,32 @@ function CustomModelsBody({ reloadSeq, reload, mapping, form, setForm }: { reloa
   if (!data) return <Loading />
   const { models } = data
 
-  const onEdit = async (modelId: string) => {
-    try {
-      const list = await w().settingsApi.models.list()
-      const existing = Array.isArray(list) ? list.find((m: any) => m.id === modelId) : null
-      if (!existing) throw new Error(t('settings_section_load_failed'))
-      setForm({ existing })
-    } catch (error: any) {
-      w().showToast(settingsErrorText('models-action', error, 'settings_failed'))
-    }
+  const onEdit = (modelId: string) => {
+    return modelActions.run(`edit:${modelId}`, async () => {
+      try {
+        const list = await w().settingsApi.models.list()
+        const existing = Array.isArray(list) ? list.find((m: any) => m.id === modelId) : null
+        if (!existing) throw new Error(t('settings_section_load_failed'))
+        setForm({ existing })
+      } catch (error: any) {
+        w().showToast(settingsErrorText('models-action', error, 'settings_failed'))
+      }
+    })
   }
 
   const onDelete = async (id: string) => {
+    if (modelActions.isPending(`delete:${id}`) || modelActions.isPending(`edit:${id}`)) return
     if (!(await w().klausDialog.confirm({ message: t('delete_model'), danger: true }))) return
-    try {
-      const result = await w().settingsApi.models.delete(id)
-      if (result?.ok === false || result?.error) throw new Error(result.error || t('settings_failed'))
-      window.dispatchEvent(new Event('klaus:models-changed'))
-      reload()
-    } catch (error: any) {
-      w().showToast(settingsErrorText('models-action', error, 'settings_failed'))
-    }
+    await modelActions.run(`delete:${id}`, async () => {
+      try {
+        const result = await w().settingsApi.models.delete(id)
+        if (result?.ok === false || result?.error) throw new Error(result.error || t('settings_failed'))
+        window.dispatchEvent(new Event('klaus:models-changed'))
+        reload()
+      } catch (error: any) {
+        w().showToast(settingsErrorText('models-action', error, 'settings_failed'))
+      }
+    })
   }
 
   return (
@@ -605,8 +612,28 @@ function CustomModelsBody({ reloadSeq, reload, mapping, form, setForm }: { reloa
                 </div>
                 <div className="card-meta">{`${m.provider || 'anthropic'} / ${m.model} · ${m.maxContextTokens.toLocaleString()} tokens`}</div>
                 <div className="card-actions">
-                  <button className="btn-xs" onClick={() => { void onEdit(m.id) }}>{t('model_edit')}</button>
-                  <button className="btn-xs btn-danger" onClick={() => { void onDelete(m.id) }}>{t('delete_title')}</button>
+                  <button
+                    type="button"
+                    className={`btn-xs${modelActions.isPending(`edit:${m.id}`) ? ' is-busy' : ''}`}
+                    aria-busy={modelActions.isPending(`edit:${m.id}`) || undefined}
+                    disabled={modelActions.isPending(`edit:${m.id}`) || modelActions.isPending(`delete:${m.id}`)}
+                    onClick={() => { void onEdit(m.id) }}
+                  >
+                    <AsyncButtonContent busy={modelActions.isPending(`edit:${m.id}`)}>
+                      {t('model_edit')}
+                    </AsyncButtonContent>
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-xs btn-danger${modelActions.isPending(`delete:${m.id}`) ? ' is-busy' : ''}`}
+                    aria-busy={modelActions.isPending(`delete:${m.id}`) || undefined}
+                    disabled={modelActions.isPending(`edit:${m.id}`) || modelActions.isPending(`delete:${m.id}`)}
+                    onClick={() => { void onDelete(m.id) }}
+                  >
+                    <AsyncButtonContent busy={modelActions.isPending(`delete:${m.id}`)}>
+                      {t('delete_title')}
+                    </AsyncButtonContent>
+                  </button>
                 </div>
               </div>
             ))}

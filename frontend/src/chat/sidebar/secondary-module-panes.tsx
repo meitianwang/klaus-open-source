@@ -610,7 +610,12 @@ function CronSecondaryPane() {
     window.dispatchEvent(new CustomEvent(CRON_SIDEBAR_SELECT_EMPTY_EVENT, { detail: { taskId } }))
   }
 
+  const sidebarCronPendingRef = useRef<Set<string>>(new Set())
+
   const runTaskFromSidebar = async (task: CronTask) => {
+    const lockKey = `run:${task.id}`
+    if (sidebarCronPendingRef.current.has(lockKey)) return
+    sidebarCronPendingRef.current.add(lockKey)
     const win = window as any
     try {
       const res = await win.klaus?.settings?.cron?.runNow?.(task.id)
@@ -627,19 +632,28 @@ function CronSecondaryPane() {
       win.showToast?.(raw ? cronRunErrorText(raw, t, { model: task.model }) : t('cron_run_failed'), { tone: 'danger' })
       loadCronState()
       window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
+    } finally {
+      sidebarCronPendingRef.current.delete(lockKey)
     }
   }
 
   const toggleTaskFromSidebar = async (task: CronTask) => {
+    const lockKey = `toggle:${task.id}`
+    if (sidebarCronPendingRef.current.has(lockKey)) return
+    sidebarCronPendingRef.current.add(lockKey)
     const win = window as any
+    const nextEnabled = !task.enabled
+    setTasks(prev => prev.map(item => (item.id === task.id ? { ...item, enabled: nextEnabled } : item)))
     try {
-      const res = await win.klaus?.settings?.cron?.upsert?.({ ...task, enabled: !task.enabled, updatedAt: Date.now() })
+      const res = await win.klaus?.settings?.cron?.upsert?.({ ...task, enabled: nextEnabled, updatedAt: Date.now() })
       if (res?.ok === false) throw new Error(res.error || t('settings_failed'))
-      setTasks(prev => prev.map(item => (item.id === task.id ? { ...item, enabled: !task.enabled } : item)))
       loadCronState()
       window.dispatchEvent(new CustomEvent(CRON_PAGE_RELOAD_EVENT))
     } catch (error: any) {
+      setTasks(prev => prev.map(item => (item.id === task.id ? { ...item, enabled: task.enabled } : item)))
       win.showToast?.(error?.message || t('settings_failed'), { tone: 'danger' })
+    } finally {
+      sidebarCronPendingRef.current.delete(lockKey)
     }
   }
 
@@ -1814,10 +1828,14 @@ export function BotsSecondaryPane() {
     const trimmed = renameDraft.trim()
     setRenamingTarget(null)
     if (!target || !trimmed) return
-    if (target.kind === 'group') {
-      await updateBotGroupProfile({ id: target.id, name: trimmed })
-    } else {
-      await updateBotProfile({ id: target.id, name: trimmed })
+    try {
+      if (target.kind === 'group') {
+        await updateBotGroupProfile({ id: target.id, name: trimmed })
+      } else {
+        await updateBotProfile({ id: target.id, name: trimmed })
+      }
+    } catch {
+      // Handled by store rollback and error toast.
     }
   }
 
@@ -1829,7 +1847,7 @@ export function BotsSecondaryPane() {
     const next = [...ids]
     const [moved] = next.splice(idx, 1)
     next.splice(targetIdx, 0, moved)
-    void reorderBotsList(next)
+    void reorderBotsList(next).catch(() => {})
   }
 
   const moveGroupByOffset = (groupId: string, delta: -1 | 1) => {
@@ -1840,7 +1858,7 @@ export function BotsSecondaryPane() {
     const next = [...ids]
     const [moved] = next.splice(idx, 1)
     next.splice(targetIdx, 0, moved)
-    void reorderBotGroupsList(next)
+    void reorderBotGroupsList(next).catch(() => {})
   }
 
   const handleDropOn = (kind: 'bot' | 'group', targetId: string) => {
@@ -1856,7 +1874,7 @@ export function BotsSecondaryPane() {
       const next = [...ids]
       const [moved] = next.splice(from, 1)
       next.splice(to, 0, moved)
-      void reorderBotGroupsList(next)
+      void reorderBotGroupsList(next).catch(() => {})
       return
     }
     const ids = snap.bots.map(item => item.id)
@@ -1866,7 +1884,7 @@ export function BotsSecondaryPane() {
     const next = [...ids]
     const [moved] = next.splice(from, 1)
     next.splice(to, 0, moved)
-    void reorderBotsList(next)
+    void reorderBotsList(next).catch(() => {})
   }
 
   const dismissStarterHint = () => {
@@ -2336,7 +2354,7 @@ export function BotsSecondaryPane() {
               className={styles.botContextItem}
               onClick={() => {
                 setContextMenu(null)
-                void updateBotProfile({ id: targetBot.id, paused: !targetBot.paused })
+                void updateBotProfile({ id: targetBot.id, paused: !targetBot.paused }).catch(() => {})
               }}
             >
               {targetBot.paused ? t('bots_panel_resume') : t('bots_panel_pause')}

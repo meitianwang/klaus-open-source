@@ -5,6 +5,7 @@ import {
   type SessionPendingPromptItem,
 } from '../../chat/approval-prompts-bridge'
 import { inspectMemoryIndexBudget } from '../../../../contracts/memory-index-budget'
+import { AsyncButtonContent, useAsyncFlag, useAsyncKeySet } from '../../components/AsyncAction'
 import { DropdownSelect } from '../../components/DropdownSelect'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
@@ -78,6 +79,7 @@ import {
   findLinkedItemForDispatchedSession,
   jumpFromBotToSession,
   markBotUpNextSeen,
+  notifyBotActionErrorOnce,
   refreshBotActivity,
   replyToBotNeedsYouItem,
   formatBotUserFacingError,
@@ -164,6 +166,8 @@ function BotPanelHeader({
     setTogglingPause(true)
     try {
       await updateBotProfile({ id: bot.id, paused: !bot.paused })
+    } catch (error) {
+      notifyBotPanelActionError(error)
     } finally {
       setTogglingPause(false)
     }
@@ -181,6 +185,7 @@ function BotPanelHeader({
         <button
           type="button"
           className={`${styles.panelGhostBtn}${bot.paused ? ` ${styles.panelResumeHighlight}` : ''}`}
+          aria-busy={togglingPause || undefined}
           disabled={togglingPause}
           onClick={() => void handleTogglePause()}
         >
@@ -200,6 +205,7 @@ function BotGroupPanelHeader({
   running: boolean
 }) {
   const t = useT()
+  const { busy: stopping, run: runStop } = useAsyncFlag()
 
   return (
     <div className={styles.panelStickyHeader}>
@@ -217,9 +223,13 @@ function BotGroupPanelHeader({
           <button
             type="button"
             className={styles.panelGhostBtn}
-            onClick={() => void stopBotGroupExecution(group.id)}
+            aria-busy={stopping || undefined}
+            disabled={stopping}
+            onClick={() => void runStop(() => stopBotGroupExecution(group.id), { onError: notifyBotPanelActionError })}
           >
-            <span>{t('bots_group_stop')}</span>
+            <AsyncButtonContent busy={stopping} busyLabel={t('bots_group_stopping')}>
+              <span>{t('bots_group_stop')}</span>
+            </AsyncButtonContent>
           </button>
         </div>
       )}
@@ -344,9 +354,11 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const [lookWeekdaysOnly, setLookWeekdaysOnly] = useState<boolean>(Boolean(initialLook.weekdaysOnly))
   const [lookFocus, setLookFocus] = useState<string>(initialLook.focus ?? '')
   const [lookBusy, setLookBusy] = useState(false)
+  const [lookStopping, setLookStopping] = useState(false)
   const [tidyOn, setTidyOn] = useState<boolean>(Boolean(initialTidy.on))
   const [tidyEvery, setTidyEvery] = useState<BotTidyUpCadence>(initialTidy.every)
   const [tidyBusy, setTidyBusy] = useState(false)
+  const [tidyStopping, setTidyStopping] = useState(false)
   const [memoryMarkdown, setMemoryMarkdown] = useState('')
 
   const pendingPatchRef = useRef<Partial<Omit<BotUpdateInput, 'id'>>>({})
@@ -397,7 +409,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
         try {
           await updateBotProfile({ id: botId, ...patch })
         } catch (error: any) {
-          ;(window as any).showToast?.(formatBotUserFacingError(error))
+          notifyBotActionErrorOnce(error)
         } finally {
           for (const key of keys) {
             if ((dirtySeqRef.current[key] ?? 0) === seqSnapshot[key]) {
@@ -1109,18 +1121,26 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               <button
                 type="button"
                 className={styles.panelSubtleBtn}
-                disabled={bot.paused && !lookRunning}
+                aria-busy={lookStopping || undefined}
+                disabled={(bot.paused && !lookRunning) || lookStopping}
                 data-bot-look-action={lookRunning ? 'stop' : 'run'}
                 onClick={() => {
                   if (lookRunning) {
-                    void stopBotLookRun(bot.id).finally(() => setLookBusy(false))
+                    if (lookStopping) return
+                    setLookStopping(true)
+                    setLookBusy(false)
+                    void stopBotLookRun(bot.id)
+                      .catch(notifyBotPanelActionError)
+                      .finally(() => setLookStopping(false))
                     return
                   }
                   setLookBusy(true)
                   void triggerBotLookNow(bot.id).finally(() => setLookBusy(false))
                 }}
               >
-                {lookRunning ? t('bots_up_next_stop') : t('bots_up_next_look_now')}
+                <AsyncButtonContent busy={lookStopping} busyLabel={t('bots_up_next_stopping')}>
+                  {lookRunning ? t('bots_up_next_stop') : t('bots_up_next_look_now')}
+                </AsyncButtonContent>
               </button>
               {lookRunning ? (
                 <span className={styles.panelMetaTime}>{t('bots_up_next_looking')}</span>
@@ -1185,10 +1205,17 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               <button
                 type="button"
                 className={styles.panelSubtleBtn}
+                aria-busy={tidyStopping || undefined}
+                disabled={tidyStopping}
                 data-bot-tidy-action={tidyRunning ? 'stop' : 'run'}
                 onClick={() => {
                   if (tidyRunning) {
-                    void stopBotMemoryTidyRun(bot.id).finally(() => setTidyBusy(false))
+                    if (tidyStopping) return
+                    setTidyStopping(true)
+                    setTidyBusy(false)
+                    void stopBotMemoryTidyRun(bot.id)
+                      .catch(notifyBotPanelActionError)
+                      .finally(() => setTidyStopping(false))
                     return
                   }
                   setTidyBusy(true)
@@ -1199,12 +1226,14 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                       }
                     })
                     .catch((error: unknown) => {
-                      ;(window as any).showToast?.(formatBotUserFacingError(error))
+                      notifyBotActionErrorOnce(error)
                     })
                     .finally(() => setTidyBusy(false))
                 }}
               >
-                {tidyRunning ? t('bots_tidy_stop') : t('bots_tidy_run_now')}
+                <AsyncButtonContent busy={tidyStopping} busyLabel={t('bots_tidy_stopping')}>
+                  {tidyRunning ? t('bots_tidy_stop') : t('bots_tidy_run_now')}
+                </AsyncButtonContent>
               </button>
               {tidyRunning && (
                 <span className={styles.panelMetaTime}>{t('bots_tidy_running')}</span>
@@ -1254,11 +1283,7 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
 }
 
 function notifyBotPanelActionError(error: unknown): void {
-  const message = error instanceof Error && error.message.trim()
-    ? error.message.trim()
-    : String(error ?? '').trim()
-  if (!message || typeof window === 'undefined') return
-  ;(window as any).showToast?.(message)
+  notifyBotActionErrorOnce(error)
 }
 
 function extractLiveSingleWorkerAsk(
@@ -1594,10 +1619,13 @@ export function NeedsYouCard({
               type="button"
               className={styles.inlineReplyBtn}
               data-needs-you-action={primaryActionKind}
+              aria-busy={sending || undefined}
               disabled={sending || !canSubmit}
               onClick={() => void handleSubmit()}
             >
-              {primaryActionLabel}
+              <AsyncButtonContent busy={sending}>
+                {primaryActionLabel}
+              </AsyncButtonContent>
             </button>
           </div>
         </>
@@ -1617,7 +1645,9 @@ export function NeedsYouCard({
           type="button"
           className={styles.panelSubtleBtn}
           disabled={sending}
-          onClick={() => void upsertBotItem({ botId: bot.id, id: item.id, snoozedUntil: Date.now() + 3600_000 })}
+          onClick={() => {
+            void upsertBotItem({ botId: bot.id, id: item.id, snoozedUntil: Date.now() + 3600_000 }).catch(notifyBotPanelActionError)
+          }}
         >
           {t('bots_home_snooze')}
         </button>
@@ -1626,7 +1656,9 @@ export function NeedsYouCard({
             type="button"
             className={styles.panelSubtleBtn}
             disabled={sending}
-            onClick={() => void upsertBotItem({ botId: bot.id, id: item.id, status: 'done', snoozedUntil: null })}
+            onClick={() => {
+              void upsertBotItem({ botId: bot.id, id: item.id, status: 'done', snoozedUntil: null }).catch(notifyBotPanelActionError)
+            }}
           >
             {t('bots_home_mark_done')}
           </button>
@@ -1682,13 +1714,14 @@ function UpNextSection({
 }) {
   const t = useT()
   const snap = useBotsState()
-  const [actingId, setActingId] = useState<string | null>(null)
+  const startActions = useAsyncKeySet()
+  const [lookStarting, setLookStarting] = useState(false)
 
   const openItems = useMemo(
     () => (upNext?.items ?? []).filter(item => item.status === 'open'),
     [upNext?.items],
   )
-  const running = Boolean(upNext?.state.running)
+  const running = lookStarting || Boolean(upNext?.state.running)
   const lookOn = Boolean(bot.lookAround?.on)
   const manualFeedback = snap.manualLookFeedbackByBotId[bot.id]
 
@@ -1700,16 +1733,27 @@ function UpNextSection({
     }
   }, [bot.id, snap.panelOpen, snap.panelMode, openItems.length, upNext?.state.seenAt])
 
-  const handleStart = async (suggestionId: string) => {
-    if (actingId) return
-    setActingId(suggestionId)
-    try {
-      await acceptBotSuggestion(bot.id, suggestionId)
-    } catch (error) {
-      notifyBotPanelActionError(error)
-    } finally {
-      setActingId(null)
-    }
+  const handleStart = (suggestionId: string) => {
+    return startActions.run(
+      suggestionId,
+      () => acceptBotSuggestion(bot.id, suggestionId),
+      { onError: notifyBotPanelActionError },
+    )
+  }
+
+  const handleTriggerLookNow = () => {
+    if (lookStarting || running || bot.paused) return
+    setLookStarting(true)
+    void triggerBotLookNow(bot.id).finally(() => setLookStarting(false))
+  }
+
+  const handleStopLook = () => {
+    setLookStarting(false)
+    void stopBotLookRun(bot.id).catch(notifyBotPanelActionError)
+  }
+
+  const handleDismiss = (suggestionId: string) => {
+    void dismissBotSuggestion(bot.id, suggestionId).catch(notifyBotPanelActionError)
   }
 
   return (
@@ -1732,7 +1776,7 @@ function UpNextSection({
             <button
               type="button"
               className={styles.panelActionLink}
-              onClick={() => void stopBotLookRun(bot.id)}
+              onClick={handleStopLook}
             >
               <span className={styles.miniSpinRing} aria-hidden="true" />
               <span>{t('bots_up_next_running_stop')}</span>
@@ -1742,7 +1786,7 @@ function UpNextSection({
               type="button"
               className={styles.panelActionLink}
               disabled={bot.paused}
-              onClick={() => void triggerBotLookNow(bot.id)}
+              onClick={handleTriggerLookNow}
             >
               <span>{t('bots_up_next_look_now')}</span>
             </button>
@@ -1760,7 +1804,7 @@ function UpNextSection({
               type="button"
               className={styles.panelSubtleBtn}
               disabled={bot.paused}
-              onClick={() => void triggerBotLookNow(bot.id)}
+              onClick={handleTriggerLookNow}
             >
               {t('bots_up_next_manual_retry')}
             </button>
@@ -1782,40 +1826,48 @@ function UpNextSection({
         </div>
       ) : (
         <div className={styles.panelStack}>
-          {openItems.map(sug => (
-            <div key={sug.id} className={styles.suggestionCard} data-suggestion-id={sug.id}>
-              <div className={styles.suggestionTitle}>{sug.title}</div>
-              <div className={styles.suggestionWhy}>{sug.why}</div>
-              {sug.link && (
-                <a
-                  href={sug.link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={styles.suggestionLink}
-                >
-                  {sug.link}
-                </a>
-              )}
-              <div className={styles.suggestionActions}>
-                <button
-                  type="button"
-                  className={styles.inlineReplyBtn}
-                  disabled={actingId === sug.id}
-                  onClick={() => void handleStart(sug.id)}
-                >
-                  {t('bots_up_next_start')}
-                </button>
-                <button
-                  type="button"
-                  className={styles.panelSubtleBtn}
-                  disabled={actingId === sug.id}
-                  onClick={() => void dismissBotSuggestion(bot.id, sug.id)}
-                >
-                  {t('bots_up_next_dismiss')}
-                </button>
+          {openItems.map(sug => {
+            const isStarting = startActions.isPending(sug.id)
+            return (
+              <div key={sug.id} className={styles.suggestionCard} data-suggestion-id={sug.id}>
+                <div className={styles.suggestionTitle}>{sug.title}</div>
+                <div className={styles.suggestionWhy}>{sug.why}</div>
+                {sug.link && (
+                  <a
+                    href={sug.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={styles.suggestionLink}
+                  >
+                    {sug.link}
+                  </a>
+                )}
+                <div className={styles.suggestionActions}>
+                  <button
+                    type="button"
+                    className={styles.inlineReplyBtn}
+                    data-suggestion-action="start"
+                    aria-busy={isStarting || undefined}
+                    disabled={isStarting}
+                    onClick={() => void handleStart(sug.id)}
+                  >
+                    <AsyncButtonContent busy={isStarting} busyLabel={t('bots_up_next_starting')}>
+                      {t('bots_up_next_start')}
+                    </AsyncButtonContent>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.panelSubtleBtn}
+                    data-suggestion-action="dismiss"
+                    disabled={isStarting}
+                    onClick={() => handleDismiss(sug.id)}
+                  >
+                    {t('bots_up_next_dismiss')}
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </section>
@@ -1856,6 +1908,7 @@ function BotItemsTabContent({
   const [newItemTitle, setNewItemTitle] = useState('')
   const [newItemSummary, setNewItemSummary] = useState('')
   const [showDoneItems, setShowDoneItems] = useState(false)
+  const { busy: creatingItem, run: runCreateItem } = useAsyncFlag()
 
   const items = activity?.items ?? []
 
@@ -1883,18 +1936,23 @@ function BotItemsTabContent({
   )
   const doneItems = items.filter(item => item.status === 'done' || item.status === 'canceled')
 
-  const handleCreateItem = async () => {
+  const handleCreateItem = () => {
     const title = newItemTitle.trim()
-    if (!title) return
-    await upsertBotItem({
-      botId: bot.id,
-      title,
-      summary: newItemSummary.trim(),
-      status: 'planned',
-    })
-    setNewItemTitle('')
-    setNewItemSummary('')
-    setAddingItem(false)
+    if (!title || creatingItem) return
+    void runCreateItem(
+      async () => {
+        await upsertBotItem({
+          botId: bot.id,
+          title,
+          summary: newItemSummary.trim(),
+          status: 'planned',
+        })
+        setNewItemTitle('')
+        setNewItemSummary('')
+        setAddingItem(false)
+      },
+      { onError: notifyBotPanelActionError },
+    )
   }
 
   const handleMarkItemDone = (item: BotItem) => {
@@ -1904,7 +1962,7 @@ function BotItemsTabContent({
       status: 'done',
       question: null,
       snoozedUntil: null,
-    })
+    }).catch(notifyBotPanelActionError)
   }
 
   return (
@@ -1968,19 +2026,27 @@ function BotItemsTabContent({
               type="text"
               className={styles.input}
               value={newItemTitle}
+              disabled={creatingItem}
               placeholder={t('bots_home_item_title_placeholder')}
               onChange={e => setNewItemTitle(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault()
+                  handleCreateItem()
+                }
+              }}
             />
             <input
               type="text"
               className={styles.input}
               value={newItemSummary}
+              disabled={creatingItem}
               placeholder={t('bots_home_item_summary_placeholder')}
               onChange={e => setNewItemSummary(e.target.value)}
               onKeyDown={e => {
-                if (e.key === 'Enter') {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault()
-                  void handleCreateItem()
+                  handleCreateItem()
                 }
               }}
             />
@@ -1988,6 +2054,7 @@ function BotItemsTabContent({
               <button
                 type="button"
                 className={styles.panelSubtleBtn}
+                disabled={creatingItem}
                 onClick={() => setAddingItem(false)}
               >
                 {t('bots_create_cancel')}
@@ -1995,10 +2062,13 @@ function BotItemsTabContent({
               <button
                 type="button"
                 className={styles.inlineReplyBtn}
-                disabled={!newItemTitle.trim()}
-                onClick={() => void handleCreateItem()}
+                aria-busy={creatingItem || undefined}
+                disabled={creatingItem || !newItemTitle.trim()}
+                onClick={handleCreateItem}
               >
-                {t('bots_home_item_add')}
+                <AsyncButtonContent busy={creatingItem} busyLabel={t('bots_home_item_adding')}>
+                  {t('bots_home_item_add')}
+                </AsyncButtonContent>
               </button>
             </div>
           </div>
@@ -2040,7 +2110,7 @@ function BotItemsTabContent({
                         type="button"
                         className={styles.panelMiniIconBtn}
                         aria-label={t('bots_item_delete')}
-                        onClick={() => void deleteBotItem(bot.id, item.id)}
+                        onClick={() => void deleteBotItem(bot.id, item.id).catch(notifyBotPanelActionError)}
                       >
                         <Icon name="row-close-x" size={12} />
                       </button>
@@ -2120,7 +2190,7 @@ function BotItemsTabContent({
                             type="button"
                             className={styles.panelMiniIconBtn}
                             aria-label={t('bots_item_delete')}
-                            onClick={() => void deleteBotItem(bot.id, item.id)}
+                            onClick={() => void deleteBotItem(bot.id, item.id).catch(notifyBotPanelActionError)}
                           >
                             <Icon name="row-close-x" size={12} />
                           </button>
