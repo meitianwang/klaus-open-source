@@ -10,14 +10,21 @@ import styles from './transcript.module.css'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { DropdownSelect } from '../../components/DropdownSelect'
+import { writeClipboardText } from '../../clipboard'
 import { useT } from '../../i18n'
 import { Icon, rawIconHtml } from '../../components/Icon'
 import { RawHtml } from '../../components/RawHtml'
 import { friendsRuntimeSnapshot, subscribeFriendsRuntime } from '../../pages/friends/runtime-state'
 import { renderMarkdownHtml } from '../markdown'
 import { chatStreamStore, getSessionStream, resolveLiveApproval } from '../stream-store'
-import { escapeHtml, primaryToolTarget } from './factories'
+import { primaryToolTarget } from './factories'
 import { unwrapIndirectToolCall } from './activity-semantic'
+import {
+  extractRawApprovalCopyTarget,
+  formatApprovalDisplayText,
+  formatApprovalJsonPreview,
+  valueContainsApprovalHazards,
+} from '../../../../contracts/approval-display-escape'
 import chatStyles from '../chat.module.css'
 import { buildSpecGoalObjective, createSpecReviewController, isSpecExecuteShortcut, specReviewPhase } from './spec-review-controller'
 import { createSpecAnnotationDelivery } from './spec-annotation-delivery'
@@ -67,6 +74,47 @@ function ApprovalChip({ iconHtml, label, tool, timer }: {
       {tool ? <span className={`${styles['permission-chip-tool']}`}>{tool}</span> : null}
       {timer}
     </div>
+  )
+}
+
+function PermissionRawCopyButton({ text, label, copyScope, extraClassName }: {
+  text: string
+  label: string
+  copyScope: 'target' | 'input' | 'friend-message' | 'friend-path'
+  extraClassName?: string
+}) {
+  const t = useT()
+  const [state, setState] = useState<'idle' | 'copied' | 'error'>('idle')
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(timerRef.current), [])
+  const feedback = state === 'copied'
+    ? t('permission_copied')
+    : state === 'error'
+      ? t('permission_copy_failed')
+      : ''
+  const copy = async () => {
+    try {
+      await writeClipboardText(text)
+      setState('copied')
+    } catch {
+      setState('error')
+    }
+    clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setState('idle'), 1500)
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className={`${styles['permission-copy-btn']}${extraClassName ? ` ${extraClassName}` : ''}`}
+        aria-label={feedback || label}
+        data-permission-copy={copyScope}
+        onClick={() => void copy()}
+      >
+        <Icon name={state === 'copied' ? 'check' : 'copy'} size={13} />
+      </button>
+      <span className={styles['permission-sr-only']} role="status">{feedback}</span>
+    </>
   )
 }
 
@@ -160,6 +208,24 @@ export function PermissionCard({ req, startedAt, resolved, sessionId }: {
             : t('allowed'))
     : ''
 
+  const safeToolName = formatApprovalDisplayText(displayToolName, { singleLine: true })
+  const safeMessage = formatApprovalDisplayText(req.message || t('permission_default_msg'))
+  const safeTarget = formatApprovalDisplayText(target)
+  const rawCopyTarget = extractRawApprovalCopyTarget(unwrappedTool.args, target)
+  const safeDirectories = sessionDirectories.map(dir => formatApprovalDisplayText(dir, { singleLine: true }))
+  const safeInputPreview = showInputDetails ? formatApprovalJsonPreview(inputPreview, 500) : { text: '', escaped: false }
+  const suggestionEscaped = persistentIndices.some(
+    i => typeof suggestions[i]?.label === 'string' && formatApprovalDisplayText(suggestions[i].label, { singleLine: true }).escaped,
+  )
+  const hasApprovalHazards =
+    safeToolName.escaped ||
+    safeMessage.escaped ||
+    safeTarget.escaped ||
+    safeDirectories.some(d => d.escaped) ||
+    safeInputPreview.escaped ||
+    suggestionEscaped ||
+    valueContainsApprovalHazards(unwrappedTool.args ?? req.toolInput)
+
   return (
     <div
       className={`permission-card${resolved ? ' permission-resolved' : ''}`} id={`perm-${req.requestId}`}
@@ -167,20 +233,44 @@ export function PermissionCard({ req, startedAt, resolved, sessionId }: {
       aria-busy={!resolved && locked}
     >
       <ApprovalChip
-        iconHtml={rawIconHtml('permission-header')} label={t('permission_chip')} tool={displayToolName}
+        iconHtml={rawIconHtml('permission-header')} label={t('permission_chip')} tool={safeToolName.text}
         timer={resolved ? null : <WaitingTimer startedAt={startedAt} />}
       />
-      <div className={`${styles['permission-message']}`}>{req.message || t('permission_default_msg')}</div>
-      {target ? <div className={`${styles['permission-target']}`}>{target}</div> : null}
+      <div className={`${styles['permission-message']}`}>{safeMessage.text}</div>
+      {target ? (
+        <div className={`${styles['permission-target']} ${styles['permission-target-row']}`}>
+          <span className={styles['permission-target-text']}>{safeTarget.text}</span>
+          {rawCopyTarget ? (
+            <PermissionRawCopyButton
+              text={rawCopyTarget}
+              label={t('permission_copy_raw_target')}
+              copyScope="target"
+            />
+          ) : null}
+        </div>
+      ) : null}
       {!resolved && sessionDirectories.length > 0 ? (
         <div className={`${styles['permission-target']}`} data-permission-directories={sessionDirectories.join('\n')}>
-          {t('permission_directory_scope').replace('{directories}', sessionDirectories.join(', '))}
+          {t('permission_directory_scope').replace('{directories}', safeDirectories.map(d => d.text).join(', '))}
+        </div>
+      ) : null}
+      {hasApprovalHazards ? (
+        <div className={styles['permission-escape-notice']} data-permission-escape-notice="true">
+          {t('permission_escaped_chars_notice')}
         </div>
       ) : null}
       {showInputDetails ? (
         <details className={`${styles['permission-input-details']}`}>
           <summary>{t('permission_show_input')}</summary>
-          <pre className={`${styles['permission-input-preview']}`}>{escapeUnsafeSlice(inputPreview)}</pre>
+          <div className={styles['permission-preview-wrap']}>
+            <pre className={`${styles['permission-input-preview']}`}>{safeInputPreview.text}</pre>
+            <PermissionRawCopyButton
+              text={inputPreview}
+              label={t('permission_copy_raw_input')}
+              copyScope="input"
+              extraClassName={styles['permission-preview-copy']}
+            />
+          </div>
         </details>
       ) : null}
       {persistentIndices.length ? (
@@ -188,7 +278,7 @@ export function PermissionCard({ req, startedAt, resolved, sessionId }: {
           {persistentIndices.map(i => (
             <label className={`${styles['permission-suggestion']}`} key={i}>
               {/* 旧版 resolve 后不 disable suggestions（actions 区换结果条即失去操作面） */}
-              <input type="checkbox" data-sug-idx={i} /> {suggestions[i]?.label || t('permission_always_allow')}
+              <input type="checkbox" data-sug-idx={i} /> {formatApprovalDisplayText(suggestions[i]?.label || t('permission_always_allow'), { singleLine: true }).text}
             </label>
           ))}
         </div>
@@ -255,12 +345,21 @@ export function FriendMessageApprovalCard({ req, resolved, sessionId }: {
     w().untrackApprovalRequest?.(req.requestId)
     resolveLiveApproval(sessionId, req.requestId, { decision })
   }
+  const safeFriendName = formatApprovalDisplayText(name, { singleLine: true })
+  const safeFriendMessage = formatApprovalDisplayText(message)
+  const hasFriendHazards = safeFriendName.escaped || safeFriendMessage.escaped
   return <div className={`${chatStyles['friend-approval']}${resolved ? ' permission-resolved' : ''}`} id={`perm-${req.requestId}`}
     data-tool-name={req.toolName} data-session-id={sessionId} aria-busy={!resolved && locked}>
-    <div className={chatStyles['friend-approval-title']}><Icon name="lock" size={15} />{t(`friend_message_approval_${action}`).replace('{name}', name)}</div>
-    <p className={chatStyles['friend-approval-location']}>{t('friend_message_approval_recipient').replace('{name}', name)}</p>
+    <div className={chatStyles['friend-approval-title']}><Icon name="lock" size={15} />{t(`friend_message_approval_${action}`).replace('{name}', safeFriendName.text)}</div>
+    <p className={chatStyles['friend-approval-location']}>{t('friend_message_approval_recipient').replace('{name}', safeFriendName.text)}</p>
     <p className={chatStyles['friend-approval-hint']}>{t('friend_message_approval_hint')}</p>
-    {showMessage && message ? <div className={styles['friend-confirm-message']} id={messageId} data-friend-approval-message>{message}</div> : null}
+    {hasFriendHazards ? <div className={styles['permission-escape-notice']} data-permission-escape-notice="true">{t('permission_escaped_chars_notice')}</div> : null}
+    {showMessage && message ? (
+      <div className={`${styles['friend-confirm-message']} ${styles['permission-target-row']}`} id={messageId} data-friend-approval-message>
+        <span className={styles['permission-target-text']}>{safeFriendMessage.text}</span>
+        <PermissionRawCopyButton text={message} label={t('permission_copy_raw_target')} copyScope="friend-message" />
+      </div>
+    ) : null}
     {responseState.failed ? <div className="spec-question-error" role="alert">{t('spec_question_submit_failed')}</div> : null}
     <div className={chatStyles['friend-approval-btns']}>
       {resolved ? <div className={chatStyles['friend-approval-hint']} role="status">
@@ -309,14 +408,23 @@ export function FriendAccessCard({ req, startedAt, resolved, sessionId }: {
     w().untrackApprovalRequest?.(req.requestId)
     resolveLiveApproval(sessionId, req.requestId, { decision: decision === 'approve' ? 'allow' : 'deny' })
   }
+  const safeAccessPath = formatApprovalDisplayText(path)
+  const safeAccessReason = formatApprovalDisplayText(reason)
+  const hasAccessHazards = safeAccessPath.escaped || safeAccessReason.escaped
   return (
     <div className={`permission-card${resolved ? ' permission-resolved' : ''}`} id={`perm-${req.requestId}`}
       data-tool-name="request_directory_access" data-session-id={sessionId} aria-busy={!resolved && locked}>
       <ApprovalChip iconHtml={rawIconHtml('permission-header')} label={t('friend_access_chip')} tool={access === 'write' ? t('friend_access_write') : t('friend_access_read')}
         timer={resolved ? null : <WaitingTimer startedAt={startedAt} />} />
       <div className={`${styles['permission-message']}`}>{t('friend_access_message')}</div>
-      {path ? <div className={`${styles['permission-target']}`}>{path}</div> : null}
-      {reason ? <div className={`${styles['permission-message']}`}>{reason}</div> : null}
+      {path ? (
+        <div className={`${styles['permission-target']} ${styles['permission-target-row']}`}>
+          <span className={styles['permission-target-text']}>{safeAccessPath.text}</span>
+          <PermissionRawCopyButton text={path} label={t('permission_copy_raw_target')} copyScope="friend-path" />
+        </div>
+      ) : null}
+      {reason ? <div className={`${styles['permission-message']}`}>{safeAccessReason.text}</div> : null}
+      {hasAccessHazards ? <div className={styles['permission-escape-notice']} data-permission-escape-notice="true">{t('permission_escaped_chars_notice')}</div> : null}
       {responseState.failed ? <div className="spec-question-error" role="alert">{t('spec_question_submit_failed')}</div> : null}
       <div className={`${styles['permission-actions']}`}>
         {resolved ? (
@@ -335,14 +443,6 @@ export function FriendAccessCard({ req, startedAt, resolved, sessionId }: {
       </div>
     </div>
   )
-}
-
-// 旧版对 input 预览做 escapeHtml 后 slice(0,500)——截的是转义后串。保持同截断口径。
-function escapeUnsafeSlice(inputPreview: string): string {
-  const escaped = escapeHtml(inputPreview).slice(0, 500)
-  const host = document.createElement('textarea')
-  host.innerHTML = escaped
-  return host.value
 }
 
 // ==================== 执行方式建议卡 ====================
@@ -407,7 +507,7 @@ export function ExecutionModeCard({ req, startedAt, resolved, sessionId }: {
       {/* 内容：固定产品文案 + 模型理由纯文本，不渲染任何 md 排版。 */}
       <div className="spec-review-body">
         <div className="exec-mode-description">{t('exec_mode_desc')}</div>
-        {reason ? <div className="exec-mode-reason">{reason}</div> : null}
+        {reason ? <div className="exec-mode-reason">{formatApprovalDisplayText(reason).text}</div> : null}
         {responseState.failed ? <div className="spec-question-error" role="alert">{t('spec_question_submit_failed')}</div> : null}
       </div>
       {/* 页脚：单行，直接执行在左、写 Spec 主按钮在右。 */}
@@ -858,8 +958,8 @@ function UrlElicitCard({ req, resolved, sessionId }: {
     : t('elicit_declined')
   return (
     <div className={`permission-card ${styles['elicit-card']}${resolved ? ' permission-resolved' : ''}`} id={`elicit-${req.requestId}`} aria-busy={!resolved && locked}>
-      <ApprovalChip iconHtml={rawIconHtml('chat-bubble')} label={t('elicit_title')} tool={serverName} timer={null} />
-      <div className={`${styles['permission-message']}`}>{req.prompt || ''}</div>
+      <ApprovalChip iconHtml={rawIconHtml('chat-bubble')} label={t('elicit_title')} tool={serverName ? formatApprovalDisplayText(serverName, { singleLine: true }).text : undefined} timer={null} />
+      <div className={`${styles['permission-message']}`}>{formatApprovalDisplayText(req.prompt || '').text}</div>
       <div className={`${styles['permission-suggestions']}`}>
         {urlParts ? (
           <div className={`${styles['permission-suggestion']}`}>
@@ -932,14 +1032,14 @@ function NativeQuestionCard({ req, resolved, sessionId }: {
     id={`elicit-${req.requestId}`} ref={cardRef} data-question-pending={locked ? 'false' : 'true'} data-session-id={sessionId}
     aria-busy={!resolved && locked}>
     <ApprovalChip iconHtml={rawIconHtml('chat-bubble')} label={t('elicit_title')} timer={null} />
-    <div className={styles['permission-message']}>{req.prompt || ''}</div>
+    <div className={styles['permission-message']}>{formatApprovalDisplayText(req.prompt || '').text}</div>
     <div className={styles['permission-suggestions']}>
       {presets.map((option, index) => <label className={styles['permission-suggestion']} key={index}>
         <input type={req.multiSelect ? 'checkbox' : 'radio'} name={`elicit-${req.requestId}`} disabled={locked}
           checked={selected.includes(index)} onChange={() => {
             setSelected(previous => req.multiSelect ? previous.includes(index) ? previous.filter(item => item !== index) : [...previous, index] : [index])
             if (!req.multiSelect) setCustom(false)
-          }} /> {option}
+          }} /> {formatApprovalDisplayText(option, { singleLine: true }).text}
       </label>)}
       {presets.length ? <label className={styles['permission-suggestion']}>
         <input type={req.multiSelect ? 'checkbox' : 'radio'} name={`elicit-${req.requestId}`} disabled={locked} checked={custom}
@@ -1089,8 +1189,8 @@ function StructuredElicitCard({ req, resolved, sessionId }: {
 
   return (
     <div className={`permission-card ${styles['elicit-card']}${resolved ? ' permission-resolved' : ''}`} id={`elicit-${req.requestId}`} ref={cardRef} aria-busy={!resolved && locked}>
-      <ApprovalChip iconHtml={rawIconHtml('chat-bubble')} label={t('elicit_title')} tool={serverName} timer={null} />
-      <div className={`${styles['permission-message']}`}>{req.prompt || ''}</div>
+      <ApprovalChip iconHtml={rawIconHtml('chat-bubble')} label={t('elicit_title')} tool={serverName ? formatApprovalDisplayText(serverName, { singleLine: true }).text : undefined} timer={null} />
+      <div className={`${styles['permission-message']}`}>{formatApprovalDisplayText(req.prompt || '').text}</div>
       {isMcpElicit ? (
         <div className={`${styles['permission-suggestions']}`} onChange={() => { if (validationError) setValidationError(null) }}>
           {req.requestedSchema?.properties === undefined ? (
@@ -1189,7 +1289,7 @@ function StructuredElicitCard({ req, resolved, sessionId }: {
                   if (i === otherOptionIndex) setOtherSelected(event.currentTarget.checked)
                   else if (!multi && event.currentTarget.checked) setOtherSelected(false)
                 }}
-              /> {String(o)}
+              /> {formatApprovalDisplayText(String(o), { singleLine: true }).text}
             </label>
           ))}
           {otherSelected ? (

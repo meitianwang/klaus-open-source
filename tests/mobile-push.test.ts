@@ -9,7 +9,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { MobilePushOutbox } from "../main/services/mobile/push.js";
+import { MobilePushOutbox, sanitizeMobilePushLabel, sanitizeMobilePushPreviewText } from "../main/services/mobile/push.js";
 import { DesktopNotifications } from "../main/services/notifications.js";
 import { mobileFixture } from "./mobile-fixture.js";
 import { waitFor } from "./harness.js";
@@ -199,6 +199,62 @@ test("push outbox persists preview metadata and mobile bridge recovers pending p
     assert.equal((donePush.event as { previewText?: string }).previewText, "All verification suites passed.");
   } finally {
     await scope.close();
+  }
+});
+
+test("mobile push sanitizers and outbox validation match shared escape vectors and preserve valid ZWJ emoji", async () => {
+  const escapeVectors = JSON.parse(
+    readFileSync(join(__dirname, "../../contracts/vectors/approval-display-escape-vectors.json"), "utf8"),
+  ) as {
+    cases: Array<{
+      name: string;
+      input: string;
+      notificationLabel: string;
+    }>;
+  };
+  for (const row of escapeVectors.cases) {
+    assert.equal(
+      sanitizeMobilePushLabel(row.input, 500),
+      row.notificationLabel || undefined,
+      `sanitizeMobilePushLabel vector ${row.name}`,
+    );
+  }
+  assert.equal(sanitizeMobilePushLabel("\u200b\u202e\ufeff\r\x1b\u009b", 80), undefined);
+  assert.equal(
+    sanitizeMobilePushPreviewText("第一行\u202e\u200b\r\n第二行 👨‍👩‍👧‍👦\u009b\ufeff", 240),
+    "第一行\n第二行 👨‍👩‍👧‍👦",
+  );
+
+  const root = await mkdtemp(join(tmpdir(), "klaus-push-sanitize-"));
+  try {
+    const outbox = new MobilePushOutbox(root, "account-a");
+    await outbox.enqueue({
+      kind: "permission",
+      eventId: "permission:s:clean-emoji",
+      sessionId: "s",
+      occurredAt: Date.now(),
+      sessionTitle: sanitizeMobilePushLabel("发布 👨‍👩‍👧‍👦 👩‍💻", 120),
+      permissionPreview: {
+        requestId: "req-clean",
+        toolName: sanitizeMobilePushLabel("bash\x1b[2J", 80)!,
+        target: sanitizeMobilePushLabel("rm -rf /tmp/a # \rls -la", 180),
+        message: sanitizeMobilePushLabel("Allow /tmp/report_\u202etxt.sh?", 160),
+      },
+    });
+    // Raw unsanitized bidi or C1 in an outbox record must be rejected by valid().
+    await outbox.enqueue({
+      kind: "permission",
+      eventId: "permission:s:raw-bidi",
+      sessionId: "s",
+      occurredAt: Date.now(),
+      sessionTitle: "spoof\u202etitle",
+    });
+    assert.equal(outbox.notices().length, 1);
+    assert.equal(outbox.notices()[0]!.eventId, "permission:s:clean-emoji");
+    assert.equal(outbox.notices()[0]!.permissionPreview?.target, "rm -rf /tmp/a # ls -la");
+    assert.equal(outbox.notices()[0]!.permissionPreview?.message, "Allow /tmp/report_txt.sh?");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -22,6 +22,7 @@ import { DirectDesktopServer } from './direct-server';
 import { desktopLegacyFrameSafe, desktopResponseFrames } from './desktop-wire';
 import { DESKTOP_REMOTE_CHANNELS, DESKTOP_REMOTE_CHUNK_BYTES, DESKTOP_REMOTE_FRAME_LIMIT, DESKTOP_REMOTE_PROTOCOL_VERSION, DESKTOP_REMOTE_REQUEST_LIMIT, desktopRemoteChannelAllowed, desktopRemoteEventAllowed, desktopRemoteJson } from '../../../contracts/desktop-remote';
 import { DESKTOP_TRANSPORT_FEATURES, DesktopRetiredSequences, desktopOperationSequence, desktopRemotePolicy, desktopRemotePriority, desktopRemoteSubprocessHeavy, type DesktopRemotePolicy, type DesktopRemotePriority } from '../../../contracts/desktop-remote-policy';
+import { hasForbiddenNotificationChars } from '../../../contracts/approval-display-escape';
 import { sanitizeMobilePushLabel, sanitizeMobilePushPreviewText, type MobilePushKind, type MobilePushPermissionPreview } from './push';
 import { mobileDeviceId, readDefaultMobileDeviceName, readMobileMachineIdentifier, relayURL, MobileSettingsStore, type MobileSettings } from './settings';
 import { encodedSocketFrame, httpReply, MESSAGE_CHUNKING_LEVEL, MESSAGE_OUTBOUND_CAPACITY, MESSAGE_CLIENT_IDLE_TIMEOUT_MS, MESSAGE_IDLE_SWEEP_INTERVAL_MS, readRequest, ReliableDelivery, ReliableDeliveryStore, responseText, socketBytes, stopSocket, type ChunkingProfile } from './transport';
@@ -3864,13 +3865,13 @@ export class MobileBridgeService {
     }
     const requestId = nonempty(frame.requestId);
     const toolName = sanitizeMobilePushLabel(rawTool, 80);
-    if (!requestId || requestId.length > 256 || /[\u0000-\u001f\u007f]/.test(requestId) || !toolName) return undefined;
+    if (!requestId || requestId.length > 256 || hasForbiddenNotificationChars(requestId, { allowNewlines: false }) || !toolName) return undefined;
     const input = object(frame.toolInput);
     const rawTarget = input.command ?? input.file_path ?? input.path ?? input.url ?? input.query ?? input.description;
     const target = sanitizeMobilePushLabel(rawTarget, 180);
     const message = sanitizeMobilePushLabel(frame.message, 160);
     const rawToolCallId = nonempty(frame.toolCallId);
-    const toolCallId = rawToolCallId && rawToolCallId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(rawToolCallId)
+    const toolCallId = rawToolCallId && rawToolCallId.length <= 256 && !hasForbiddenNotificationChars(rawToolCallId, { allowNewlines: false })
       ? rawToolCallId
       : undefined;
     return {

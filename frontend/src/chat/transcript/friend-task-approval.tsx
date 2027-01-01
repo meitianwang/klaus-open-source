@@ -12,6 +12,7 @@ import { GrantSummary } from '../../pages/friends/FriendsPage'
 import { failureText } from '../../pages/friends/data'
 import { friendApprovalGrant, friendInboxRevision, ownerChatTask, pendingFriendTaskByRequest, pendingFriendTaskForSession, refreshFriendInbox, settledFriendTaskByRequest, settledFriendTaskForSession, subscribeFriendInbox } from '../friend-inbox'
 import type { FriendTaskSummary } from '../../../../shared/friends'
+import { formatApprovalDisplayText } from '../../../../contracts/approval-display-escape'
 import { approveFriendTask } from '../friend-task-start'
 import styles from '../chat.module.css'
 
@@ -59,10 +60,12 @@ export function FriendTaskApproval({ sessionId, requestId, skipPending }: {
   }
 
   if (pending) {
+    const safeSender = formatApprovalDisplayText(pending.senderDisplayName, { singleLine: true }).text
+    const safeLocation = formatApprovalDisplayText(location, { singleLine: true }).text
     return <>
       <div className={styles['friend-approval']} data-friend-approval={pending.id}>
-        <div className={styles['friend-approval-title']}><Icon name="lock" size={15} />{t('friend_approval_title').replace('{name}', pending.senderDisplayName)}</div>
-        <p className={styles['friend-approval-location']}>{t('friend_approval_location').replace('{value}', location)}</p>
+        <div className={styles['friend-approval-title']}><Icon name="lock" size={15} />{t('friend_approval_title').replace('{name}', safeSender)}</div>
+        <p className={styles['friend-approval-location']}>{t('friend_approval_location').replace('{value}', safeLocation)}</p>
         <p className={styles['friend-approval-hint']}>{t('friend_approval_hint')}</p>
         <div className={styles['friend-approval-btns']}>
           <button className="kls-btn kls-btn-primary" disabled={busy !== '' || !grant} onClick={() => void decide('allow')}>{t('friend_approval_allow')}</button>
@@ -95,13 +98,14 @@ export function FriendOwnerChatRequest({ requestId, friendName }: {
   useSyncExternalStore(subscribeFriendInbox, friendInboxRevision, friendInboxRevision)
   const task = ownerChatTask(requestId)
   if (!task) return null
+  const safeFriendName = formatApprovalDisplayText(friendName, { singleLine: true }).text
   if (task.status !== 'pending') {
     const key = task.status === 'completed' ? (task.replyError ? 'chat_friend_owner_request_reply_pending' : 'chat_friend_owner_request_replied')
       : task.status === 'rejected' ? 'friend_approval_rejected' : task.status === 'cancelled' ? 'friend_approval_cancelled' : 'friend_approval_ignored'
-    return <div className={styles['friend-approval-settled']} data-friend-settled={task.id}><span>{t(key).replace('{name}', friendName)}</span></div>
+    return <div className={styles['friend-approval-settled']} data-friend-settled={task.id}><span>{t(key).replace('{name}', safeFriendName)}</span></div>
   }
   const handedOff = typeof task.ownerHandoffAt === 'number'
   return <div className={styles['friend-approval-settled']} data-friend-owner-request={task.id}>
-    <span>{t(handedOff ? 'chat_friend_owner_request_handed_off' : 'chat_friend_owner_request_waiting').replace(/\{name\}/g, friendName)}</span>
+    <span>{t(handedOff ? 'chat_friend_owner_request_handed_off' : 'chat_friend_owner_request_waiting').replace(/\{name\}/g, safeFriendName)}</span>
   </div>
 }

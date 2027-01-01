@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { truncateByGraphemes } from '../../../shared/grapheme-truncate';
+import {
+  hasForbiddenNotificationChars,
+  stripNotificationLabel,
+  stripNotificationMultilineText,
+} from '../../../contracts/approval-display-escape';
+import { graphemeLength, truncateByGraphemes } from '../../../shared/grapheme-truncate';
 
 export type MobilePushKind = 'done' | 'failed' | 'permission' | 'elicitation' | 'question';
 export type MobilePushPermissionPreview = {
@@ -26,19 +31,14 @@ export type MobilePushNotice = {
 
 export function sanitizeMobilePushLabel(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = stripNotificationLabel(value);
   if (!cleaned) return undefined;
   return truncateByGraphemes(cleaned, maxLength, { ellipsis: '…' });
 }
 
 export function sanitizeMobilePushPreviewText(value: unknown, maxLength = 240): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const cleaned = value
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  const cleaned = stripNotificationMultilineText(value);
   if (!cleaned) return undefined;
   return truncateByGraphemes(cleaned, maxLength, { ellipsis: '…' });
 }
@@ -113,15 +113,15 @@ function valid(value: unknown): value is MobilePushNotice {
   if (!value || typeof value !== 'object') return false;
   const row = value as MobilePushNotice;
   const validLabel = (label: unknown, maxLength: number): boolean =>
-    label === undefined || (typeof label === 'string' && label.length > 0 && label.length <= maxLength && !/[\u0000-\u001f\u007f]/.test(label));
+    label === undefined || (typeof label === 'string' && label.length > 0 && graphemeLength(label) <= maxLength && !hasForbiddenNotificationChars(label, { allowNewlines: false }));
   const validText = (text: unknown, maxLength: number): boolean =>
-    text === undefined || (typeof text === 'string' && text.length > 0 && [...text].length <= maxLength && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text));
+    text === undefined || (typeof text === 'string' && text.length > 0 && graphemeLength(text) <= maxLength && !hasForbiddenNotificationChars(text, { allowNewlines: true }));
   const validPermissionPreview = (preview: unknown): boolean => {
     if (preview === undefined) return true;
     if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return false;
     const p = preview as MobilePushPermissionPreview;
-    return typeof p.requestId === 'string' && p.requestId.length > 0 && p.requestId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(p.requestId)
-      && typeof p.toolName === 'string' && p.toolName.length > 0 && [...p.toolName].length <= 80 && !/[\u0000-\u001f\u007f]/.test(p.toolName)
+    return typeof p.requestId === 'string' && p.requestId.length > 0 && p.requestId.length <= 256 && !hasForbiddenNotificationChars(p.requestId, { allowNewlines: false })
+      && typeof p.toolName === 'string' && p.toolName.length > 0 && graphemeLength(p.toolName) <= 80 && !hasForbiddenNotificationChars(p.toolName, { allowNewlines: false })
       && validLabel(p.message, 160)
       && validLabel(p.target, 180)
       && validLabel(p.toolCallId, 256);

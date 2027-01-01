@@ -39,6 +39,11 @@ export const approvalReviewEn = {
   approval_review_denials_description: 'Select an auto-review denial to approve one retry. The retry will still go through auto-review.',
   approval_review_no_denials: 'No recent denied requests.',
   approval_review_shortcut: 'Approve a recent denied request',
+  permission_escaped_chars_notice: 'Contains hidden or control characters; shown as escape sequences.',
+  permission_copy_raw_target: 'Copy raw command or target',
+  permission_copy_raw_input: 'Copy raw parameters',
+  permission_copied: 'Copied',
+  permission_copy_failed: 'Copy failed',
 }
 export const approvalReviewZh = {
   approval_review_explicit: '需要明确授权',
@@ -81,4 +86,9 @@ export const approvalReviewZh = {
   approval_review_denials_description: '选择一项被自动审核拒绝的操作，批准重试一次。重试仍会经过自动审核。',
   approval_review_no_denials: '没有最近被拒绝的请求。',
   approval_review_shortcut: '批准最近被拒绝的请求',
+  permission_escaped_chars_notice: '含隐藏或控制字符，已按转义形式显示。',
+  permission_copy_raw_target: '复制原始命令或目标',
+  permission_copy_raw_input: '复制原始参数',
+  permission_copied: '已复制',
+  permission_copy_failed: '复制失败',
 }

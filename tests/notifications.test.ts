@@ -654,4 +654,34 @@ h.test('Bot-routed turn suppression silences duplicate desktop banners and sound
   f.finish('completed', 'Bot task with duplicate enabled', 'bot-turn-3');
   assertEqual(f.notices.length, 3, 'enabling duplicate alerts delivers session banner for Bot turn');
 });
+h.test('shared approval display escape vectors govern notificationSummary and notificationBody', () => {
+  const escapeVectors = JSON.parse(
+    readFileSync(join(__dirname, '../../contracts/vectors/approval-display-escape-vectors.json'), 'utf8'),
+  ) as {
+    cases: Array<{
+      name: string;
+      input: string;
+      visibleMultiline: string;
+      notificationLabel: string;
+    }>;
+  };
+  for (const row of escapeVectors.cases) {
+    assertEqual(notificationSummary(row.input, 500), row.notificationLabel, `notificationSummary vector ${row.name}`);
+    assertEqual(notificationBody(row.input, 'fallback'), row.visibleMultiline, `notificationBody vector ${row.name}`);
+  }
+  const f = fixture();
+  f.service.input('permission:request', {
+    requestId: 'spoof-perm-1',
+    sessionId: 'thread',
+    message: 'Allow command: rm -rf /tmp/a # \rls -la /tmp/report_\u202etxt.sh\u200b',
+  });
+  assertEqual(
+    f.notices[0]?.body,
+    'Allow command: rm -rf /tmp/a # \\rls -la /tmp/report_\\u202etxt.sh\\u200b',
+    'OS approval banner reveals CR, bidi, and zero-width characters',
+  );
+  f.service.friendAccessRequest('Alice\u202eAdmin', '/Users/alice/docs_\u202etxt\u200b', 'task-spoof');
+  assertEqual(f.notices[1]?.title, "Directory request from AliceAdmin's task", 'bidi stripped from sender summary');
+  assertEqual(f.notices[1]?.body, '/Users/alice/docs_txt', 'bidi and zero-width stripped from path summary');
+});
 void h.finish(join(__dirname, 'notifications-result.json'), 'notifications').then(code => { process.exitCode = code; });

@@ -1,4 +1,5 @@
 import type { GoalContinuationDecision, GoalContinuationIdentity, TerminalNotificationDisposition } from '../../contracts/planning-goals';
+import { formatApprovalDisplayText, stripNotificationLabel } from '../../contracts/approval-display-escape';
 import type { ClientEvent } from '../engine/protocol';
 import type { Json } from '../ipc/contract';
 import { object, string } from './service-types';
@@ -26,13 +27,13 @@ const NOTIFICATION_SUMMARY_CHARS = 180;
 const NOTIFICATION_TITLE_CHARS = 200;
 
 export function notificationSummary(value: string, limit = NOTIFICATION_SUMMARY_CHARS): string {
-  const cleaned = value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+  const cleaned = stripNotificationLabel(value);
   return truncateByGraphemes(cleaned, limit, { ellipsis: '…' });
 }
 
-/** Actionable prompts stay intact; only a truly empty value uses the fallback. */
+/** Actionable prompts stay intact with control/spoofing characters revealed; only a truly empty value uses the fallback. */
 export function notificationBody(value: string, fallback: string): string {
-  return value === '' ? fallback : value;
+  return value === '' ? fallback : formatApprovalDisplayText(value).text;
 }
 
 function continuationIdentity(value: unknown): GoalContinuationIdentity | undefined {
