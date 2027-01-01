@@ -249,8 +249,8 @@ class ScreenCall {
     }
     const rms = Math.sqrt(energy / Math.max(1, pcm.length / 2));
     if (rms >= 0.004) {
-      if (now >= this.voicedUntil) {
-        this.commands.resetReviewGateOnUserSpeech();
+      if (now >= this.voicedUntil || rms >= 0.015) {
+        this.commands.resetReviewGateOnUserSpeech(rms);
       }
       this.voicedUntil = now + VOICE_FRAME_TAIL_MS;
     }

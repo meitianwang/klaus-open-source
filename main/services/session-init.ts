@@ -428,6 +428,47 @@ export interface CompanionRealtimeInstructionContext {
  * Realtime Voice sessions so spoken responses stay crisp, interruptible,
  * privacy-safe, and seamlessly coupled with desktop execution.
  */
+export interface CompanionScreenSessionContextInput {
+  screenPointsWidth: number;
+  screenPointsHeight: number;
+  scaleFactor?: number;
+  maxPictureWidth?: number;
+  maxInspectWidth?: number;
+  customContext?: string;
+}
+
+/**
+ * Formats the screen geometry and default platter font-size session context
+ * (`Screen <picW>×<picH>, inspect <insW>×<insH>.\nDefault text1 SIZE=<S>`)
+ * bounded to 32 KiB for WebRTC screen-session negotiation.
+ */
+export function buildCompanionScreenSessionContext(input: CompanionScreenSessionContextInput): string {
+  const ptW = Math.max(1, Math.round(Number.isFinite(input.screenPointsWidth) ? input.screenPointsWidth : 1440));
+  const ptH = Math.max(1, Math.round(Number.isFinite(input.screenPointsHeight) ? input.screenPointsHeight : 900));
+  const scale = Math.max(1, Number.isFinite(input.scaleFactor) && (input.scaleFactor ?? 0) > 0 ? input.scaleFactor! : 2);
+  const physW = Math.max(1, Math.round(ptW * scale));
+  const physH = Math.max(1, Math.round(ptH * scale));
+  const maxPicW = Math.max(64, Math.round(input.maxPictureWidth ?? 1024));
+  const maxInsW = Math.max(maxPicW, Math.round(input.maxInspectWidth ?? 2048));
+  const picRatio = physW > maxPicW ? maxPicW / physW : 1;
+  const insRatio = physW > maxInsW ? maxInsW / physW : 1;
+  const picW = Math.max(1, Math.round(physW * picRatio));
+  const picH = Math.max(1, Math.round(physH * picRatio));
+  const insW = Math.max(1, Math.round(physW * insRatio));
+  const insH = Math.max(1, Math.round(physH * insRatio));
+
+  const rawDefaultSize = (picW / ptW) * 20.0;
+  const roundedTenths = Math.round(rawDefaultSize * 10) / 10;
+  const clampedSize = Math.min(256.0, Math.max(1.0, roundedTenths));
+  const sizeStr = Number.isInteger(clampedSize) ? String(clampedSize) : clampedSize.toFixed(1);
+
+  const header = `Screen ${picW}×${picH}, inspect ${insW}×${insH}.\nDefault text1 SIZE=${sizeStr}`;
+  const extra = typeof input.customContext === 'string' ? input.customContext.trim() : '';
+  const combined = extra ? `${header}\n${extra}` : header;
+  if (Buffer.byteLength(combined, 'utf8') <= 32768) return combined;
+  return Buffer.from(combined, 'utf8').subarray(0, 32768).toString('utf8');
+}
+
 export function companionClockContext(now = new Date()): string {
   const day = new Intl.DateTimeFormat('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }).format(now);
   const time = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);

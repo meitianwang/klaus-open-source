@@ -165,7 +165,7 @@ export interface ComputerUseRuntimeDependencies {
     label?: string;
   }): void;
   /** Invoked when the standalone native hotkey daemon delivers a live or cold-start wakeup trigger. */
-  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void | Promise<void>;
+  onCompanionHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean }): void | Promise<void>;
 }
 interface Owner { retiring: boolean; closing?: Promise<void> }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -555,10 +555,18 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
             const rawX = Number(item.x ?? 0);
             const rawY = Number(item.y ?? 0);
             const pt = mapPt(rawX, rawY);
-            const rawFontPx = typeof item.fontSizePx === 'number' && Number.isFinite(item.fontSizePx) ? item.fontSizePx : 22;
-            const edge = mapPt(rawX, rawY + rawFontPx);
-            const mappedFont = Math.abs(edge.y - pt.y) >= 1 ? Math.abs(edge.y - pt.y) : rawFontPx;
-            const fontSize = Math.max(13, Math.min(42, Math.round(mappedFont)));
+            let fontSize = 20;
+            if (typeof item.fontSizePx === 'number' && Number.isFinite(item.fontSizePx) && item.fontSizePx > 0) {
+              const rawFontPx = item.fontSizePx;
+              const edgeX = mapPt(rawX + rawFontPx, rawY);
+              const edgeY = mapPt(rawX, rawY + rawFontPx);
+              const mappedX = Math.abs(edgeX.x - pt.x);
+              const mappedY = Math.abs(edgeY.y - pt.y);
+              const mappedFont = (mappedX >= 1 && mappedY >= 1)
+                ? Math.min(mappedX, mappedY)
+                : (mappedY >= 1 ? mappedY : rawFontPx);
+              fontSize = Math.max(9, Math.min(64, Math.round(mappedFont * 10) / 10));
+            }
             nextItems.push({
               ...(itemId ? { id: itemId } : {}),
               kind: 'ink_platter',
@@ -697,6 +705,19 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       }
       if (!connectorRef) {
         throw new Error('Computer Use connector is not initialized');
+      }
+      if (
+        action.kind !== 'move'
+        && action.kind !== 'wait'
+        && action.kind !== 'release_held'
+        && action.kind !== 'mouse_up'
+        && action.kind !== 'key_up'
+        && action.kind !== 'confirm'
+        && activeGuideItemsBySession.has(sessionId)
+      ) {
+        activeGuideItemsBySession.delete(sessionId);
+        screenGuide.clear(sessionId, {});
+        await nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
       }
       try {
         await connectorRef.executeCompanionDslAction(sessionId, action, signal, dslTurnId);
@@ -2313,6 +2334,14 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
   nativeOverlay.onAction(ev => {
+    if (ev.surface === 'guide' && ev.action === 'dismissPlatter' && typeof ev.requestId === 'string' && ev.requestId.length > 0) {
+      for (const [sid, list] of activeGuideItemsBySession.entries()) {
+        const filtered = list.filter(entry => entry.id !== ev.requestId);
+        if (filtered.length === 0) activeGuideItemsBySession.delete(sid);
+        else if (filtered.length !== list.length) activeGuideItemsBySession.set(sid, filtered);
+      }
+      return;
+    }
     if (ev.surface === 'receiptCard' && (ev.action === 'dismiss' || ev.action === 'autoDismiss')) {
       deps.onControlStateChange?.();
       return;
@@ -2344,6 +2373,20 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       if (latestReceipt) lastReceiptsBySession.delete(latestReceipt.sessionId);
       latestReceipt = undefined;
       if (nativeOverlay.available) void nativeOverlay.receiptCard({ visible: false });
+    },
+    clearCompanionGuides(sessionId?: string): void {
+      if (sessionId) {
+        activeGuideItemsBySession.delete(sessionId);
+        screenGuide.clear(sessionId, {});
+      } else {
+        for (const sid of activeGuideItemsBySession.keys()) {
+          screenGuide.clear(sid, {});
+        }
+        activeGuideItemsBySession.clear();
+      }
+      if (nativeOverlay.available) {
+        void nativeOverlay.guide({ visible: false, clear: true }).catch(() => {});
+      }
     },
     releaseCompanionCapture(): void {
       void stopCompanionDeltaStream();
@@ -2513,7 +2556,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           hotkey, language,
           onHotkeyTriggered: async event => {
             if (closing) return;
-            deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart}`);
+            deps.log('hotkey-daemon', `triggered hotkey=${event.hotkey} coldStart=${event.coldStart} consumed=${event.consumed === true}`);
             if (deps.onCompanionHotkeyTriggered) {
               await deps.onCompanionHotkeyTriggered(event);
             } else {
@@ -2546,6 +2589,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     },
     hotkeyDaemonStatus(): HotkeyDaemonStatus | null {
       return hotkeyDaemonSupervisor?.status() ?? null;
+    },
+    async setHotkeyDaemonSuppressed(suppressed: boolean): Promise<void> {
+      await hotkeyDaemonSupervisor?.setSuppressed(suppressed).catch(() => {});
     },
     recordVoiceSoftYield(sessionId: string, turnId?: string, quietMs = 1800): boolean {
       if (confirmCoordinator.activeSessionId === sessionId) return false;

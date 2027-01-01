@@ -916,6 +916,73 @@ h.test('Batch D2 hardening memos: retarget filter signature rollback on failure 
   assert(runtimeSrc.includes("app.removeListener('browser-window-created', onBrowserWindowCreated)"), 'shutdown includes removeListener fallback for browser-window-created');
 });
 
+h.test('Liquid-glass ink_platter renders NSGlassEffectView, hollow top-left anchor ring, inline SF Symbols, collision avoidance, and bounded RSS', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) return;
+  const native = new NativeComputerUse({
+    command: { executable: HELPER_PATH, args: [] },
+    platform: 'darwin',
+  });
+  let seq = 1;
+  try {
+    await native.initialize();
+    const inkCollideRes = await native.request(req('overlayGuide', {
+      visible: true,
+      theme: 'light',
+      items: [
+        {
+          id: 'ink-1',
+          kind: 'ink_platter',
+          x: 520,
+          y: 420,
+          label: '[[sf:cloud.sun.fill]] 深圳南山区：多云 16°C',
+          fontSize: 20,
+          backgroundMode: 'system',
+        },
+        {
+          id: 'ink-2',
+          kind: 'ink_platter',
+          x: 520,
+          y: 420,
+          label: '你好！我可以帮你查今天的天气。',
+          backgroundMode: 'system',
+        },
+      ],
+    }, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assertEqual(inkCollideRes.ok, true, 'overlayGuide(ink_platter collision pair) succeeded');
+    assertEqual(inkCollideRes.platterCount, 2, 'both coexisting ink_platter items rendered');
+    assertEqual(inkCollideRes.ignoresMouseEvents, true, 'ink_platter guide keeps desktop click-through by default');
+    const frames = Array.isArray(inkCollideRes.platterFrames)
+      ? (inkCollideRes.platterFrames as Array<Record<string, number | string | boolean>>)
+      : [];
+    assertEqual(frames.length, 2, 'platterFrames reports geometry for both ink platters');
+    const f0 = frames[0]!;
+    const f1 = frames[1]!;
+    assert(
+      Number(f0.ringX) + Number(f0.ringRadius) < Number(f0.cardX) || Number(f0.ringX) - Number(f0.ringRadius) > Number(f0.cardX) + Number(f0.cardWidth),
+      `hollow anchor ring stays outside glass platter card (ringX=${f0.ringX}, cardX=${f0.cardX}, cardW=${f0.cardWidth})`,
+    );
+    assertEqual(Number(f1.fontSize), 13, 'omitted fontSize defaults to 13pt body size rather than oversized fallback');
+    const u0Left = Number(f0.unionX);
+    const u0Top = Number(f0.unionY);
+    const u0Right = u0Left + Number(f0.unionWidth);
+    const u0Bottom = u0Top + Number(f0.unionHeight);
+    const u1Left = Number(f1.unionX);
+    const u1Top = Number(f1.unionY);
+    const u1Right = u1Left + Number(f1.unionWidth);
+    const u1Bottom = u1Top + Number(f1.unionHeight);
+    const overlaps = !(u0Right + 6 <= u1Left || u1Right + 6 <= u0Left || u0Bottom + 6 <= u1Top || u1Bottom + 6 <= u0Top);
+    assertEqual(overlaps, false, `identical-anchor platters must be separated by PlatterPlacement solver (f0=${JSON.stringify(f0)}, f1=${JSON.stringify(f1)})`);
+    const inkStatus = await native.request(req('overlayStatus', {}, seq++), AbortSignal.timeout(5000)) as Record<string, unknown>;
+    assert(
+      (inkStatus.rssBytes as number) <= 58 * 1024 * 1024,
+      `active NSGlassEffectView InkPlatter+SFSymbols RSS <= 58 MB (got ${((inkStatus.rssBytes as number) / 1048576).toFixed(2)} MB)`,
+    );
+    await native.request(req('overlayCloseAll', {}, seq++), AbortSignal.timeout(5000));
+  } finally {
+    await native.close();
+  }
+});
+
 void h.finish(join(__dirname, 'companion-native-overlay-results.json'), 'companion-native-overlay').then(code => {
   process.exitCode = code;
 });

@@ -6,6 +6,7 @@ import { ScreenCommands, SYMBOLIC_HOTKEY_NAMES, type ScreenCommandTraceEntry } f
 import { ScreenRtc } from '../main/app/screen-rtc';
 import { VoiceReview } from '../main/app/screen-voice-review';
 import { NativeComputerUse } from '../main/native/computer-use';
+import { buildCompanionScreenSessionContext } from '../main/services/session-init';
 import {
   hasMalformedKeyChord,
   isHighRiskKeyCombo,
@@ -744,17 +745,19 @@ h.test('Full computer.ink 11-tool x 10-gesture matrix, streaming points/text del
   const finalTxt1 = guideItems.filter(i => i.id === 'txt_1').at(-1);
   assertEqual(finalTxt1?.shape, 'ink_platter', 'text1 emits ink_platter guide item');
   assertEqual(finalTxt1?.backgroundMode, 'system', 'bg on without color sets system background');
-  assertEqual(finalTxt1?.fontSizePx, 22, 'text1 defaults to 22 picture px');
+  assertEqual(finalTxt1?.fontSizePx, undefined, 'text1 omits fontSizePx when unset so native platter uses body default');
   assertEqual(finalTxt1?.x, 640, 'compact coordinate X parsed');
   assertEqual(finalTxt1?.y, 360, 'compact coordinate Y parsed');
 
   const finalTxt2 = guideItems.filter(i => i.id === 'txt_2').at(-1);
   assertEqual(finalTxt2?.backgroundMode, 'color', 'bg on with color sets colored background');
   assertEqual(finalTxt2?.backgroundColor, '#5856d6', 'named color indigo normalized to hex');
+  assertEqual(finalTxt2?.fontSizePx, 26, 'explicit text1 size preserved');
 
   const finalTxt3 = guideItems.filter(i => i.id === 'txt_3').at(-1);
   assertEqual(finalTxt3?.backgroundMode, 'off', 'bg off disables platter background');
   assertEqual(finalTxt3?.textColor, '#ff8800', '3-digit #f80 shorthand expanded to #ff8800');
+  assertEqual(finalTxt3?.fontSizePx, 26, 'subsequent text1 inherits explicitly configured slot size');
 
   const cancelRemove = executed.find(a => a.kind === 'guide' && a.payload.removeId === 'txt_cancel');
   assert(Boolean(cancelRemove), 'cancelled streaming ink draft removes preview item');
@@ -789,6 +792,106 @@ h.test('Full computer.ink 11-tool x 10-gesture matrix, streaming points/text del
   const serializedTraces = JSON.stringify(traces);
   assert(!serializedTraces.includes('私人日程提醒') && !serializedTraces.includes('987654'), 'trace logs never leak text1 content even on invalid_command');
   commands.close();
+});
+
+h.test('Screen session context formatting & cross-turn ink platter replacement lifecycle', async () => {
+  const ctx1512 = buildCompanionScreenSessionContext({
+    screenPointsWidth: 1512,
+    screenPointsHeight: 982,
+    scaleFactor: 2,
+    maxPictureWidth: 1024,
+    maxInspectWidth: 2048,
+  });
+  assertEqual(
+    ctx1512,
+    'Screen 1024×665, inspect 2048×1330.\nDefault text1 SIZE=13.5',
+    'Retina 1512x982 computes exact picture/inspect dimensions and Default text1 SIZE=13.5',
+  );
+
+  const ctx1024 = buildCompanionScreenSessionContext({
+    screenPointsWidth: 1024,
+    screenPointsHeight: 768,
+    scaleFactor: 2,
+    maxPictureWidth: 1024,
+    maxInspectWidth: 2048,
+  });
+  assertEqual(
+    ctx1024,
+    'Screen 1024×768, inspect 2048×1536.\nDefault text1 SIZE=20',
+    'integer default text1 SIZE omits trailing .0',
+  );
+
+  const guidePayloads: Array<Record<string, unknown>> = [];
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      if (action.kind === 'guide') guidePayloads.push(action.payload);
+      return true;
+    },
+    send: () => {},
+    hangup: () => {},
+  });
+
+  // Turn 1: two platters in the same turn -> first replaces stale state, second coexists in same turn
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 't1_a', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['640,560'], size: 13.5, text: '你好！' } },
+      { command_id: 't1_b', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['640,560'], size: 13.5, text: '今天有什么可以帮你？' } },
+    ],
+  });
+  await sleep(40);
+  assertEqual(guidePayloads.length, 2, 'two guide actions emitted in Turn 1');
+  assertEqual(guidePayloads[0]?.replace, true, 'first platter of Turn 1 carries replace: true');
+  assertEqual(guidePayloads[1]?.replace, undefined, 'sibling platter in same turn coexists without replace');
+
+  // User speaks a follow-up question -> Turn 2 platter replaces Turn 1 platters atomically
+  commands.resetReviewGateOnUserSpeech(0.04);
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 2,
+    updates: [
+      { command_id: 't2_weather', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['640,560'], size: 13.5, text: '深圳南山区：多云，16°C。' } },
+    ],
+  });
+  await sleep(40);
+  assertEqual(guidePayloads.length, 3, 'Turn 2 guide action emitted');
+  assertEqual(guidePayloads[2]?.replace, true, 'Turn 2 platter carries replace: true after user speech');
+
+  // Typed prompt beginInput() clears active platter immediately
+  commands.beginInput();
+  await sleep(30);
+  assertEqual(guidePayloads.at(-1)?.clear, true, 'beginInput immediately clears previous turn platters');
+  commands.close();
+
+  // Same-batch text1 + computer.hangup drains preceding guide execution BEFORE invoking hangup()
+  const hangupOrder: string[] = [];
+  const hangupCommands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      await sleep(12);
+      hangupOrder.push(`exec:${action.kind}`);
+      return true;
+    },
+    send: () => {},
+    hangup: () => {
+      hangupOrder.push('hangup');
+      hangupCommands.close();
+    },
+  });
+  hangupCommands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'h_bg1', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'on' } },
+      { command_id: 'h_txt', op: 'ready', command: { type: 'computer.ink', tool: 'text1', points: ['820,550'], text: '深圳多云 16°C' } },
+      { command_id: 'h_bg2', op: 'ready', command: { type: 'computer.ink', tool: 'bg', gesture: 'off' } },
+      { command_id: 'h_bye', op: 'ready', command: { type: 'computer.hangup' } },
+    ],
+  });
+  await sleep(50);
+  assertEqual(hangupOrder.join(','), 'exec:guide,hangup', 'computer.hangup waits for preceding text1 guide in the same batch before closing');
 });
 
 void h.finish(join(__dirname, 'screen-companion-protocol-results.json'), 'screen-companion-protocol').then(code => {

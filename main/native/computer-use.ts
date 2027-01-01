@@ -19,7 +19,7 @@ export interface CompanionGestureEvent {
   atMs: number;
 }
 export interface NativeOverlayActionEvent {
-  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard' | 'notes' | 'diagnostics' | 'canvas';
+  surface: 'companionIsland' | 'confirmPill' | 'permissionGuide' | 'receiptCard' | 'notes' | 'diagnostics' | 'canvas' | 'guide';
   action: string;
   companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
   requestId?: string;
@@ -147,7 +147,7 @@ export function parseOverlayActionLine(line: string): NativeOverlayActionEvent |
     if (
       parsed.event === 'overlayAction'
       && (parsed.surface === 'companionIsland' || parsed.surface === 'confirmPill' || parsed.surface === 'permissionGuide' || parsed.surface === 'receiptCard'
-        || parsed.surface === 'notes' || parsed.surface === 'diagnostics' || parsed.surface === 'canvas')
+        || parsed.surface === 'notes' || parsed.surface === 'diagnostics' || parsed.surface === 'canvas' || parsed.surface === 'guide')
       && typeof parsed.action === 'string'
     ) {
       return {

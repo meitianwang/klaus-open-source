@@ -64,7 +64,7 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { buildCompanionRealtimeInstructions, companionClockContext, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import { buildCompanionRealtimeInstructions, buildCompanionScreenSessionContext, companionClockContext, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
 import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
@@ -544,9 +544,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let nativeVoice: NativeCompanionVoice | undefined;
   let screenRtc: ScreenRtc | undefined;
   let screenGeneration = 0;
+  let lastCompanionHotkeyHandledAtMs = 0;
   const stopScreenRtc = () => {
     ++screenGeneration;
     screenRtc?.stop();
+    computerUse?.clearCompanionGuides();
   };
   let voicePresentation: VoiceChatPresentationRuntime | undefined;
   let chatVoiceOwnerId: number | undefined;
@@ -4159,10 +4161,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onCompanionHotkeyTriggered: async event => {
       if (closing || recordingShortcuts || !computerUse?.policy.get().companionEnabled || powerMonitor.getSystemIdleState(1) === 'locked') return;
-      // The listen-only tap and the registered accelerator see the same key.
-      // Let the accelerator handle attached presses whenever it owns the key.
-      if (!event.coldStart && shortcuts?.state('screenCompanion')?.active) return;
-      log.write('hotkey-daemon', `handling companion hotkey=${event.hotkey} coldStart=${event.coldStart}`);
+      // Only defer to the non-exclusive Carbon accelerator when the daemon tap
+      // was passive; an active consuming tap has already swallowed the KeyDown.
+      if (!event.coldStart && !event.consumed && shortcuts?.state('screenCompanion')?.active) return;
+      const nowMs = Date.now();
+      if (!event.coldStart && nowMs - lastCompanionHotkeyHandledAtMs < 180) return;
+      lastCompanionHotkeyHandledAtMs = nowMs;
+      log.write('hotkey-daemon', `handling companion hotkey=${event.hotkey} coldStart=${event.coldStart} consumed=${event.consumed === true}`);
       if (computerUse?.isControlling()) {
         const sid = lastCompanionSessionId;
         if (sid) {
@@ -4172,6 +4177,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         return;
       }
       if (!event.coldStart && quickInputRef?.isNativePanelVisible()) {
+        sendCompanionVoiceCommand({ action: 'stop' });
         await quickInputRef.hide(undefined, undefined, 'companion');
         return;
       }
@@ -4631,11 +4637,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onNativeInputStart: () => {
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
+      computerUse?.clearCompanionGuides(lastCompanionSessionId);
       companionAssistantReplyBuffer.clear();
     },
     onNativeHide: () => {
       computerUse?.releaseCompanionCapture();
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
+      computerUse?.clearCompanionGuides();
       companionAssistantReplyBuffer.clear();
       sendCompanionVoiceCommand({ action: 'stop' });
       void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-native-hide', String(error)));
@@ -4907,7 +4915,16 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     suppressGlobals: () => {
       const restore = shortcuts?.suppress();
       recordingShortcuts++;
-      return () => { recordingShortcuts--; restore?.(); };
+      if (recordingShortcuts === 1) {
+        void computerUse?.setHotkeyDaemonSuppressed(true);
+      }
+      return () => {
+        recordingShortcuts = Math.max(0, recordingShortcuts - 1);
+        if (recordingShortcuts === 0) {
+          void computerUse?.setHotkeyDaemonSuppressed(false);
+        }
+        restore?.();
+      };
     },
   });
   // The host owns the capture lifetime, so a window that disappears mid-recording
@@ -4945,6 +4962,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     toggleQuickInput: async () => { const result = await quickInput.toggle({ surface: 'quick-input' }); if (!result.ok) throw new Error(result.error); },
     toggleScreenCompanion: async () => {
       if (computerUse?.policy.get().companionEnabled === false) return;
+      const nowMs = Date.now();
+      if (nowMs - lastCompanionHotkeyHandledAtMs < 180) return;
+      lastCompanionHotkeyHandledAtMs = nowMs;
       const wasVisible = quickInput.isNativePanelVisible();
       const result = await quickInput.toggle({ surface: 'companion' });
       if (!result.ok) throw new Error(result.error);
@@ -5966,6 +5986,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           const client = await sessions.client();
           signal.throwIfAborted();
           const reasoningEffort = companionReasoningEffortForSpeed(control.policy.get().companionModelSpeed);
+          const primaryDisplay = screen.getPrimaryDisplay();
+          const screenContext = buildCompanionScreenSessionContext({
+            screenPointsWidth: primaryDisplay?.size?.width ?? 1440,
+            screenPointsHeight: primaryDisplay?.size?.height ?? 900,
+            scaleFactor: primaryDisplay?.scaleFactor ?? 2,
+            maxPictureWidth: 1024,
+            maxInspectWidth: 2048,
+          });
           const answer = object(await client.requestWithTimeout('session/realtimeStart', {
             authMode: 'codex',
             protocol: reserve ? 'screen-reserve' : 'screen',
@@ -5973,6 +6001,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             sessionId: engineId,
             offerSdp,
             reasoningEffort,
+            instructions: screenContext,
           }, 35000, { signal }));
           if (answer?.protocol !== 'screen' || typeof answer.answerSdp !== 'string') throw new Error('Screen transport unavailable');
           return {
@@ -6036,7 +6065,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (value.phase === 'error') showScreenError();
         },
         trace: (name, data) => log.write('screen-transport', JSON.stringify({ atMs: Date.now(), name, ...data })),
-        onCallEnded: (_sid, failed, wasActive) => {
+        onCallEnded: (sid, failed, wasActive) => {
+          if (wasActive && !quickInput.isNativePanelVisible()) {
+            control.clearCompanionGuides(sid);
+          }
           if (!failed && wasActive && !quickInput.isNativePanelVisible()) {
             scheduleBackgroundScreenReservation(300);
           } else if (!failed && !wasActive && focusedMainWindow()?.isFocused()) {

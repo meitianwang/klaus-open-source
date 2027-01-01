@@ -36,6 +36,7 @@ export interface HotkeyDaemonStatus {
   secureInputActive: boolean;
   secureInputDegraded: boolean;
   listenerActive: boolean;
+  listenerConsuming?: boolean;
   listenerBackend: string;
   listenerDegradedReason: string;
   pendingWakeups: number;
@@ -231,7 +232,7 @@ export interface HotkeyDaemonSupervisorOptions {
   restartWindowMs?: number;
   /** Maximum automatic restarts permitted within `restartWindowMs` before tripping circuit breaker (default 5). */
   maxRestartsInWindow?: number;
-  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean }): void | Promise<void>;
+  onHotkeyTriggered?(event: { hotkey: string; atMs: number; coldStart: boolean; consumed?: boolean }): void | Promise<void>;
   onRecoveredFromCrash?(info: { previousPid: number | null; newPid: number | null; restartCount: number; backoffMs: number }): void;
   onCircuitBreakerTripped?(info: { restartCount: number; windowRestarts: number; reason: string }): void;
   onBorrowedRecoveryNeeded?(): Promise<void> | void;
@@ -278,6 +279,7 @@ export class HotkeyDaemonSupervisor {
     secureInputActive: false,
     secureInputDegraded: false,
     listenerActive: false,
+    listenerConsuming: false,
     listenerBackend: 'uninitialized',
     listenerDegradedReason: '',
     pendingWakeups: 0,
@@ -615,6 +617,7 @@ export class HotkeyDaemonSupervisor {
               : [];
             if (typeof parsed.uid === 'number') this.lastStatus.uid = parsed.uid;
             this.lastStatus.listenerActive = parsed.listenerActive === true;
+            this.lastStatus.listenerConsuming = parsed.listenerConsuming === true;
             if (typeof parsed.listenerBackend === 'string') this.lastStatus.listenerBackend = parsed.listenerBackend;
             if (typeof parsed.listenerDegradedReason === 'string') this.lastStatus.listenerDegradedReason = parsed.listenerDegradedReason;
             resolve({
@@ -642,6 +645,7 @@ export class HotkeyDaemonSupervisor {
               hotkey: parsed.hotkey,
               atMs: typeof parsed.atMs === 'number' ? parsed.atMs : Date.now(),
               coldStart: false,
+              consumed: parsed.consumed === true,
             })).catch(error => this.options.log?.('hotkey-trigger', String(error)));
             continue;
           }
@@ -727,6 +731,7 @@ export class HotkeyDaemonSupervisor {
       secureInputActive: res.secureInputActive === true,
       secureInputDegraded: res.secureInputDegraded === true,
       listenerActive: res.listenerActive === true,
+      listenerConsuming: res.listenerConsuming === true,
       listenerBackend: typeof res.listenerBackend === 'string' ? res.listenerBackend : this.lastStatus.listenerBackend,
       listenerDegradedReason: typeof res.listenerDegradedReason === 'string' ? res.listenerDegradedReason : this.lastStatus.listenerDegradedReason,
       pendingWakeups: typeof res.pendingWakeups === 'number' ? res.pendingWakeups : 0,
@@ -750,11 +755,17 @@ export class HotkeyDaemonSupervisor {
     return Array.isArray(res.pendingWakeups) ? (res.pendingWakeups as HotkeyWakeupIntent[]) : [];
   }
 
-  async simulateHotkey(options?: { hotkey?: string; simulateSecureInput?: boolean }): Promise<Record<string, unknown>> {
+  async simulateHotkey(options?: { hotkey?: string; simulateSecureInput?: boolean; simulateConsumed?: boolean }): Promise<Record<string, unknown>> {
     return this.send('simulateHotkey', {
       ...(options?.hotkey ? { hotkey: options.hotkey } : {}),
       ...(options?.simulateSecureInput ? { simulateSecureInput: true } : {}),
+      ...(typeof options?.simulateConsumed === 'boolean' ? { simulateConsumed: options.simulateConsumed } : {}),
     });
+  }
+
+  async setSuppressed(suppressed: boolean): Promise<void> {
+    if (!this.socket || this.socket.destroyed) return;
+    await this.send('setSuppressed', { suppressed });
   }
 
   /** Keep only an explicitly configured packaged listener alive across host exit. */

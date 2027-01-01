@@ -573,11 +573,15 @@ export class ScreenCommands {
   private inkSelectionBounds?: { minX: number; minY: number; maxX: number; maxY: number };
   private inkClipboardItems: Row[] = [];
   private readonly inkRenderedItems = new Map<string, Row>();
+  private forceReplaceNextInkWave = true;
+  private userSpokeSinceLastInk = false;
+  private lastInkActivityAtMs = 0;
   private cursorAngleDegrees = 0;
   private liveInkPoints: Array<{ x: number; y: number }> = [];
   private tail = Promise.resolve();
   private lastBatch = -1;
   private stopped = false;
+  private hangingUp = false;
   /**
    * True only after a `computer.confirm` review is denied, cancelled, or withdrawn,
    * gating subsequent commands in that unapproved confirmation sequence until a new
@@ -596,6 +600,11 @@ export class ScreenCommands {
   beginInput(boundary?: InputBoundary): void {
     this.interruptPendingForNewInput();
     for (const id of this.partial.keys()) this.retired.add(id);
+    const hadInk = this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0;
+    this.inkRenderedItems.clear();
+    this.previewInkIds.clear();
+    this.forceReplaceNextInkWave = true;
+    this.userSpokeSinceLastInk = false;
     this.boundary = boundary;
     this.cursor = undefined;
     this.lastClick = undefined;
@@ -603,6 +612,15 @@ export class ScreenCommands {
     this.liveInkPoints = [];
     this.reviewBlocked = false;
     this.partial.clear();
+    if (!this.stopped && hadInk) {
+      this.tail = this.tail.then(async () => {
+        if (this.stopped) return;
+        await this.sink.execute(
+          { kind: 'guide', payload: { clear: true }, requiresConfirmation: false, rawLine: 'guide' },
+          new AbortController().signal,
+        ).catch(() => false);
+      });
+    }
   }
 
   /**
@@ -633,10 +651,44 @@ export class ScreenCommands {
    * Resets a prior denied-confirmation gate when the user begins a new spoken
    * utterance in an ongoing voice session without clobbering active batches.
    */
-  resetReviewGateOnUserSpeech(): void {
+  resetReviewGateOnUserSpeech(speechRms = 0): void {
     if (!this.confirmation) {
       this.reviewBlocked = false;
     }
+    if (
+      speechRms >= 0.015
+      && (this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0)
+      && this.partial.size === 0
+      && this.pending.size === 0
+      && !this.hasActiveDownStroke()
+    ) {
+      this.userSpokeSinceLastInk = true;
+    }
+  }
+
+  private hasActiveDownStroke(): boolean {
+    for (const slot of this.inkTools.values()) {
+      if (slot.down) return true;
+    }
+    return false;
+  }
+
+  private isAdditiveInkCommand(cmd: Row | undefined): boolean {
+    if (!cmd || normalizeScreenCommandType(cmd.type) !== 'computer.ink') return false;
+    const rawTool = typeof cmd.tool === 'string' ? cmd.tool.trim().toLowerCase() : '';
+    if (!rawTool || rawTool === 'eraser' || rawTool === 'selection') return false;
+    const gesture = typeof cmd.gesture === 'string' ? cmd.gesture.trim().toLowerCase() : '';
+    if (rawTool === 'bg' && (gesture === 'on' || gesture === 'off' || !gesture)) return false;
+    if (gesture === 'move' || gesture === 'lift' || gesture === 'up') return false;
+    return rawTool === 'text1' || rawTool === 'bg' || rawTool.startsWith('pen');
+  }
+
+  private consumeInkWaveReplaceFlag(): boolean {
+    if (!this.forceReplaceNextInkWave) return false;
+    this.forceReplaceNextInkWave = false;
+    this.userSpokeSinceLastInk = false;
+    this.inkRenderedItems.clear();
+    return true;
   }
 
   isReviewBlocked(): boolean {
@@ -735,10 +787,32 @@ export class ScreenCommands {
   }
 
   handle(event: Row): void {
-    if (this.stopped || event.type !== 'computer.commands' || !Array.isArray(event.updates)) return;
+    if (this.stopped || this.hangingUp || event.type !== 'computer.commands' || !Array.isArray(event.updates)) return;
     if (typeof event.batch_seq !== 'number' || !Number.isSafeInteger(event.batch_seq) || event.batch_seq <= this.lastBatch) return;
     const batchSeq = event.batch_seq;
     this.lastBatch = batchSeq;
+    if (
+      !this.forceReplaceNextInkWave
+      && (this.inkRenderedItems.size > 0 || this.previewInkIds.size > 0)
+      && this.partial.size === 0
+      && this.pending.size === 0
+      && !this.hasActiveDownStroke()
+      && (this.userSpokeSinceLastInk || (this.lastInkActivityAtMs > 0 && Date.now() - this.lastInkActivityAtMs >= 1600))
+    ) {
+      const startsAdditiveInk = event.updates.some((u: unknown) => {
+        const uo = object(u);
+        if (!uo || (uo.op !== 'begin' && uo.op !== 'delta' && uo.op !== 'ready')) return false;
+        const candidate = object(uo.command) ?? object(uo.preview);
+        const mergedCandidate = candidate && uo.command_type && !candidate.type
+          ? { ...candidate, type: uo.command_type }
+          : candidate;
+        return this.isAdditiveInkCommand(mergedCandidate);
+      });
+      if (startsAdditiveInk) {
+        this.forceReplaceNextInkWave = true;
+        this.userSpokeSinceLastInk = false;
+      }
+    }
     for (const raw of event.updates) {
       const update = object(raw);
       const id = update?.command_id;
@@ -918,17 +992,23 @@ export class ScreenCommands {
       }
 
       if (readyType === 'computer.hangup') {
+        this.hangingUp = true;
         const hadHeldInputs = this.heldKeys.size > 0 || this.heldButtons.size > 0;
         this.clearAllHeldState();
-        if (hadHeldInputs) {
-          void this.sink.execute(
-            { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
-            new AbortController().signal,
-          ).catch(() => false);
-        }
         this.receipt(id, 'succeeded');
         this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'succeeded', durationMs: 0 });
-        this.sink.hangup();
+        this.tail = this.tail.then(async () => {
+          if (this.stopped) return;
+          if (hadHeldInputs) {
+            await this.sink.execute(
+              { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
+              new AbortController().signal,
+            ).catch(() => false);
+          }
+          if (!this.stopped) {
+            this.sink.hangup();
+          }
+        });
         return;
       }
 
@@ -1103,6 +1183,21 @@ export class ScreenCommands {
         }
 
         // Apply post-execution state transitions only after native execution succeeds.
+        if (translated.actions.some(a =>
+          a.kind !== 'guide'
+          && a.kind !== 'canvas'
+          && a.kind !== 'inspect'
+          && a.kind !== 'task'
+          && a.kind !== 'pointer_angle'
+          && a.kind !== 'move'
+          && a.kind !== 'wait'
+          && a.kind !== 'release_held'
+          && a.kind !== 'mouse_up'
+          && a.kind !== 'key_up'
+          && a.kind !== 'confirm')) {
+          this.inkRenderedItems.clear();
+          this.previewInkIds.clear();
+        }
         translated.onCommit?.();
         if (readyType === 'computer.label' && 'at' in ready) {
           this.sink.send({ type: 'computer.label.updated', event_id: randomUUID(), command_id: id });
@@ -1133,7 +1228,7 @@ export class ScreenCommands {
     if (!slot) {
       slot = {
         color: PEN_DEFAULT_COLORS[tool],
-        size: tool === 'bg' ? 20 : (tool === 'text1' ? 22 : 4),
+        size: tool === 'bg' ? 20 : (tool === 'text1' ? undefined : 4),
         down: false,
         strokePoints: [],
       };
@@ -1145,6 +1240,7 @@ export class ScreenCommands {
   private dispatchStreamingInkPreview(id: string, draft: Row): void {
     const rawTool = typeof draft.tool === 'string' ? draft.tool.trim().toLowerCase() : '';
     if (!rawTool || !INK_TOOLS.has(rawTool)) return;
+    this.lastInkActivityAtMs = Date.now();
     const slot = this.getInkToolSlot(rawTool);
     const normColor = normalizeInkColor(draft.color);
     const color = (normColor.ok && normColor.hex) ? normColor.hex : slot.color;
@@ -1165,16 +1261,17 @@ export class ScreenCommands {
         x: anchor.x,
         y: anchor.y,
         label: text.slice(0, 4000),
-        fontSizePx: size && size > 0 ? size : 22,
+        ...(size && size > 0 ? { fontSizePx: size } : {}),
         ...(color ? { textColor: color } : {}),
         backgroundMode: bg.mode,
         ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
       };
+      const replace = this.consumeInkWaveReplaceFlag();
       this.previewInkIds.add(id);
       this.tail = this.tail.then(async () => {
         if (this.stopped || !this.previewInkIds.has(id)) return;
         await this.sink.execute(
-          { kind: 'guide', payload: { items: [previewItem] }, requiresConfirmation: false, rawLine: 'guide' },
+          { kind: 'guide', payload: { items: [previewItem], ...(replace ? { replace: true } : {}) }, requiresConfirmation: false, rawLine: 'guide' },
           new AbortController().signal,
         ).catch(() => false);
       });
@@ -1353,7 +1450,7 @@ export class ScreenCommands {
         return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_ink_text1_anchor' };
       }
       const effectiveColor = explicitSystem ? undefined : (explicitHex ?? (command.color === undefined ? undefined : slot.color));
-      const effectiveSize = nextSize ?? slot.size ?? 22;
+      const effectiveSize = nextSize ?? slot.size;
       const bg = this.inkTextBackground;
       const item: Row = {
         id: commandId,
@@ -1361,17 +1458,19 @@ export class ScreenCommands {
         x: anchor.x,
         y: anchor.y,
         label: text.slice(0, 4000),
-        fontSizePx: effectiveSize,
+        ...(effectiveSize && effectiveSize > 0 ? { fontSizePx: effectiveSize } : {}),
         ...(effectiveColor ? { textColor: effectiveColor } : {}),
         backgroundMode: bg.mode,
         ...(bg.mode === 'color' ? { backgroundColor: bg.color } : {}),
       };
+      const replace = this.consumeInkWaveReplaceFlag();
       const textBytes = Buffer.byteLength(text, 'utf8');
       return {
         ok: true,
-        actions: [mk('guide', { items: [item] })],
+        actions: [mk('guide', { items: [item], ...(replace ? { replace: true } : {}) })],
         textBytes,
         onCommit: () => {
+          this.lastInkActivityAtMs = Date.now();
           slot.position = anchor;
           if (explicitHex) slot.color = explicitHex;
           if (nextSize !== undefined) slot.size = nextSize;
@@ -1686,10 +1785,12 @@ export class ScreenCommands {
         width: effectiveWidth,
         ...(effectiveOpacity !== undefined ? { opacity: effectiveOpacity } : {}),
       };
+    const replace = this.consumeInkWaveReplaceFlag();
     return {
       ok: true,
-      actions: [mk('guide', { items: [item] })],
+      actions: [mk('guide', { items: [item], ...(replace ? { replace: true } : {}) })],
       onCommit: () => {
+        this.lastInkActivityAtMs = Date.now();
         slot.position = ptsRes.last ?? combinedPts[combinedPts.length - 1];
         slot.color = effectiveColor;
         slot.size = effectiveWidth;

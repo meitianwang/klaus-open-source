@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <libproc.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 
 // One request, one OS operation. The host owns approval, sessions and tree history.
@@ -9061,7 +9062,10 @@ typedef struct {
     CFMachPortRef tap;
     CFRunLoopRef runLoop;
     BOOL active;
+    BOOL consuming;
     BOOL ready;
+    _Atomic int shouldConsume;
+    _Atomic int suppressed;
     pthread_mutex_t lock;
     pthread_cond_t cond;
 } HotkeyDaemonTapContext;
@@ -9105,13 +9109,22 @@ static CGEventRef HotkeyDaemonEventTapCallback(CGEventTapProxy proxy, CGEventTyp
         return event;
     }
     if (type == kCGEventKeyDown && event) {
+        if (atomic_load(&ctx->suppressed) != 0) {
+            return event;
+        }
         if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) == 0) {
             CGKeyCode code = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             CGEventFlags mask = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl | kCGEventFlagMaskShift;
             CGEventFlags flags = CGEventGetFlags(event) & mask;
             if (code == ctx->keyCode && flags == (ctx->cgMods & mask)) {
-                unsigned char sig = 1;
+                BOOL canConsume = ctx->consuming
+                    && (atomic_load(&ctx->shouldConsume) != 0)
+                    && !IsSecureEventInputEnabled();
+                unsigned char sig = canConsume ? 2 : 1;
                 (void)write(ctx->notifyWriteFd, &sig, 1);
+                if (canConsume) {
+                    return NULL;
+                }
             }
         }
     }
@@ -9122,17 +9135,40 @@ static void *HotkeyDaemonTapThread(void *arg) {
     HotkeyDaemonTapContext *ctx = (HotkeyDaemonTapContext *)arg;
     @autoreleasepool {
         CGEventMask mask = CGEventMaskBit(kCGEventKeyDown);
+        BOOL consuming = YES;
         CFMachPortRef tap = CGEventTapCreate(
-            kCGSessionEventTap,
+            kCGHIDEventTap,
             kCGHeadInsertEventTap,
-            kCGEventTapOptionListenOnly,
+            kCGEventTapOptionDefault,
             mask,
             HotkeyDaemonEventTapCallback,
             ctx
         );
         if (!tap) {
+            tap = CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                kCGEventTapOptionDefault,
+                mask,
+                HotkeyDaemonEventTapCallback,
+                ctx
+            );
+        }
+        if (!tap) {
+            consuming = NO;
+            tap = CGEventTapCreate(
+                kCGSessionEventTap,
+                kCGHeadInsertEventTap,
+                kCGEventTapOptionListenOnly,
+                mask,
+                HotkeyDaemonEventTapCallback,
+                ctx
+            );
+        }
+        if (!tap) {
             pthread_mutex_lock(&ctx->lock);
             ctx->active = NO;
+            ctx->consuming = NO;
             ctx->ready = YES;
             pthread_cond_signal(&ctx->cond);
             pthread_mutex_unlock(&ctx->lock);
@@ -9147,6 +9183,7 @@ static void *HotkeyDaemonTapThread(void *arg) {
         ctx->tap = tap;
         ctx->runLoop = rl;
         ctx->active = YES;
+        ctx->consuming = consuming;
         ctx->ready = YES;
         pthread_cond_signal(&ctx->cond);
         pthread_mutex_unlock(&ctx->lock);
@@ -9161,6 +9198,7 @@ static void *HotkeyDaemonTapThread(void *arg) {
         ctx->tap = NULL;
         ctx->runLoop = NULL;
         ctx->active = NO;
+        ctx->consuming = NO;
         pthread_mutex_unlock(&ctx->lock);
     }
     return NULL;
@@ -9320,6 +9358,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     UInt32 parsedCarbonMods = optionKey;
     BOOL validHotkeySpec = ParseHotkeySpec(hotkeyLabel, &parsedKeyCode, &parsedCgMods, &parsedCarbonMods);
     BOOL listenerActive = NO;
+    BOOL listenerConsuming = NO;
     NSString *listenerBackend = @"degraded";
     NSString *listenerDegradedReason = @"";
 
@@ -9329,6 +9368,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     tapCtx.cgMods = parsedCgMods;
     tapCtx.carbonMods = parsedCarbonMods;
     tapCtx.notifyWriteFd = wakeupPipe[1];
+    atomic_store(&tapCtx.shouldConsume, hostExecutable != nil ? 1 : 0);
+    atomic_store(&tapCtx.suppressed, 0);
     pthread_mutex_init(&tapCtx.lock, NULL);
     pthread_cond_init(&tapCtx.cond, NULL);
     pthread_t tapThread;
@@ -9350,9 +9391,10 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                 if (pthread_cond_timedwait(&tapCtx.cond, &tapCtx.lock, &ts) == ETIMEDOUT) break;
             }
             listenerActive = tapCtx.active;
+            listenerConsuming = tapCtx.consuming;
             pthread_mutex_unlock(&tapCtx.lock);
             if (listenerActive) {
-                listenerBackend = @"cgEventTap";
+                listenerBackend = listenerConsuming ? @"cgEventTapActive" : @"cgEventTap";
             } else {
                 pthread_join(tapThread, NULL);
                 tapThreadSpawned = NO;
@@ -9412,8 +9454,15 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
     __block uint64_t osHotkeyCount = 0;
     double lastStateWriteMs = 0;
 
+    HotkeyDaemonTapContext *tapCtxPtr = &tapCtx;
+    void (^syncConsumeEligibility)(void) = ^{
+        BOOL eligible = ((hostAttached && hostFd >= 0) || hostExecutable != nil);
+        atomic_store(&tapCtxPtr->shouldConsume, eligible ? 1 : 0);
+    };
+
     void (^persistState)(void) = ^{
         BOOL secActive = IsSecureEventInputEnabled() ? YES : NO;
+        BOOL supActive = atomic_load(&tapCtxPtr->suppressed) != 0;
         WriteAtomicJsonFile(stateFile, @{
             @"pid": @(getpid()),
             @"uid": @((NSUInteger)geteuid()),
@@ -9424,6 +9473,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             @"hostAttached": hostAttached ? @YES : @NO,
             @"secureInputActive": secActive ? @YES : @NO,
             @"listenerActive": listenerActive ? @YES : @NO,
+            @"listenerConsuming": listenerConsuming ? @YES : @NO,
+            @"listenerSuppressed": supActive ? @YES : @NO,
             @"listenerBackend": listenerBackend,
             @"listenerDegradedReason": listenerDegradedReason,
             @"osHotkeyCount": @(osHotkeyCount),
@@ -9434,10 +9485,11 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
             @"hostCrashRecoveries": @(hostCrashRecoveries),
         });
     };
+    syncConsumeEligibility();
     persistState();
     lastStateWriteMs = NowMs();
 
-    NSDictionary *(^dispatchHotkeyTrigger)(NSString *, BOOL) = ^NSDictionary *(NSString *hk, BOOL forceSec) {
+    NSDictionary *(^dispatchHotkeyTrigger)(NSString *, BOOL, BOOL) = ^NSDictionary *(NSString *hk, BOOL forceSec, BOOL wasConsumed) {
         BOOL secActive = forceSec || (IsSecureEventInputEnabled() ? YES : NO);
         if (secActive) {
             return @{@"delivered": @NO, @"degraded": @YES, @"reason": @"secure_input_active"};
@@ -9448,9 +9500,10 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                 @"hotkey": hk,
                 @"atMs": @(NowMs()),
                 @"coldStart": @NO,
+                @"consumed": wasConsumed ? @YES : @NO,
             };
             WriteFdJsonLine(hostFd, evt);
-            return @{@"delivered": @YES, @"degraded": @NO};
+            return @{@"delivered": @YES, @"degraded": @NO, @"consumed": wasConsumed ? @YES : @NO};
         }
         if (hostExecutable) {
             if (wakeDeadline > NowMs()) return @{@"delivered": @NO, @"coalesced": @YES};
@@ -9524,7 +9577,11 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                 ssize_t nread = read(wakeupPipe[0], drain, sizeof(drain));
                 if (nread > 0) {
                     osHotkeyCount += (uint64_t)nread;
-                    (void)dispatchHotkeyTrigger(hotkeyLabel, NO);
+                    BOOL anyConsumed = NO;
+                    for (ssize_t k = 0; k < nread; k++) {
+                        if (drain[k] == 2) anyConsumed = YES;
+                    }
+                    (void)dispatchHotkeyTrigger(hotkeyLabel, NO, anyConsumed);
                 }
             }
 
@@ -9560,6 +9617,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                                     hostFd = clientFd;
                                     hostAuthenticated = YES;
                                     hostAttached = [req[@"attachHost"] isKindOfClass:NSNumber.class] ? [req[@"attachHost"] boolValue] : YES;
+                                    atomic_store(&tapCtx.suppressed, 0);
+                                    syncConsumeEligibility();
                                     hostBuf = authBuf;
                                     struct timeval zeroTv = {0, 0};
                                     setsockopt(hostFd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, sizeof(zeroTv));
@@ -9580,6 +9639,7 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                                         @"hostAttached": hostAttached ? @YES : @NO,
                                         @"secureInputActive": secActive ? @YES : @NO,
                                         @"listenerActive": listenerActive ? @YES : @NO,
+                                        @"listenerConsuming": listenerConsuming ? @YES : @NO,
                                         @"listenerBackend": listenerBackend,
                                         @"listenerDegradedReason": listenerDegradedReason,
                                         @"pendingWakeups": queued,
@@ -9618,6 +9678,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         }
                         hostAttached = NO;
                         hostAuthenticated = NO;
+                        atomic_store(&tapCtx.suppressed, 0);
+                        syncConsumeEligibility();
                         [hostBuf setLength:0];
                         persistState();
                         continue;
@@ -9644,6 +9706,8 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         resp[@"secureInputActive"] = secActive ? @YES : @NO;
                         resp[@"secureInputDegraded"] = secActive ? @YES : @NO;
                         resp[@"listenerActive"] = listenerActive ? @YES : @NO;
+                        resp[@"listenerConsuming"] = listenerConsuming ? @YES : @NO;
+                        resp[@"listenerSuppressed"] = (atomic_load(&tapCtx.suppressed) != 0) ? @YES : @NO;
                         resp[@"listenerBackend"] = listenerBackend;
                         resp[@"listenerDegradedReason"] = listenerDegradedReason;
                         resp[@"osHotkeyCount"] = @(osHotkeyCount);
@@ -9659,11 +9723,14 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"detachHost"]) {
                         hostAttached = NO;
+                        atomic_store(&tapCtx.suppressed, 0);
+                        syncConsumeEligibility();
                         resp[@"hostAttached"] = @NO;
                         persistState();
                         WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"attachHost"]) {
                         hostAttached = YES;
+                        syncConsumeEligibility();
                         NSArray *queued = [pendingWakeups copy];
                         [pendingWakeups removeAllObjects];
                         unlink(wakeupFile.fileSystemRepresentation);
@@ -9671,10 +9738,19 @@ static int RunHotkeyDaemon(int argc, const char *argv[]) {
                         resp[@"pendingWakeups"] = queued;
                         persistState();
                         WriteFdJsonLine(hostFd, resp);
+                    } else if ([method isEqualToString:@"setSuppressed"]) {
+                        BOOL sup = [req[@"suppressed"] isKindOfClass:NSNumber.class] && [req[@"suppressed"] boolValue];
+                        atomic_store(&tapCtx.suppressed, sup ? 1 : 0);
+                        resp[@"suppressed"] = sup ? @YES : @NO;
+                        persistState();
+                        WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"simulateHotkey"]) {
                         NSString *hk = Text(req[@"hotkey"]).length ? Text(req[@"hotkey"]) : hotkeyLabel;
                         BOOL forceSec = [req[@"simulateSecureInput"] isKindOfClass:NSNumber.class] && [req[@"simulateSecureInput"] boolValue];
-                        [resp addEntriesFromDictionary:dispatchHotkeyTrigger(hk, forceSec)];
+                        BOOL simConsumed = [req[@"simulateConsumed"] isKindOfClass:NSNumber.class]
+                            ? [req[@"simulateConsumed"] boolValue]
+                            : listenerConsuming;
+                        [resp addEntriesFromDictionary:dispatchHotkeyTrigger(hk, forceSec, simConsumed)];
                         WriteFdJsonLine(hostFd, resp);
                     } else if ([method isEqualToString:@"restoreBorrowed"]) {
                         RestoreAllBorrowedSymbolicHotKeys();

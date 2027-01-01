@@ -365,6 +365,18 @@ static CGRect ScreenRectFromTopLeft(CGRect topLeftRect, NSScreen * _Nullable scr
     return NSMakeRect(topLeftRect.origin.x, maxY - topLeftRect.origin.y - topLeftRect.size.height, topLeftRect.size.width, topLeftRect.size.height);
 }
 
+static CGRect TopLeftRectFromScreenRect(NSRect cocoaRect) {
+    NSScreen *primary = PrimaryGlobalScreen();
+    CGFloat maxY = primary ? NSMaxY(primary.frame) : 900.0;
+    return CGRectMake(cocoaRect.origin.x, maxY - cocoaRect.origin.y - cocoaRect.size.height, cocoaRect.size.width, cocoaRect.size.height);
+}
+
+static CGPoint TopLeftPointFromScreenPoint(NSPoint cocoaPt) {
+    NSScreen *primary = PrimaryGlobalScreen();
+    CGFloat maxY = primary ? NSMaxY(primary.frame) : 900.0;
+    return CGPointMake(cocoaPt.x, maxY - cocoaPt.y);
+}
+
 // ---------------------------------------------------------------------------
 // Metal Pipeline Registry (4 real Metal shaders compiled on system GPU)
 // ---------------------------------------------------------------------------
@@ -1419,16 +1431,313 @@ static CATextLayer *KlausMakeTextLayer(CGRect frame, CGFloat fontSize, BOOL bold
 }
 @end
 
-// Lightweight pill button backed by CALayer + CATextLayer (avoids CoreUI/Assets.car
-// and NSTextFieldCell overhead while rendering crisp light/dark translucent pills).
+static NSAttributedString *KlausBuildPlatterAttributedString(
+    NSString *rawText,
+    NSFont *font,
+    NSColor * _Nullable textColor,
+    CGFloat lineSpacing,
+    NSShadow * _Nullable textShadow
+) {
+    NSString *safeText = rawText ?: @"";
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineBreakMode = NSLineBreakByWordWrapping;
+    para.lineSpacing = lineSpacing;
+    NSMutableDictionary *baseAttrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+        font, NSFontAttributeName,
+        para, NSParagraphStyleAttributeName,
+        nil];
+    if (textColor) baseAttrs[NSForegroundColorAttributeName] = textColor;
+    if (textShadow) baseAttrs[NSShadowAttributeName] = textShadow;
+
+    if ([safeText rangeOfString:@"[[sf:"].location == NSNotFound) {
+        return [[NSAttributedString alloc] initWithString:safeText attributes:baseAttrs];
+    }
+
+    static NSRegularExpression *sfRegex = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sfRegex = [NSRegularExpression regularExpressionWithPattern:@"\\[\\[sf:([A-Za-z0-9._\\-]+)\\]\\]" options:0 error:nil];
+    });
+    if (!sfRegex) {
+        return [[NSAttributedString alloc] initWithString:safeText attributes:baseAttrs];
+    }
+
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSArray<NSTextCheckingResult *> *matches = [sfRegex matchesInString:safeText options:0 range:NSMakeRange(0, safeText.length)];
+    NSUInteger cursor = 0;
+    for (NSTextCheckingResult *m in matches) {
+        if (m.range.location > cursor) {
+            NSString *chunk = [safeText substringWithRange:NSMakeRange(cursor, m.range.location - cursor)];
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:chunk attributes:baseAttrs]];
+        }
+        NSString *symName = [safeText substringWithRange:[m rangeAtIndex:1]];
+        NSImage *symImg = [NSImage imageWithSystemSymbolName:symName accessibilityDescription:symName];
+        if (symImg) {
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:font.pointSize weight:NSFontWeightRegular];
+            if (textColor) {
+                NSImageSymbolConfiguration *palCfg = [NSImageSymbolConfiguration configurationWithPaletteColors:@[textColor]];
+                cfg = [cfg configurationByApplyingConfiguration:palCfg] ?: cfg;
+            }
+            NSImage *configured = [symImg imageWithSymbolConfiguration:cfg] ?: symImg;
+            NSSize sz = configured.size;
+            if (sz.width <= 0 || sz.height <= 0) sz = NSMakeSize(font.pointSize, font.pointSize);
+            NSTextAttachment *att = [[NSTextAttachment alloc] init];
+            att.image = configured;
+            att.bounds = NSMakeRect(0.0, round(font.descender * 0.55), sz.width, sz.height);
+            NSMutableAttributedString *attStr = [[NSAttributedString attributedStringWithAttachment:att] mutableCopy];
+            [attStr addAttributes:baseAttrs range:NSMakeRange(0, attStr.length)];
+            [out appendAttributedString:attStr];
+        } else {
+            NSString *rawToken = [safeText substringWithRange:m.range];
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:rawToken attributes:baseAttrs]];
+        }
+        cursor = NSMaxRange(m.range);
+    }
+    if (cursor < safeText.length) {
+        NSString *tail = [safeText substringFromIndex:cursor];
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:tail attributes:baseAttrs]];
+    }
+    return out;
+}
+
+@interface KlausVibrantContentView : NSView
+@end
+
+@implementation KlausVibrantContentView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return NO; }
+- (BOOL)allowsVibrancy { return YES; }
+@end
+
+@interface KlausAttributedTextView : NSView
+@property(nonatomic, copy, nullable) NSAttributedString *attributedText;
+@property(nonatomic, assign) BOOL vibrantContent;
+@end
+
+@implementation KlausAttributedTextView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return NO; }
+- (BOOL)allowsVibrancy { return self.vibrantContent; }
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        self.layer.backgroundColor = [NSColor clearColor].CGColor;
+        _vibrantContent = YES;
+    }
+    return self;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+- (void)setAttributedText:(NSAttributedString *)attributedText {
+    _attributedText = [attributedText copy];
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (_attributedText.length > 0) {
+        NSAppearance *eff = self.effectiveAppearance;
+        if (eff) {
+            [eff performAsCurrentDrawingAppearance:^{
+                [_attributedText drawWithRect:self.bounds
+                                      options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            }];
+        } else {
+            [_attributedText drawWithRect:self.bounds
+                                  options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+        }
+    }
+}
+@end
+
+@interface KlausPlatterCloseButton : NSView
+@property(nonatomic, copy, nullable) void (^onPress)(void);
+@property(nonatomic, assign) BOOL darkTheme;
+@property(nonatomic, strong) CALayer *discLayer;
+@property(nonatomic, strong) CAShapeLayer *crossLayer;
+- (void)applyDarkTheme:(BOOL)dark;
+@end
+
+@implementation KlausPlatterCloseButton
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layer.masksToBounds = NO;
+    CGFloat d = NSWidth(frameRect);
+    CALayer *disc = [CALayer layer];
+    disc.frame = self.bounds;
+    disc.cornerRadius = d * 0.5;
+    disc.cornerCurve = kCACornerCurveCircular;
+    disc.borderWidth = 0.75;
+    [self.layer addSublayer:disc];
+    self.discLayer = disc;
+
+    CAShapeLayer *cross = [CAShapeLayer layer];
+    cross.frame = self.bounds;
+    CGMutablePathRef p = CGPathCreateMutable();
+    CGFloat c = d * 0.5;
+    CGFloat arm = 3.5;
+    CGPathMoveToPoint(p, NULL, c - arm, c - arm);
+    CGPathAddLineToPoint(p, NULL, c + arm, c + arm);
+    CGPathMoveToPoint(p, NULL, c - arm, c + arm);
+    CGPathAddLineToPoint(p, NULL, c + arm, c - arm);
+    cross.path = p;
+    CGPathRelease(p);
+    cross.lineWidth = 1.6;
+    cross.lineCap = kCALineCapRound;
+    cross.fillColor = [NSColor clearColor].CGColor;
+    [self.layer addSublayer:cross];
+    self.crossLayer = cross;
+    [self applyDarkTheme:NO];
+    return self;
+}
+- (void)applyDarkTheme:(BOOL)dark {
+    self.darkTheme = dark;
+    self.discLayer.backgroundColor = (dark
+        ? [NSColor colorWithWhite:0.18 alpha:0.86]
+        : [NSColor colorWithWhite:0.96 alpha:0.88]).CGColor;
+    self.discLayer.borderColor = (dark
+        ? [NSColor colorWithWhite:1.0 alpha:0.22]
+        : [NSColor colorWithWhite:0.0 alpha:0.12]).CGColor;
+    self.crossLayer.strokeColor = (dark
+        ? [NSColor colorWithWhite:0.96 alpha:0.94]
+        : [NSColor colorWithWhite:0.16 alpha:0.88]).CGColor;
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (self.onPress) {
+        void (^cb)(void) = [self.onPress copy];
+        cb();
+    }
+}
+@end
+
+// Floating liquid-glass annotation platter with hollow anchor ring and hover close button.
 @interface KlausGuidePlatterView : NSView
-@property(nonatomic, strong) CALayer *cardLayer;
-@property(nonatomic, strong) CALayer *dotLayer;
-@property(nonatomic, strong) KlausSymbolBadgeView *badgeView;
-@property(nonatomic, strong) CATextLayer *titleLayer;
+@property(nonatomic, copy) NSString *platterKey;
+@property(nonatomic, assign) BOOL isInkPlatter;
+@property(nonatomic, assign) BOOL usesGlassEffect;
+@property(nonatomic, assign) BOOL darkTheme;
+@property(nonatomic, copy) NSString *backgroundMode;
+@property(nonatomic, strong, nullable) NSColor *customTintColor;
+@property(nonatomic, strong, nullable) NSColor *resolvedTextColor;
+@property(nonatomic, strong, nullable) NSAttributedString *attributedLabel;
+@property(nonatomic, assign) NSRect cardLocalRect;
+@property(nonatomic, assign) NSRect textLocalRect;
+@property(nonatomic, assign) NSRect closeLocalRect;
+@property(nonatomic, assign) NSPoint ringLocalCenter;
+@property(nonatomic, assign) CGRect cardScreenTopLeft;
+@property(nonatomic, assign) CGRect unionScreenTopLeft;
+@property(nonatomic, assign) CGRect closeScreenTopLeft;
+@property(nonatomic, assign) CGPoint ringScreenTopLeft;
+@property(nonatomic, assign) BOOL closeHovered;
+@property(nonatomic, copy, nullable) void (^onClosePressed)(void);
+@property(nonatomic, strong, nullable) NSView *glassView;
+@property(nonatomic, strong, nullable) KlausVibrantContentView *glassContentHost;
+@property(nonatomic, strong, nullable) KlausAttributedTextView *textView;
+@property(nonatomic, strong, nullable) CAShapeLayer *ringLayer;
+@property(nonatomic, strong, nullable) KlausPlatterCloseButton *closeButton;
+@property(nonatomic, strong, nullable) CALayer *cardLayer;
+@property(nonatomic, strong, nullable) KlausSymbolBadgeView *badgeView;
+@property(nonatomic, strong, nullable) CATextLayer *titleLayer;
+- (void)setCloseButtonHovered:(BOOL)hovered animated:(BOOL)animated;
+- (void)renderOffscreenSnapshotInContext:(CGContextRef)cgCtx;
 @end
 
 @implementation KlausGuidePlatterView
+- (void)setCloseButtonHovered:(BOOL)hovered animated:(BOOL)animated {
+    if (self.closeHovered == hovered) return;
+    if (!hovered && !self.closeButton) return;
+    if (hovered && !self.closeButton) {
+        KlausPlatterCloseButton *btn = [[KlausPlatterCloseButton alloc] initWithFrame:self.closeLocalRect];
+        btn.alphaValue = 0.0;
+        btn.hidden = YES;
+        btn.onPress = self.onClosePressed;
+        [btn applyDarkTheme:self.darkTheme];
+        if (self.glassView) {
+            [self addSubview:btn positioned:NSWindowAbove relativeTo:self.glassView];
+        } else {
+            [self addSubview:btn];
+        }
+        self.closeButton = btn;
+    }
+    self.closeHovered = hovered;
+    CGFloat targetAlpha = hovered ? 1.0 : 0.0;
+    self.closeButton.hidden = NO;
+    if (animated) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.22;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            self.closeButton.animator.alphaValue = targetAlpha;
+        } completionHandler:^{
+            if (!self.closeHovered) self.closeButton.hidden = YES;
+        }];
+    } else {
+        self.closeButton.alphaValue = targetAlpha;
+        self.closeButton.hidden = !hovered;
+    }
+}
+
+- (void)renderOffscreenSnapshotInContext:(CGContextRef)cgCtx {
+    if (!cgCtx) return;
+    if (!self.isInkPlatter) {
+        if (self.layer) [self.layer renderInContext:cgCtx];
+        return;
+    }
+    void (^drawBlock)(void) = ^{
+        CGContextSaveGState(cgCtx);
+        NSRect card = self.cardLocalRect;
+        BOOL hasBg = ![self.backgroundMode isEqualToString:@"off"];
+        if (hasBg && card.size.width > 0 && card.size.height > 0) {
+            CGPathRef cardPath = CGPathCreateWithRoundedRect(NSRectToCGRect(card), 12.0, 12.0, NULL);
+            NSColor *fillCol = nil;
+            if ([self.backgroundMode isEqualToString:@"color"] && self.customTintColor) {
+                fillCol = [self.customTintColor colorWithAlphaComponent:0.54];
+            } else {
+                fillCol = self.darkTheme
+                    ? [NSColor colorWithSRGBRed:0.12 green:0.14 blue:0.18 alpha:0.68]
+                    : [NSColor colorWithSRGBRed:0.95 green:0.97 blue:0.99 alpha:0.72];
+            }
+            CGContextAddPath(cgCtx, cardPath);
+            CGContextSetFillColorWithColor(cgCtx, fillCol.CGColor);
+            CGContextFillPath(cgCtx);
+            NSColor *borderCol = self.darkTheme
+                ? [NSColor colorWithWhite:1.0 alpha:0.24]
+                : [NSColor colorWithWhite:0.0 alpha:0.14];
+            CGContextAddPath(cgCtx, cardPath);
+            CGContextSetStrokeColorWithColor(cgCtx, borderCol.CGColor);
+            CGContextSetLineWidth(cgCtx, 1.0);
+            CGContextStrokePath(cgCtx);
+            CGPathRelease(cardPath);
+        }
+        if (self.ringLayer && !self.ringLayer.hidden) {
+            [self.ringLayer renderInContext:cgCtx];
+        }
+        if (self.attributedLabel.length > 0) {
+            NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:cgCtx flipped:NO];
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:nsCtx];
+            NSRect drawRect = NSMakeRect(
+                card.origin.x + self.textLocalRect.origin.x,
+                card.origin.y + self.textLocalRect.origin.y,
+                self.textLocalRect.size.width,
+                self.textLocalRect.size.height
+            );
+            [self.attributedLabel drawWithRect:drawRect options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            [NSGraphicsContext restoreGraphicsState];
+        }
+        CGContextRestoreGState(cgCtx);
+    };
+    if (self.effectiveAppearance) {
+        [self.effectiveAppearance performAsCurrentDrawingAppearance:drawBlock];
+    } else {
+        drawBlock();
+    }
+}
 @end
 
 @interface KlausPillButton : NSView
@@ -2896,6 +3205,9 @@ static NSColor *UtilityColor(NSString *hex, CGFloat alpha) {
 @property(nonatomic, strong, nullable) NSPanel *guidePanel;
 @property(nonatomic, strong, nullable) KlausInkView *guideInkView;
 @property(nonatomic, strong) NSMutableArray<NSView *> *guidePlatterViews;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, KlausGuidePlatterView *> *guidePlattersById;
+@property(nonatomic, strong, nullable) id guideHoverGlobalMonitor;
+@property(nonatomic, strong, nullable) id guideHoverLocalMonitor;
 @property(nonatomic, assign) BOOL guideActive;
 
 // Shared non-Metal dialog panel & single backdrop/shadow surface (mutually exclusive Confirm Pill & Permission Guide)
@@ -3048,6 +3360,7 @@ static NSPoint DockAnchor(NSScreen *screen) {
     self.islandDraftText = [NSMutableString string];
     self.islandReplyText = @"";
     self.guidePlatterViews = [NSMutableArray array];
+    self.guidePlattersById = [NSMutableDictionary dictionary];
     [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
                                                          selector:@selector(onWorkspaceAppActivated:)
                                                              name:NSWorkspaceDidActivateApplicationNotification
@@ -4657,10 +4970,134 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
 
 // --- Surface 3: Guide / Ink Annotation Overlay ---
 
+- (void)stopGuideHoverMonitors {
+    if (self.guideHoverGlobalMonitor) {
+        [NSEvent removeMonitor:self.guideHoverGlobalMonitor];
+        self.guideHoverGlobalMonitor = nil;
+    }
+    if (self.guideHoverLocalMonitor) {
+        [NSEvent removeMonitor:self.guideHoverLocalMonitor];
+        self.guideHoverLocalMonitor = nil;
+    }
+    if (self.guidePanel) {
+        self.guidePanel.ignoresMouseEvents = YES;
+    }
+}
+
+- (void)clearGuidePlattersAndMonitors {
+    [self stopGuideHoverMonitors];
+    for (NSView *v in self.guidePlatterViews) {
+        [v removeFromSuperview];
+    }
+    [self.guidePlatterViews removeAllObjects];
+    [self.guidePlattersById removeAllObjects];
+}
+
+- (void)updateGuideHoverAtTopLeftPoint:(CGPoint)pt {
+    if (!self.guideActive || !self.guidePanel || self.guidePlattersById.count == 0) {
+        if (self.guidePanel && !self.guidePanel.ignoresMouseEvents) {
+            self.guidePanel.ignoresMouseEvents = YES;
+        }
+        return;
+    }
+    BOOL insideAnyClose = NO;
+    for (KlausGuidePlatterView *platter in self.guidePlattersById.allValues) {
+        if (!platter || platter.hidden || !platter.isInkPlatter) continue;
+        CGRect hoverBox = CGRectInset(platter.unionScreenTopLeft, -6.0, -6.0);
+        BOOL insidePlatter = CGRectContainsPoint(hoverBox, pt);
+        [platter setCloseButtonHovered:insidePlatter animated:YES];
+        if (insidePlatter && CGRectContainsPoint(CGRectInset(platter.closeScreenTopLeft, -3.0, -3.0), pt)) {
+            insideAnyClose = YES;
+        }
+    }
+    BOOL nextIgnore = !insideAnyClose;
+    if (self.guidePanel.ignoresMouseEvents != nextIgnore) {
+        self.guidePanel.ignoresMouseEvents = nextIgnore;
+    }
+}
+
+- (void)ensureGuideHoverMonitors {
+    if (self.guideHoverGlobalMonitor || self.guideHoverLocalMonitor) return;
+    __weak KlausOverlayManager *weakSelf = self;
+    NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged;
+    self.guideHoverGlobalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent * _Nonnull ev) {
+        (void)ev;
+        KlausOverlayManager *s = weakSelf;
+        if (!s) return;
+        [s updateGuideHoverAtTopLeftPoint:TopLeftPointFromScreenPoint(NSEvent.mouseLocation)];
+    }];
+    self.guideHoverLocalMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent * _Nullable(NSEvent * _Nonnull ev) {
+        KlausOverlayManager *s = weakSelf;
+        if (s) {
+            [s updateGuideHoverAtTopLeftPoint:TopLeftPointFromScreenPoint(NSEvent.mouseLocation)];
+        }
+        return ev;
+    }];
+}
+
+- (void)dismissGuidePlatterWithKey:(NSString *)key {
+    if (!key.length) return;
+    KlausGuidePlatterView *platter = self.guidePlattersById[key];
+    if (!platter) return;
+    [self.guidePlattersById removeObjectForKey:key];
+    [self.guidePlatterViews removeObject:platter];
+    [platter removeFromSuperview];
+    EmitOverlayEvent(@{@"event": @"overlayAction", @"surface": @"guide", @"action": @"dismissPlatter", @"requestId": key});
+    if (self.guidePanel) self.guidePanel.ignoresMouseEvents = YES;
+    if (self.guidePlatterViews.count == 0 && self.guideInkView.segmentCount == 0) {
+        [self stopGuideHoverMonitors];
+        KlausHideOverlayPanel(self.guidePanel);
+        self.guideActive = NO;
+        [self updateDisplayLinkState];
+    }
+}
+
+static BOOL KlausRectIntersectsPlaced(CGRect candidate, NSArray<NSValue *> *placedRects, CGFloat gap, CGRect * _Nullable outHit) {
+    for (NSValue *val in placedRects) {
+        CGRect r = CGRectInset(val.rectValue, -gap, -gap);
+        if (CGRectIntersectsRect(candidate, r)) {
+            if (outHit) *outHit = val.rectValue;
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (NSDictionary *)handleGuide:(NSDictionary *)args {
+    if ([args[@"inspectLivePlatters"] boolValue]) {
+        if (self.guidePanel && args[@"captureVisible"] != nil) {
+            self.guidePanel.sharingType = [args[@"captureVisible"] boolValue] ? NSWindowSharingReadOnly : NSWindowSharingNone;
+        }
+        NSMutableArray<NSDictionary *> *liveFrames = [NSMutableArray array];
+        for (KlausGuidePlatterView *pv in self.guidePlatterViews) {
+            [liveFrames addObject:@{
+                @"id": pv.platterKey ?: @"",
+                @"isInkPlatter": pv.isInkPlatter ? @YES : @NO,
+                @"usesGlassEffect": pv.usesGlassEffect ? @YES : @NO,
+                @"textBytes": @(pv.attributedLabel ? [pv.attributedLabel.string lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : 0),
+                @"cardX": @(pv.cardScreenTopLeft.origin.x),
+                @"cardY": @(pv.cardScreenTopLeft.origin.y),
+                @"cardWidth": @(pv.cardScreenTopLeft.size.width),
+                @"cardHeight": @(pv.cardScreenTopLeft.size.height),
+                @"ringX": @(pv.ringScreenTopLeft.x),
+                @"ringY": @(pv.ringScreenTopLeft.y),
+                @"unionX": @(pv.unionScreenTopLeft.origin.x),
+                @"unionY": @(pv.unionScreenTopLeft.origin.y),
+                @"unionWidth": @(pv.unionScreenTopLeft.size.width),
+                @"unionHeight": @(pv.unionScreenTopLeft.size.height),
+            }];
+        }
+        return @{
+            @"ok": @YES,
+            @"visible": self.guideActive ? @YES : @NO,
+            @"platterCount": @(self.guidePlatterViews.count),
+            @"platterFrames": liveFrames,
+            @"sharingNone": (!self.guidePanel || self.guidePanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
+        };
+    }
     BOOL visible = args[@"visible"] ? [args[@"visible"] boolValue] : YES;
     if (!visible || [args[@"clear"] boolValue]) {
-        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
+        [self clearGuidePlattersAndMonitors];
         [self.guideInkView.segmentsBuffer setLength:0];
         self.guideInkView.segmentCount = 0;
         [self.guideInkView releaseDrawableBacking];
@@ -4670,14 +5107,17 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         return @{@"ok": @YES, @"visible": @NO, @"segmentCount": @0, @"platterCount": @0};
     }
 
+    BOOL hasExplicitTheme = [args[@"theme"] isKindOfClass:NSString.class]
+        && ([args[@"theme"] isEqualToString:@"dark"] || [args[@"theme"] isEqualToString:@"light"]);
     NSString *theme = [args[@"theme"] isKindOfClass:NSString.class] ? args[@"theme"] : self.themePref;
     BOOL dark = IsDarkThemeForPreference(theme);
     BOOL reduced = EffectiveReducedMotion(args[@"reducedMotion"]);
+    BOOL allowAnimate = args[@"animate"] ? ([args[@"animate"] boolValue] && !reduced) : !reduced;
     BOOL captureVisible = [args[@"captureVisible"] boolValue];
 
     NSArray *items = [args[@"items"] isKindOfClass:NSArray.class] ? args[@"items"] : @[];
     NSMutableData *rawSegData = [NSMutableData data];
-    NSMutableArray<NSDictionary *> *platterSpecs = [NSMutableArray array];
+    NSMutableArray<NSMutableDictionary *> *platterSpecs = [NSMutableArray array];
     NSUInteger segCount = 0;
 
     __block double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
@@ -4688,9 +5128,14 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         if (py > maxY) maxY = py;
     };
 
+    NSUInteger itemSeq = 0;
     for (id raw in items) {
         if (![raw isKindOfClass:NSDictionary.class]) continue;
         NSDictionary *item = raw;
+        NSString *itemId = ([item[@"id"] isKindOfClass:NSString.class] && [item[@"id"] length] > 0)
+            ? item[@"id"]
+            : [NSString stringWithFormat:@"__platter_%lu", (unsigned long)itemSeq];
+        itemSeq++;
         NSString *kind = [item[@"kind"] isKindOfClass:NSString.class] ? item[@"kind"] : @"stroke";
         simd_float4 col = ParseHexColor(item[@"color"], simd_make_float4(0.14f, 0.56f, 0.98f, 1.0f));
         float width = [item[@"width"] isKindOfClass:NSNumber.class] ? [item[@"width"] floatValue] : 4.5f;
@@ -4773,52 +5218,60 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         if ([kind isEqualToString:@"ink_platter"] && label.length) {
             CGFloat anchorX = [item[@"x"] doubleValue];
             CGFloat anchorY = [item[@"y"] doubleValue];
-            CGFloat rawFontSize = [item[@"fontSize"] isKindOfClass:NSNumber.class] ? [item[@"fontSize"] doubleValue] : 16.0;
-            CGFloat fontSize = fmax(12.0, fmin(42.0, rawFontSize));
-            NSFont *inkFont = [NSFont systemFontOfSize:fontSize weight:NSFontWeightMedium];
+            BOOL hasExplicitFont = [item[@"fontSize"] isKindOfClass:NSNumber.class] && [item[@"fontSize"] doubleValue] > 0.0;
+            NSFont *inkFont = nil;
+            if (hasExplicitFont) {
+                CGFloat clampedSize = fmax(9.0, fmin(64.0, [item[@"fontSize"] doubleValue]));
+                inkFont = [NSFont systemFontOfSize:clampedSize weight:NSFontWeightRegular];
+            } else {
+                NSFont *bodyFont = [NSFont preferredFontForTextStyle:NSFontTextStyleBody options:@{}];
+                CGFloat bodySize = bodyFont ? bodyFont.pointSize : 13.0;
+                inkFont = [NSFont systemFontOfSize:bodySize weight:NSFontWeightRegular];
+            }
+            CGFloat fontSize = inkFont.pointSize;
             CGFloat maxTextW = 360.0;
-            CTFontRef ctFont = (__bridge CTFontRef)inkFont;
-            CGFloat lineSpace = 2.0;
-            CTParagraphStyleSetting psSetting = {
-                kCTParagraphStyleSpecifierLineSpacingAdjustment,
-                sizeof(CGFloat),
-                &lineSpace,
-            };
-            CTParagraphStyleRef ctPara = CTParagraphStyleCreate(&psSetting, 1);
-            NSDictionary *ctAttrs = @{
-                (__bridge NSString *)kCTFontAttributeName: (__bridge id)ctFont,
-                (__bridge NSString *)kCTParagraphStyleAttributeName: (__bridge id)ctPara,
-            };
-            NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:label attributes:ctAttrs];
-            CFRelease(ctPara);
-            CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
-            CFRange fitRange = CFRangeMake(0, 0);
-            CGSize suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-                setter,
-                CFRangeMake(0, 0),
-                NULL,
-                CGSizeMake(maxTextW, 640.0),
-                &fitRange
-            );
-            CFRelease(setter);
-            CGFloat textW = ceil(fmin(maxTextW, fmax(36.0, suggested.width + 4.0)));
-            CGFloat textH = ceil(fmin(640.0, fmax(ceil(fontSize * 1.32), suggested.height + 2.0)));
+            CGFloat lineSpace = round(fontSize * 0.14);
+            NSAttributedString *measureAttr = KlausBuildPlatterAttributedString(label, inkFont, nil, lineSpace, nil);
+            NSRect measured = [measureAttr boundingRectWithSize:NSMakeSize(maxTextW, 640.0)
+                options:(NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading)];
+            CGFloat singleLineH = ceil(inkFont.ascender - inkFont.descender + inkFont.leading);
+            CGFloat textW = ceil(fmin(maxTextW + 4.0, fmax(24.0, measured.size.width + 4.0)));
+            CGFloat textH = ceil(fmin(640.0, fmax(singleLineH + 2.0, measured.size.height + 2.0)));
+            BOOL multiline = textH > (singleLineH * 1.48);
+
             NSString *bgMode = [item[@"backgroundMode"] isKindOfClass:NSString.class] ? item[@"backgroundMode"] : @"system";
             BOOL bgOff = [bgMode isEqualToString:@"off"];
-            CGFloat hPad = bgOff ? 4.0 : 14.0;
-            CGFloat vPad = bgOff ? 2.0 : 10.0;
+            CGFloat hPad = bgOff ? 4.0 : (multiline ? 14.0 : 12.0);
+            CGFloat vPad = bgOff ? 2.0 : 7.0;
             CGFloat pw = textW + hPad * 2.0;
             CGFloat ph = textH + vPad * 2.0;
+
             CGRect screenRect = TopLeftScreenBoundsContainingPoint(anchorX, anchorY);
-            CGFloat cardX = anchorX + 12.0;
-            CGFloat cardY = anchorY - fmin(14.0, ph * 0.25);
+            const CGFloat ringGap = 9.5; // 4.5pt ring radius + 1.0pt outer stroke + 4.0pt visual air gap
+            CGFloat ringX = anchorX;
+            CGFloat ringY = anchorY;
+            CGFloat cardX = ringX + ringGap;
+            CGFloat cardY = ringY - 7.0;
+            BOOL placedLeft = NO;
             CGFloat minScreenX = CGRectGetMinX(screenRect) + 12.0;
             CGFloat maxScreenX = CGRectGetMaxX(screenRect) - pw - 12.0;
             if (maxScreenX >= minScreenX) {
-                if (cardX > maxScreenX && (anchorX - pw - 12.0) >= minScreenX) {
-                    cardX = anchorX - pw - 12.0;
-                } else {
-                    cardX = fmax(minScreenX, fmin(maxScreenX, cardX));
+                if (cardX > maxScreenX && (ringX - ringGap - pw) >= minScreenX) {
+                    cardX = ringX - ringGap - pw;
+                    placedLeft = YES;
+                } else if (cardX > maxScreenX) {
+                    cardX = maxScreenX;
+                    if (ringX > cardX - 7.5 && ringX < cardX + pw + 7.5) {
+                        if (cardX - ringGap >= CGRectGetMinX(screenRect) + 8.0) {
+                            ringX = cardX - ringGap;
+                        } else {
+                            placedLeft = YES;
+                            ringX = fmin(CGRectGetMaxX(screenRect) - 8.0, cardX + pw + ringGap);
+                        }
+                    }
+                } else if (cardX < minScreenX) {
+                    cardX = minScreenX;
+                    ringX = fmax(CGRectGetMinX(screenRect) + 6.0, cardX - ringGap);
                 }
             }
             CGFloat minScreenY = CGRectGetMinY(screenRect) + 12.0;
@@ -4826,11 +5279,15 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
             if (maxScreenY >= minScreenY) {
                 cardY = fmax(minScreenY, fmin(maxScreenY, cardY));
             }
+            ringY = fmax(cardY + 5.0, fmin(cardY + ph - 5.0, ringY));
+
             NSMutableDictionary *spec = [@{
+                @"id": itemId,
                 @"isInkPlatter": @YES,
                 @"label": label,
-                @"anchorX": @(anchorX),
-                @"anchorY": @(anchorY),
+                @"ringX": @(ringX),
+                @"ringY": @(ringY),
+                @"placedLeft": @(placedLeft),
                 @"x": @(cardX),
                 @"y": @(cardY),
                 @"w": @(pw),
@@ -4840,6 +5297,7 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
                 @"hPad": @(hPad),
                 @"vPad": @(vPad),
                 @"fontSize": @(fontSize),
+                @"lineSpace": @(lineSpace),
                 @"backgroundMode": bgMode,
             } mutableCopy];
             if ([item[@"backgroundColor"] isKindOfClass:NSString.class]) {
@@ -4849,17 +5307,14 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
                 spec[@"textColor"] = item[@"textColor"];
             }
             [platterSpecs addObject:spec];
-            includePt(anchorX - 8.0, anchorY - 8.0);
-            includePt(anchorX + 8.0, anchorY + 8.0);
-            includePt(cardX, cardY);
-            includePt(cardX + pw, cardY + ph);
         } else if (label.length) {
             CGFloat lx = [item[@"labelX"] isKindOfClass:NSNumber.class] ? [item[@"labelX"] doubleValue] : [item[@"x"] doubleValue];
             CGFloat ly = [item[@"labelY"] isKindOfClass:NSNumber.class] ? [item[@"labelY"] doubleValue] : [item[@"y"] doubleValue];
             CGFloat pw = MIN(260.0, MAX(120.0, label.length * 9.0 + 48.0));
             CGFloat ph = 32.0;
             NSString *symName = [item[@"symbol"] isKindOfClass:NSString.class] ? item[@"symbol"] : @"hand.tap.fill";
-            [platterSpecs addObject:@{
+            [platterSpecs addObject:[@{
+                @"id": itemId,
                 @"isInkPlatter": @NO,
                 @"label": label,
                 @"symbol": symName,
@@ -4867,15 +5322,116 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
                 @"y": @(ly),
                 @"w": @(pw),
                 @"h": @(ph),
-            }];
-            includePt(lx, ly);
-            includePt(lx + pw, ly + ph);
+            } mutableCopy]];
         }
     }
 
+    // PlatterPlacement collision solver: avoid top island bar (12pt composer gap)
+    // and previously placed platters (8pt inter-platter gap) within screen bounds.
+    NSMutableArray<NSValue *> *placedRects = [NSMutableArray array];
+    if (self.islandActive && self.islandPanel && self.islandPanel.visible) {
+        NSRect visCocoa = NSInsetRect(self.islandPanel.frame, kKlausIslandShadowPad, kKlausIslandShadowPad);
+        CGRect islandTopLeft = CGRectInset(TopLeftRectFromScreenRect(visCocoa), -4.0, -4.0);
+        [placedRects addObject:[NSValue valueWithRect:NSRectFromCGRect(islandTopLeft)]];
+    }
+    const CGFloat platterGap = 8.0;
+    for (NSMutableDictionary *spec in platterSpecs) {
+        BOOL isInk = [spec[@"isInkPlatter"] boolValue];
+        CGFloat cardX = [spec[@"x"] doubleValue];
+        CGFloat cardY = [spec[@"y"] doubleValue];
+        CGFloat pw = [spec[@"w"] doubleValue];
+        CGFloat ph = [spec[@"h"] doubleValue];
+        CGFloat ringX = isInk ? [spec[@"ringX"] doubleValue] : cardX;
+        CGFloat ringY = isInk ? [spec[@"ringY"] doubleValue] : cardY;
+        CGRect screenRect = TopLeftScreenBoundsContainingPoint(ringX, ringY);
+        CGFloat minSX = CGRectGetMinX(screenRect) + 12.0;
+        CGFloat maxSX = CGRectGetMaxX(screenRect) - 12.0;
+        CGFloat minSY = CGRectGetMinY(screenRect) + 12.0;
+        CGFloat maxSY = CGRectGetMaxY(screenRect) - 12.0;
+
+        CGRect (^makeUnion)(CGFloat, CGFloat) = ^CGRect(CGFloat dx, CGFloat dy) {
+            CGRect cRect = CGRectMake(cardX + dx, cardY + dy, pw, ph);
+            if (!isInk) return cRect;
+            CGRect rRect = CGRectMake(ringX + dx - 6.0, ringY + dy - 6.0, 12.0, 12.0);
+            return CGRectUnion(cRect, rRect);
+        };
+
+        CGRect baseUnion = makeUnion(0.0, 0.0);
+        CGFloat resolvedDx = 0.0;
+        CGFloat resolvedDy = 0.0;
+        CGRect hit = CGRectZero;
+        if (KlausRectIntersectsPlaced(baseUnion, placedRects, platterGap, &hit)) {
+            BOOL placed = NO;
+            // 1. Prefer shifting downward into available screen space
+            CGRect downCand = baseUnion;
+            for (int step = 0; step < 16; step++) {
+                CGRect stepHit = CGRectZero;
+                if (!KlausRectIntersectsPlaced(downCand, placedRects, platterGap, &stepHit)) {
+                    if (CGRectGetMaxY(downCand) <= maxSY) {
+                        resolvedDy = downCand.origin.y - baseUnion.origin.y;
+                        placed = YES;
+                    }
+                    break;
+                }
+                downCand.origin.y = CGRectGetMaxY(stepHit) + platterGap;
+                if (CGRectGetMaxY(downCand) > maxSY) break;
+            }
+            // 2. Otherwise shift upward if room exists above
+            if (!placed) {
+                CGRect upCand = baseUnion;
+                for (int step = 0; step < 16; step++) {
+                    CGRect stepHit = CGRectZero;
+                    if (!KlausRectIntersectsPlaced(upCand, placedRects, platterGap, &stepHit)) {
+                        if (CGRectGetMinY(upCand) >= minSY) {
+                            resolvedDy = upCand.origin.y - baseUnion.origin.y;
+                            placed = YES;
+                        }
+                        break;
+                    }
+                    upCand.origin.y = CGRectGetMinY(stepHit) - platterGap - upCand.size.height;
+                    if (CGRectGetMinY(upCand) < minSY) break;
+                }
+            }
+            // 3. Otherwise shift horizontally right or left
+            if (!placed) {
+                CGRect rightCand = baseUnion;
+                rightCand.origin.x = CGRectGetMaxX(hit) + platterGap;
+                if (CGRectGetMaxX(rightCand) <= maxSX && !KlausRectIntersectsPlaced(rightCand, placedRects, platterGap, NULL)) {
+                    resolvedDx = rightCand.origin.x - baseUnion.origin.x;
+                    placed = YES;
+                } else {
+                    CGRect leftCand = baseUnion;
+                    leftCand.origin.x = CGRectGetMinX(hit) - platterGap - leftCand.size.width;
+                    if (CGRectGetMinX(leftCand) >= minSX && !KlausRectIntersectsPlaced(leftCand, placedRects, platterGap, NULL)) {
+                        resolvedDx = leftCand.origin.x - baseUnion.origin.x;
+                        placed = YES;
+                    }
+                }
+            }
+        }
+
+        cardX += resolvedDx;
+        cardY += resolvedDy;
+        ringX += resolvedDx;
+        ringY += resolvedDy;
+        CGRect finalUnion = isInk
+            ? CGRectUnion(CGRectMake(cardX, cardY, pw, ph), CGRectMake(ringX - 6.0, ringY - 6.0, 12.0, 12.0))
+            : CGRectMake(cardX, cardY, pw, ph);
+
+        spec[@"x"] = @(cardX);
+        spec[@"y"] = @(cardY);
+        if (isInk) {
+            spec[@"ringX"] = @(ringX);
+            spec[@"ringY"] = @(ringY);
+        }
+        spec[@"unionRect"] = [NSValue valueWithRect:NSRectFromCGRect(finalUnion)];
+        [placedRects addObject:[NSValue valueWithRect:NSRectFromCGRect(finalUnion)]];
+
+        includePt(CGRectGetMinX(finalUnion) - 8.0, CGRectGetMinY(finalUnion) - 8.0);
+        includePt(CGRectGetMaxX(finalUnion) + 8.0, CGRectGetMaxY(finalUnion) + 8.0);
+    }
+
     // Tight union bounding box around active annotations/platters (+56px glow margin)
-    // clamped against the target display (or multi-display union) so secondary displays
-    // larger than the primary screen are never clipped.
     CGRect topLeftBounds;
     if (minX <= maxX && minY <= maxY) {
         double pad = 56.0;
@@ -4905,6 +5461,7 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         self.guideInkView = iv;
     } else {
         self.guidePanel.sharingType = captureVisible ? NSWindowSharingReadOnly : NSWindowSharingNone;
+        self.guidePanel.ignoresMouseEvents = YES;
         [self.guidePanel setFrame:cocoaGuideFrame display:NO];
         self.guideInkView.frame = self.guidePanel.contentView.bounds;
     }
@@ -4919,31 +5476,43 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         for (NSUInteger i = 0; i < segCount; i++) {
             KlausInkSegmentGPU s = src[i];
             s.p0 = simd_make_float2(s.p0.x - originX, s.p0.y - originY);
-            if (s.kind != 1.0f) { // ring stores (radius, 0) in p1
+            if (s.kind != 1.0f) {
                 s.p1 = simd_make_float2(s.p1.x - originX, s.p1.y - originY);
             }
             dst[i] = s;
         }
     }
 
-    // Reuse pooled platter views across guide updates to eliminate per-cycle view/layer churn.
-    NSUInteger activePlatterCount = 0;
+    Class glassCls = NSClassFromString(@"NSGlassEffectView");
+    NSMutableSet<NSString *> *activeKeys = [NSMutableSet set];
+    NSMutableArray<NSView *> *orderedPlatters = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *platterFramesOut = [NSMutableArray array];
+    NSUInteger activeInkPlatterCount = 0;
+    BOOL anyUsesGlassEffect = (glassCls != Nil);
+
     for (NSUInteger idx = 0; idx < platterSpecs.count; idx++) {
         NSDictionary *ps = platterSpecs[idx];
+        NSString *platterKey = ps[@"id"];
+        [activeKeys addObject:platterKey];
         BOOL isInkPlatter = [ps[@"isInkPlatter"] boolValue];
         NSString *label = ps[@"label"];
-        NSString *symName = ps[@"symbol"] ?: @"hand.tap.fill";
-        CGFloat cardLeft = [ps[@"x"] doubleValue] - topLeftBounds.origin.x;
-        CGFloat cardTop = [ps[@"y"] doubleValue] - topLeftBounds.origin.y;
+        CGFloat cardScreenX = [ps[@"x"] doubleValue];
+        CGFloat cardScreenY = [ps[@"y"] doubleValue];
         CGFloat pw = [ps[@"w"] doubleValue];
         CGFloat ph = [ps[@"h"] doubleValue];
-        CGFloat anchorLeft = isInkPlatter ? ([ps[@"anchorX"] doubleValue] - topLeftBounds.origin.x) : cardLeft;
-        CGFloat anchorTop = isInkPlatter ? ([ps[@"anchorY"] doubleValue] - topLeftBounds.origin.y) : cardTop;
-        CGFloat minLocalX = fmin(cardLeft, anchorLeft - 6.0);
-        CGFloat minLocalY = fmin(cardTop, anchorTop - 6.0);
-        CGFloat maxLocalX = fmax(cardLeft + pw, anchorLeft + 6.0);
-        CGFloat maxLocalY = fmax(cardTop + ph, anchorTop + 6.0);
-        CGFloat shadowPad = 14.0;
+        CGFloat ringScreenX = isInkPlatter ? [ps[@"ringX"] doubleValue] : cardScreenX;
+        CGFloat ringScreenY = isInkPlatter ? [ps[@"ringY"] doubleValue] : cardScreenY;
+
+        CGFloat cardLeft = cardScreenX - topLeftBounds.origin.x;
+        CGFloat cardTop = cardScreenY - topLeftBounds.origin.y;
+        CGFloat ringLeft = ringScreenX - topLeftBounds.origin.x;
+        CGFloat ringTop = ringScreenY - topLeftBounds.origin.y;
+
+        CGFloat minLocalX = isInkPlatter ? fmin(cardLeft, ringLeft - 7.0) : cardLeft;
+        CGFloat minLocalY = isInkPlatter ? fmin(cardTop - 6.0, ringTop - 7.0) : cardTop;
+        CGFloat maxLocalX = isInkPlatter ? fmax(cardLeft + pw + 8.0, ringLeft + 7.0) : (cardLeft + pw);
+        CGFloat maxLocalY = isInkPlatter ? fmax(cardTop + ph, ringTop + 7.0) : (cardTop + ph);
+        CGFloat shadowPad = 12.0;
         CGFloat wrapW = (maxLocalX - minLocalX) + shadowPad * 2.0;
         CGFloat wrapH = (maxLocalY - minLocalY) + shadowPad * 2.0;
         NSRect wrapRect = NSMakeRect(
@@ -4954,195 +5523,316 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         );
         CGFloat cardLocalX = shadowPad + (cardLeft - minLocalX);
         CGFloat cardLocalY = wrapH - shadowPad - (cardTop - minLocalY) - ph;
-        CGFloat dotLocalX = shadowPad + (anchorLeft - minLocalX) - 4.5;
-        CGFloat dotLocalY = wrapH - shadowPad - (anchorTop - minLocalY) - 4.5;
+        CGFloat ringLocalX = shadowPad + (ringLeft - minLocalX);
+        CGFloat ringLocalY = wrapH - shadowPad - (ringTop - minLocalY);
 
-        NSColor *iconTint = dark
-            ? [NSColor colorWithRed:0.42 green:0.78 blue:1.0 alpha:1.0]
-            : [NSColor colorWithRed:0.10 green:0.46 blue:0.92 alpha:1.0];
-
-        KlausGuidePlatterView *platterWrap = (idx < self.guidePlatterViews.count)
-            ? (KlausGuidePlatterView *)self.guidePlatterViews[idx]
-            : nil;
-        CALayer *cardLayer = nil;
-        CALayer *dotLayer = nil;
-        KlausSymbolBadgeView *badge = nil;
-        CATextLayer *tf = nil;
-        if (!platterWrap) {
+        KlausGuidePlatterView *platterWrap = self.guidePlattersById[platterKey];
+        BOOL isNewPlatter = (platterWrap == nil || platterWrap.isInkPlatter != isInkPlatter);
+        if (isNewPlatter) {
+            if (platterWrap) [platterWrap removeFromSuperview];
             platterWrap = [[KlausGuidePlatterView alloc] initWithFrame:wrapRect];
             platterWrap.wantsLayer = YES;
             platterWrap.layer.masksToBounds = NO;
-
-            dotLayer = [CALayer layer];
-            dotLayer.frame = CGRectMake(dotLocalX, dotLocalY, 9.0, 9.0);
-            dotLayer.cornerRadius = 4.5;
-            dotLayer.borderWidth = 1.5;
-            [platterWrap.layer addSublayer:dotLayer];
-
-            cardLayer = [CALayer layer];
-            cardLayer.frame = CGRectMake(cardLocalX, cardLocalY, pw, ph);
-            cardLayer.cornerRadius = 14.0;
-            cardLayer.masksToBounds = NO;
-            cardLayer.borderWidth = 1.0;
-            [platterWrap.layer addSublayer:cardLayer];
-
-            badge = [[KlausSymbolBadgeView alloc] initWithFrame:NSMakeRect(cardLocalX + 10, cardLocalY + 7, 18, 18)];
-            [platterWrap addSubview:badge];
-
-            tf = KlausMakeStatusTextLayer(CGRectMake(32, 6, pw - 40.0, 20));
-            tf.font = (__bridge CFTypeRef)KlausTitleFont();
-            tf.fontSize = 13.0;
-            [cardLayer addSublayer:tf];
-
-            platterWrap.cardLayer = cardLayer;
-            platterWrap.dotLayer = dotLayer;
-            platterWrap.badgeView = badge;
-            platterWrap.titleLayer = tf;
+            platterWrap.platterKey = platterKey;
+            platterWrap.isInkPlatter = isInkPlatter;
             [self.guideInkView addSubview:platterWrap];
-            [self.guidePlatterViews addObject:platterWrap];
+            self.guidePlattersById[platterKey] = platterWrap;
         } else {
-            platterWrap.frame = wrapRect;
             platterWrap.hidden = NO;
-            cardLayer = platterWrap.cardLayer;
-            dotLayer = platterWrap.dotLayer;
-            badge = platterWrap.badgeView;
-            tf = platterWrap.titleLayer;
+            if (allowAnimate && (fabs(platterWrap.frame.origin.x - wrapRect.origin.x) > 1.0 || fabs(platterWrap.frame.origin.y - wrapRect.origin.y) > 1.0)) {
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                    ctx.duration = 0.22;
+                    ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f];
+                    [platterWrap.animator setFrame:wrapRect];
+                } completionHandler:nil];
+            } else {
+                platterWrap.frame = wrapRect;
+            }
+        }
+        platterWrap.darkTheme = dark;
+        if (hasExplicitTheme) {
+            platterWrap.appearance = [NSAppearance appearanceNamed:(dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+        } else {
+            platterWrap.appearance = nil;
         }
 
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        cardLayer.frame = CGRectMake(cardLocalX, cardLocalY, pw, ph);
         if (isInkPlatter) {
-            badge.hidden = YES;
+            activeInkPlatterCount++;
             NSString *bgMode = ps[@"backgroundMode"] ?: @"system";
+            BOOL hasBg = ![bgMode isEqualToString:@"off"];
             CGFloat fontSize = [ps[@"fontSize"] doubleValue];
+            CGFloat lineSpace = [ps[@"lineSpace"] doubleValue];
             CGFloat hPad = [ps[@"hPad"] doubleValue];
             CGFloat vPad = [ps[@"vPad"] doubleValue];
             CGFloat textW = [ps[@"textW"] doubleValue];
             CGFloat textH = [ps[@"textH"] doubleValue];
-            NSFont *inkFont = [NSFont systemFontOfSize:fontSize weight:NSFontWeightMedium];
+            NSFont *inkFont = [NSFont systemFontOfSize:fontSize weight:NSFontWeightRegular];
+
             BOOL hasCustomText = [ps[@"textColor"] isKindOfClass:NSString.class];
             simd_float4 customTextRgba = ParseHexColor(ps[@"textColor"], simd_make_float4(-1, -1, -1, -1));
-            NSColor *resolvedTextColor = (hasCustomText && customTextRgba.x >= 0.0f)
-                ? [NSColor colorWithRed:customTextRgba.x green:customTextRgba.y blue:customTextRgba.z alpha:fmax(0.25, customTextRgba.w)]
+            NSColor *customTextColor = (hasCustomText && customTextRgba.x >= 0.0f)
+                ? [NSColor colorWithSRGBRed:customTextRgba.x green:customTextRgba.y blue:customTextRgba.z alpha:fmax(0.30, customTextRgba.w)]
                 : nil;
-            NSColor *dotFill = [NSColor colorWithRed:0.15 green:0.54 blue:0.98 alpha:0.96];
 
-            if ([bgMode isEqualToString:@"off"]) {
-                cardLayer.backgroundColor = [NSColor clearColor].CGColor;
-                cardLayer.borderWidth = 0.0;
-                cardLayer.borderColor = [NSColor clearColor].CGColor;
-                cardLayer.shadowOpacity = 0.0f;
-                cardLayer.shadowPath = NULL;
-                if (!resolvedTextColor) {
-                    resolvedTextColor = dark
-                        ? [NSColor colorWithWhite:0.98 alpha:1.0]
-                        : [NSColor colorWithWhite:0.08 alpha:1.0];
-                }
-                dotFill = resolvedTextColor;
-                tf.shadowColor = (dark ? [NSColor blackColor] : [NSColor whiteColor]).CGColor;
-                tf.shadowOpacity = 0.72f;
-                tf.shadowRadius = 2.5;
-                tf.shadowOffset = CGSizeMake(0.0, -1.0);
-            } else if ([bgMode isEqualToString:@"color"] && [ps[@"backgroundColor"] isKindOfClass:NSString.class]) {
-                simd_float4 bgRgba = ParseHexColor(ps[@"backgroundColor"], simd_make_float4(0.12f, 0.14f, 0.20f, 0.94f));
-                CGFloat alpha = fmax(0.88, bgRgba.w);
-                cardLayer.backgroundColor = [NSColor colorWithRed:bgRgba.x green:bgRgba.y blue:bgRgba.z alpha:alpha].CGColor;
-                CGFloat lum = 0.2126 * bgRgba.x + 0.7152 * bgRgba.y + 0.0722 * bgRgba.z;
-                cardLayer.borderWidth = 1.0;
-                cardLayer.borderColor = (lum > 0.58
-                    ? [NSColor colorWithWhite:0.0 alpha:0.14]
-                    : [NSColor colorWithWhite:1.0 alpha:0.24]).CGColor;
-                cardLayer.shadowColor = [NSColor blackColor].CGColor;
-                cardLayer.shadowOpacity = 0.34f;
-                cardLayer.shadowRadius = 9.0;
-                cardLayer.shadowOffset = CGSizeMake(0.0, -3.0);
-                CGPathRef sp = CGPathCreateWithRoundedRect(CGRectMake(0, 0, pw, ph), 14.0, 14.0, NULL);
-                cardLayer.shadowPath = sp;
-                CGPathRelease(sp);
-                if (!resolvedTextColor) {
-                    resolvedTextColor = lum > 0.58
-                        ? [NSColor colorWithWhite:0.08 alpha:1.0]
-                        : [NSColor colorWithWhite:0.98 alpha:1.0];
-                }
-                dotFill = [NSColor colorWithRed:bgRgba.x green:bgRgba.y blue:bgRgba.z alpha:0.98];
-                tf.shadowOpacity = 0.0f;
-            } else {
-                cardLayer.backgroundColor = (dark
-                    ? [NSColor colorWithRed:0.09 green:0.11 blue:0.15 alpha:0.92]
-                    : [NSColor colorWithRed:0.98 green:0.99 blue:1.0 alpha:0.94]).CGColor;
-                cardLayer.borderWidth = 1.0;
-                cardLayer.borderColor = (dark
-                    ? [NSColor colorWithWhite:1.0 alpha:0.22]
-                    : [NSColor colorWithRed:0.15 green:0.24 blue:0.38 alpha:0.18]).CGColor;
-                cardLayer.shadowColor = [NSColor blackColor].CGColor;
-                cardLayer.shadowOpacity = dark ? 0.48f : 0.20f;
-                cardLayer.shadowRadius = 9.0;
-                cardLayer.shadowOffset = CGSizeMake(0.0, -3.0);
-                CGPathRef sp = CGPathCreateWithRoundedRect(CGRectMake(0, 0, pw, ph), 14.0, 14.0, NULL);
-                cardLayer.shadowPath = sp;
-                CGPathRelease(sp);
-                if (!resolvedTextColor) {
-                    resolvedTextColor = dark
-                        ? [NSColor colorWithWhite:0.97 alpha:1.0]
-                        : [NSColor colorWithWhite:0.10 alpha:1.0];
-                }
-                tf.shadowOpacity = 0.0f;
+            NSColor *tintColor = nil;
+            if ([bgMode isEqualToString:@"color"] && [ps[@"backgroundColor"] isKindOfClass:NSString.class]) {
+                simd_float4 bgRgba = ParseHexColor(ps[@"backgroundColor"], simd_make_float4(0.18f, 0.36f, 0.88f, 1.0f));
+                tintColor = [NSColor colorWithSRGBRed:bgRgba.x green:bgRgba.y blue:bgRgba.z alpha:0.44];
             }
 
-            dotLayer.hidden = NO;
-            dotLayer.frame = CGRectMake(dotLocalX, dotLocalY, 9.0, 9.0);
-            dotLayer.backgroundColor = dotFill.CGColor;
-            dotLayer.borderColor = (dark
-                ? [NSColor colorWithWhite:1.0 alpha:0.85]
-                : [NSColor colorWithWhite:1.0 alpha:0.95]).CGColor;
-            dotLayer.shadowColor = [NSColor blackColor].CGColor;
-            dotLayer.shadowOpacity = 0.30f;
-            dotLayer.shadowRadius = 3.0;
-            dotLayer.shadowOffset = CGSizeMake(0.0, -1.0);
+            NSColor *effectiveTextColor = customTextColor;
+            NSShadow *textShadow = nil;
+            if (!hasBg) {
+                if (!effectiveTextColor) {
+                    effectiveTextColor = dark
+                        ? [NSColor colorWithWhite:0.98 alpha:1.0]
+                        : [NSColor colorWithWhite:0.10 alpha:1.0];
+                }
+                textShadow = [[NSShadow alloc] init];
+                textShadow.shadowBlurRadius = 3.0;
+                textShadow.shadowOffset = NSMakeSize(0.0, -0.5);
+                textShadow.shadowColor = dark
+                    ? [NSColor colorWithWhite:0.0 alpha:0.72]
+                    : [NSColor colorWithWhite:1.0 alpha:0.85];
+            } else if (!effectiveTextColor) {
+                effectiveTextColor = [NSColor labelColor];
+            }
 
-            tf.font = (__bridge CFTypeRef)inkFont;
-            tf.fontSize = fontSize;
-            tf.wrapped = YES;
-            tf.truncationMode = kCATruncationEnd;
-            tf.string = label;
-            tf.foregroundColor = resolvedTextColor.CGColor;
-            tf.frame = CGRectMake(hPad, vPad, textW, textH);
+            NSColor *ringStrokeColor = customTextColor
+                ?: (tintColor ? [tintColor colorWithAlphaComponent:0.96] : [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.96]);
+
+            NSRect cardLocalRect = NSMakeRect(cardLocalX, cardLocalY, pw, ph);
+            platterWrap.cardLocalRect = cardLocalRect;
+            platterWrap.textLocalRect = NSMakeRect(hPad, vPad, textW, textH);
+            platterWrap.ringLocalCenter = NSMakePoint(ringLocalX, ringLocalY);
+            platterWrap.backgroundMode = bgMode;
+            platterWrap.customTintColor = tintColor;
+            platterWrap.resolvedTextColor = effectiveTextColor;
+
+            // 1. Native NSGlassEffectView (or NSVisualEffectView fallback)
+            if (hasBg) {
+                if (!platterWrap.glassView) {
+                    if (glassCls) {
+                        NSView *gv = [[glassCls alloc] initWithFrame:cardLocalRect];
+                        KlausVibrantContentView *ch = [[KlausVibrantContentView alloc] initWithFrame:NSMakeRect(0, 0, cardLocalRect.size.width, cardLocalRect.size.height)];
+                        ch.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                        @try {
+                            if ([gv respondsToSelector:@selector(setContentView:)]) {
+                                [gv setValue:ch forKey:@"contentView"];
+                            } else {
+                                [gv addSubview:ch];
+                            }
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                            [gv addSubview:ch];
+                        }
+                        platterWrap.glassView = gv;
+                        platterWrap.glassContentHost = ch;
+                        platterWrap.usesGlassEffect = YES;
+                        anyUsesGlassEffect = YES;
+                    } else {
+                        NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:cardLocalRect];
+                        vev.material = NSVisualEffectMaterialHUDWindow;
+                        vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+                        vev.state = NSVisualEffectStateActive;
+                        vev.wantsLayer = YES;
+                        vev.layer.cornerRadius = 12.0;
+                        vev.layer.masksToBounds = YES;
+                        platterWrap.glassView = vev;
+                        platterWrap.usesGlassEffect = NO;
+                    }
+                    [platterWrap addSubview:platterWrap.glassView];
+                }
+                platterWrap.glassView.frame = cardLocalRect;
+                if (platterWrap.glassContentHost) {
+                    platterWrap.glassContentHost.frame = NSMakeRect(0, 0, cardLocalRect.size.width, cardLocalRect.size.height);
+                }
+                platterWrap.glassView.hidden = NO;
+                if (platterWrap.usesGlassEffect) {
+                    @try {
+                        if ([platterWrap.glassView respondsToSelector:@selector(setStyle:)]) {
+                            [platterWrap.glassView setValue:@(0) forKey:@"style"];
+                        }
+                        if ([platterWrap.glassView respondsToSelector:@selector(setCornerRadius:)]) {
+                            [platterWrap.glassView setValue:@(12.0) forKey:@"cornerRadius"];
+                        }
+                        if ([platterWrap.glassView respondsToSelector:@selector(setTintColor:)]) {
+                            [platterWrap.glassView setValue:tintColor forKey:@"tintColor"];
+                        }
+                    } @catch (NSException *ex) { (void)ex; }
+                } else if ([platterWrap.glassView isKindOfClass:NSVisualEffectView.class]) {
+                    NSVisualEffectView *vev = (NSVisualEffectView *)platterWrap.glassView;
+                    vev.maskImage = KlausRoundedMaskImage(cardLocalRect.size, 12.0);
+                    vev.layer.backgroundColor = tintColor ? tintColor.CGColor : [NSColor clearColor].CGColor;
+                }
+            } else if (platterWrap.glassView) {
+                platterWrap.glassView.hidden = YES;
+            }
+
+            // 2. Lightweight attributed text view supporting word wrap + inline [[sf:...]] attachments without NSTextFieldCell overhead
+            if (!platterWrap.textView) {
+                KlausAttributedTextView *tv = [[KlausAttributedTextView alloc] initWithFrame:NSMakeRect(hPad, vPad, textW, textH)];
+                platterWrap.textView = tv;
+            }
+            NSView *textHost = platterWrap;
+            BOOL vibrantText = NO;
+            if (hasBg && platterWrap.glassView) {
+                textHost = platterWrap.glassContentHost ?: platterWrap.glassView;
+                vibrantText = !hasCustomText && [bgMode isEqualToString:@"system"];
+            }
+            if (platterWrap.textView.vibrantContent != vibrantText) {
+                platterWrap.textView.vibrantContent = vibrantText;
+            }
+            if (platterWrap.textView.superview != textHost) {
+                [platterWrap.textView removeFromSuperview];
+                [textHost addSubview:platterWrap.textView];
+            }
+            platterWrap.textView.frame = (textHost == platterWrap)
+                ? NSMakeRect(cardLocalX + hPad, cardLocalY + vPad, textW, textH)
+                : NSMakeRect(hPad, vPad, textW, textH);
+            NSAttributedString *attrText = KlausBuildPlatterAttributedString(label, inkFont, effectiveTextColor, lineSpace, textShadow);
+            platterWrap.attributedLabel = attrText;
+            platterWrap.textView.attributedText = attrText;
+
+            // 3. Hollow 2.0pt stroked anchor ring outside top-left of the platter
+            if (!platterWrap.ringLayer) {
+                CAShapeLayer *ring = [CAShapeLayer layer];
+                ring.fillColor = [NSColor clearColor].CGColor;
+                ring.lineWidth = 2.0;
+                [platterWrap.layer addSublayer:ring];
+                platterWrap.ringLayer = ring;
+            }
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            CGPathRef ringPath = CGPathCreateWithEllipseInRect(CGRectMake(ringLocalX - 4.5, ringLocalY - 4.5, 9.0, 9.0), NULL);
+            platterWrap.ringLayer.path = ringPath;
+            CGPathRelease(ringPath);
+            platterWrap.ringLayer.fillColor = [NSColor clearColor].CGColor;
+            platterWrap.ringLayer.strokeColor = ringStrokeColor.CGColor;
+            platterWrap.ringLayer.lineWidth = 2.0;
+            platterWrap.ringLayer.hidden = NO;
+            [CATransaction commit];
+
+            // 4. Hover-revealed close button on top-right 45-degree corner arc (lazily constructed on first hover)
+            const CGFloat closeD = 18.0;
+            const CGFloat arcInset = 12.0 * 0.2928932;
+            CGFloat closeCenterX = NSMaxX(cardLocalRect) - arcInset;
+            CGFloat closeCenterY = NSMaxY(cardLocalRect) - arcInset;
+            NSRect closeRect = NSMakeRect(round(closeCenterX - closeD * 0.5), round(closeCenterY - closeD * 0.5), closeD, closeD);
+            platterWrap.closeLocalRect = closeRect;
+            __weak KlausOverlayManager *weakSelf = self;
+            NSString *capturedKey = [platterKey copy];
+            platterWrap.onClosePressed = ^{
+                [weakSelf dismissGuidePlatterWithKey:capturedKey];
+            };
+            if (platterWrap.closeButton) {
+                platterWrap.closeButton.frame = closeRect;
+                platterWrap.closeButton.onPress = platterWrap.onClosePressed;
+                [platterWrap.closeButton applyDarkTheme:dark];
+            }
+
+            // Record top-left screen geometry for hover hit-testing and automated overlap verification
+            CGRect cardTopLeft = CGRectMake(cardScreenX, cardScreenY, pw, ph);
+            CGRect unionTopLeft = [ps[@"unionRect"] isKindOfClass:NSValue.class]
+                ? NSRectToCGRect([ps[@"unionRect"] rectValue])
+                : CGRectUnion(cardTopLeft, CGRectMake(ringScreenX - 6.0, ringScreenY - 6.0, 12.0, 12.0));
+            CGFloat closeTopLeftX = (cardScreenX + pw - arcInset) - closeD * 0.5;
+            CGFloat closeTopLeftY = (cardScreenY + arcInset) - closeD * 0.5;
+            platterWrap.cardScreenTopLeft = cardTopLeft;
+            platterWrap.unionScreenTopLeft = unionTopLeft;
+            platterWrap.closeScreenTopLeft = CGRectMake(closeTopLeftX, closeTopLeftY, closeD, closeD);
+            platterWrap.ringScreenTopLeft = CGPointMake(ringScreenX, ringScreenY);
+
+            if (isNewPlatter && allowAnimate) {
+                CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+                fade.fromValue = @0.0;
+                fade.toValue = @1.0;
+                fade.duration = 0.18;
+                fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+                [platterWrap.layer addAnimation:fade forKey:@"platterAppear"];
+            }
+
+            [platterFramesOut addObject:@{
+                @"id": platterKey,
+                @"cardX": @(cardScreenX),
+                @"cardY": @(cardScreenY),
+                @"cardWidth": @(pw),
+                @"cardHeight": @(ph),
+                @"ringX": @(ringScreenX),
+                @"ringY": @(ringScreenY),
+                @"ringRadius": @4.5,
+                @"unionX": @(unionTopLeft.origin.x),
+                @"unionY": @(unionTopLeft.origin.y),
+                @"unionWidth": @(unionTopLeft.size.width),
+                @"unionHeight": @(unionTopLeft.size.height),
+                @"fontSize": @(fontSize),
+                @"usesGlassEffect": platterWrap.usesGlassEffect ? @YES : @NO,
+            }];
         } else {
-            dotLayer.hidden = YES;
-            badge.hidden = NO;
-            badge.frame = NSMakeRect(cardLocalX + 10, cardLocalY + 7, 18, 18);
-            cardLayer.borderWidth = 1.0;
-            cardLayer.backgroundColor = (dark
+            NSString *symName = ps[@"symbol"] ?: @"hand.tap.fill";
+            NSColor *iconTint = dark
+                ? [NSColor colorWithRed:0.42 green:0.78 blue:1.0 alpha:1.0]
+                : [NSColor colorWithRed:0.10 green:0.46 blue:0.92 alpha:1.0];
+            if (!platterWrap.cardLayer) {
+                CALayer *cardLayer = [CALayer layer];
+                cardLayer.cornerRadius = 14.0;
+                cardLayer.masksToBounds = NO;
+                cardLayer.borderWidth = 1.0;
+                [platterWrap.layer addSublayer:cardLayer];
+                KlausSymbolBadgeView *badge = [[KlausSymbolBadgeView alloc] initWithFrame:NSMakeRect(cardLocalX + 10, cardLocalY + 7, 18, 18)];
+                [platterWrap addSubview:badge];
+                CATextLayer *tf = KlausMakeStatusTextLayer(CGRectMake(32, 6, pw - 40.0, 20));
+                tf.font = (__bridge CFTypeRef)KlausTitleFont();
+                tf.fontSize = 13.0;
+                [cardLayer addSublayer:tf];
+                platterWrap.cardLayer = cardLayer;
+                platterWrap.badgeView = badge;
+                platterWrap.titleLayer = tf;
+            }
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            platterWrap.cardLayer.frame = CGRectMake(cardLocalX, cardLocalY, pw, ph);
+            platterWrap.badgeView.hidden = NO;
+            platterWrap.badgeView.frame = NSMakeRect(cardLocalX + 10, cardLocalY + 7, 18, 18);
+            platterWrap.cardLayer.borderWidth = 1.0;
+            platterWrap.cardLayer.backgroundColor = (dark
                 ? [NSColor colorWithRed:0.10 green:0.12 blue:0.17 alpha:0.84]
                 : [NSColor colorWithRed:0.98 green:0.99 blue:1.0 alpha:0.88]).CGColor;
-            cardLayer.borderColor = (dark
+            platterWrap.cardLayer.borderColor = (dark
                 ? [NSColor colorWithWhite:1.0 alpha:0.24]
                 : [NSColor colorWithRed:0.15 green:0.24 blue:0.38 alpha:0.20]).CGColor;
-            cardLayer.shadowColor = [NSColor blackColor].CGColor;
-            cardLayer.shadowOpacity = dark ? 0.45f : 0.18f;
-            cardLayer.shadowRadius = 7.0;
-            cardLayer.shadowOffset = CGSizeMake(0.0, -3.0);
+            platterWrap.cardLayer.shadowColor = [NSColor blackColor].CGColor;
+            platterWrap.cardLayer.shadowOpacity = dark ? 0.45f : 0.18f;
+            platterWrap.cardLayer.shadowRadius = 7.0;
+            platterWrap.cardLayer.shadowOffset = CGSizeMake(0.0, -3.0);
             CGPathRef sp = CGPathCreateWithRoundedRect(CGRectMake(0, 0, pw, ph), 14.0, 14.0, NULL);
-            cardLayer.shadowPath = sp;
+            platterWrap.cardLayer.shadowPath = sp;
             CGPathRelease(sp);
-            tf.font = (__bridge CFTypeRef)KlausTitleFont();
-            tf.fontSize = 13.0;
-            tf.wrapped = NO;
-            tf.shadowOpacity = 0.0f;
-            tf.string = label;
-            tf.foregroundColor = (dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0]).CGColor;
-            tf.frame = CGRectMake(32, 6, pw - 40.0, 20);
-            badge.symbolName = symName;
-            badge.tintColor = iconTint;
+            platterWrap.titleLayer.font = (__bridge CFTypeRef)KlausTitleFont();
+            platterWrap.titleLayer.fontSize = 13.0;
+            platterWrap.titleLayer.wrapped = NO;
+            platterWrap.titleLayer.shadowOpacity = 0.0f;
+            platterWrap.titleLayer.string = label;
+            platterWrap.titleLayer.foregroundColor = (dark ? [NSColor colorWithWhite:0.96 alpha:1.0] : [NSColor colorWithWhite:0.12 alpha:1.0]).CGColor;
+            platterWrap.titleLayer.frame = CGRectMake(32, 6, pw - 40.0, 20);
+            platterWrap.badgeView.symbolName = symName;
+            platterWrap.badgeView.tintColor = iconTint;
+            [CATransaction commit];
         }
-        [CATransaction commit];
 
-        activePlatterCount++;
+        [orderedPlatters addObject:platterWrap];
     }
-    for (NSUInteger idx = activePlatterCount; idx < self.guidePlatterViews.count; idx++) {
-        self.guidePlatterViews[idx].hidden = YES;
+
+    // Remove stale platters that are no longer present in the current active set.
+    NSArray<NSString *> *existingKeys = [self.guidePlattersById.allKeys copy];
+    for (NSString *k in existingKeys) {
+        if (![activeKeys containsObject:k]) {
+            KlausGuidePlatterView *stale = self.guidePlattersById[k];
+            [self.guidePlattersById removeObjectForKey:k];
+            [stale removeFromSuperview];
+        }
     }
+    [self.guidePlatterViews setArray:orderedPlatters];
 
     self.guideInkView.segmentsBuffer = segData;
     self.guideInkView.segmentCount = segCount;
@@ -5151,6 +5841,11 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
 
     KlausShowOverlayPanel(self.guidePanel, YES);
     self.guideActive = YES;
+    if (activeInkPlatterCount > 0) {
+        [self ensureGuideHoverMonitors];
+    } else {
+        [self stopGuideHoverMonitors];
+    }
     [self.guideInkView drawNow];
     [self updateDisplayLinkState];
 
@@ -5159,7 +5854,9 @@ static CGFloat KlausReceiptBodyHeight(NSString *text, NSFont *font, CGFloat widt
         @"visible": @YES,
         @"windowNumber": @(self.guidePanel.windowNumber),
         @"segmentCount": @(segCount),
-        @"platterCount": @(activePlatterCount),
+        @"platterCount": @(orderedPlatters.count),
+        @"usesGlassEffect": anyUsesGlassEffect ? @YES : @NO,
+        @"platterFrames": platterFramesOut,
         @"boundsWidth": @(topLeftBounds.size.width),
         @"boundsHeight": @(topLeftBounds.size.height),
         @"sharingNone": (self.guidePanel.sharingType == NSWindowSharingNone) ? @YES : @NO,
@@ -5496,7 +6193,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         self.pointerActive = NO;
     }
     if (self.guideActive || self.guidePanel) {
-        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
+        [self clearGuidePlattersAndMonitors];
         [self.guideInkView destroyDrawableBacking];
         KlausHideOverlayPanel(self.guidePanel);
         self.guideActive = NO;
@@ -5513,8 +6210,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
     self.islandPublicGlassView = nil;
     // Permission onboarding owns the screen until dismissed. Drop hidden labels
     // and retire their backing stores while retaining the reusable panels.
-    for (NSView *platter in self.guidePlatterViews) [platter removeFromSuperview];
-    [self.guidePlatterViews removeAllObjects];
+    [self clearGuidePlattersAndMonitors];
     [self.islandPanel orderOut:nil];
     [self.pointerPanel orderOut:nil];
     [self.guidePanel orderOut:nil];
@@ -5847,10 +6543,10 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
                 if (sub == metalSubView || sub.hidden) continue;
                 NSRect sf = sub.frame;
                 CGContextRef cgCtx = NSGraphicsContext.currentContext.CGContext;
-                if (cgCtx && sub.layer && [sub isKindOfClass:KlausGuidePlatterView.class]) {
+                if (cgCtx && [sub isKindOfClass:KlausGuidePlatterView.class]) {
                     CGContextSaveGState(cgCtx);
                     CGContextTranslateCTM(cgCtx, sf.origin.x, sf.origin.y);
-                    [sub.layer renderInContext:cgCtx];
+                    [(KlausGuidePlatterView *)sub renderOffscreenSnapshotInContext:cgCtx];
                     CGContextRestoreGState(cgCtx);
                 } else {
                     NSBitmapImageRep *subRep = [sub bitmapImageRepForCachingDisplayInRect:sub.bounds];
@@ -6044,7 +6740,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
             [self.guideInkView.gpuSegmentBuffer setPurgeableState:MTLPurgeableStateEmpty];
             self.guideInkView.gpuSegmentBuffer = nil;
         }
-        for (NSView *v in self.guidePlatterViews) v.hidden = YES;
+        [self clearGuidePlattersAndMonitors];
         [self.guideInkView releaseDrawableBacking];
         if (self.guidePanel) {
             [self.guidePanel setFrame:NSMakeRect(0, 0, 1, 1) display:NO];
@@ -6150,6 +6846,7 @@ static const CGFloat kKlausDialogShadowPad = 16.0;
         [NSEvent removeMonitor:self.confirmKeyMonitor];
         self.confirmKeyMonitor = nil;
     }
+    [self stopGuideHoverMonitors];
     [self.islandHaloView destroyDrawableBacking];
     [self.pointerView destroyDrawableBacking];
     [self.guideInkView destroyDrawableBacking];
