@@ -7,7 +7,7 @@
 // reason behind "Branch creation failed and its incomplete thread could not
 // be removed".
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -15,6 +15,7 @@ import { EventEmitter } from 'node:events';
 import { assertEqual, Harness } from './harness';
 import { HostState } from '../main/services/host-state';
 import { SessionService, type EngineAttacherLike, type EngineClientLike } from '../main/sessions/service';
+import { cleanupOrphanColdSegments, removeSessionSidecars } from '../main/sessions/cleanup';
 import { kvSet } from '../main/services/settings';
 import type { Json } from '../main/ipc/contract';
 import { FakeEngineQueue } from './engine-queue-fixture';
@@ -128,6 +129,73 @@ h.test('cleanup that settles on retry removes the endpoint and still surfaces th
   assertEqual(await forkFailureMessage(service), CUT_ERROR, 'the original failure wins over the transient cleanup error');
   assertEqual(client.sent('session/deleteSession').length, 2, 'the bounded retry removed the endpoint');
   assertEqual(logs.some(entry => entry.kind === 'session-fork-cleanup-deferred'), false, 'nothing is deferred once the retry succeeded');
+});
+
+h.test('removeSessionSidecars deletes target sessions/.segments/<id> while preserving sibling cold segments and shared CAS media', async () => {
+  const root = byoRoot();
+  const targetSeg = join(root, 'sessions', '.segments', 'deleted-chat');
+  const siblingSeg = join(root, 'sessions', '.segments', 'kept-chat');
+  const sharedCas = join(root, 'media', 'cas');
+  mkdirSync(targetSeg, { recursive: true });
+  mkdirSync(siblingSeg, { recursive: true });
+  mkdirSync(sharedCas, { recursive: true });
+  writeFileSync(join(targetSeg, 'seg-000001-aaaa.jsonl.zst'), 'cold-target');
+  writeFileSync(join(siblingSeg, 'seg-000001-bbbb.jsonl.zst'), 'cold-kept');
+  writeFileSync(join(sharedCas, 'shared.cas.zst'), 'shared-cas-payload');
+
+  await removeSessionSidecars(root, 'deleted-chat');
+  assertEqual(existsSync(targetSeg), false, 'deleted conversation cold segments are removed');
+  assertEqual(existsSync(siblingSeg), true, 'sibling conversation cold segments remain intact');
+  assertEqual(existsSync(join(sharedCas, 'shared.cas.zst')), true, 'shared CAS objects remain intact');
+});
+
+h.test('cleanupOrphanColdSegments reclaims aged orphan segment directories while protecting active, archived, locked, staged, and fresh entries', async () => {
+  const root = byoRoot();
+  const sessionsDir = join(root, 'sessions');
+  const archivedDir = join(sessionsDir, 'archived');
+  const segmentsDir = join(sessionsDir, '.segments');
+  mkdirSync(archivedDir, { recursive: true });
+  mkdirSync(segmentsDir, { recursive: true });
+
+  writeFileSync(join(sessionsDir, '100-live-file.jsonl'), '{}');
+  writeFileSync(join(archivedDir, '200-arch-file.jsonl.zst'), '{}');
+  writeFileSync(join(sessionsDir, '300-locked-only.jsonl.lock'), '');
+
+  const nowMs = 1_750_000_000_000;
+  const oldTime = (nowMs - 120_000) / 1000;
+  const freshTime = (nowMs - 5_000) / 1000;
+
+  for (const name of ['live-file', 'arch-file', 'locked-only', 'active-in-mem', '.import-staging', 'orphan-old']) {
+    const dir = join(segmentsDir, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'manifest.json'), '{}');
+    utimesSync(dir, oldTime, oldTime);
+  }
+  const freshOrphanDir = join(segmentsDir, 'orphan-fresh');
+  mkdirSync(freshOrphanDir, { recursive: true });
+  writeFileSync(join(freshOrphanDir, 'manifest.json'), '{}');
+  utimesSync(freshOrphanDir, freshTime, freshTime);
+
+  const sharedCas = join(root, 'media', 'cas', 'keep.blob.zst');
+  mkdirSync(join(root, 'media', 'cas'), { recursive: true });
+  writeFileSync(sharedCas, 'blob');
+
+  const report = await cleanupOrphanColdSegments(root, {
+    activeSessionIds: new Set(['active-in-mem']),
+    minAgeMs: 60_000,
+    nowMs,
+  });
+
+  assertEqual(report.removed, 1, 'only the aged unreferenced orphan segment directory is removed');
+  assertEqual(report.removedIds.join(','), 'orphan-old', 'removedIds identifies orphan-old');
+  assertEqual(existsSync(join(segmentsDir, 'orphan-old')), false, 'aged orphan directory removed');
+  assertEqual(existsSync(join(segmentsDir, 'live-file')), true, 'active rollout cold segments preserved');
+  assertEqual(existsSync(join(segmentsDir, 'arch-file')), true, 'archived rollout cold segments preserved');
+  assertEqual(existsSync(join(segmentsDir, 'locked-only')), true, 'locked rollout cold segments preserved');
+  assertEqual(existsSync(join(segmentsDir, 'active-in-mem')), true, 'activeSessionIds cold segments preserved');
+  assertEqual(existsSync(join(segmentsDir, '.import-staging')), true, 'hidden staging directory preserved');
+  assertEqual(existsSync(freshOrphanDir), true, 'fresh directory inside minAgeMs grace window preserved');
+  assertEqual(existsSync(sharedCas), true, 'shared CAS blob preserved');
 });
 
 void (async () => {

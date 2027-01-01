@@ -655,6 +655,39 @@ h.test('cleanup immediately deducts deleted chat bytes while keeping non-chat ca
   });
 });
 
+h.test('attributes sessions/.segments to owning active or archived chats and counts orphan segments plus shared CAS media once without double counting', async () => {
+  await fixture(async ({ file, rows, create }) => {
+    rows.push(meta('active'), meta('archive', { archived: true }));
+    await file('sessions/100-active.jsonl', 'aaaa'); // 4
+    await file('sessions/.segments/active/manifest.json', 'mmmmmm'); // 6
+    await file('sessions/.segments/active/seg-000001-aaaa.jsonl.zst', 'ssssssssss'); // 10
+    await file('sessions/archived/200-archive.jsonl', 'bbb'); // 3
+    await file('sessions/.segments/archive/manifest.json', 'nnnnn'); // 5
+    await file('sessions/.segments/archive/seg-000001-bbbb.jsonl.zst', 'ttttttt'); // 7
+    await file('sessions/.segments/orphan/seg-000001-cccc.jsonl.zst', 'oooooooo'); // 8
+    await file('media/ab12cd34ef567890.png', 'ppppppppp'); // 9
+    await file('media/cas/0123456789abcdef.cas.zst', 'ccccccccccc'); // 11
+
+    const service = create();
+    await service.refresh();
+    await settled(service);
+    const usage = (await service.read()).usage!;
+    // active: 4 + 6 + 10 = 20
+    // archived: 3 + 5 + 7 = 15
+    // other: orphan segment (8) + media (9) + media/cas (11) = 28
+    assertDeepEqual(usage.categories, [
+      { category: 'threads', bytes: 20 },
+      { category: 'subagents', bytes: 0 },
+      { category: 'archived', bytes: 15 },
+      { category: 'worktrees', bytes: 0 },
+      { category: 'other', bytes: 28 },
+    ], 'cold segments attribute to active/archived owners while orphan segments and shared CAS pool count once in other');
+    assertEqual(usage.totalBytes, 63, 'totalBytes equals exact sum of categories with zero double counting');
+    assertEqual(usage.sessionBytes.active, 20, 'active sessionBytes includes cold segments');
+    assertEqual(usage.sessionBytes.archive, 15, 'archived sessionBytes includes cold segments');
+  });
+});
+
 void (async () => {
   const failed = await h.finish(join(__dirname, 'device-storage-result.json'), 'device-storage');
   process.exit(failed);

@@ -283,4 +283,61 @@ describe('missing-sessions JSONL reconciliation', () => {
     await scan();
     assert.equal(calls, 2);
   });
+
+  it('skips hidden sessions/.segments cold-segment trees without reporting ghost sessions while recovering segmented hot rollouts', () => {
+    const configRoot = createTempConfigRoot();
+    try {
+      const sessionsDir = join(configRoot, 'sessions');
+      const segActiveDir = join(sessionsDir, '.segments', 'sess-segmented');
+      const segGhostDir = join(sessionsDir, '.segments', 'sess-ghost');
+      mkdirSync(segActiveDir, { recursive: true });
+      mkdirSync(segGhostDir, { recursive: true });
+
+      // Cold segment files and manifest inside .segments must never be scanned as sessions.
+      writeFileSync(join(segActiveDir, 'manifest.json'), JSON.stringify({ version: 2, threadId: 'sess-segmented', segments: [] }), 'utf8');
+      writeFileSync(join(segActiveDir, 'seg-000001-deadbeefcafebabe.jsonl.zst'), 'compressed-cold-bytes', 'utf8');
+      writeRollout(segGhostDir, '1700000099-sess-ghost.jsonl', {
+        id: 'sess-ghost',
+        createdAt: 1700000099000,
+        cwd: '/tmp/ghost',
+        model: 'test-model',
+        title: 'Ghost Inside Hidden Segments',
+      });
+
+      // Segmented hot rollout with cold_segment_anchor at line 1 recovers normally.
+      writeRollout(
+        sessionsDir,
+        '1700000010-sess-segmented.jsonl',
+        {
+          id: 'sess-segmented',
+          createdAt: 1700000010000,
+          cwd: '/tmp/project-seg',
+          model: 'test-model',
+        },
+        [
+          JSON.stringify({
+            kind: 'event',
+            event: 'cold_segment_anchor',
+            payload: { version: 2, threadId: 'sess-segmented', segmentCount: 1 },
+          }),
+          JSON.stringify({
+            kind: 'message',
+            message: {
+              type: 'user',
+              uuid: 'u-hot-tail',
+              content: [{ type: 'text', text: 'Resume from hot tail after cold segment split' }],
+            },
+          }),
+        ],
+      );
+
+      const res = scanAndBackfillMissingSessions({ configRoot });
+      assert.equal(res.scanned, 1);
+      assert.equal(res.recovered, 1);
+      assert.deepEqual(res.recoveredIds, ['sess-segmented']);
+      assert.ok(!res.recoveredIds.includes('sess-ghost'));
+    } finally {
+      rmSync(configRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { promises as fileSystem, type Dirent } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
+import { cleanupOrphanColdSegments } from '../sessions/cleanup'
 
 // Account for physical files, including archive containers. Electron's default
 // filesystem expands .asar files into virtual directories with synthetic stats.
@@ -256,6 +257,7 @@ export class DeviceStorageService {
     await Promise.all(Array.from({ length: Math.min(CLEANUP_CONCURRENCY, work.length) }, () => worker()))
     const deletedIds = deletedAt.filter((id): id is string => typeof id === 'string')
     if (result.deleted) {
+      await cleanupOrphanColdSegments(this.root, { minAgeMs: 60_000 }).catch(() => {})
       this.applyDeletedSessions(deletedSessions)
       this.refreshAfter = 0
       this.abortScan()
@@ -461,7 +463,7 @@ export class DeviceStorageService {
       const local = new Map<string, MeasuredSession>()
       for (const entry of entries) {
         signal.throwIfAborted()
-        if (entry.isSymbolicLink() || (!archived && ['archived', 'background-processes'].includes(entry.name))) continue
+        if (entry.isSymbolicLink() || (!archived && ['archived', 'background-processes', '.segments'].includes(entry.name))) continue
         const file = entry.isFile() ? entry.name.match(ROLLOUT_FILE) : null
         const data = entry.isDirectory() ? entry.name.match(DATA_DIR) : null
         const match = file ?? data
@@ -503,6 +505,19 @@ export class DeviceStorageService {
       signal.throwIfAborted()
       if (entry.isSymbolicLink() || (onlyId !== undefined && entry.name !== onlyId)) continue
       const measured = await this.walkTree(join(background, entry.name), signal)
+      const owners = sessions.filter(session => session.id === entry.name)
+      if (owners.length === 1) {
+        owners[0]!.own += measured.bytes
+        owners[0]!.stamps.push(...measured.stamps)
+        owners[0]!.newest = Math.max(owners[0]!.newest, measured.newest)
+      } else if (onlyId === undefined) bytes.other += measured.bytes
+    }
+    const segments = join(root, '.segments')
+    const segmentEntries = await this.directoryEntries(segments)
+    for (const entry of segmentEntries) {
+      signal.throwIfAborted()
+      if (entry.isSymbolicLink() || (onlyId !== undefined && entry.name !== onlyId)) continue
+      const measured = await this.walkTree(join(segments, entry.name), signal)
       const owners = sessions.filter(session => session.id === entry.name)
       if (owners.length === 1) {
         owners[0]!.own += measured.bytes

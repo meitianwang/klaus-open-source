@@ -1,6 +1,10 @@
-import { lstat, readdir, rm } from 'node:fs/promises';
+import { lstat, readdir, rm, rmdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { IpcHandlerError } from '../ipc/registry';
+
+const COLD_SEGMENTS_DIR = '.segments';
+const DEFAULT_ORPHAN_SEGMENT_MIN_AGE_MS = 60_000;
+const ROLLOUT_OR_LEASE_FILE = /^(\d+)-(.+?)\.jsonl(?:\.zst)?(?:\.lock|\.migration\.pending)?$/;
 
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
 const missingOrNotDir = (error: unknown): boolean => {
@@ -140,4 +144,148 @@ export async function removeSessionSidecars(configRoot: string, id: string): Pro
   }
   const transcripts = join(configRoot, 'transcripts');
   if (await ownedDirectory(transcripts)) await rm(join(transcripts, id + '.jsonl'), { force: true });
+  await removeSessionColdSegments(configRoot, id);
+}
+
+/**
+ * Remove `sessions/.segments/<id>` cold-segment archive directory for a deleted
+ * conversation without touching shared `<configRoot>/media` or `media/cas` pools.
+ */
+export async function removeSessionColdSegments(configRoot: string, id: string): Promise<void> {
+  persistentSessionIdentity(id);
+  const sessionsRoot = join(configRoot, 'sessions');
+  if (!(await ownedDirectory(sessionsRoot))) return;
+  const segmentsRoot = join(sessionsRoot, COLD_SEGMENTS_DIR);
+  if (!(await ownedDirectory(segmentsRoot))) return;
+  const target = join(segmentsRoot, id);
+  if (await ownedDirectory(target)) {
+    await rm(target, { recursive: true, force: true });
+  }
+  try {
+    const remaining = await readdir(segmentsRoot);
+    if (remaining.length === 0) await rmdir(segmentsRoot);
+  } catch {
+    // Ignore concurrent creation or non-empty directory races.
+  }
+}
+
+export interface OrphanColdSegmentsCleanupOptions {
+  /** Known live/active conversation IDs that must never be treated as orphans. */
+  activeSessionIds?: ReadonlySet<string>;
+  /** Minimum age in milliseconds before an unreferenced segment directory is reclaimed (default: 60s). */
+  minAgeMs?: number;
+  /** Clock injection for deterministic unit tests. */
+  nowMs?: number;
+}
+
+export interface OrphanColdSegmentsCleanupResult {
+  scanned: number;
+  removed: number;
+  skipped: number;
+  removedIds: string[];
+}
+
+async function collectReferencedRolloutIds(dirPath: string, into: Set<string>): Promise<void> {
+  let entries;
+  try {
+    if (!(await ownedDirectory(dirPath))) return;
+    entries = await readdir(dirPath, { withFileTypes: true });
+  } catch (error) {
+    if (missingOrNotDir(error)) return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile()) {
+      const match = entry.name.match(ROLLOUT_OR_LEASE_FILE);
+      if (match?.[2]) into.add(match[2]);
+    }
+  }
+}
+
+/**
+ * Reclaim orphan `sessions/.segments/<threadId>` directories whose owning rollout
+ * no longer exists in `sessions/` or `sessions/archived/` and has no active writer
+ * lease, pending migration journal, or live session handle. Shared `<configRoot>/media`
+ * and `<configRoot>/media/cas` objects are never touched.
+ */
+export async function cleanupOrphanColdSegments(
+  configRoot: string,
+  options: OrphanColdSegmentsCleanupOptions = {},
+): Promise<OrphanColdSegmentsCleanupResult> {
+  const result: OrphanColdSegmentsCleanupResult = {
+    scanned: 0,
+    removed: 0,
+    skipped: 0,
+    removedIds: [],
+  };
+  const sessionsRoot = join(configRoot, 'sessions');
+  if (!(await ownedDirectory(sessionsRoot))) return result;
+  const segmentsRoot = join(sessionsRoot, COLD_SEGMENTS_DIR);
+  if (!(await ownedDirectory(segmentsRoot))) return result;
+
+  const referencedIds = new Set<string>(options.activeSessionIds ?? []);
+  await collectReferencedRolloutIds(sessionsRoot, referencedIds);
+  await collectReferencedRolloutIds(join(sessionsRoot, 'archived'), referencedIds);
+
+  const minAgeMs = Math.max(0, options.minAgeMs ?? DEFAULT_ORPHAN_SEGMENT_MIN_AGE_MS);
+  const nowMs = options.nowMs ?? Date.now();
+
+  let entries;
+  try {
+    entries = await readdir(segmentsRoot, { withFileTypes: true });
+  } catch (error) {
+    if (missingOrNotDir(error)) return result;
+    throw error;
+  }
+
+  for (const entry of entries) {
+    result.scanned++;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      result.skipped++;
+      continue;
+    }
+    const threadId = entry.name;
+    // Skip hidden staging directories (e.g. `.import-*`), unsafe names, or live/existing sessions.
+    if (
+      threadId.startsWith('.')
+      || threadId.startsWith('__')
+      || !/^[a-zA-Z0-9_-]{1,256}$/u.test(threadId)
+      || referencedIds.has(threadId)
+    ) {
+      result.skipped++;
+      continue;
+    }
+    const segDir = join(segmentsRoot, threadId);
+    let stat;
+    try {
+      stat = await lstat(segDir);
+    } catch (error) {
+      if (missing(error)) {
+        result.skipped++;
+        continue;
+      }
+      throw error;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      result.skipped++;
+      continue;
+    }
+    if (minAgeMs > 0 && Number.isFinite(stat.mtimeMs) && nowMs - stat.mtimeMs < minAgeMs) {
+      result.skipped++;
+      continue;
+    }
+    await rm(segDir, { recursive: true, force: true });
+    result.removed++;
+    result.removedIds.push(threadId);
+  }
+
+  try {
+    const remaining = await readdir(segmentsRoot);
+    if (remaining.length === 0) await rmdir(segmentsRoot);
+  } catch {
+    // Ignore concurrent mutations.
+  }
+
+  return result;
 }
