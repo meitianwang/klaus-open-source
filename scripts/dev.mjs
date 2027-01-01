@@ -135,6 +135,7 @@ if (plan.isolated) {
   else console.log('[dev] this profile has no account yet: sign in once here and it is remembered.');
 }
 const env = devLaunchEnvironment({ base: process.env, plan });
+env.KLAUS_DEV_LAUNCH = '1';
 const egressBinary = join(helperDirectory('antigravity-egress'), egressRelayArtifactName(process.platform));
 if (!env.KLAUS_ANTIGRAVITY_EGRESS && existsSync(egressBinary)) env.KLAUS_ANTIGRAVITY_EGRESS = egressBinary;
 const child = spawnElectronGui(electronExecutable, ['.'], { cwd: appDirectory, env, stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });

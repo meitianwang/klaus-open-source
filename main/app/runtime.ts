@@ -7104,7 +7104,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   early.add(systemPathOpener.dispose);
   // A parked daemon may replay a wake during authentication. Wait until
   // the native panel, voice lease and session manager can accept it.
-  if (process.platform === 'darwin' && process.env.KLAUS_TEST !== '1' && !process.env.VITEST) {
+  const allowInteractivePreview = process.env.KLAUS_TEST !== '1' || process.env.KLAUS_DEV_LAUNCH === '1';
+  if (process.platform === 'darwin' && allowInteractivePreview && !process.env.VITEST) {
     syncCompanionHotkey = () => {
       if (!computerUse || closing) return;
       const hotkey = keymap.globalSlotValue('toggleScreenCompanion');
@@ -7116,7 +7117,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   }
   const startHidden = options.show === false || shouldStartHidden(app, process.argv);
   if (!startHidden) show();
-  if (options.show !== false && process.env.KLAUS_TEST !== '1') {
+  if (options.show !== false && allowInteractivePreview) {
     const prewarmQuickInputTimer = setTimeout(() => {
       if (closing || computerUse?.policy.get().companionEnabled === false || quickInput.isNativePanelAvailable()) return;
       void quickInput.prewarmWindow().catch(error => log.write('quick-input-prewarm', String(error)));
