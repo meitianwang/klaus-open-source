@@ -124,6 +124,7 @@ import {
   type BotExecutionSurface,
 } from './bots/standing-rules';
 import { readSessionModel } from './session-store';
+import type { SessionAgentProfile } from './session-agent';
 import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC, BotLookAroundService } from './bot-look-around';
 import {
   BotMemoryTidyUpService,
@@ -373,6 +374,7 @@ export interface BotsServiceDeps {
       preserveThinkingDefault?: boolean;
       orchestrationModeOverride?: boolean;
       ultraModeOverride?: boolean;
+      agentProfile?: SessionAgentProfile;
       hostMetadata?: Record<string, Json>;
       beforeInit?: (rendererId: string) => (() => void) | void;
     }): Promise<Json>;
@@ -880,6 +882,7 @@ export class BotsService {
         atomicWriteUtf8(this.engineProjectMemoryPath(bot.botDir), formatted);
       },
       collectRecentActivityContext: (bot, sinceMs) => this.collectRecentBotActivityForTidyUp(bot, sinceMs),
+      resolveTidyUpModel: bot => this.resolveTidyUpModelForBot(bot),
       newSession: options => deps.sessions.newSession(options),
       send: async (id, prompt, displayMetadata) => {
         if (!deps.sessions.send) throw new Error('Session send capability unavailable');
@@ -2153,6 +2156,10 @@ export class BotsService {
       const text = readFileSync(localMem, 'utf8');
       if (text.trim()) atomicWriteUtf8(engineMem, text);
     }
+    readBotTopicMemoryFiles(botDir, {
+      configRoot: this.deps.configRoot,
+      syncDirectories: true,
+    });
   }
 
   private ensureInitialSeed(): void {
@@ -2770,6 +2777,7 @@ export class BotsService {
   }
 
   isConnectorAllowedForSession(sessionId: string, connectorId: string): boolean {
+    if (this.isTidyUpSession(sessionId)) return false;
     const watchBotId = this.proactiveWatch.watchSessionBotId(sessionId);
     if (watchBotId) {
       const watchBot = this.get(watchBotId);
@@ -3440,6 +3448,35 @@ export class BotsService {
     const snapshot = this.list();
     this.notifyChanged(snapshot);
     return snapshot;
+  }
+
+  private async resolveTidyUpModelForBot(
+    bot: BotDetail,
+  ): Promise<{ modelOverride?: string; thinkingOverride?: string } | undefined> {
+    const storedMode = bot.homeSessionId
+      ? readSessionModel(bot.homeSessionId, this.deps.configRoot)?.mode?.trim()
+      : undefined;
+    const baseModel = storedMode || bot.model?.trim() || '';
+    if (!baseModel) return { thinkingOverride: 'low' };
+    if (!this.deps.validateWorkerModel) {
+      return {
+        ...(bot.homeSessionId ? {} : { modelOverride: baseModel }),
+        thinkingOverride: 'low',
+      };
+    }
+    const first = await this.deps.validateWorkerModel(baseModel, 'low');
+    if (typeof first === 'string') {
+      return { modelOverride: first, thinkingOverride: 'low' };
+    }
+    const levels = first.supportedThinkingLevels;
+    if (levels && levels.length > 0 && !levels.includes('low')) {
+      const preference = ['low', 'minimal', 'off', 'medium', 'high', 'xhigh', 'max'] as const;
+      const fallback = preference.find(lvl => levels.includes(lvl)) ?? levels[0]!;
+      const second = await this.deps.validateWorkerModel(baseModel, fallback);
+      const selection = typeof second === 'string' ? second : second.selection;
+      return { modelOverride: selection, thinkingOverride: fallback };
+    }
+    return { modelOverride: first.selection, thinkingOverride: 'low' };
   }
 
   private readUnifiedMemoryMarkdown(bot: BotDetail): string {
@@ -4142,7 +4179,7 @@ export class BotsService {
       }),
       soulMarkdown: bot.soulMarkdown,
       memoryMarkdown: this.readUnifiedMemoryMarkdown(bot),
-      topicFiles: readBotTopicMemoryFiles(bot.botDir),
+      topicFiles: readBotTopicMemoryFiles(bot.botDir, { configRoot: this.deps.configRoot }),
       peersBlock: this.buildPeersContextBlock(bot.id),
       itemsBlock: this.buildActiveItemsContextBlock(bot.id),
       workersBlock: this.buildWorkersContextBlock(bot.id, originSessionId),
@@ -4208,7 +4245,7 @@ export class BotsService {
     const memoryBlock = memoryText
       ? `<bot-memory path="${bot.memoryPath}">\n${memoryText}\n</bot-memory>`
       : '';
-    const topicFiles = readBotTopicMemoryFiles(bot.botDir);
+    const topicFiles = readBotTopicMemoryFiles(bot.botDir, { configRoot: this.deps.configRoot });
     const topicIndexBlock = formatTopicMemoryDirectoryIndex(topicFiles);
     const topicMemoryBlock = [topicIndexBlock, this.readExtraMemoryFilesSummary(bot.botDir)]
       .filter(Boolean)
@@ -6683,24 +6720,15 @@ export class BotsService {
   }
 
   private readExtraMemoryFilesSummary(botDir: string): string {
-    const memSubdir = join(botDir, 'memory');
-    if (!existsSync(memSubdir)) return '';
-    try {
-      const files = readdirSync(memSubdir)
-        .filter(name => name.endsWith('.md') && !name.startsWith('.'))
-        .sort()
-        .slice(0, 12);
-      if (files.length === 0) return '';
-      const chunks: string[] = [];
-      for (const file of files) {
-        const full = join(memSubdir, file);
-        const content = readFileSync(full, 'utf8').trim().slice(0, 1500);
-        if (content) chunks.push(`#### memory/${file}\n${content}`);
-      }
-      return chunks.length ? `### Topic Memory Notes\n${chunks.join('\n\n')}` : '';
-    } catch {
-      return '';
+    const merged = readBotTopicMemoryFiles(botDir, { configRoot: this.deps.configRoot });
+    const files = Object.keys(merged).sort().slice(0, 12);
+    if (files.length === 0) return '';
+    const chunks: string[] = [];
+    for (const file of files) {
+      const content = (merged[file] ?? '').trim().slice(0, 1500);
+      if (content) chunks.push(`#### memory/${file}\n${content}`);
     }
+    return chunks.length ? `### Topic Memory Notes\n${chunks.join('\n\n')}` : '';
   }
 
   private buildWorkerSessionContextNote(bot: BotDetail): string {

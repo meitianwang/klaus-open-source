@@ -3753,6 +3753,16 @@
   gap: 9px;
 }
 
+.tidyErrorNotice {
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .compactSwitchHead {
   display: flex;
   align-items: center;

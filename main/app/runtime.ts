@@ -870,10 +870,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     void registration?.dispose().catch(error => log.write('skill-watch-release', String(error)));
   } });
   const isReportTurn = (id: string) => state.runningSubmissionId(id)?.startsWith('delegation-report-') === true;
-  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true || bots?.isFollowupCheckSession(id) === true || bots?.isProactiveWatchSession(id) === true;
+  const unattended = (id: string) => isReportTurn(id) || cronRuntime?.isRunSession(id) === true || bots?.isFollowupCheckSession(id) === true || bots?.isProactiveWatchSession(id) === true || bots?.isTidyUpSession(id) === true;
   // Scheduled reports recover from their run receipts. A generic continuation
   // would restart the Bot chat without its per-turn tool restriction.
-  const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id) && !state.inInterruptWindow(id));
+  const resumableSessions = () => state.runningSessions().filter(id => !isReportTurn(id) && !bots?.isTidyUpSession(id) && !state.inInterruptWindow(id));
   // Restart recovery: SQLite `active_chat_turns` + `updater.resume_state_v1`
   // survive update restarts, normal quits, abrupt watchdog exits, and crashes,
   // while `ResumeLedger` keeps unconfirmed recovery candidates durable until
@@ -1381,6 +1381,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     pushChatEvents: list => chat.enqueue(list),
     hostCapabilitiesRevision: () => mcpRevision,
     hostCapabilities: async (id, cwd, configValues, options) => {
+      if (bots?.isTidyUpSession(id)) {
+        return combineHostCapabilities([], []);
+      }
       if (options?.screenCompanion || computerUse?.isCompanionSession(id)) {
         return combineHostCapabilities([], [await computerUse!.hostCapabilities(id, { alwaysLoad: true })]);
       }

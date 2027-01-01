@@ -1126,9 +1126,14 @@ function applyTidyUpForBot(botId: string, tidyUp: BotTidyUpState | undefined): v
 
 export async function triggerBotMemoryTidyNow(botId: string): Promise<BotMemorySnapshot | null> {
   if (!win()?.klaus?.bots?.writeMemory) return null
-  const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-now' })
-  applyTidyUpForBot(botId, mem.tidyUp)
-  return mem
+  try {
+    const mem: BotMemorySnapshot = await win().klaus.bots.writeMemory({ id: botId, action: 'tidy-now' })
+    applyTidyUpForBot(botId, mem.tidyUp)
+    return mem
+  } catch (error) {
+    await refreshBotActivity(botId).catch(() => {})
+    throw error
+  }
 }
 
 export async function stopBotMemoryTidyRun(botId: string): Promise<BotMemorySnapshot | null> {

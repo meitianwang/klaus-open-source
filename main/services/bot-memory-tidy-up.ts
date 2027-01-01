@@ -1,14 +1,25 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { presetRuntimePolicy, type RuntimePolicy } from '../../contracts/runtime-settings';
+import {
+  inspectMemoryIndexBudget,
+  MAX_MEMORY_INDEX_BYTES,
+  MAX_MEMORY_INDEX_LINES,
+} from '../../contracts/memory-index-budget';
+import {
+  presetRuntimePolicy,
+  type RuntimePolicy,
+  type WebSearchAccess,
+} from '../../contracts/runtime-settings';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
+import type { SessionAgentProfile } from './session-agent';
 import { errorMessage, object, string } from './service-types';
 import {
   computeDueTidyUpSlot,
   computeNextTidyUpSlot,
   normalizeBotTidyUp,
+  projectMemorySlugForPath,
   type BotDetail,
   type BotTidyUpState,
   type BotTidyUpSummary,
@@ -18,15 +29,33 @@ const TIDY_STORE_FILENAME = 'bot-memory-tidy-up.json';
 const TIDY_RUN_TIMEOUT_MS = 5 * 60 * 1000;
 const TICK_INTERVAL_MS = 45 * 1000;
 const MAX_STORED_RUNS = 24;
-const MAX_MEMORY_INDEX_LINES = 120;
-const MAX_MEMORY_INDEX_CHARS = 24_000;
-const MAX_TOPIC_FILES = 32;
+const MAX_TOPIC_FILES = 256;
 const MAX_TOPIC_FILE_CHARS = 24_000;
+const MAX_PROMPT_SINGLE_TOPIC_CHARS = 1_500;
+const MAX_PROMPT_TOPIC_BODY_TOTAL_CHARS = 36_000;
 const MAX_INLINE_TOPIC_PREVIEW_LINES = 24;
 const MAX_INLINE_TOPIC_PREVIEW_CHARS = 1_600;
 const MAX_LOSS_FRACTION_WITHOUT_FILING = 0.4;
 
-const TOPIC_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const TOPIC_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+
+export const BOT_MEMORY_TIDY_AGENT_PROFILE: SessionAgentProfile = {
+  name: 'bot-memory-tidy-up',
+  definition: {
+    name: 'bot-memory-tidy-up',
+    description: 'Toolless background memory consolidation session',
+    tools: [],
+    effort: 'low',
+    ultraMode: false,
+  },
+};
+
+function isValidTopicStem(stem: string): boolean {
+  if (!stem || stem.includes('..')) return false;
+  const lower = stem.toLowerCase();
+  if (lower === 'memory' || lower === 'archive') return false;
+  return TOPIC_STEM_RE.test(stem);
+}
 const SECRET_LIKE_PATTERN =
   /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{20,}/g;
 
@@ -81,27 +110,139 @@ function cloneLiveContextSnapshot(snapshot: BotLiveContextSnapshot): BotLiveCont
   };
 }
 
-export function readBotTopicMemoryFiles(botDir: string): Record<string, string> {
-  const topicDir = join(botDir, 'memory');
-  if (!existsSync(topicDir)) return {};
-  const result: Record<string, string> = {};
-  try {
-    const entries = readdirSync(topicDir, { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith('.md') && entry.name !== 'archive.md')
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .slice(0, MAX_TOPIC_FILES);
+export interface ReadBotTopicMemoryOptions {
+  configRoot?: string;
+  extraTopicDirs?: readonly string[];
+  /**
+   * Non-destructively backfill missing or newer `.md` topic files across
+   * `bots/<id>/memory/` and existing `projects/<slug>/memory/` directories.
+   * Never deletes files unique to either directory.
+   */
+  syncDirectories?: boolean;
+}
+
+export function engineProjectTopicMemoryDir(botDir: string, configRoot: string): string {
+  const slug = projectMemorySlugForPath(resolve(botDir));
+  return join(configRoot, 'projects', slug, 'memory');
+}
+
+export function readBotTopicMemoryFiles(
+  botDir: string,
+  options?: ReadBotTopicMemoryOptions,
+): Record<string, string> {
+  const localDir = join(botDir, 'memory');
+  const candidateDirs: string[] = [localDir];
+  if (options?.configRoot) {
+    candidateDirs.push(engineProjectTopicMemoryDir(botDir, options.configRoot));
+  }
+  for (const extra of options?.extraTopicDirs ?? []) {
+    if (extra) candidateDirs.push(extra);
+  }
+
+  const seenResolvedDirs = new Set<string>();
+  const uniqueDirs: string[] = [];
+  for (const dir of candidateDirs) {
+    const resolvedDir = resolve(dir);
+    if (seenResolvedDirs.has(resolvedDir)) continue;
+    seenResolvedDirs.add(resolvedDir);
+    uniqueDirs.push(dir);
+  }
+
+  interface TopicFileCandidate {
+    name: string;
+    sourcePath: string;
+    rawText: string;
+    trimmedText: string;
+    mtimeMs: number;
+  }
+
+  const mergedByName = new Map<string, TopicFileCandidate>();
+  for (const dir of uniqueDirs) {
+    if (!existsSync(dir)) continue;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
     for (const entry of entries) {
-      const slug = entry.name.slice(0, -3);
-      if (!TOPIC_SLUG_RE.test(slug)) continue;
+      if (!entry.isFile() || !entry.name.endsWith('.md') || entry.name.startsWith('.')) continue;
+      const stem = entry.name.slice(0, -3);
+      if (!isValidTopicStem(stem)) continue;
+      const fullPath = join(dir, entry.name);
       try {
-        const raw = readFileSync(join(topicDir, entry.name), 'utf8').slice(0, MAX_TOPIC_FILE_CHARS).trim();
-        result[entry.name] = raw;
+        const rawText = readFileSync(fullPath, 'utf8');
+        const trimmedText = rawText.slice(0, MAX_TOPIC_FILE_CHARS).trim();
+        const mtimeMs = statSync(fullPath).mtimeMs;
+        const current = mergedByName.get(entry.name);
+        if (!current) {
+          mergedByName.set(entry.name, {
+            name: entry.name,
+            sourcePath: fullPath,
+            rawText,
+            trimmedText,
+            mtimeMs,
+          });
+          continue;
+        }
+        const preferNext = (!current.trimmedText && Boolean(trimmedText))
+          || (Boolean(trimmedText) && mtimeMs > current.mtimeMs + 50);
+        if (preferNext) {
+          mergedByName.set(entry.name, {
+            name: entry.name,
+            sourcePath: fullPath,
+            rawText,
+            trimmedText,
+            mtimeMs,
+          });
+        }
       } catch {
         // Skip unreadable topic file.
       }
     }
-  } catch {
-    return {};
+  }
+
+  if (options?.syncDirectories && mergedByName.size > 0) {
+    try {
+      mkdirSync(localDir, { recursive: true });
+    } catch {
+      // Best-effort sync; reading still succeeds.
+    }
+    const syncTargetDirs = uniqueDirs.filter((dir, idx) => idx === 0 || existsSync(dir));
+    for (const chosen of mergedByName.values()) {
+      for (const targetDir of syncTargetDirs) {
+        const destPath = join(targetDir, chosen.name);
+        if (resolve(destPath) === resolve(chosen.sourcePath)) continue;
+        try {
+          if (!existsSync(destPath)) {
+            atomicWriteUtf8(destPath, chosen.rawText);
+            continue;
+          }
+          if (!chosen.trimmedText) continue;
+          const destText = readFileSync(destPath, 'utf8');
+          if (destText === chosen.rawText) continue;
+          const destStat = statSync(destPath);
+          if (!destText.trim() || chosen.mtimeMs > destStat.mtimeMs + 50) {
+            atomicWriteUtf8(destPath, chosen.rawText);
+          }
+        } catch {
+          // Never fail topic discovery on best-effort backfill errors.
+        }
+      }
+    }
+  }
+
+  const allCandidates = [...mergedByName.values()];
+  const boundedCandidates = allCandidates.length > MAX_TOPIC_FILES
+    ? allCandidates
+        .sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.name.localeCompare(b.name))
+        .slice(0, MAX_TOPIC_FILES)
+    : allCandidates;
+  boundedCandidates.sort((a, b) => a.name.localeCompare(b.name));
+
+  const result: Record<string, string> = {};
+  for (const item of boundedCandidates) {
+    result[item.name] = item.trimmedText;
   }
   return result;
 }
@@ -424,10 +565,12 @@ export interface ParsedTidyUpDraft {
   archivedLines: string[];
 }
 
-export function parseTidyUpDraft(reply: string): ParsedTidyUpDraft | null {
-  const cleanedReply = reply.trim();
-  if (!cleanedReply) return null;
+interface ScannedTidyUpBlocks {
+  blocks: Map<string, string[]>;
+  unclosedBlockName: string | null;
+}
 
+function scanTidyUpBlocks(cleanedReply: string): ScannedTidyUpBlocks {
   const blocks = new Map<string, string[]>();
   let openBlock: { name: string; lines: string[] } | null = null;
 
@@ -436,6 +579,12 @@ export function parseTidyUpDraft(reply: string): ParsedTidyUpDraft | null {
     if (openBlock && trimmed === `END ${openBlock.name}`) {
       blocks.set(openBlock.name, openBlock.lines);
       openBlock = null;
+      continue;
+    }
+    if (openBlock && trimmed === `BEGIN ${openBlock.name}`) {
+      // If a continuation retry restarted the unclosed block from scratch,
+      // replace the incomplete prefix instead of embedding literal BEGIN markers.
+      openBlock = { name: openBlock.name, lines: [] };
       continue;
     }
     if (openBlock) {
@@ -450,13 +599,44 @@ export function parseTidyUpDraft(reply: string): ParsedTidyUpDraft | null {
     }
   }
 
+  return {
+    blocks,
+    unclosedBlockName: openBlock ? openBlock.name : null,
+  };
+}
+
+export function diagnoseTidyUpDraftError(reply: string): string {
+  const cleanedReply = reply.trim();
+  if (!cleanedReply) {
+    return 'Memory tidy-up model returned an empty reply';
+  }
+  const { blocks, unclosedBlockName } = scanTidyUpBlocks(cleanedReply);
+  if (unclosedBlockName) {
+    return `Memory tidy-up output was truncated before closing END ${unclosedBlockName}`;
+  }
+  if (!blocks.has('MEMORY.md')) {
+    if (/(?:^|\r?\n)\s*END MEMORY\.md\s*(?:$|\r?\n)/.test(cleanedReply)) {
+      return 'Memory tidy-up reply was missing BEGIN MEMORY.md header';
+    }
+    return 'Memory tidy-up reply did not include a valid BEGIN MEMORY.md block';
+  }
+  return 'Memory tidy-up reply did not include a valid BEGIN MEMORY.md block';
+}
+
+export function parseTidyUpDraft(reply: string): ParsedTidyUpDraft | null {
+  const cleanedReply = reply.trim();
+  if (!cleanedReply) return null;
+
+  const { blocks, unclosedBlockName } = scanTidyUpBlocks(cleanedReply);
+  if (unclosedBlockName) return null;
+
   const indexLines = blocks.get('MEMORY.md');
   if (!indexLines) return null;
 
   const topics = new Map<string, string[]>();
   for (const [blockName, lines] of blocks.entries()) {
-    const match = /^memory\/([a-z0-9][a-z0-9-]{0,39})\.md$/.exec(blockName);
-    if (!match?.[1] || match[1] === 'archive') continue;
+    const match = /^memory\/([A-Za-z0-9][A-Za-z0-9._-]{0,119})\.md$/.exec(blockName);
+    if (!match?.[1] || !isValidTopicStem(match[1])) continue;
     const filtered = lines
       .map(line => scrubSecretsFromText(line.trimEnd()))
       .filter(line => line.trim().length > 0);
@@ -467,7 +647,6 @@ export function parseTidyUpDraft(reply: string): ParsedTidyUpDraft | null {
 
   const sanitizedIndex = indexLines
     .map(line => scrubSecretsFromText(line.trimEnd()))
-    .slice(0, MAX_MEMORY_INDEX_LINES)
     .join('\n')
     .trim();
 
@@ -489,13 +668,177 @@ export interface ValidatedTidyUpResult {
   summary: BotTidyUpSummary;
 }
 
+const GENERIC_ENGLISH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'only',
+  'when', 'must', 'always', 'never', 'are', 'was', 'were', 'has', 'have',
+  'had', 'not', 'but', 'use', 'using', 'used', 'all', 'any', 'can', 'will',
+]);
+
+function normalizeTopicTargetFilename(rawTarget: string): string | null {
+  const cleaned = rawTarget
+    .trim()
+    .replace(/[?#].*$/, '')
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/^memory\//i, '');
+  if (!cleaned || cleaned.includes('/')) return null;
+  if (!cleaned.toLowerCase().endsWith('.md')) return null;
+  const stem = cleaned.slice(0, -3);
+  if (!isValidTopicStem(stem)) return null;
+  return `${stem.toLowerCase()}.md`;
+}
+
+function extractMarkdownTopicTargets(text: string): string[] {
+  const targets = new Set<string>();
+  const linkRe = /\[[^\]]*\]\(([^)\s]+)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = linkRe.exec(text)) !== null) {
+    const normalized = match[1] ? normalizeTopicTargetFilename(match[1]) : null;
+    if (normalized) targets.add(normalized);
+  }
+  const codePathRe = /`(?:(?:\.\/)?memory\/)?([A-Za-z0-9][A-Za-z0-9._-]{1,119}\.md)`/g;
+  while ((match = codePathRe.exec(text)) !== null) {
+    const normalized = match[1] ? normalizeTopicTargetFilename(match[1]) : null;
+    if (normalized) targets.add(normalized);
+  }
+  return [...targets];
+}
+
+function normalizeAnchorText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^`+|`+$/g, '')
+    .replace(/^\*+|\*+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function isMeaningfulAnchor(normalized: string): boolean {
+  if (!normalized || normalized.length < 2) return false;
+  const cjkCount = (normalized.match(/\p{Script=Han}/gu) ?? []).length;
+  if (cjkCount >= 3) return true;
+  const alnum = normalized.replace(/[^a-z0-9]/g, '');
+  if (cjkCount >= 2 && alnum.length >= 2) return true;
+  if (alnum.length >= 5 && /[a-z]/.test(alnum)) return true;
+  return false;
+}
+
+function extractStableEntryAnchors(line: string): string[] {
+  const body = line.trim().replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '').trim();
+  if (!body) return [];
+  const anchors = new Set<string>();
+  const pushCandidate = (candidate: string | undefined) => {
+    if (!candidate) return;
+    const norm = normalizeAnchorText(candidate);
+    if (isMeaningfulAnchor(norm)) anchors.add(norm);
+  };
+
+  const leadingBold = /^\*\*([^*]{2,80})\*\*/.exec(body);
+  pushCandidate(leadingBold?.[1]);
+
+  let match: RegExpExecArray | null;
+  const linkLabelRe = /\[([^\]]{2,80})\]\([^)]+\)/g;
+  while ((match = linkLabelRe.exec(body)) !== null) {
+    pushCandidate(match[1]);
+  }
+
+  const inlineCodeRe = /`([^`\n]{4,80})`/g;
+  while ((match = inlineCodeRe.exec(body)) !== null) {
+    pushCandidate(match[1]);
+  }
+
+  const leadingClause = /^(?:\*\*([^*]{2,60})\*\*|([^:：—–\n]{2,40}?))(?:\s*[：:]\s+|\s*：\s*|\s+[—–-]\s+|\s*—\s*)/.exec(body);
+  pushCandidate(leadingClause?.[1] ?? leadingClause?.[2]);
+
+  return [...anchors];
+}
+
+interface ProseFeatureProfile {
+  features: Set<string>;
+  numbers: string[];
+}
+
+function extractProseFeatures(line: string): ProseFeatureProfile {
+  const body = line
+    .trim()
+    .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')
+    .toLowerCase();
+  const features = new Set<string>();
+  const numbers: string[] = [];
+
+  const numMatches = body.match(/\b\d+(?:\.\d+)*\b/g) ?? [];
+  for (const num of numMatches) {
+    numbers.push(num);
+    features.add(`#${num}`);
+  }
+
+  const asciiWords = body.match(/[a-z][a-z0-9._/-]{1,}/g) ?? [];
+  for (const word of asciiWords) {
+    if (!GENERIC_ENGLISH_STOPWORDS.has(word)) {
+      features.add(word);
+    }
+  }
+
+  const cjkRuns = body.match(/\p{Script=Han}{2,}/gu) ?? [];
+  for (const run of cjkRuns) {
+    const chars = [...run];
+    for (let i = 0; i < chars.length - 1; i++) {
+      features.add(`${chars[i]}${chars[i + 1]}`);
+    }
+  }
+
+  return { features, numbers };
+}
+
+function matchesCondensedProseCandidate(
+  oldProfile: ProseFeatureProfile,
+  candidates: readonly ProseFeatureProfile[],
+): boolean {
+  if (oldProfile.features.size < 4) return false;
+  for (const cand of candidates) {
+    if (cand.features.size < 4) continue;
+    if (
+      oldProfile.numbers.length > 0
+      && oldProfile.features.size < 8
+      && !oldProfile.numbers.some(num => cand.features.has(`#${num}`))
+    ) {
+      continue;
+    }
+    let shared = 0;
+    for (const feat of oldProfile.features) {
+      if (cand.features.has(feat)) shared += 1;
+    }
+    const minSize = Math.min(oldProfile.features.size, cand.features.size);
+    if (shared >= 4 && shared / minSize >= 0.45) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateTidyUpDraft(args: {
   beforeMemoryMarkdown: string;
   draft: ParsedTidyUpDraft;
   now: number;
 }): { ok: true; value: ValidatedTidyUpResult } | { ok: false; reason: string } {
-  if (args.draft.memoryMarkdown.length > MAX_MEMORY_INDEX_CHARS) {
-    return { ok: false, reason: 'Tidy-up draft exceeds MEMORY.md size limit' };
+  const budget = inspectMemoryIndexBudget(args.draft.memoryMarkdown);
+  if (budget.exceeded) {
+    if (budget.lineExceeded && budget.byteExceeded) {
+      return {
+        ok: false,
+        reason: `Tidy-up draft exceeds MEMORY.md budget (${budget.lineCount}/${budget.maxLines} lines, ${budget.byteCount}/${budget.maxBytes} UTF-8 bytes)`,
+      };
+    }
+    if (budget.lineExceeded) {
+      return {
+        ok: false,
+        reason: `Tidy-up draft exceeds MEMORY.md line limit (${budget.lineCount}/${budget.maxLines} lines)`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `Tidy-up draft exceeds MEMORY.md size limit (${budget.byteCount}/${budget.maxBytes} UTF-8 bytes)`,
+    };
   }
 
   const nonEmptyBefore = args.beforeMemoryMarkdown
@@ -508,15 +851,74 @@ export function validateTidyUpDraft(args: {
     .filter(l => l.length > 0 && !l.startsWith('#'));
 
   const delta = computeMemoryLineDelta(args.beforeMemoryMarkdown, args.draft.memoryMarkdown);
-  const filedTextJoined = [...args.draft.topics.values()].flat().join('\n');
+  const filedLines = [...args.draft.topics.values()].flat();
+  const filedTextJoined = filedLines.join('\n');
+  const archivedTextJoined = args.draft.archivedLines.join('\n');
 
-  const unaccountedRemoved = delta.removed.filter(line => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) return false;
-    if (filedTextJoined.includes(trimmed)) return false;
-    if (args.draft.archivedLines.some(arch => arch.includes(trimmed))) return false;
-    return true;
-  });
+  const retainedTargets = new Set<string>([
+    ...extractMarkdownTopicTargets(args.draft.memoryMarkdown),
+    ...extractMarkdownTopicTargets(filedTextJoined),
+    ...[...args.draft.topics.keys()].map(slug => `${slug.toLowerCase()}.md`),
+  ]);
+  const archivedTargets = new Set<string>(extractMarkdownTopicTargets(archivedTextJoined));
+
+  const normalizedNextMemory = normalizeAnchorText(args.draft.memoryMarkdown);
+  const normalizedFiledText = normalizeAnchorText(filedTextJoined);
+  const normalizedArchivedText = normalizeAnchorText(archivedTextJoined);
+
+  const retainedProseCandidates = [...delta.added, ...filedLines].map(extractProseFeatures);
+  const archivedProseCandidates = args.draft.archivedLines.map(extractProseFeatures);
+
+  const classifyRemovedLine = (rawLine: string): 'ignore' | 'retained_or_filed' | 'archived' | 'unaccounted' => {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) return 'ignore';
+    if (filedTextJoined.includes(trimmed) || args.draft.memoryMarkdown.includes(trimmed)) {
+      return 'retained_or_filed';
+    }
+    if (args.draft.archivedLines.some(arch => arch.includes(trimmed))) {
+      return 'archived';
+    }
+
+    const topicTargets = extractMarkdownTopicTargets(trimmed);
+    if (topicTargets.length > 0) {
+      const required = topicTargets.length <= 2
+        ? topicTargets.length
+        : Math.ceil(topicTargets.length * 0.6);
+      const inRetained = topicTargets.filter(t => retainedTargets.has(t)).length;
+      if (inRetained >= required) return 'retained_or_filed';
+      const inRetainedOrArchived = topicTargets.filter(t => retainedTargets.has(t) || archivedTargets.has(t)).length;
+      if (inRetainedOrArchived >= required) return 'archived';
+    }
+
+    const anchors = extractStableEntryAnchors(trimmed);
+    if (anchors.some(a => normalizedNextMemory.includes(a) || normalizedFiledText.includes(a))) {
+      return 'retained_or_filed';
+    }
+    if (anchors.some(a => normalizedArchivedText.includes(a))) {
+      return 'archived';
+    }
+
+    const proseProfile = extractProseFeatures(trimmed);
+    if (matchesCondensedProseCandidate(proseProfile, retainedProseCandidates)) {
+      return 'retained_or_filed';
+    }
+    if (matchesCondensedProseCandidate(proseProfile, archivedProseCandidates)) {
+      return 'archived';
+    }
+
+    return 'unaccounted';
+  };
+
+  const unaccountedRemoved: string[] = [];
+  const removedRetainedOrFiled = new Set<string>();
+  for (const line of delta.removed) {
+    const verdict = classifyRemovedLine(line);
+    if (verdict === 'unaccounted') {
+      unaccountedRemoved.push(line);
+    } else if (verdict === 'retained_or_filed') {
+      removedRetainedOrFiled.add(line.trim());
+    }
+  }
 
   if (
     nonEmptyBefore.length >= 5
@@ -543,7 +945,7 @@ export function validateTidyUpDraft(args: {
   for (const line of delta.removed) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    if (!filedTextJoined.includes(trimmed)) {
+    if (!removedRetainedOrFiled.has(trimmed)) {
       archiveSet.add(trimmed);
     }
   }
@@ -597,9 +999,16 @@ interface ActiveTidyRun {
   cancelled: boolean;
   orderedMessageIds: string[];
   messagesById: Map<string, { phase: string; text: string }>;
+  anonymousSegmentIndex: number;
+  openAnonymousKey: string | null;
   timer?: NodeJS.Timeout;
   resolveDone: (outcome: { status: 'done' | 'stopped' | 'failed'; error: string | null }) => void;
   done: Promise<{ status: 'done' | 'stopped' | 'failed'; error: string | null }>;
+}
+
+export interface ResolvedTidyUpModelConfig {
+  modelOverride?: string;
+  thinkingOverride?: string;
 }
 
 export interface BotMemoryTidyUpDeps {
@@ -611,16 +1020,19 @@ export interface BotMemoryTidyUpDeps {
   readBotMemoryMarkdown: (bot: BotDetail) => string;
   writeConsolidatedBotMemory: (bot: BotDetail, memoryMarkdown: string) => void;
   collectRecentActivityContext: (bot: BotDetail, sinceMs: number) => Promise<{ hasActivity: boolean; text: string }>;
+  resolveTidyUpModel?: (bot: BotDetail) => Promise<ResolvedTidyUpModelConfig | undefined>;
   newSession: (args: {
     title: string;
     localWorkdir: string;
     runtimePolicyOverride: RuntimePolicy;
+    webSearchAccessOverride?: WebSearchAccess;
     modelOverride?: string;
     inheritModelFromSessionId?: string;
     thinkingOverride?: string;
     preserveThinkingDefault?: boolean;
     orchestrationModeOverride?: boolean;
     ultraModeOverride?: boolean;
+    agentProfile?: SessionAgentProfile;
     hostMetadata: Record<string, Json>;
     beforeInit?: (rendererId: string) => (() => void) | void;
   }) => Promise<Json>;
@@ -865,19 +1277,38 @@ export class BotMemoryTidyUpService {
       if (!active || active.settled) continue;
 
       if (type === 'text_delta' && ev?.phase !== 'analysis' && ev?.phase !== 'reasoning') {
-        const msgKey = string(ev?.messageId).trim() || `part-${string(ev?.phase).trim() || 'answer'}`;
+        const explicitId = string(ev?.messageId).trim();
+        let msgKey = explicitId;
+        if (!msgKey) {
+          if (!active.openAnonymousKey) {
+            active.anonymousSegmentIndex += 1;
+            active.openAnonymousKey = `anon-${active.anonymousSegmentIndex}`;
+          }
+          msgKey = active.openAnonymousKey;
+        }
+        const phase = string(ev?.phase).trim();
         const existing = active.messagesById.get(msgKey);
         if (!existing) {
           active.orderedMessageIds.push(msgKey);
-          active.messagesById.set(msgKey, { phase: string(ev?.phase).trim(), text: string(ev?.text) });
+          active.messagesById.set(msgKey, { phase, text: string(ev?.text) });
         } else {
+          if (!existing.phase && phase) existing.phase = phase;
           existing.text += string(ev?.text);
         }
         continue;
       }
 
       if (type === 'message_complete' && typeof ev?.text === 'string') {
-        const msgKey = string(ev?.messageId).trim() || `part-${active.orderedMessageIds.length || 1}`;
+        const explicitId = string(ev?.messageId).trim();
+        const msgKey = explicitId
+          || active.openAnonymousKey
+          || `anon-${++active.anonymousSegmentIndex}`;
+        if (!explicitId) {
+          active.openAnonymousKey = null;
+        }
+        if (ev?.phase === 'analysis' || ev?.phase === 'reasoning') {
+          continue;
+        }
         if (!active.messagesById.has(msgKey)) {
           active.orderedMessageIds.push(msgKey);
         }
@@ -910,15 +1341,39 @@ export class BotMemoryTidyUpService {
   }
 
   private selectReplyText(active: ActiveTidyRun): string {
-    for (let i = active.orderedMessageIds.length - 1; i >= 0; i--) {
-      const entry = active.messagesById.get(active.orderedMessageIds[i]!);
-      if (entry?.phase === 'final_answer' && entry.text.trim()) return entry.text.trim();
+    const orderedEntries: Array<{ phase: string; text: string }> = [];
+    for (const id of active.orderedMessageIds) {
+      const entry = active.messagesById.get(id);
+      if (!entry || !entry.text) continue;
+      if (entry.phase === 'analysis' || entry.phase === 'reasoning') continue;
+      orderedEntries.push(entry);
     }
-    for (let i = active.orderedMessageIds.length - 1; i >= 0; i--) {
-      const entry = active.messagesById.get(active.orderedMessageIds[i]!);
-      if (entry?.text.trim()) return entry.text.trim();
+    if (orderedEntries.length === 0) return '';
+
+    const answerSegments = orderedEntries.filter(
+      entry => entry.phase !== 'commentary' && entry.text.length > 0,
+    );
+    const chosen = answerSegments.some(entry => entry.text.trim().length > 0)
+      ? answerSegments
+      : orderedEntries;
+
+    let combined = '';
+    for (const seg of chosen) {
+      if (!combined) {
+        combined = seg.text;
+        continue;
+      }
+      if (
+        !combined.endsWith('\n')
+        && !seg.text.startsWith('\n')
+        && /^(?:BEGIN\s+(?:MEMORY\.md|ARCHIVED|memory\/)|END\s+(?:MEMORY\.md|ARCHIVED|memory\/))/.test(seg.text.trimStart())
+      ) {
+        combined += `\n${seg.text}`;
+      } else {
+        combined += seg.text;
+      }
     }
-    return '';
+    return combined.trim();
   }
 
   private buildTidyPrompt(args: {
@@ -927,18 +1382,34 @@ export class BotMemoryTidyUpService {
     topicFiles: Record<string, string>;
     recentActivityText: string;
   }): string {
-    const topicSummary = Object.entries(args.topicFiles)
-      .map(([name, body]) => `### memory/${name}\n${body.slice(0, 2_000)}`)
-      .join('\n\n');
+    const directoryIndex = formatTopicMemoryDirectoryIndex(args.topicFiles);
+    const referencedTargets = new Set(extractMarkdownTopicTargets(args.memoryMarkdown));
+    const orderedTopics = Object.entries(args.topicFiles).sort(([a], [b]) => {
+      const aRef = referencedTargets.has(a.toLowerCase()) ? 0 : 1;
+      const bRef = referencedTargets.has(b.toLowerCase()) ? 0 : 1;
+      return (aRef - bRef) || a.localeCompare(b);
+    });
+
+    const excerptBlocks: string[] = [];
+    let usedChars = 0;
+    for (const [name, body] of orderedTopics) {
+      if (!body) continue;
+      const excerpt = body.slice(0, MAX_PROMPT_SINGLE_TOPIC_CHARS);
+      if (usedChars + excerpt.length > MAX_PROMPT_TOPIC_BODY_TOTAL_CHARS) continue;
+      excerptBlocks.push(`### memory/${name}\n${excerpt}`);
+      usedChars += excerpt.length;
+    }
+    const topicSummary = [directoryIndex, ...excerptBlocks].filter(Boolean).join('\n\n');
 
     return [
       `# Overnight Memory Tidy-Up (${args.bot.name})`,
       'You are tidying and consolidating this Bot\'s persistent memory using recent conversations and completed Worker outcomes. You have NO tools in this run; output ONLY the structured blocks specified below and the host will validate and write the files atomically.',
       '',
       '## Consolidation Rules',
-      '- `MEMORY.md` is a concise index (under 80 lines) loaded into every conversation. Keep durable owner preferences, standing workflow rules, recurring project facts, and pointers to `memory/<topic>.md`.',
+      `- \`MEMORY.md\` is a concise index (aim for under 120 lines; strict hard ceiling ${MAX_MEMORY_INDEX_LINES} lines and ${MAX_MEMORY_INDEX_BYTES} UTF-8 bytes) loaded into every conversation. Keep durable owner preferences, standing workflow rules, recurring project facts, and pointers to \`memory/<topic>.md\`.`,
       '- Preserve the owner\'s standing preferences and explicit rules ("always", "never", preferred conventions). Never invent facts and never include API keys, tokens, passwords, or credentials.',
-      '- Move verbose domain/project details that are not needed in every chat into `memory/<topic>.md` where `<topic>` matches `^[a-z0-9][a-z0-9-]{0,39}$` (for example `memory/release-workflow.md`).',
+      '- Keep existing `[Title](<topic>.md)` or `[Title](memory/<topic>.md)` topic link targets intact when condensing verbose index lines so detailed topic files remain reachable.',
+      '- Move verbose domain/project details that are not needed in every chat into `memory/<topic>.md` where `<topic>` is a kebab-case filename stem (for example `memory/release-workflow.md`).',
       '- Remove transient one-off task status (temporary branch state, finished PR progress, worker IDs) from `MEMORY.md` and list retired/superseded lines in `BEGIN ARCHIVED` so history is preserved.',
       '- If nothing needs to change, output `BEGIN MEMORY.md` with the existing `MEMORY.md` verbatim followed by `END MEMORY.md`.',
       '',
@@ -978,18 +1449,46 @@ export class BotMemoryTidyUpService {
   private applyValidatedTidyUp(bot: BotDetail, validated: ValidatedTidyUpResult): void {
     const topicDir = join(bot.botDir, 'memory');
     mkdirSync(topicDir, { recursive: true });
+    const projectTopicDir = this.deps.configRoot
+      ? engineProjectTopicMemoryDir(bot.botDir, this.deps.configRoot)
+      : null;
 
     for (const [slug, lines] of validated.topicAppends.entries()) {
-      if (!TOPIC_SLUG_RE.test(slug) || slug === 'archive') continue;
-      const targetPath = join(topicDir, `${slug}.md`);
-      const existing = existsSync(targetPath) ? readFileSync(targetPath, 'utf8').trimEnd() : '';
+      if (!isValidTopicStem(slug)) continue;
+      const fileName = `${slug}.md`;
+      const localPath = join(topicDir, fileName);
+      const projectPath = projectTopicDir ? join(projectTopicDir, fileName) : null;
+
+      let existing = '';
+      if (existsSync(localPath)) {
+        existing = readFileSync(localPath, 'utf8').trimEnd();
+      }
+      if (projectPath && existsSync(projectPath)) {
+        const projectExisting = readFileSync(projectPath, 'utf8').trimEnd();
+        if (!existing && projectExisting) {
+          existing = projectExisting;
+        } else if (projectExisting) {
+          try {
+            if (statSync(projectPath).mtimeMs > statSync(localPath).mtimeMs + 50) {
+              existing = projectExisting;
+            }
+          } catch {
+            // Keep local baseline when mtime comparison fails.
+          }
+        }
+      }
+
       const existingSet = new Set(existing.split(/\r?\n/).map(l => l.trim()).filter(Boolean));
       const freshLines = lines.filter(l => !existingSet.has(l.trim()));
       if (freshLines.length === 0 && existing) continue;
-      const combined = existing
+      const combined = (existing
         ? `${existing}\n${freshLines.join('\n')}\n`
-        : `${lines.join('\n')}\n`;
-      atomicWriteUtf8(targetPath, combined.slice(0, MAX_TOPIC_FILE_CHARS));
+        : `${lines.join('\n')}\n`
+      ).slice(0, MAX_TOPIC_FILE_CHARS);
+      atomicWriteUtf8(localPath, combined);
+      if (projectPath) {
+        atomicWriteUtf8(projectPath, combined);
+      }
     }
 
     if (validated.archiveAppends.length > 0) {
@@ -1075,6 +1574,8 @@ export class BotMemoryTidyUpService {
       cancelled: false,
       orderedMessageIds: [],
       messagesById: new Map(),
+      anonymousSegmentIndex: 0,
+      openAnonymousKey: null,
       resolveDone,
       done,
     };
@@ -1088,18 +1589,37 @@ export class BotMemoryTidyUpService {
         sandboxMode: 'read-only',
         approvalPolicy: 'never',
       };
+      let resolvedModelConfig: ResolvedTidyUpModelConfig | undefined;
+      if (this.deps.resolveTidyUpModel) {
+        try {
+          resolvedModelConfig = await this.deps.resolveTidyUpModel(bot);
+        } catch (error) {
+          this.deps.log?.(`bot-memory-tidy-up model resolution fallback for ${bot.id}: ${errorMessage(error)}`);
+        }
+      }
+      const effectiveThinking = resolvedModelConfig?.thinkingOverride?.trim() || 'low';
+      const agentProfile: SessionAgentProfile = {
+        ...BOT_MEMORY_TIDY_AGENT_PROFILE,
+        definition: {
+          ...BOT_MEMORY_TIDY_AGENT_PROFILE.definition,
+          effort: effectiveThinking,
+        },
+      };
       const created = object(await this.deps.newSession({
         title: `${bot.name} · Memory Tidy-up`,
         localWorkdir: bot.botDir,
         runtimePolicyOverride: readOnlyPolicy,
-        ...(bot.homeSessionId
-          ? { inheritModelFromSessionId: bot.homeSessionId }
-          : {
-            ...(bot.model ? { modelOverride: bot.model } : {}),
-            ...(bot.thinkingLevel ? { thinkingOverride: bot.thinkingLevel, preserveThinkingDefault: true } : {}),
-          }),
+        webSearchAccessOverride: 'disabled',
+        ...(resolvedModelConfig?.modelOverride
+          ? { modelOverride: resolvedModelConfig.modelOverride }
+          : (bot.homeSessionId
+              ? { inheritModelFromSessionId: bot.homeSessionId }
+              : (bot.model ? { modelOverride: bot.model } : {}))),
+        thinkingOverride: effectiveThinking,
+        preserveThinkingDefault: true,
         orchestrationModeOverride: false,
         ultraModeOverride: false,
+        agentProfile,
         hostMetadata: {
           threadSource: 'bot',
           botId: bot.id,
@@ -1138,7 +1658,10 @@ export class BotMemoryTidyUpService {
         }, TIDY_RUN_TIMEOUT_MS);
         active.timer.unref?.();
 
-        const topicFiles = readBotTopicMemoryFiles(bot.botDir);
+        const topicFiles = readBotTopicMemoryFiles(bot.botDir, {
+          configRoot: this.deps.configRoot,
+          syncDirectories: true,
+        });
         const prompt = this.buildTidyPrompt({
           bot,
           memoryMarkdown: beforeMemory,
@@ -1161,7 +1684,7 @@ export class BotMemoryTidyUpService {
         const replyText = this.selectReplyText(active);
         const parsed = parseTidyUpDraft(replyText);
         if (!parsed) {
-          const err = 'Memory tidy-up reply did not include a valid BEGIN MEMORY.md block';
+          const err = diagnoseTidyUpDraftError(replyText);
           if (runEntry) {
             runEntry.endedAt = finishedAt;
             runEntry.error = err;
@@ -1174,8 +1697,7 @@ export class BotMemoryTidyUpService {
             // Preserve newer interactive edits written while tidy-up was running.
             const liveDelta = computeMemoryLineDelta(beforeMemory, liveMemoryNow);
             if (liveDelta.added.length > 0) {
-              const merged = `${parsed.memoryMarkdown.trimEnd()}\n${liveDelta.added.join('\n')}\n`;
-              parsed.memoryMarkdown = merged.slice(0, MAX_MEMORY_INDEX_CHARS);
+              parsed.memoryMarkdown = `${parsed.memoryMarkdown.trimEnd()}\n${liveDelta.added.join('\n')}\n`;
             }
           }
           const validated = validateTidyUpDraft({

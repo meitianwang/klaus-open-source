@@ -11,7 +11,15 @@ import {
   withBotToolsGate,
 } from '../main/services/bots';
 import { evaluateCoordinatorToolGuard } from '../main/services/bot-coordinator-guard';
-import { BotMemoryTidyUpService, validateTidyUpDraft } from '../main/services/bot-memory-tidy-up';
+import {
+  BOT_MEMORY_TIDY_AGENT_PROFILE,
+  BotMemoryTidyUpService,
+  diagnoseTidyUpDraftError,
+  engineProjectTopicMemoryDir,
+  parseTidyUpDraft,
+  readBotTopicMemoryFiles,
+  validateTidyUpDraft,
+} from '../main/services/bot-memory-tidy-up';
 import { projectMemorySlugForPath, workerSessionKey } from '../shared/bots';
 import { BotLookAroundService } from '../main/services/bot-look-around';
 import { BotGroupsService } from '../main/services/bot-groups';
@@ -7776,6 +7784,490 @@ test('Worker thinking effort enforces dispatch priority, resolves Antigravity va
       rmSync(configRoot, { recursive: true, force: true });
     }
   });
+});
+
+test('memory tidy-up stitches multi-segment continuation replies and diagnoses truncated or malformed drafts', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-tidy-continuation-'));
+  try {
+    const botDir = join(root, 'bots', 'dev-bot');
+    mkdirSync(join(botDir, 'memory'), { recursive: true });
+    const initialMemory = [
+      '# Dev Memory',
+      '- [Architecture](architecture.md) — Modular desktop host and Rust engine boundary.',
+      '- [Release Flow](release-flow.md) — Dual-platform packaging and notarization checklist.',
+    ].join('\n');
+    writeFileSync(join(botDir, 'MEMORY.md'), `${initialMemory}\n`, 'utf8');
+
+    let persistedMemory = initialMemory;
+    let sessionSeq = 0;
+    const bot = {
+      id: 'dev-bot',
+      name: '开发 Bot',
+      glyph: 'code' as const,
+      tone: 'cobalt' as const,
+      description: 'Core engineering',
+      soulMarkdown: '# Dev Bot',
+      memoryMarkdown: initialMemory,
+      memoryPath: join(botDir, 'MEMORY.md'),
+      skills: [],
+      autonomy: 'auto' as const,
+      paused: false,
+      boundChannels: [],
+      disabledConnectors: [],
+      lookAround: { on: false, every: 'every-4h' as const, weekdaysOnly: false, focus: '' },
+      homeSessionId: 'home-dev-1',
+      botDir,
+      tidyUp: { on: true, every: 'night' as const },
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+
+    let mode: 'multi_segment' | 'truncated' = 'multi_segment';
+    const service = new BotMemoryTidyUpService({
+      configRoot: root,
+      now: () => 1_770_100_000_000,
+      listBots: () => [bot],
+      getBot: id => (id === bot.id ? { ...bot, memoryMarkdown: persistedMemory } : null),
+      readBotMemoryMarkdown: () => persistedMemory,
+      writeConsolidatedBotMemory: (_b, next) => {
+        persistedMemory = next;
+        writeFileSync(join(botDir, 'MEMORY.md'), next, 'utf8');
+      },
+      collectRecentActivityContext: async () => ({
+        hasActivity: true,
+        text: 'Completed storage cleanup phase 2 and updated release verification gate.',
+      }),
+      newSession: async () => ({ id: `tidy-cont-${++sessionSeq}` }),
+      send: async sessionId => {
+        queueMicrotask(() => {
+          if (mode === 'multi_segment') {
+            service.observeChatEvents([
+              { sessionId, type: 'text_delta', messageId: 'think-1', phase: 'reasoning', text: 'Planning consolidation...' },
+              {
+                sessionId,
+                type: 'message_complete',
+                messageId: 'seg-1',
+                phase: 'final_answer',
+                text: 'BEGIN MEMORY.md\n# Dev Memory\n- [Architecture](architecture.md) — Modular desktop host and Rust engine boundary.\n- [Release Flow](release-flow.md) — 双平台打包与公',
+              },
+              {
+                sessionId,
+                type: 'message_complete',
+                messageId: 'seg-2',
+                phase: 'final_answer',
+                text: '证流程清单（含第二阶段存储瘦身验证）。',
+              },
+              {
+                sessionId,
+                type: 'message_complete',
+                messageId: 'seg-3',
+                phase: 'final_answer',
+                text: 'END MEMORY.md\nBEGIN memory/release-flow.md\n- Verified storage phase 2 shadow migration before notarization.\nEND memory/release-flow.md',
+              },
+              { sessionId, type: 'done' },
+            ]);
+          } else {
+            service.observeChatEvents([
+              {
+                sessionId,
+                type: 'message_complete',
+                messageId: 'trunc-1',
+                phase: 'final_answer',
+                text: 'BEGIN MEMORY.md\n# Dev Memory\n- Half-written line cut off by max tokens',
+              },
+              { sessionId, type: 'done' },
+            ]);
+          }
+        });
+        return null;
+      },
+      interrupt: async () => null,
+      retireSession: async () => {},
+      emitChanged: () => {},
+    });
+
+    const okState = await service.tidyNow(bot.id);
+    assert.equal(okState.error, null);
+    assert.match(persistedMemory, /双平台打包与公证流程清单（含第二阶段存储瘦身验证）。/);
+    assert.match(
+      readFileSync(join(botDir, 'memory', 'release-flow.md'), 'utf8'),
+      /Verified storage phase 2 shadow migration/,
+    );
+
+    mode = 'truncated';
+    const failedState = await service.tidyNow(bot.id);
+    assert.equal(failedState.running, false);
+    assert.match(String(failedState.error), /truncated before closing END MEMORY\.md/);
+    assert.match(persistedMemory, /双平台打包与公证流程清单/, 'failed truncated run must preserve previous MEMORY.md');
+
+    // Direct diagnostics for unclosed topic block, empty reply, and missing BEGIN header.
+    assert.equal(
+      parseTidyUpDraft('BEGIN MEMORY.md\n# Title\n- Entry\nEND MEMORY.md\nBEGIN memory/ops.md\n- Cut off'),
+      null,
+    );
+    assert.match(
+      diagnoseTidyUpDraftError('BEGIN MEMORY.md\n# Title\n- Entry\nEND MEMORY.md\nBEGIN memory/ops.md\n- Cut off'),
+      /truncated before closing END memory\/ops\.md/,
+    );
+    assert.match(diagnoseTidyUpDraftError('   '), /returned an empty reply/);
+    assert.match(diagnoseTidyUpDraftError('- orphaned tail\nEND MEMORY.md'), /missing BEGIN MEMORY\.md header/);
+    assert.match(diagnoseTidyUpDraftError('Plain text without blocks'), /did not include a valid BEGIN MEMORY\.md block/);
+
+    await service.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('memory tidy-up validation allows condensing verbose Chinese entries while blocking genuine unarchived loss', () => {
+  const previousMemory = [
+    '# 运维与发版长期记忆',
+    '- [发版历史](release-history.md) — 每次双端打包前必须先核对主分支子模块指针、签名证书有效期以及公证脚本输出日志，防止漏合补丁。',
+    '- [桌面门禁](memory/desktop-gates.md) — 前端构建产物单 chunk 严禁超过 500 KB，宿主测试需先执行 TypeScript 编译再跑脚本。',
+    '- **证书轮换规则**：开发者签名凭据与公证专用虚拟环境固定部署在发版主机本地目录，严禁写入代码仓库或公开日志。',
+    '- **夜间巡检窗口**：每日凌晨三点自动汇总当天已完成子会话结论，无新增对话时跳过运行以节省模型额度。',
+    '- 数据库影子迁移 — 第二阶段冷会话迁移在空闲窗口按批次增量搬运，保留主库只读回退句柄直到校验通过。',
+    '- 远程桌面重连退避 — 配对握手连续三次失败后从一秒快轮询自动退避至五到三十秒阶梯重连，避免空耗网络请求。',
+    '- 多模态路由配置入口统一收敛在设置面板的模型功能页，错误提示保持供应商中立措辞。',
+    '- 跨会话全文搜索索引按增量时间戳刷新，避免冷启动全量扫盘阻塞主界面输入焦点。',
+    '- 渠道自动回复默认继承绑定常驻职责与长期记忆，异常失败记录直接浮出到右侧状态面板。',
+    '- 历史超大音视频与文档附件统一落入内容寻址缓存池，会话列表索引仅保存轻量引用摘要。',
+  ].join('\n');
+
+  const condensedMemory = [
+    '# 运维与发版长期记忆',
+    '- [发版历史](release-history.md) — 双端发版前必查子模块指针、证书有效期与公证日志。',
+    '- [桌面门禁](desktop-gates.md) — 前端 chunk 限 500 KB，宿主测试先编译再运行。',
+    '- **证书轮换规则**：签名凭据与公证虚拟环境仅留发版机本地，禁入仓库与日志。',
+    '- **夜间巡检窗口**：凌晨 03:00 汇总当日完成会话，无新进展自动跳过省额度。',
+    '- 数据库影子迁移 — 空闲窗口增量搬运冷会话，校验通过前保留主库回退句柄。',
+    '- 远程桌面重连退避 — 三次快轮询失败后转 5s–30s 阶梯退避，防止空耗请求。',
+    '- 多模态路由统一在设置模型功能页配置，报错保持供应商中立措辞。',
+    '- 跨会话全文搜索按增量时间戳刷新索引，避免冷启动扫盘阻塞焦点。',
+    '- 渠道回复继承绑定职责与长期记忆，失败状态直接在右侧面板展示。',
+    '- 超大音视频与文档附件落内容寻址池，会话索引只存轻量引用摘要。',
+  ].join('\n');
+
+  const parsedCondensed = parseTidyUpDraft(`BEGIN MEMORY.md\n${condensedMemory}\nEND MEMORY.md`);
+  assert.ok(parsedCondensed);
+  const condensedVerdict = validateTidyUpDraft({
+    beforeMemoryMarkdown: previousMemory,
+    draft: parsedCondensed,
+    now: 1_770_200_000_000,
+  });
+  assert.equal(condensedVerdict.ok, true, condensedVerdict.ok ? '' : condensedVerdict.reason);
+  if (condensedVerdict.ok) {
+    assert.equal(
+      condensedVerdict.value.archiveAppends.length,
+      0,
+      'condensed retained entries must not be spuriously duplicated into archive.md',
+    );
+  }
+
+  // Genuine unarchived deletion (>40% of entries wiped with no link, anchor, or condensed counterpart) must still be rejected.
+  const wipedMemory = [
+    '# 运维与发版长期记忆',
+    '- [发版历史](release-history.md) — 双端发版前必查子模块指针、证书有效期与公证日志。',
+    '- [桌面门禁](desktop-gates.md) — 前端 chunk 限 500 KB，宿主测试先编译再运行。',
+  ].join('\n');
+  const parsedWiped = parseTidyUpDraft(`BEGIN MEMORY.md\n${wipedMemory}\nEND MEMORY.md`);
+  assert.ok(parsedWiped);
+  const wipedVerdict = validateTidyUpDraft({
+    beforeMemoryMarkdown: previousMemory,
+    draft: parsedWiped,
+    now: 1_770_200_000_000,
+  });
+  assert.equal(wipedVerdict.ok, false);
+  if (!wipedVerdict.ok) {
+    assert.match(wipedVerdict.reason, /dropped too many existing memory lines/);
+  }
+});
+
+test('memory tidy-up enforces 200-line and 25000 UTF-8 byte MEMORY.md budget', () => {
+  const previousMemory = '# Memory\n- Seed entry';
+
+  // 8,600 Chinese chars is ~8,700 UTF-16 code units (< 24,000 chars) but > 25,800 UTF-8 bytes (> 25,000 byte limit).
+  const cjkChunk = '常驻记忆字节预算校验测试条目内容'.repeat(6); // 96 CJK chars = 288 UTF-8 bytes
+  const overByteLines = ['# Memory', '- Seed entry'];
+  for (let i = 0; i < 92; i += 1) {
+    overByteLines.push(`- 条目${i}：${cjkChunk}`);
+  }
+  const overByteMarkdown = overByteLines.join('\n');
+  assert.ok(overByteMarkdown.length < 24_000, 'UTF-16 length is under old 24k char threshold');
+  assert.ok(Buffer.byteLength(overByteMarkdown, 'utf8') > 25_000, 'UTF-8 byte length exceeds 25k byte budget');
+
+  const parsedOverBytes = parseTidyUpDraft(`BEGIN MEMORY.md\n${overByteMarkdown}\nEND MEMORY.md`);
+  assert.ok(parsedOverBytes);
+  const overByteVerdict = validateTidyUpDraft({
+    beforeMemoryMarkdown: previousMemory,
+    draft: parsedOverBytes,
+    now: 1_770_300_000_000,
+  });
+  assert.equal(overByteVerdict.ok, false);
+  if (!overByteVerdict.ok) {
+    assert.match(overByteVerdict.reason, /exceeds MEMORY\.md size limit \(\d+\/25000 UTF-8 bytes\)/);
+  }
+
+  // > 200 lines is preserved by parseTidyUpDraft (not silently sliced) and rejected by validateTidyUpDraft.
+  const overLineMarkdown = ['# Memory', '- Seed entry', ...Array.from({ length: 203 }, (_, i) => `- Item ${i + 1}`)].join('\n');
+  const parsedOverLines = parseTidyUpDraft(`BEGIN MEMORY.md\n${overLineMarkdown}\nEND MEMORY.md`);
+  assert.ok(parsedOverLines);
+  const overLineVerdict = validateTidyUpDraft({
+    beforeMemoryMarkdown: previousMemory,
+    draft: parsedOverLines,
+    now: 1_770_300_000_000,
+  });
+  assert.equal(overLineVerdict.ok, false);
+  if (!overLineVerdict.ok) {
+    assert.match(overLineVerdict.reason, /exceeds MEMORY\.md line limit \(206\/200 lines\)/);
+  }
+
+  // 180 lines & ~22,000 UTF-8 bytes passes cleanly.
+  const withinBudgetLines = ['# Memory', '- Seed entry'];
+  const mediumCjk = '整理预算内中文摘要条目记录稳定可靠'.repeat(2); // 34 CJK chars = 102 bytes
+  for (let i = 0; i < 170; i += 1) {
+    withinBudgetLines.push(`- 索引${i}：${mediumCjk}`);
+  }
+  const withinBudgetMarkdown = withinBudgetLines.join('\n');
+  assert.ok(Buffer.byteLength(withinBudgetMarkdown, 'utf8') <= 25_000);
+  const parsedWithin = parseTidyUpDraft(`BEGIN MEMORY.md\n${withinBudgetMarkdown}\nEND MEMORY.md`);
+  assert.ok(parsedWithin);
+  const withinVerdict = validateTidyUpDraft({
+    beforeMemoryMarkdown: previousMemory,
+    draft: parsedWithin,
+    now: 1_770_300_000_000,
+  });
+  assert.equal(withinVerdict.ok, true);
+});
+
+test('memory tidy-up launches with low thinking variant, toolless agent profile, disabled web search, and zero connectors', async () => {
+  await withTempEnv(async configRoot => {
+    const newSessionCalls: Array<Record<string, unknown>> = [];
+    let sessionSeq = 0;
+    let bots!: BotsService;
+
+    const catalogDeps = (): TierCatalogDeps => ({
+      configRoot,
+      sourceStatus: async source => ({ loggedIn: source === 'antigravity' }),
+      engine: {
+        providers: async () => ({}),
+      } as unknown as EngineSettings,
+      request: async method => {
+        if (method === 'antigravity/models') {
+          return {
+            models: [
+              { key: 'gemini-helium-low', display_name: 'Gemini Helium (Low)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 1 } },
+              { key: 'gemini-helium-medium', display_name: 'Gemini Helium (Medium)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 2 } },
+              { key: 'gemini-helium-high', display_name: 'Gemini Helium (High)', isDefault: true, inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 3 } },
+              { key: 'gemini-helium-xhigh', display_name: 'Gemini Helium (XHigh)', inRecommendedSort: true, providerMetadata: { supportsThinking: true, modelProvider: 'MODEL_PROVIDER_GOOGLE', thinkingLevel: 100 } },
+            ],
+          };
+        }
+        return {};
+      },
+      log: () => {},
+    });
+
+    bots = new BotsService({
+      configRoot,
+      validateWorkerModel: async (model, thinkingLevel) => {
+        const resolved = await resolveExplicitModelSelectionWithThinking(model, thinkingLevel, catalogDeps(), 'antigravity');
+        return {
+          selection: resolved.selection,
+          ...(resolved.supportedThinkingLevels !== undefined ? { supportedThinkingLevels: resolved.supportedThinkingLevels } : {}),
+        };
+      },
+      sessions: {
+        async newSession(options: Record<string, unknown>) {
+          const id = `tidy-low-sess-${++sessionSeq}`;
+          newSessionCalls.push({ id, ...options });
+          if (typeof options.modelOverride === 'string') {
+            pinSessionModel(configRoot, id, options.modelOverride);
+          }
+          return { id };
+        },
+        async send(sessionId: string) {
+          if (bots.isTidyUpSession(sessionId)) {
+            assert.equal(
+              bots.isConnectorAllowedForSession(sessionId, 'dingtalk'),
+              false,
+              'active tidy-up session must block every system/app connector',
+            );
+            queueMicrotask(() => {
+              bots.observeChatEvents([
+                {
+                  sessionId,
+                  type: 'message_complete',
+                  messageId: 'm-ok',
+                  phase: 'final_answer',
+                  text: 'BEGIN MEMORY.md\n# Low Effort Memory\n- Consolidated without tools.\nEND MEMORY.md',
+                },
+                { sessionId, type: 'done' },
+              ]);
+            });
+          }
+          return null;
+        },
+        async rename() { return null; },
+        async interrupt() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const { bot } = await bots.create({
+      name: 'Helium Dev Bot',
+      tone: 'cobalt',
+      glyph: 'code',
+      memoryMarkdown: '# Low Effort Memory\n- Initial entry.\n',
+    });
+    const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+    pinSessionModel(configRoot, homeId, 'antigravity:gemini-helium-xhigh');
+    assert.equal(bots.isConnectorAllowedForSession(homeId, 'dingtalk'), true);
+
+    const beforeCallCount = newSessionCalls.length;
+    const snap = await bots.writeMemory({ id: bot.id, action: 'tidy-now' });
+    assert.equal(snap.tidyUp?.error, null);
+    assert.match(snap.memoryMarkdown, /Consolidated without tools/);
+
+    const tidyCall = newSessionCalls[beforeCallCount]!;
+    assert.ok(tidyCall, 'expected tidy-up newSession call');
+    assert.equal(tidyCall.modelOverride, 'antigravity:gemini-helium-low');
+    assert.equal(tidyCall.thinkingOverride, 'low');
+    assert.equal(tidyCall.preserveThinkingDefault, true);
+    assert.equal(tidyCall.webSearchAccessOverride, 'disabled');
+    assert.equal(tidyCall.orchestrationModeOverride, false);
+    assert.equal(tidyCall.ultraModeOverride, false);
+    assert.deepEqual(tidyCall.agentProfile, BOT_MEMORY_TIDY_AGENT_PROFILE);
+    assert.deepEqual((tidyCall.agentProfile as any).definition.tools, []);
+    assert.equal((tidyCall.agentProfile as any).definition.effort, 'low');
+
+    const tidySessionId = String(tidyCall.id);
+    assert.equal(bots.isTidyUpSession(tidySessionId), true);
+    assert.equal(bots.isConnectorAllowedForSession(tidySessionId, 'dingtalk'), false);
+
+    await bots.close();
+  });
+});
+
+test('memory tidy-up unifies bots/<id>/memory and projects/<slug>/memory topic views without losing unique files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'klaus-tidy-dual-topics-'));
+  try {
+    let capturedPrompt = '';
+    let sessionSeq = 0;
+    let bots!: BotsService;
+
+    bots = new BotsService({
+      configRoot: root,
+      sessions: {
+        async newSession() {
+          return { id: `dual-topic-sess-${++sessionSeq}` };
+        },
+        async send(sessionId, text) {
+          if (bots.isTidyUpSession(sessionId)) {
+            capturedPrompt = text;
+            queueMicrotask(() => {
+              bots.observeChatEvents([
+                {
+                  sessionId,
+                  type: 'message_complete',
+                  messageId: 'm-dual',
+                  phase: 'final_answer',
+                  text: [
+                    'BEGIN MEMORY.md',
+                    '# Unified Memory',
+                    '- [Local Only](local-only-01.md) — Preserved local topic.',
+                    '- [Dream Topic 134](dream-topic-2026-12-31-long-slug-entry-134.md) — Preserved engine dream topic.',
+                    '- [Consolidated Ops](consolidated-ops.md) — Newly filed topic mirrored to both directories.',
+                    'END MEMORY.md',
+                    'BEGIN memory/consolidated-ops.md',
+                    '- Nightly consolidation writes topic notes to both bot and engine project memory roots.',
+                    'END memory/consolidated-ops.md',
+                    'BEGIN ARCHIVED',
+                    '- Retired temporary task status from last week',
+                    'END ARCHIVED',
+                  ].join('\n'),
+                },
+                { sessionId, type: 'done' },
+              ]);
+            });
+          }
+          return null;
+        },
+        async rename() { return null; },
+        async interrupt() { return null; },
+        async retireSession() { return null; },
+        async deliverDelegation() {
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+
+    const { bot } = await bots.create({
+      name: 'Unified Memory Bot',
+      tone: 'reef',
+      glyph: 'sparkles',
+      memoryMarkdown: '# Unified Memory\n- [Local Only](local-only-01.md) — Seed local note.\n- Retired temporary task status from last week\n',
+    });
+    await bots.ensureHomeSession(bot.id);
+
+    const localTopicDir = join(bot.botDir, 'memory');
+    const engineTopicDir = engineProjectTopicMemoryDir(bot.botDir, root);
+    mkdirSync(localTopicDir, { recursive: true });
+    mkdirSync(engineTopicDir, { recursive: true });
+
+    // 25 local topic files + archive.md in bots/<id>/memory/
+    for (let i = 1; i <= 25; i += 1) {
+      const name = `local-only-${String(i).padStart(2, '0')}.md`;
+      writeFileSync(join(localTopicDir, name), `# Local Topic ${i}\n- Local detail ${i}\n`, 'utf8');
+    }
+    writeFileSync(join(localTopicDir, 'archive.md'), '# Archive\n- Historical entry\n', 'utf8');
+    writeFileSync(join(localTopicDir, 'shared-architecture.md'), '# Shared\n- Older local copy\n', 'utf8');
+
+    // Wait briefly so engine copy of shared-architecture.md has a strictly newer mtime, plus 135 Dream topic files + MEMORY.md
+    await new Promise(resolve => setTimeout(resolve, 80));
+    writeFileSync(join(engineTopicDir, 'MEMORY.md'), '# Unified Memory\n', 'utf8');
+    writeFileSync(join(engineTopicDir, 'shared-architecture.md'), '# Shared\n- Newer Dream copy from project memory\n', 'utf8');
+    for (let i = 1; i <= 135; i += 1) {
+      const name = `dream-topic-2026-12-31-long-slug-entry-${String(i).padStart(3, '0')}.md`;
+      writeFileSync(join(engineTopicDir, name), `# Dream Topic ${i}\n- Extracted insight ${i}\n`, 'utf8');
+    }
+
+    const merged = readBotTopicMemoryFiles(bot.botDir, { configRoot: root, syncDirectories: true });
+    const mergedKeys = Object.keys(merged);
+    assert.equal(mergedKeys.length, 25 + 135 + 1, 'all 161 unique topic files across both directories must be visible');
+    assert.equal('MEMORY.md' in merged, false, 'MEMORY.md index must not be treated as a topic file');
+    assert.equal('archive.md' in merged, false, 'archive.md ledger must not be treated as an active topic file');
+    assert.match(merged['shared-architecture.md'] ?? '', /Newer Dream copy from project memory/);
+
+    // Non-destructive backfill copied missing topic files both ways without deleting unique files on either side.
+    assert.equal(existsSync(join(localTopicDir, 'dream-topic-2026-12-31-long-slug-entry-134.md')), true);
+    assert.equal(existsSync(join(engineTopicDir, 'local-only-01.md')), true);
+    assert.equal(existsSync(join(localTopicDir, 'local-only-25.md')), true);
+    assert.equal(existsSync(join(engineTopicDir, 'archive.md')), false, 'archive.md stays in bot local memory only');
+
+    const res = await bots.writeMemory({ id: bot.id, action: 'tidy-now' });
+    assert.equal(res.tidyUp?.error, null);
+    assert.match(capturedPrompt, /dream-topic-2026-12-31-long-slug-entry-134\.md/);
+    assert.match(capturedPrompt, /local-only-25\.md/);
+
+    // Newly filed topic is mirrored to BOTH bots/<id>/memory/ and projects/<slug>/memory/.
+    assert.match(
+      readFileSync(join(localTopicDir, 'consolidated-ops.md'), 'utf8'),
+      /writes topic notes to both bot and engine project memory roots/,
+    );
+    assert.match(
+      readFileSync(join(engineTopicDir, 'consolidated-ops.md'), 'utf8'),
+      /writes topic notes to both bot and engine project memory roots/,
+    );
+    assert.equal(existsSync(join(engineTopicDir, 'archive.md')), false);
+
+    await bots.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 

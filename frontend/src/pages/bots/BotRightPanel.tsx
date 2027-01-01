@@ -242,6 +242,50 @@ function tidyCadenceLabelKey(every: BotTidyUpCadence): string {
   return every === 'week' ? 'bots_tidy_cadence_week' : 'bots_tidy_cadence_night'
 }
 
+export function summarizeBotTidyUpError(
+  rawError: string | null | undefined,
+  t: (key: string) => string,
+): string | null {
+  if (typeof rawError !== 'string') return null
+  const withoutStack = rawError.split(/\r?\n\s*at\s+/)[0] ?? ''
+  const compact = withoutStack.replace(/\s+/g, ' ').trim()
+  if (!compact) return null
+
+  if (/truncated before closing END/i.test(compact)) {
+    return t('bots_tidy_error_truncated')
+  }
+  if (/returned an empty reply/i.test(compact)) {
+    return t('bots_tidy_error_empty_reply')
+  }
+  if (/missing BEGIN MEMORY\.md|did not include a valid BEGIN MEMORY\.md block/i.test(compact)) {
+    return t('bots_tidy_error_invalid_format')
+  }
+  if (/dropped too many existing memory lines/i.test(compact)) {
+    return t('bots_tidy_error_dropped_lines')
+  }
+  if (/emptied non-empty MEMORY\.md/i.test(compact)) {
+    return t('bots_tidy_error_emptied')
+  }
+  if (/exceeds MEMORY\.md line limit/i.test(compact)) {
+    return t('bots_tidy_error_line_limit')
+  }
+  if (/exceeds MEMORY\.md (?:size|budget)/i.test(compact)) {
+    return t('bots_tidy_error_size_limit')
+  }
+  if (/memory tidy-up timed out|\btimed out\b/i.test(compact)) {
+    return t('bots_tidy_error_timeout')
+  }
+  if (/Application restarted during memory tidy-up/i.test(compact)) {
+    return t('bots_tidy_error_restarted')
+  }
+
+  const friendly = (formatBotUserFacingError(compact).split(/\r?\n\s*at\s+/)[0] ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!friendly) return null
+  return friendly.length > 140 ? `${friendly.slice(0, 139)}…` : friendly
+}
+
 function summarizeSoulPreview(markdown: string): string {
   const lines = markdown.split(/\r?\n/)
   let headingFallback = ''
@@ -635,9 +679,16 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
   const memoryMetaBase = memoryEntryCount > 0
     ? t('bots_config_memory_count').replace('{count}', String(memoryEntryCount))
     : t('bots_config_memory_empty')
-  const memoryMetaLine = memoryEntryCount > 0 && liveTidyState?.lastTidiedAt
-    ? `${memoryMetaBase} · ${t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))}`
-    : memoryMetaBase
+  const tidyErrorSummary = !tidyRunning ? summarizeBotTidyUpError(liveTidyState?.error, t) : null
+  const memoryMetaLine = [
+    memoryMetaBase,
+    memoryEntryCount > 0 && liveTidyState?.lastTidiedAt
+      ? t('bots_tidy_last_run').replace('{time}', formatRelativeShort(liveTidyState.lastTidiedAt, locale))
+      : null,
+    tidyErrorSummary ? t('bots_tidy_last_failed_short') : null,
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ')
 
   return (
     <div className={styles.panelScrollBody}>
@@ -1124,6 +1175,12 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
               />
             )}
 
+            {tidyErrorSummary && (
+              <div className={styles.tidyErrorNotice} role="status" data-bot-tidy-error="true">
+                {t('bots_tidy_error_banner').replace('{reason}', tidyErrorSummary)}
+              </div>
+            )}
+
             <div className={styles.needsYouFoot}>
               <button
                 type="button"
@@ -1141,7 +1198,9 @@ function BotPersonaTabContent({ bot }: { bot: BotDetail }) {
                         setMemoryMarkdown(mem.memoryMarkdown)
                       }
                     })
-                    .catch(() => {})
+                    .catch((error: unknown) => {
+                      ;(window as any).showToast?.(formatBotUserFacingError(error))
+                    })
                     .finally(() => setTidyBusy(false))
                 }}
               >
