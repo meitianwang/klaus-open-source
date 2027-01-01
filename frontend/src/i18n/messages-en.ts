@@ -1285,6 +1285,7 @@ export const coreEn: Record<string, string> = {
   computer_use_privacy_item_terminals: 'Blocks terminal apps and private/incognito browser windows across locales by default',
   computer_use_privacy_item_secure: 'Detects macOS Secure Input and Windows Secure Desktop to halt during password entry',
   computer_use_privacy_item_permissions: 'System permissions & restart recovery',
+  computer_use_perm_recovery_desc: 'Check Screen Recording and Accessibility permissions, or restart after granting access to restore active sessions.',
   computer_use_perm_screen: 'Screen Recording',
   computer_use_perm_accessibility: 'Accessibility',
   computer_use_perm_microphone: 'Microphone',

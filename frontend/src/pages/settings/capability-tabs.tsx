@@ -16,7 +16,7 @@ function Raw({ name }: { name: string }) {
 /** 设置页的主开关行（图标砖 + 标题/描述 + 行尾动作）。 */
 export function CapabilityRow({ title, desc, iconName, action }: {
   title: string
-  desc: string
+  desc?: string
   iconName: string
   action: React.ReactNode
 }) {
@@ -25,7 +25,7 @@ export function CapabilityRow({ title, desc, iconName, action }: {
       <div className={styles['browser-capability-icon']} aria-hidden="true"><Raw name={iconName} /></div>
       <div className={styles['browser-capability-copy']}>
         <div className={styles['pref-row-label']}>{title}</div>
-        <div className={styles['pref-row-desc']}>{desc}</div>
+        {desc ? <div className={styles['pref-row-desc']}>{desc}</div> : null}
       </div>
       <div className={styles['browser-capability-action']}>{action}</div>
     </div>
@@ -301,20 +301,15 @@ export function MobileBridgeSettingsTab() {
         <button type="button" className="btn-sm" onClick={() => { void reload() }}>{t('auth_status_retry')}</button></div>}
       <div className={styles['pref-card']} aria-busy={busy}>
         <CapabilityRow
-          title={t('mobile_bridge_title')} desc={t('mobile_bridge_toggle_desc')}
+          title={t('mobile_bridge_title')}
           iconName="browser-use-logo-6"
           action={
             <CapabilitySwitch
-              id="mobile-bridge-enabled" checked={enabled} disabled={busy} ariaLabel={t('mobile_bridge_title')}
+              id="mobile-bridge-enabled" checked={accountLinked && enabled} disabled={busy || !accountLinked} ariaLabel={t('mobile_bridge_title')}
               onChange={(checked) => { void saveAndReload(() => api.set({ enabled: checked })) }}
             />
           }
         />
-        {!accountLinked || !enabled ? (
-          <div className={styles['mobile-bridge-summary']}>
-            {!accountLinked ? t('mobile_bridge_account_required') : t('mobile_bridge_disabled_hint')}
-          </div>
-        ) : null}
       </div>
 
       <div className={styles['pref-card']} aria-busy={powerBusy}>

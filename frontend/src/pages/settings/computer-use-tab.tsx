@@ -399,7 +399,7 @@ export function ComputerUseSettingsTab() {
           <div className={`${styles.speedRow} ${styles.prefDivider}`}>
             <div className={styles.speedCopy}>
               <h2>{t('computer_use_privacy_item_permissions')}</h2>
-              <p className={styles.speedDesc}>{t('computer_use_privacy_desc')}</p>
+              <p className={styles.speedDesc}>{t('computer_use_perm_recovery_desc')}</p>
             </div>
             <div className={styles.queueActions}>
               {typeof sysPerms()?.showCompanion === 'function' && (
@@ -415,22 +415,6 @@ export function ComputerUseSettingsTab() {
             </div>
           </div>
         )}
-      </div>
-    </section>
-
-    <section aria-labelledby="computer-use-privacy-title" className={styles.section} data-cu-privacy-section="true">
-      <h2 id="computer-use-privacy-title">{t('computer_use_privacy_title')}</h2>
-      <div className={styles.card}>
-        <div className={styles.speedRow}>
-          <div className={styles.speedCopy}>
-            <p className={styles.speedDesc}>{t('computer_use_privacy_desc')}</p>
-          </div>
-        </div>
-        <ul className={`${styles.guardList} ${styles.prefDivider}`}>
-          <li>{t('computer_use_privacy_item_passwords')}</li>
-          <li>{t('computer_use_privacy_item_terminals')}</li>
-          <li>{t('computer_use_privacy_item_secure')}</li>
-        </ul>
       </div>
     </section>
 

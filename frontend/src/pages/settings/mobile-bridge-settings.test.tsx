@@ -136,4 +136,39 @@ describe('remote control settings: locked computer use', () => {
     await act(async () => { root.unmount() })
     happyWindow.currentLang = 'en'
   })
+
+  test('omits duplicate header copy and duplicate sign-in notice on the master toggle card', async () => {
+    happyWindow.currentLang = 'zh'
+    installBridge({ settings: { enabled: true, accountLinked: false } })
+    const { root } = await mount()
+    const bodyText = happyWindow.document.body.textContent || ''
+    // Redundant toggle description is omitted while page subtitle remains.
+    expect(bodyText).not.toContain('在移动端和网页端通过 Klaus 远程发起和查看本机会话。')
+    expect(bodyText).not.toContain('远程控制已关闭。')
+    // Sign-in prompt appears exactly once inside the Devices section, not duplicated under the master switch.
+    const prompt = '请先登录 Klaus 账号，再使用远程控制和设备管理。'
+    expect(bodyText.split(prompt).length - 1).toBe(1)
+    // Master toggle is disabled and visually unchecked while signed out.
+    expect(toggle('mobile-bridge-enabled').disabled).toBe(true)
+    expect(toggle('mobile-bridge-enabled').checked).toBe(false)
+    await act(async () => { root.unmount() })
+    happyWindow.currentLang = 'en'
+  })
+
+  test('enables the master toggle when accountLinked is true without extra disabled banner', async () => {
+    happyWindow.currentLang = 'zh'
+    const { writes } = installBridge({ settings: { enabled: false, accountLinked: true } })
+    const { root } = await mount()
+    const bodyText = happyWindow.document.body.textContent || ''
+    expect(bodyText).not.toContain('远程控制已关闭。')
+    const master = toggle('mobile-bridge-enabled')
+    expect(master.disabled).toBe(false)
+    expect(master.checked).toBe(false)
+    await act(async () => { master.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(writes).toEqual([{ enabled: true }])
+    expect(toggle('mobile-bridge-enabled').checked).toBe(true)
+    await act(async () => { root.unmount() })
+    happyWindow.currentLang = 'en'
+  })
 })

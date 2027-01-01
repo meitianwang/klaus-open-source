@@ -4,10 +4,12 @@ import { flushSync } from 'react-dom'
 import { Window } from 'happy-dom'
 import { NAV_ENTRIES, visibleNavEntries } from './settings-nav-entries'
 import { SETTINGS_TAB_IDS } from './shell'
-import { ComputerUseSettingsTab } from './computer-use-tab'
-import { ScreenCompanionSettingsTab } from './screen-companion-tab'
-import CompanionOnboardingModal from '../companion-onboarding/CompanionOnboardingModal'
-import { mountComputerUseStatusPill, type ControlStatusSnapshot } from '../../chat/panels/computer-use-status-pill'
+import type { ControlStatusSnapshot } from '../../chat/panels/computer-use-status-pill'
+
+let ComputerUseSettingsTab: any
+let ScreenCompanionSettingsTab: any
+let CompanionOnboardingModal: any
+let mountComputerUseStatusPill: any
 
 describe('Screen Companion & Computer Use settings split (Plan A)', () => {
   const prevWindow = (globalThis as any).window
@@ -16,7 +18,7 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
   const prevRaf = (globalThis as any).requestAnimationFrame
   let domWindow: Window
 
-  beforeAll(() => {
+  beforeAll(async () => {
     domWindow = new Window({ url: 'http://localhost/' })
     ;(globalThis as any).window = domWindow
     ;(globalThis as any).document = domWindow.document
@@ -27,13 +29,24 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
       unobserve() {}
       disconnect() {}
     }
+    ComputerUseSettingsTab = (await import('./computer-use-tab')).ComputerUseSettingsTab
+    ScreenCompanionSettingsTab = (await import('./screen-companion-tab')).ScreenCompanionSettingsTab
+    CompanionOnboardingModal = (await import('../companion-onboarding/CompanionOnboardingModal')).default
+    mountComputerUseStatusPill = (await import('../../chat/panels/computer-use-status-pill')).mountComputerUseStatusPill
   })
 
-  afterAll(() => {
-    ;(globalThis as any).window = prevWindow
-    ;(globalThis as any).document = prevDocument
-    ;(globalThis as any).IntersectionObserver = prevIntersectionObserver
-    ;(globalThis as any).requestAnimationFrame = prevRaf
+  afterAll(async () => {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    await domWindow.happyDOM.cancelAsync()
+    domWindow.close?.()
+    if (prevWindow === undefined) delete (globalThis as any).window
+    else (globalThis as any).window = prevWindow
+    if (prevDocument === undefined) delete (globalThis as any).document
+    else (globalThis as any).document = prevDocument
+    if (prevIntersectionObserver === undefined) delete (globalThis as any).IntersectionObserver
+    else (globalThis as any).IntersectionObserver = prevIntersectionObserver
+    if (prevRaf === undefined) delete (globalThis as any).requestAnimationFrame
+    else (globalThis as any).requestAnimationFrame = prevRaf
   })
 
   test('registers screenCompanion tab beside computerUse in nav entries and SETTINGS_TAB_IDS across platforms', () => {
@@ -97,6 +110,13 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     }
 
     // 1. Mount ComputerUseSettingsTab
+    ;(domWindow as any).klaus = {
+      platform: 'darwin',
+      systemPermissions: {
+        showCompanion: async () => {},
+        restartForPermissions: async () => {},
+      },
+    }
     const cuHost = domWindow.document.createElement('div')
     domWindow.document.body.appendChild(cuHost)
     const cuRoot = createRoot(cuHost as unknown as Element)
@@ -104,7 +124,17 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     await new Promise(resolve => setTimeout(resolve, 20))
 
     expect(cuHost.querySelector('#computer-use-enabled-toggle')).not.toBeNull()
-    expect(cuHost.querySelector('[data-cu-privacy-section="true"]')).not.toBeNull()
+    // Static read-only privacy guardrails card belongs in manual/docs, not on the settings page.
+    expect(cuHost.querySelector('[data-cu-privacy-section="true"]')).toBeNull()
+    expect(cuHost.querySelector('#computer-use-privacy-title')).toBeNull()
+    expect(cuHost.textContent).not.toContain('Built-in guardrails automatically protect sensitive surfaces across all modes:')
+    expect(cuHost.textContent).not.toContain('底层内置不可绕过的隐私防线，在所有模式下都会自动保护敏感界面：')
+    // System permissions & restart recovery row uses its own dedicated description rather than privacy-card copy.
+    expect(cuHost.querySelector('#computer-use-show-perm-companion')).not.toBeNull()
+    expect(
+      (cuHost.textContent ?? '').includes('Check Screen Recording and Accessibility permissions')
+      || (cuHost.textContent ?? '').includes('核对屏幕录制与辅助功能授权'),
+    ).toBe(true)
     expect(cuHost.querySelector('#computer-use-apps-title')).not.toBeNull()
     expect(cuHost.querySelector('#computer-use-ledger-title')).not.toBeNull()
     // Retired onboarding and migrated Screen Companion sections must NOT appear on Computer Use page!

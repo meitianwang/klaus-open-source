@@ -1276,6 +1276,7 @@ export const coreZh: Record<string, string> = {
   computer_use_privacy_item_terminals: '默认拦截终端应用与多语言无痕/隐私浏览窗口，不截屏也不执行输入',
   computer_use_privacy_item_secure: '检测 macOS Secure Input 与 Windows 安全桌面，输入密码期间自动中止',
   computer_use_privacy_item_permissions: '系统权限与重启恢复',
+  computer_use_perm_recovery_desc: '核对屏幕录制与辅助功能授权，或在系统设置变更后重启生效并恢复当前会话。',
   computer_use_perm_screen: '屏幕录制',
   computer_use_perm_accessibility: '辅助功能',
   computer_use_perm_microphone: '麦克风',
