@@ -8,7 +8,8 @@ import type { DelegationDeliveryRequest, DelegationDeliveryResult } from '../mai
 import { parseDelegationEnvelope } from '../contracts/thread-delegation';
 import type { RemoteThreadOperation } from '../main/services/remote-thread-client';
 import { object, type JsonObject } from '../main/services/service-types';
-import { ThreadToolsService, type ThreadCreateSessionOptions, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
+import { DynamicTools, DynamicToolAbortError } from '../main/sessions/dynamic-tools';
+import { ThreadToolsService, registerThreadTools, type ThreadCreateSessionOptions, type ThreadToolContext, type ThreadToolsDeps } from '../main/services/thread-tools';
 import { createSidebarOrganizationController } from '../main/services/sidebar-organization';
 import { BotsService } from '../main/services/bots';
 import { GitService } from '../main/services/git';
@@ -1367,6 +1368,509 @@ h.test('create_thread and fork_thread roll back newly created worktrees, empty s
     assert.equal(liveSessions.has('existing-healthy-worker'), true);
   } finally {
     await bots.close();
+    worktrees.close();
+    await git.close();
+    rmSync(isolatedRoot, { recursive: true, force: true });
+  }
+});
+
+h.test('create_thread distinguishes 120s timeout rollback receipts (clean vs residual) from user cancellation, including through DynamicTools', async () => {
+  const isolatedRoot = realpathSync(mkdtempSync(join(tmpdir(), 'klaus-p2-timeout-vs-cancel-')));
+  const configRoot = join(isolatedRoot, 'config');
+  const repoDir = join(isolatedRoot, 'repo');
+  mkdirSync(configRoot, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'README.md'), '# timeout fixture\n', 'utf8');
+
+  const workspaces = new WorkspaceStore({
+    configRoot,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  const git = new GitService({
+    workspaces,
+    openPath: async () => {},
+    revealPath: () => {},
+    sideQuestion: async () => ({ response: '' }),
+    push: () => {},
+    processOptions: {
+      env: {
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CEILING_DIRECTORIES: isolatedRoot,
+      },
+    },
+  });
+  assert.equal(object(await git.init({ workdir: repoDir })).ok, true);
+  for (const [key, val] of [['user.name', 'Fixture'], ['user.email', 'fixture@example.invalid'], ['commit.gpgSign', 'false']]) {
+    assert.equal((await git.process.run(repoDir, ['config', key!, val!])).code, 0);
+  }
+
+  const worktrees = new WorktreeService({
+    git,
+    workspaces,
+    openPath: async () => {},
+    beforeRemove: async () => {},
+    onRemoved: () => {},
+  });
+  const liveSessions = new Map<string, { id: string; cwd: string }>();
+  let nextSessionSeq = 0;
+  let deliverHook: ((targetId: string, signal: AbortSignal) => Promise<DelegationDeliveryResult>) | undefined;
+  let removeWorktreeOverride: ((payload: JsonObject) => Promise<Json>) | undefined;
+  const residualWorktreesToClean: string[] = [];
+
+  const bots = new BotsService({
+    configRoot,
+    projectRoots: () => [repoDir],
+    sessions: {
+      newSession: async options => {
+        const id = `session-${++nextSessionSeq}`;
+        const cwd = options?.localWorkdir ?? repoDir;
+        liveSessions.set(id, { id, cwd });
+        workspaces.bindSession(id, { workdir: cwd });
+        options?.beforeInit?.(id);
+        return { id };
+      },
+      rename: async () => null,
+      retireSession: async id => {
+        liveSessions.delete(id);
+        workspaces.forgetSession(id);
+        return null;
+      },
+      deliverDelegation: async () => successfulDelivery,
+    },
+  });
+  const bot = bots.get('default')!;
+  const { sessionId: botHomeId } = await bots.ensureHomeSession(bot.id);
+  workspaces.bindSession(botHomeId, { workdir: repoDir });
+
+  let activeSignalForDeliver: AbortSignal = new AbortController().signal;
+  const threadTools = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    projectRoots: () => [repoDir],
+    projects: async () => [{ path: repoDir, label: 'repo', isGitRepository: true }],
+    createWorktree: (payload, assertCurrent, signal) => worktrees.create(payload, assertCurrent, signal),
+    removeWorktree: payload => removeWorktreeOverride ? removeWorktreeOverride(payload) : worktrees.remove(payload),
+    botAttribution: callerId => bots.attributionForCaller(callerId),
+    onBeforeBotWorkerInit: (botId, threadId, title) => bots.registerPendingWorkerSession(botId, threadId, title),
+    onBotThreadDispatched: (botId, info) => bots.recordDispatchedThread(botId, info),
+    sessions: {
+      request: async () => ({ turns: [] }),
+      listSessions: async () => [...liveSessions.values()],
+      listArchivedSessions: async () => [],
+      newSession: async (options: ThreadCreateSessionOptions) => {
+        const id = `worker-${++nextSessionSeq}`;
+        const cwd = options.workdir ?? repoDir;
+        liveSessions.set(id, { id, cwd });
+        workspaces.bindSession(id, { workdir: cwd, ...(options.projectRoot ? { projectRoot: options.projectRoot } : {}) });
+        options.beforeInit?.(id);
+        return { id };
+      },
+      deleteSession: async id => {
+        liveSessions.delete(id);
+        workspaces.forgetSession(id);
+        return { ok: true };
+      },
+      deliverDelegation: async targetId => {
+        if (deliverHook) return deliverHook(targetId, activeSignalForDeliver);
+        return successfulDelivery;
+      },
+      forkSession: async () => { throw new Error('unused'); },
+      rename: async () => null,
+      setPinned: async () => ({ ok: true }),
+      setArchived: async () => ({ ok: true }),
+      directory: async id => liveSessions.get(id)?.cwd ?? repoDir,
+    },
+  });
+  services.push(threadTools);
+
+  const originCount = (): number => withSettingsDb(configRoot, db => {
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS n FROM managed_worktree_origins').get() as { n?: number } | undefined;
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  });
+  const projectTarget = {
+    type: 'project',
+    projectId: JSON.stringify(['local', repoDir]),
+    environment: { type: 'worktree' },
+  };
+
+  try {
+    // 1. 120s timeout after partial creation rolls back cleanly and emits actionable 120s clean-rollback message.
+    const timeoutController = new AbortController();
+    activeSignalForDeliver = timeoutController.signal;
+    deliverHook = async () => {
+      timeoutController.abort(new DynamicToolAbortError(
+        'The host tool "create_thread" timed out after 120s (120000ms).',
+        { kind: 'timeout', source: 'timeout', toolName: 'create_thread', timeoutMs: 120_000 },
+      ));
+      timeoutController.signal.throwIfAborted();
+      return successfulDelivery;
+    };
+    const cleanTimeoutRaw = object(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: '120s clean timeout',
+      prompt: 'Simulate 120s timeout right before initial turn starts',
+    }, context({
+      sessionId: botHomeId,
+      signal: timeoutController.signal,
+      assertCurrent: () => timeoutController.signal.throwIfAborted(),
+    })));
+    const cleanTimeoutText = responseText(cleanTimeoutRaw, false);
+    assert.match(cleanTimeoutText, /create_thread exceeded the 120s \(120000ms\) timeout threshold and was rolled back cleanly/);
+    assert.match(cleanTimeoutText, /no conversation or worktree was left behind/);
+    assert.deepEqual(cleanTimeoutRaw.abortReason, {
+      kind: 'timeout',
+      source: 'timeout',
+      toolName: 'create_thread',
+      timeoutMs: 120_000,
+    });
+    assert.equal(originCount(), 0, 'worktree rolled back cleanly on 120s timeout');
+    assert.equal([...liveSessions.keys()].filter(id => id.startsWith('worker-')).length, 0, 'empty session rolled back cleanly');
+
+    // 2. Upstream user cancellation preserves cancellation copy and structured cancelled reason.
+    const userCancelController = new AbortController();
+    activeSignalForDeliver = userCancelController.signal;
+    deliverHook = async () => {
+      userCancelController.abort(new DynamicToolAbortError(
+        'The host tool was cancelled by the caller.',
+        { kind: 'cancelled', source: 'parent_signal', toolName: 'create_thread' },
+      ));
+      userCancelController.signal.throwIfAborted();
+      return successfulDelivery;
+    };
+    const userCancelRaw = object(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'User cancelled',
+      prompt: 'Simulate user stop during thread creation',
+    }, context({
+      sessionId: botHomeId,
+      signal: userCancelController.signal,
+      assertCurrent: () => userCancelController.signal.throwIfAborted(),
+    })));
+    const userCancelText = responseText(userCancelRaw, false);
+    assert.equal(userCancelText, 'The create_thread call was cancelled; no conversation or worktree was left behind.');
+    assert.deepEqual(userCancelRaw.abortReason, {
+      kind: 'cancelled',
+      source: 'parent_signal',
+      toolName: 'create_thread',
+    });
+    assert.equal(originCount(), 0);
+
+    // 3. 120s timeout with failed worktree rollback explicitly lists residual resources and warns against blind retry.
+    const residualTimeoutController = new AbortController();
+    activeSignalForDeliver = residualTimeoutController.signal;
+    removeWorktreeOverride = async payload => {
+      residualWorktreesToClean.push(String(payload.path));
+      return { ok: false, error: 'simulated EBUSY on worktree' };
+    };
+    deliverHook = async () => {
+      residualTimeoutController.abort(new DynamicToolAbortError(
+        'The host tool "create_thread" timed out after 120s (120000ms).',
+        { kind: 'timeout', source: 'timeout', toolName: 'create_thread', timeoutMs: 120_000 },
+      ));
+      residualTimeoutController.signal.throwIfAborted();
+      return successfulDelivery;
+    };
+    const residualTimeoutRaw = object(await threadTools.execute('create_thread', {
+      target: projectTarget,
+      title: 'Residual timeout',
+      prompt: 'Simulate rollback failure on timeout',
+    }, context({
+      sessionId: botHomeId,
+      signal: residualTimeoutController.signal,
+      assertCurrent: () => residualTimeoutController.signal.throwIfAborted(),
+    })));
+    const residualTimeoutText = responseText(residualTimeoutRaw, false);
+    assert.match(residualTimeoutText, /create_thread exceeded the 120s \(120000ms\) timeout threshold, and automatic rollback left residual resource\(s\):/);
+    assert.match(residualTimeoutText, /worktree ".*" \(simulated EBUSY on worktree\)/);
+    assert.match(residualTimeoutText, /Do not blindly retry create_thread/);
+    removeWorktreeOverride = undefined;
+    for (const leftover of residualWorktreesToClean.splice(0)) {
+      await worktrees.remove({ path: leftover });
+    }
+    assert.equal(originCount(), 0);
+
+    // 4. End-to-end through DynamicTools + registerThreadTools: real timer expiration triggers atomic rollback within grace window.
+    const dynamicReplies: JsonObject[] = [];
+    const dynamic = new DynamicTools({
+      request: async (_method, params) => {
+        dynamicReplies.push(params);
+        return {};
+      },
+      knownSession: id => id === 'engine-bot-home',
+      log: () => {},
+    });
+    registerThreadTools({
+      register(spec, handler, options) {
+        const name = String(object(spec).name);
+        dynamic.register(spec, handler, {
+          ...options,
+          ...(name === 'create_thread' ? { timeoutMs: 90 } : {}),
+        });
+      },
+    }, threadTools, (_engineId, signal) => {
+      activeSignalForDeliver = signal;
+      return context({
+        sessionId: botHomeId,
+        signal,
+        assertCurrent: () => signal.throwIfAborted(),
+      });
+    });
+    deliverHook = async (_targetId, signal) => new Promise<DelegationDeliveryResult>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+    });
+    dynamic.receive({
+      type: 'sessionEvent',
+      params: {
+        sessionId: 'engine-bot-home',
+        event: {
+          dynamicToolCall: {
+            callId: 'e2e-timeout-1',
+            turnId: 'turn-timeout-1',
+            namespace: 'threads',
+            tool: 'create_thread',
+            arguments: {
+              target: projectTarget,
+              title: 'E2E timer timeout',
+              prompt: 'Hangs in deliverDelegation until DynamicTools timer fires',
+            },
+          },
+        },
+      },
+    });
+    await waitFor(() => dynamicReplies.length === 1, 3_000, 'DynamicTools resolved timed-out create_thread after rollback');
+    const e2eResponse = object(dynamicReplies[0]!.response);
+    const e2eText = responseText(e2eResponse, false);
+    assert.match(e2eText, /create_thread exceeded the 90ms \(90ms\) timeout threshold and was rolled back cleanly: no conversation or worktree was left behind/);
+    assert.deepEqual(e2eResponse.abortReason, {
+      kind: 'timeout',
+      source: 'timeout',
+      toolName: 'create_thread',
+      timeoutMs: 90,
+    });
+    assert.equal(originCount(), 0, 'E2E DynamicTools timeout left zero worktrees');
+    assert.equal([...liveSessions.keys()].filter(id => id.startsWith('worker-')).length, 0, 'E2E DynamicTools timeout left zero sessions');
+    await dynamic.close();
+  } finally {
+    removeWorktreeOverride = undefined;
+    for (const leftover of residualWorktreesToClean.splice(0)) {
+      await worktrees.remove({ path: leftover }).catch(() => {});
+    }
+    await bots.close();
+    worktrees.close();
+    await git.close();
+    rmSync(isolatedRoot, { recursive: true, force: true });
+  }
+});
+
+h.test('create_thread deduplicates identical short-window calls from the same parent session without blocking distinct parallel dispatches', async () => {
+  const isolatedRoot = realpathSync(mkdtempSync(join(tmpdir(), 'klaus-p2-create-dedup-')));
+  const configRoot = join(isolatedRoot, 'config');
+  const repoDir = join(isolatedRoot, 'repo');
+  const attachmentA = join(isolatedRoot, 'spec-a.txt');
+  const attachmentB = join(isolatedRoot, 'spec-b.txt');
+  mkdirSync(configRoot, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'README.md'), '# dedup fixture\n', 'utf8');
+  writeFileSync(attachmentA, 'spec A\n', 'utf8');
+  writeFileSync(attachmentB, 'spec B\n', 'utf8');
+
+  const workspaces = new WorkspaceStore({
+    configRoot,
+    push: () => {},
+    onSessionWorkdirChanged: () => {},
+    pickDirectory: async () => null,
+  });
+  const attachments = new AttachmentService({
+    configRoot,
+    withDirectoryOperation: async (_paths: unknown, op: () => Promise<unknown>) => op(),
+  } as any);
+  const git = new GitService({
+    workspaces,
+    openPath: async () => {},
+    revealPath: () => {},
+    sideQuestion: async () => ({ response: '' }),
+    push: () => {},
+    processOptions: {
+      env: {
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CEILING_DIRECTORIES: isolatedRoot,
+      },
+    },
+  });
+  assert.equal(object(await git.init({ workdir: repoDir })).ok, true);
+  for (const [key, val] of [['user.name', 'Fixture'], ['user.email', 'fixture@example.invalid'], ['commit.gpgSign', 'false']]) {
+    assert.equal((await git.process.run(repoDir, ['config', key!, val!])).code, 0);
+  }
+
+  const worktrees = new WorktreeService({
+    git,
+    workspaces,
+    openPath: async () => {},
+    beforeRemove: async () => {},
+    onRemoved: () => {},
+  });
+  const createdSessions: Array<{ id: string; cwd: string; title?: string }> = [];
+  let deliverDelayMs = 25;
+  let shouldFailNextDeliver = false;
+  let nowMs = 1_000_000;
+
+  const threadTools = new ThreadToolsService({
+    enabled: () => true,
+    isPrivateThread: () => false,
+    now: () => nowMs,
+    createThreadDedupWindowMs: 15_000,
+    stageAttachment: (path, baseDir) => attachments.stageDelegatedFile(path, baseDir),
+    projectRoots: () => [repoDir],
+    projects: async () => [{ path: repoDir, label: 'repo', isGitRepository: true }],
+    createWorktree: (payload, assertCurrent, signal) => worktrees.create(payload, assertCurrent, signal),
+    removeWorktree: payload => worktrees.remove(payload),
+    sessions: {
+      request: async () => ({ turns: [] }),
+      listSessions: async () => [...createdSessions],
+      listArchivedSessions: async () => [],
+      newSession: async (options: ThreadCreateSessionOptions) => {
+        const id = `dedup-worker-${createdSessions.length + 1}`;
+        const cwd = options.workdir ?? repoDir;
+        createdSessions.push({ id, cwd, ...(options.title ? { title: options.title } : {}) });
+        workspaces.bindSession(id, { workdir: cwd, ...(options.projectRoot ? { projectRoot: options.projectRoot } : {}) });
+        return { id };
+      },
+      deleteSession: async id => {
+        const idx = createdSessions.findIndex(item => item.id === id);
+        if (idx >= 0) createdSessions.splice(idx, 1);
+        workspaces.forgetSession(id);
+        return { ok: true };
+      },
+      deliverDelegation: async () => {
+        if (deliverDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, deliverDelayMs));
+        }
+        if (shouldFailNextDeliver) {
+          shouldFailNextDeliver = false;
+          throw new Error('transient delivery failure');
+        }
+        return successfulDelivery;
+      },
+      forkSession: async () => { throw new Error('unused'); },
+      rename: async () => null,
+      setPinned: async () => ({ ok: true }),
+      setArchived: async () => ({ ok: true }),
+      directory: async () => repoDir,
+    },
+  });
+  services.push(threadTools);
+
+  const originCount = (): number => withSettingsDb(configRoot, db => {
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS n FROM managed_worktree_origins').get() as { n?: number } | undefined;
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
+  });
+  const worktreeTarget = {
+    type: 'project',
+    projectId: JSON.stringify(['local', repoDir]),
+    environment: { type: 'worktree' },
+  };
+  const localTarget = {
+    type: 'project',
+    projectId: JSON.stringify(['local', repoDir]),
+    environment: { type: 'local' },
+  };
+
+  try {
+    // 1. Concurrent identical calls from the same parent session coalesce into 1 session + 1 worktree.
+    const identicalPayload = {
+      target: worktreeTarget,
+      title: 'Fix P0 cancellation',
+      prompt: 'Implement mutex abort and rollback',
+      attachments: [attachmentA],
+    };
+    const [firstRaw, duplicateInFlightRaw] = await Promise.all([
+      threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-1' })),
+      threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-1' })),
+    ]);
+    const first = body(firstRaw);
+    const duplicateInFlight = body(duplicateInFlightRaw);
+    assert.equal(first.ok, true);
+    assert.equal(duplicateInFlight.ok, true);
+    assert.equal(duplicateInFlight.threadId, first.threadId, 'in-flight duplicate reuses the single created threadId');
+    assert.equal(duplicateInFlight.deduplicated, true, 'in-flight duplicate is flagged as deduplicated');
+    assert.equal(createdSessions.length, 1, 'only 1 session created for concurrent identical calls');
+    assert.equal(originCount(), 1, 'only 1 worktree created for concurrent identical calls');
+
+    // 2. Post-completion retry within the 15s window also reuses the single created conversation without creating a second worktree.
+    nowMs += 4_000;
+    const duplicateAfterCompletion = body(
+      await threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-1' })),
+    );
+    assert.equal(duplicateAfterCompletion.ok, true);
+    assert.equal(duplicateAfterCompletion.threadId, first.threadId);
+    assert.equal(duplicateAfterCompletion.deduplicated, true);
+    assert.equal(createdSessions.length, 1, 'post-completion retry within window created 0 extra sessions');
+    assert.equal(originCount(), 1, 'post-completion retry within window created 0 extra worktrees');
+
+    // 3. Parallel calls with ANY distinct parameter (title, prompt, environment, attachment, or caller session) are never blocked.
+    deliverDelayMs = 10;
+    const { attachments: _omitAttachments, ...payloadWithoutAttachments } = identicalPayload;
+    const distinctRaw = await Promise.all([
+      threadTools.execute('create_thread', { ...identicalPayload, title: 'Fix P1 compression' }, context({ sessionId: 'parent-1' })),
+      threadTools.execute('create_thread', { ...payloadWithoutAttachments, prompt: 'Different task instructions' }, context({ sessionId: 'parent-1' })),
+      threadTools.execute('create_thread', { ...payloadWithoutAttachments, target: localTarget }, context({ sessionId: 'parent-1' })),
+      threadTools.execute('create_thread', { ...identicalPayload, attachments: [attachmentB] }, context({ sessionId: 'parent-1' })),
+      threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-2' })),
+    ] as const);
+    const diffTitle = body(distinctRaw[0]);
+    const diffPrompt = body(distinctRaw[1]);
+    const diffEnv = body(distinctRaw[2]);
+    const diffAttachment = body(distinctRaw[3]);
+    const diffCaller = body(distinctRaw[4]);
+    const distinctThreadIds = new Set([
+      String(first.threadId),
+      String(diffTitle.threadId),
+      String(diffPrompt.threadId),
+      String(diffEnv.threadId),
+      String(diffAttachment.threadId),
+      String(diffCaller.threadId),
+    ]);
+    assert.equal(distinctThreadIds.size, 6, 'all 5 distinct parallel calls created separate conversations');
+    assert.equal(diffTitle.deduplicated, undefined);
+    assert.equal(diffPrompt.deduplicated, undefined);
+    assert.equal(diffEnv.deduplicated, undefined);
+    assert.equal(diffAttachment.deduplicated, undefined);
+    assert.equal(diffCaller.deduplicated, undefined);
+    assert.equal(createdSessions.length, 6);
+    assert.equal(originCount(), 5, '4 new worktree targets + 1 local target = 5 total worktrees');
+
+    // 4. Advancing past the 15s window expires the settled entry, and a rolled-back failure never poisons subsequent retries.
+    nowMs += 20_000;
+    shouldFailNextDeliver = true;
+    const failedAttemptText = responseText(
+      await threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-1' })),
+      false,
+    );
+    assert.match(failedAttemptText, /transient delivery failure/);
+    assert.equal(createdSessions.length, 6, 'failed attempt rolled back its session');
+    assert.equal(originCount(), 5, 'failed attempt rolled back its worktree');
+
+    const retryAfterRolledBackFailure = body(
+      await threadTools.execute('create_thread', identicalPayload, context({ sessionId: 'parent-1' })),
+    );
+    assert.equal(retryAfterRolledBackFailure.ok, true);
+    assert.notEqual(retryAfterRolledBackFailure.threadId, first.threadId, 'post-window call created a fresh conversation');
+    assert.equal(retryAfterRolledBackFailure.deduplicated, undefined);
+    assert.equal(createdSessions.length, 7);
+    assert.equal(originCount(), 6);
+  } finally {
     worktrees.close();
     await git.close();
     rmSync(isolatedRoot, { recursive: true, force: true });

@@ -8,7 +8,7 @@ import { HostState } from '../main/services/host-state';
 import { registerMediaGenerationTools } from '../main/services/media-generation/service';
 import { object, type JsonObject } from '../main/services/service-types';
 import { kvSet } from '../main/services/settings';
-import { DynamicTools } from '../main/sessions/dynamic-tools';
+import { DynamicTools, inspectDynamicToolAbort } from '../main/sessions/dynamic-tools';
 import { SessionService, type EngineClientLike, type SessionServiceDeps } from '../main/sessions/service';
 import { Harness, waitFor } from './harness';
 import { mediaFixture, resultText } from './media-generation-fixture';
@@ -305,6 +305,152 @@ h.test('shutdown does not throw undefined.generation if engine detaches mid-inte
   } finally {
     await f.media.close();
   }
+});
+
+h.test('dynamic tools distinguish upstream parentSignal cancellation from timeout timer expiration and preserve rollback grace receipts', async () => {
+  const replies: JsonObject[] = [];
+  const observedSignals: Array<{ callId: string; info: ReturnType<typeof inspectDynamicToolAbort> }> = [];
+  const dynamic = new DynamicTools({
+    request: async (_method, params) => {
+      replies.push(params);
+      return {};
+    },
+    knownSession: id => id === 'engine-p2',
+    log: message => {
+      throw new Error(message);
+    },
+  });
+
+  const neverSettles = new Promise<Json>(() => {});
+  dynamic.register(
+    { type: 'function', name: 'hanging_probe', description: 'Hangs until aborted', inputSchema: { type: 'object' } },
+    (_args, _sessionId, signal, callId) => {
+      signal.addEventListener('abort', () => {
+        observedSignals.push({ callId, info: inspectDynamicToolAbort(signal) });
+      }, { once: true });
+      return neverSettles;
+    },
+    { timeoutMs: 60_000 },
+  );
+  dynamic.register(
+    { type: 'function', name: 'slow_probe', description: 'Times out without rollback', inputSchema: { type: 'object' } },
+    (_args, _sessionId, signal, callId) => {
+      signal.addEventListener('abort', () => {
+        observedSignals.push({ callId, info: inspectDynamicToolAbort(signal) });
+      }, { once: true });
+      return neverSettles;
+    },
+    { timeoutMs: 40 },
+  );
+  dynamic.register(
+    { type: 'function', name: 'rollback_probe', description: 'Rolls back on timeout within grace window', inputSchema: { type: 'object' } },
+    (_args, _sessionId, signal, callId) => new Promise<Json>(resolve => {
+      signal.addEventListener('abort', () => {
+        const info = inspectDynamicToolAbort(signal);
+        observedSignals.push({ callId, info });
+        setTimeout(() => {
+          resolve({
+            success: false,
+            contentItems: [{
+              type: 'inputText',
+              text: `rollback_probe timed out (${info?.timeoutMs}ms) and rolled back cleanly`,
+            }],
+          });
+        }, 15);
+      }, { once: true });
+    }),
+    { timeoutMs: 35, abortGraceMs: 1_000 },
+  );
+
+  // 1. Upstream parentSignal cancellation while in flight.
+  const parentCancel = new AbortController();
+  dynamic.receive({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 'engine-p2',
+      event: { dynamicToolCall: { callId: 'call-parent-cancel', turnId: 'turn-1', tool: 'hanging_probe', arguments: {} } },
+    },
+  } as ClientEvent, 0, parentCancel.signal);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  parentCancel.abort(new Error('user clicked stop'));
+  await waitFor(() => replies.some(item => item.callId === 'call-parent-cancel'), 1_000, 'parent cancel reply');
+  const parentCancelReply = object(replies.find(item => item.callId === 'call-parent-cancel')!.response);
+  equal(parentCancelReply.success, false);
+  equal(resultText(parentCancelReply), 'The host tool was cancelled.');
+  deepEqual(parentCancelReply.abortReason, {
+    kind: 'cancelled',
+    source: 'parent_signal',
+    toolName: 'hanging_probe',
+  });
+  deepEqual(observedSignals.find(item => item.callId === 'call-parent-cancel')?.info, {
+    kind: 'cancelled',
+    source: 'parent_signal',
+    toolName: 'hanging_probe',
+  });
+
+  // 2. Pre-aborted parentSignal before tool execution starts.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  dynamic.receive({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 'engine-p2',
+      event: { dynamicToolCall: { callId: 'call-pre-aborted', turnId: 'turn-1', tool: 'hanging_probe', arguments: {} } },
+    },
+  } as ClientEvent, 0, preAborted.signal);
+  await waitFor(() => replies.some(item => item.callId === 'call-pre-aborted'), 1_000, 'pre-aborted reply');
+  const preAbortedReply = object(replies.find(item => item.callId === 'call-pre-aborted')!.response);
+  equal(preAbortedReply.success, false);
+  equal(resultText(preAbortedReply), 'The host tool was cancelled before it started.');
+  deepEqual(preAbortedReply.abortReason, {
+    kind: 'cancelled',
+    source: 'parent_signal',
+    toolName: 'hanging_probe',
+  });
+
+  // 3. Host timeout timer expiration without rollback grace.
+  dynamic.receive({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 'engine-p2',
+      event: { dynamicToolCall: { callId: 'call-timeout', turnId: 'turn-1', tool: 'slow_probe', arguments: {} } },
+    },
+  } as ClientEvent, 0);
+  await waitFor(() => replies.some(item => item.callId === 'call-timeout'), 1_000, 'timeout reply');
+  const timeoutReply = object(replies.find(item => item.callId === 'call-timeout')!.response);
+  equal(timeoutReply.success, false);
+  equal(resultText(timeoutReply), 'The host tool "slow_probe" timed out after 40ms (40ms).');
+  deepEqual(timeoutReply.abortReason, {
+    kind: 'timeout',
+    source: 'timeout',
+    toolName: 'slow_probe',
+    timeoutMs: 40,
+  });
+  deepEqual(observedSignals.find(item => item.callId === 'call-timeout')?.info, {
+    kind: 'timeout',
+    source: 'timeout',
+    toolName: 'slow_probe',
+    timeoutMs: 40,
+  });
+
+  // 4. Host timeout timer expiration with rollback grace preserves authoritative handler rollback receipt.
+  dynamic.receive({
+    type: 'rawSessionEvent',
+    params: {
+      sessionId: 'engine-p2',
+      event: { dynamicToolCall: { callId: 'call-rollback-timeout', turnId: 'turn-1', tool: 'rollback_probe', arguments: {} } },
+    },
+  } as ClientEvent, 0);
+  await waitFor(() => replies.some(item => item.callId === 'call-rollback-timeout'), 1_000, 'rollback timeout reply');
+  const rollbackTimeoutReply = object(replies.find(item => item.callId === 'call-rollback-timeout')!.response);
+  equal(rollbackTimeoutReply.success, false);
+  equal(resultText(rollbackTimeoutReply), 'rollback_probe timed out (35ms) and rolled back cleanly');
+  deepEqual(rollbackTimeoutReply.abortReason, {
+    kind: 'timeout',
+    source: 'timeout',
+    toolName: 'rollback_probe',
+    timeoutMs: 35,
+  });
 });
 
 void h.finish(join(__dirname, 'session-closing-results.json'), 'session-closing').then(code => { process.exitCode = code; });

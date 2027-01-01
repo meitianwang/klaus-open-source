@@ -6,6 +6,13 @@ import { expandHomePrefix } from '../paths';
 import { MOBILE_ATTACHMENT_LIMIT } from './mobile/protocol';
 import { uploadLimit, uploadMime, type StagedDelegationAttachment } from './attachments';
 import type { Json } from '../ipc/contract';
+import {
+  DEFAULT_DYNAMIC_TOOL_TIMEOUT_MS,
+  DynamicToolAbortError,
+  attachDynamicToolAbortReason,
+  formatDynamicToolTimeoutThreshold,
+  inspectDynamicToolAbort,
+} from '../sessions/dynamic-tools';
 import { toolText } from './cron-tools';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import { projectThreadRead, replyPreview, THREAD_RESPONSE_MAX_CHARS, toolActivity } from './thread-tool-projection';
@@ -166,6 +173,8 @@ export interface ThreadToolsDeps {
   enabled?(): boolean;
   /** Optional clock override for follow-up send timestamps (defaults to `Date.now`). */
   now?(): number;
+  /** Optional window (ms) for identical-parameter `create_thread` deduplication (defaults to 15000). */
+  createThreadDedupWindowMs?: number;
   /** Optional Bot attribution stamped on conversations created from a Bot home chat. */
   botAttribution?(callerSessionId: string): {
     botId: string;
@@ -972,15 +981,238 @@ function deliveryFollowUp(threadId: string, hostId: string, coordinatorBotCaller
   };
 }
 
+const CREATE_THREAD_DEDUP_WINDOW_MS = 15_000;
+const CREATE_THREAD_DEDUP_MAX_ENTRIES = 256;
+
+interface ThreadRollbackStep {
+  step: 'cleanupPendingBotWorker' | 'deleteSession' | 'removeWorktree';
+  target: string;
+  ok: boolean;
+  error?: string;
+}
+
+interface ThreadRollbackReport {
+  tool: 'create_thread' | 'fork_thread';
+  clean: boolean;
+  steps: ThreadRollbackStep[];
+  residuals: Array<{ kind: 'session' | 'worktree' | 'bot_worker_registration'; target: string; error: string }>;
+}
+
+type CreateThreadDedupEntry =
+  | {
+      kind: 'inflight';
+      promise: Promise<JsonObject>;
+      leaderSignal: AbortSignal;
+      rollbackReport?: ThreadRollbackReport;
+    }
+  | {
+      kind: 'settled';
+      result: JsonObject;
+      expiresAt: number;
+    };
+
+function buildRollbackReport(
+  tool: 'create_thread' | 'fork_thread',
+  steps: ThreadRollbackStep[],
+): ThreadRollbackReport {
+  const residuals = steps
+    .filter(item => !item.ok)
+    .map(item => ({
+      kind: item.step === 'deleteSession'
+        ? ('session' as const)
+        : item.step === 'removeWorktree'
+          ? ('worktree' as const)
+          : ('bot_worker_registration' as const),
+      target: item.target,
+      error: item.error ?? 'cleanup failed',
+    }));
+  return {
+    tool,
+    clean: residuals.length === 0,
+    steps,
+    residuals,
+  };
+}
+
+function formatResidualResources(
+  residuals: ReadonlyArray<{ kind: 'session' | 'worktree' | 'bot_worker_registration'; target: string; error: string }>,
+): string {
+  return residuals.map(item => `${item.kind} "${item.target}" (${item.error})`).join('; ');
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal, check: () => void): Promise<T> {
+  if (signal.aborted) {
+    return Promise.resolve().then(() => {
+      check();
+      throw signal.reason ?? new Error('Cancelled');
+    });
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      try {
+        check();
+        reject(signal.reason ?? new Error('Cancelled'));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    void promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Read-only model tools own and drain their work even when DynamicTools cancels its response race. */
 export class ThreadToolsService {
   private readonly closing = new AbortController();
   private readonly pending = new Set<Promise<Json>>();
   private readonly waitReads = new Set<Promise<unknown>>();
   private readonly received = new Map<string, { body: string; expiresAt: number; result: Promise<JsonObject>; settled: boolean }>();
+  private readonly createThreadDedup = new Map<string, CreateThreadDedupEntry>();
   private shutdown?: Promise<void>;
   constructor(private readonly deps: ThreadToolsDeps) {
     if (typeof deps.isPrivateThread !== 'function') throw new Error('A trusted private-thread guard is required.');
+  }
+
+  private buildCreateThreadDedupKey(
+    args: Extract<ThreadWriteArguments, { tool: 'create_thread' }>,
+    context: ThreadToolContext,
+    creation?: { hostId: string; path?: string; workspaceId?: string } | null,
+  ): string | null {
+    if (!context.sessionId) return null;
+    const windowMs = this.deps.createThreadDedupWindowMs ?? CREATE_THREAD_DEDUP_WINDOW_MS;
+    if (windowMs <= 0) return null;
+    return createHash('sha256').update(JSON.stringify({
+      v: 1,
+      callerSessionId: context.sessionId,
+      sourceHostId: context.sourceHostId ?? 'local',
+      targetHostId: creation?.hostId ?? 'local',
+      target: args.target.kind === 'project'
+        ? {
+            kind: 'project',
+            projectId: args.target.projectId,
+            path: creation?.path ?? null,
+            workspaceId: creation?.workspaceId ?? null,
+            environmentKind: args.target.environment.kind,
+            baseRef: args.target.environment.baseRef ?? null,
+          }
+        : {
+            kind: 'projectless',
+            hostId: args.target.hostId ?? 'local',
+          },
+      title: args.title ?? null,
+      prompt: args.prompt,
+      model: args.model ?? null,
+      thinking: args.thinking ?? null,
+      attachments: args.attachments
+        ? [...args.attachments]
+        : (context.verifiedAttachments
+            ? context.verifiedAttachments.map(item => ({
+                name: item.name,
+                mimeType: item.mimeType,
+                size: item.size,
+                path: item.path,
+              }))
+            : []),
+    })).digest('hex');
+  }
+
+  private async runDeduplicatedCreateThread(
+    dedupKey: string | null,
+    signal: AbortSignal,
+    check: () => void,
+    onRollback: ((report: ThreadRollbackReport) => void) | undefined,
+    executeLeader: (recordLeaderRollback: (report: ThreadRollbackReport) => void) => Promise<JsonObject>,
+  ): Promise<JsonObject> {
+    if (!dedupKey) {
+      return executeLeader(report => onRollback?.(report));
+    }
+    const clock = this.deps.now ?? Date.now;
+    const windowMs = this.deps.createThreadDedupWindowMs ?? CREATE_THREAD_DEDUP_WINDOW_MS;
+    const pruneExpired = (now: number): void => {
+      for (const [id, entry] of this.createThreadDedup) {
+        if (entry.kind === 'settled' && now >= entry.expiresAt) {
+          this.createThreadDedup.delete(id);
+        }
+      }
+    };
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      check();
+      const now = clock();
+      pruneExpired(now);
+      const existing = this.createThreadDedup.get(dedupKey);
+      if (existing) {
+        if (existing.kind === 'settled') {
+          check();
+          return { ...structuredClone(existing.result), deduplicated: true };
+        }
+        try {
+          const shared = await raceWithSignal(existing.promise, signal, check);
+          check();
+          return { ...structuredClone(shared), deduplicated: true };
+        } catch (leaderError) {
+          if (signal.aborted && existing.rollbackReport) {
+            onRollback?.(existing.rollbackReport);
+          }
+          check();
+          if (existing.leaderSignal.aborted) {
+            // The previous leader aborted and rolled back while this follower call
+            // remains active; promote this active call as the next leader.
+            continue;
+          }
+          throw leaderError;
+        }
+      }
+
+      let inflight!: Extract<CreateThreadDedupEntry, { kind: 'inflight' }>;
+      const promise = (async () => {
+        const value = await executeLeader(report => {
+          inflight.rollbackReport = report;
+          onRollback?.(report);
+        });
+        return value;
+      })();
+      inflight = { kind: 'inflight', promise, leaderSignal: signal };
+      this.createThreadDedup.set(dedupKey, inflight);
+      try {
+        const value = await promise;
+        if (this.createThreadDedup.get(dedupKey) === inflight) {
+          if (value.ok === true) {
+            const settledNow = clock();
+            pruneExpired(settledNow);
+            this.createThreadDedup.set(dedupKey, {
+              kind: 'settled',
+              result: structuredClone(value),
+              expiresAt: settledNow + windowMs,
+            });
+            while (this.createThreadDedup.size > CREATE_THREAD_DEDUP_MAX_ENTRIES) {
+              const oldest = this.createThreadDedup.entries().next().value;
+              if (!oldest) break;
+              this.createThreadDedup.delete(oldest[0]);
+            }
+          } else {
+            this.createThreadDedup.delete(dedupKey);
+          }
+        }
+        return value;
+      } catch (error) {
+        if (this.createThreadDedup.get(dedupKey) === inflight) {
+          this.createThreadDedup.delete(dedupKey);
+        }
+        throw error;
+      }
+    }
+    return executeLeader(report => onRollback?.(report));
   }
 
   execute(name: ThreadToolName, input: Json, context: ThreadToolContext): Promise<Json> {
@@ -996,6 +1228,10 @@ export class ThreadToolsService {
       if (this.deps.enabled?.() === false && !this.deps.botAttribution?.(context.sessionId)) throw new Error('Conversation tools are disabled for this app.');
       if (!context.sessionId || this.deps.isPrivateThread(context.sessionId)) throw new Error('The conversation was not found.');
     };
+    let rollbackReport: ThreadRollbackReport | undefined;
+    const recordRollback = (report: ThreadRollbackReport): void => {
+      rollbackReport = report;
+    };
     const work = Promise.resolve().then(async (): Promise<Json> => {
       check();
       if (WRITE_TOOLS.includes(name)) {
@@ -1010,119 +1246,132 @@ export class ThreadToolsService {
         let result: JsonObject;
         let followUpTrackingArmed = false;
         if (hostId !== 'local' && args.tool === 'move_thread_to_project') {
-          result = await this.mutateThread({ ...args, hostId }, context, check);
+          result = await this.mutateThread({ ...args, hostId }, context, check, undefined, undefined, recordRollback);
         } else if (hostId !== 'local') {
           if (context.unattended) throw new Error('A scheduled run cannot change another conversation.');
-          let attachmentPayload: JsonObject = {};
-          if (args.tool === 'send_message_to_thread' || args.tool === 'create_thread') {
-            const staged = await this.stageLocalAttachments(args.attachments, context.sessionId, check);
-            const { uploaded, supportsNativeAttachments } = await this.prepareRemoteAttachments(hostId, staged, signal, check);
-            if (uploaded.length) {
-              if (supportsNativeAttachments) attachmentPayload = { uploadedAttachments: uploaded.map(({ path, name, mimeType }) => ({ path, name, mimeType })) };
-              else attachmentPayload = { prompt: [args.prompt, 'Attached:\n' + uploaded.map(u => `- ${u.path}`).join('\n')].filter(Boolean).join('\n\n') };
+          if (args.tool === 'create_thread' && creation) {
+            const remoteDedupKey = this.buildCreateThreadDedupKey(args, context, creation);
+            result = await this.runDeduplicatedCreateThread(remoteDedupKey, signal, check, recordRollback, async () => {
+              let attachmentPayload: JsonObject = {};
+              const staged = await this.stageLocalAttachments(args.attachments, context.sessionId, check);
+              const { uploaded, supportsNativeAttachments } = await this.prepareRemoteAttachments(hostId, staged, signal, check);
+              if (uploaded.length) {
+                if (supportsNativeAttachments) attachmentPayload = { uploadedAttachments: uploaded.map(({ path, name, mimeType }) => ({ path, name, mimeType })) };
+                else attachmentPayload = { prompt: [args.prompt, 'Attached:\n' + uploaded.map(u => `- ${u.path}`).join('\n')].filter(Boolean).join('\n\n') };
+              }
+              const remoteResult = await this.remoteRequest(hostId, 'create_thread', { ...this.remoteCreatePayload(args), ...attachmentPayload }, context, signal);
+              if (remoteResult.ok !== true || typeof remoteResult.threadId !== 'string' || !remoteResult.threadId || String(remoteResult.threadId).startsWith('__')) {
+                throw new Error('The remote host returned an invalid creation acknowledgement.');
+              }
+              if (botCaller && botCaller.role !== 'automation') {
+                const peerName = creation.hostName;
+                const remoteWorkdir = typeof remoteResult.workdir === 'string' && remoteResult.workdir.trim()
+                  ? remoteResult.workdir.trim()
+                  : creation.path;
+                const remoteTitle = typeof args.title === 'string' && args.title.trim()
+                  ? args.title.trim()
+                  : (typeof remoteResult.title === 'string' && remoteResult.title.trim() ? remoteResult.title.trim() : undefined);
+                try {
+                  this.deps.onBotThreadDispatched?.(botCaller.botId, {
+                    callerSessionId: context.sessionId,
+                    threadId: String(remoteResult.threadId),
+                    hostId,
+                    ...(peerName ? { hostName: peerName } : {}),
+                    ...(remoteTitle ? { title: remoteTitle } : {}),
+                    ...(remoteWorkdir ? { workdir: remoteWorkdir } : {}),
+                    prompt: args.prompt,
+                    deliveredOk: true,
+                  });
+                } catch { /* Never fail a confirmed remote dispatch if Bot tracking errors. */ }
+              }
+              return remoteResult;
+            });
+          } else {
+            let attachmentPayload: JsonObject = {};
+            if (args.tool === 'send_message_to_thread') {
+              const staged = await this.stageLocalAttachments(args.attachments, context.sessionId, check);
+              const { uploaded, supportsNativeAttachments } = await this.prepareRemoteAttachments(hostId, staged, signal, check);
+              if (uploaded.length) {
+                if (supportsNativeAttachments) attachmentPayload = { uploadedAttachments: uploaded.map(({ path, name, mimeType }) => ({ path, name, mimeType })) };
+                else attachmentPayload = { prompt: [args.prompt, 'Attached:\n' + uploaded.map(u => `- ${u.path}`).join('\n')].filter(Boolean).join('\n\n') };
+              }
             }
-          }
-          if (args.tool === 'send_message_to_thread') {
-            if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
-            if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
-              await this.deps.authorizeBotModelOverride({
-                botId: botCaller.botId,
-                callerSessionId: context.sessionId,
-                targetThreadId: args.threadId,
-                requestedModel: args.model,
-                unattended: Boolean(context.unattended),
-                currentWorkerModel: 'remote:unknown',
-                toolName: 'send_message_to_thread',
-              });
-              check();
-            }
-            const { attachments: _paths, ...payload } = object(input);
-            const sendStartedAt = (this.deps.now ?? Date.now)();
-            result = await this.remoteRequest(hostId, 'send_message_to_thread', { ...payload, ...attachmentPayload }, context, signal);
-            const confirmed = result.ok === true && ['started', 'steered'].includes(String(result.delivered));
-            const observed = result.ok === false && typeof result.messageId === 'string' && !!result.messageId
-              && (result.unconfirmed === true && result.delivered === 'unconfirmed' || result.removed === true && result.delivered === 'removed');
-            if (result.threadId !== args.threadId || !confirmed && !observed) throw new Error('The remote host returned an invalid delivery acknowledgement.');
-            if (confirmed && botCaller && botCaller.role !== 'automation') {
-              // Use the route already resolved before delivery. Looking the host
-              // up again can let a fast Worker finish before tracking is armed.
-              const peerName = route.hostName;
-              try {
-                followUpTrackingArmed = this.deps.onBotThreadFollowUp?.(botCaller.botId, {
+            if (args.tool === 'send_message_to_thread') {
+              if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
+              if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
+                await this.deps.authorizeBotModelOverride({
+                  botId: botCaller.botId,
                   callerSessionId: context.sessionId,
-                  threadId: args.threadId,
-                  hostId,
-                  ...(peerName ? { hostName: peerName } : {}),
-                  prompt: args.prompt,
-                  steered: result.delivered === 'steered',
-                  requestedAt: sendStartedAt,
-                  ...(typeof result.messageId === 'string' ? { messageId: result.messageId } : {}),
-                  unattended: context.unattended,
-                }) === true;
-              } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
-            }
-          } else if (args.tool === 'continue_thread') {
-            if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
-            if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
-              await this.deps.authorizeBotModelOverride({
-                botId: botCaller.botId,
-                callerSessionId: context.sessionId,
-                targetThreadId: args.threadId,
-                requestedModel: args.model,
-                unattended: Boolean(context.unattended),
-                currentWorkerModel: 'remote:unknown',
-                toolName: 'continue_thread',
-              });
-              check();
-            }
-            const payload: JsonObject = {
-              ...object(input),
-              ...(botCaller?.botName ? { senderName: botCaller.botName } : {}),
-            };
-            result = await this.remoteRequest(hostId, 'continue_thread', payload, context, signal);
-            if (result.ok !== true || result.threadId !== args.threadId || result.continued !== true) {
-              throw new Error('The remote host returned an invalid continuation acknowledgement.');
-            }
-            if (botCaller && botCaller.role !== 'automation') {
-              const peerName = route.hostName;
-              try {
-                followUpTrackingArmed = this.deps.onBotThreadContinued?.(botCaller.botId, {
-                  callerSessionId: context.sessionId,
-                  threadId: args.threadId,
-                  hostId,
-                  ...(peerName ? { hostName: peerName } : {}),
-                  unattended: context.unattended,
-                }) === true;
-              } catch { /* Never fail a confirmed remote continuation if Bot tracking errors. */ }
-            }
-          } else if (args.tool === 'create_thread' && creation) {
-            result = await this.remoteRequest(hostId, 'create_thread', { ...this.remoteCreatePayload(args), ...attachmentPayload }, context, signal);
-            if (result.ok !== true || typeof result.threadId !== 'string' || !result.threadId || String(result.threadId).startsWith('__')) {
-              throw new Error('The remote host returned an invalid creation acknowledgement.');
-            }
-            if (botCaller && botCaller.role !== 'automation') {
-              const peerName = creation.hostName;
-              const remoteWorkdir = typeof result.workdir === 'string' && result.workdir.trim()
-                ? result.workdir.trim()
-                : creation.path;
-              const remoteTitle = typeof args.title === 'string' && args.title.trim()
-                ? args.title.trim()
-                : (typeof result.title === 'string' && result.title.trim() ? result.title.trim() : undefined);
-              try {
-                this.deps.onBotThreadDispatched?.(botCaller.botId, {
-                  callerSessionId: context.sessionId,
-                  threadId: String(result.threadId),
-                  hostId,
-                  ...(peerName ? { hostName: peerName } : {}),
-                  ...(remoteTitle ? { title: remoteTitle } : {}),
-                  ...(remoteWorkdir ? { workdir: remoteWorkdir } : {}),
-                  prompt: args.prompt,
-                  deliveredOk: true,
+                  targetThreadId: args.threadId,
+                  requestedModel: args.model,
+                  unattended: Boolean(context.unattended),
+                  currentWorkerModel: 'remote:unknown',
+                  toolName: 'send_message_to_thread',
                 });
-              } catch { /* Never fail a confirmed remote dispatch if Bot tracking errors. */ }
-            }
-          } else throw new Error('This conversation operation is available only on the local host.');
-        } else result = await this.mutateThread(args, context, check, creation ?? undefined, armed => { followUpTrackingArmed = armed; });
+                check();
+              }
+              const { attachments: _paths, ...payload } = object(input);
+              const sendStartedAt = (this.deps.now ?? Date.now)();
+              result = await this.remoteRequest(hostId, 'send_message_to_thread', { ...payload, ...attachmentPayload }, context, signal);
+              const confirmed = result.ok === true && ['started', 'steered'].includes(String(result.delivered));
+              const observed = result.ok === false && typeof result.messageId === 'string' && !!result.messageId
+                && (result.unconfirmed === true && result.delivered === 'unconfirmed' || result.removed === true && result.delivered === 'removed');
+              if (result.threadId !== args.threadId || !confirmed && !observed) throw new Error('The remote host returned an invalid delivery acknowledgement.');
+              if (confirmed && botCaller && botCaller.role !== 'automation') {
+                // Use the route already resolved before delivery. Looking the host
+                // up again can let a fast Worker finish before tracking is armed.
+                const peerName = route.hostName;
+                try {
+                  followUpTrackingArmed = this.deps.onBotThreadFollowUp?.(botCaller.botId, {
+                    callerSessionId: context.sessionId,
+                    threadId: args.threadId,
+                    hostId,
+                    ...(peerName ? { hostName: peerName } : {}),
+                    prompt: args.prompt,
+                    steered: result.delivered === 'steered',
+                    requestedAt: sendStartedAt,
+                    ...(typeof result.messageId === 'string' ? { messageId: result.messageId } : {}),
+                    unattended: context.unattended,
+                  }) === true;
+                } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
+              }
+            } else if (args.tool === 'continue_thread') {
+              if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
+              if (botCaller && args.model !== undefined && this.deps.authorizeBotModelOverride) {
+                await this.deps.authorizeBotModelOverride({
+                  botId: botCaller.botId,
+                  callerSessionId: context.sessionId,
+                  targetThreadId: args.threadId,
+                  requestedModel: args.model,
+                  unattended: Boolean(context.unattended),
+                  currentWorkerModel: 'remote:unknown',
+                  toolName: 'continue_thread',
+                });
+                check();
+              }
+              const payload: JsonObject = {
+                ...object(input),
+                ...(botCaller?.botName ? { senderName: botCaller.botName } : {}),
+              };
+              result = await this.remoteRequest(hostId, 'continue_thread', payload, context, signal);
+              if (result.ok !== true || result.threadId !== args.threadId || result.continued !== true) {
+                throw new Error('The remote host returned an invalid continuation acknowledgement.');
+              }
+              if (botCaller && botCaller.role !== 'automation') {
+                const peerName = route.hostName;
+                try {
+                  followUpTrackingArmed = this.deps.onBotThreadContinued?.(botCaller.botId, {
+                    callerSessionId: context.sessionId,
+                    threadId: args.threadId,
+                    hostId,
+                    ...(peerName ? { hostName: peerName } : {}),
+                    unattended: context.unattended,
+                  }) === true;
+                } catch { /* Never fail a confirmed remote continuation if Bot tracking errors. */ }
+              }
+            } else throw new Error('This conversation operation is available only on the local host.');
+          }
+        } else result = await this.mutateThread(args, context, check, creation ?? undefined, armed => { followUpTrackingArmed = armed; }, recordRollback);
         check();
         if ((args.tool === 'send_message_to_thread' || args.tool === 'continue_thread') && result.ok === true) {
           result.followUp = deliveryFollowUp(
@@ -1162,12 +1411,70 @@ export class ThreadToolsService {
       check();
       return toolText(JSON.stringify(result));
     }).catch(error => {
-      if (signal.aborted) return toolText('The conversation read was cancelled.', false);
+      const abortInfo = signal.aborted
+        ? (inspectDynamicToolAbort(context.signal) ?? inspectDynamicToolAbort(signal) ?? {
+            kind: 'cancelled' as const,
+            source: 'parent_signal' as const,
+            toolName: name,
+          })
+        : null;
+      if (abortInfo) {
+        const normalizedInfo = { ...abortInfo, toolName: abortInfo.toolName ?? name };
+        if (normalizedInfo.kind === 'timeout') {
+          const timeoutMs = normalizedInfo.timeoutMs ?? DEFAULT_DYNAMIC_TOOL_TIMEOUT_MS;
+          const threshold = formatDynamicToolTimeoutThreshold(timeoutMs);
+          if (name === 'create_thread' || name === 'fork_thread') {
+            if (rollbackReport && !rollbackReport.clean) {
+              const residuals = formatResidualResources(rollbackReport.residuals);
+              return attachDynamicToolAbortReason(
+                toolText(
+                  `${name} exceeded the ${threshold} (${timeoutMs}ms) timeout threshold, and automatic rollback left residual resource(s): ${residuals}. Do not blindly retry ${name}; inspect or clean up these resource(s) first.`,
+                  false,
+                ),
+                { ...normalizedInfo, timeoutMs },
+              );
+            }
+            return attachDynamicToolAbortReason(
+              toolText(
+                `${name} exceeded the ${threshold} (${timeoutMs}ms) timeout threshold and was rolled back cleanly: no conversation or worktree was left behind. Another git or worktree operation may still be holding the repository lock; inspect active operations before retrying.`,
+                false,
+              ),
+              { ...normalizedInfo, timeoutMs },
+            );
+          }
+          return attachDynamicToolAbortReason(
+            toolText(`${name} exceeded the ${threshold} (${timeoutMs}ms) timeout threshold.`, false),
+            { ...normalizedInfo, timeoutMs },
+          );
+        }
+        if (name === 'create_thread' || name === 'fork_thread') {
+          if (rollbackReport && !rollbackReport.clean) {
+            const residuals = formatResidualResources(rollbackReport.residuals);
+            return attachDynamicToolAbortReason(
+              toolText(`The ${name} call was cancelled, and rollback left residual resource(s): ${residuals}.`, false),
+              normalizedInfo,
+            );
+          }
+          return attachDynamicToolAbortReason(
+            toolText(`The ${name} call was cancelled; no conversation or worktree was left behind.`, false),
+            normalizedInfo,
+          );
+        }
+        return attachDynamicToolAbortReason(toolText('The conversation read was cancelled.', false), normalizedInfo);
+      }
       try {
         check();
         if (name === 'read_thread' && (object(input).hostId === undefined || object(input).hostId === 'local')) this.assertReadable(string(object(input).threadId));
       } catch { return toolText('The conversation is no longer available.', false); }
-      return toolText(errorMessage(error).slice(0, 2000), false);
+      const baseMessage = errorMessage(error);
+      if ((name === 'create_thread' || name === 'fork_thread') && rollbackReport && !rollbackReport.clean) {
+        const residuals = formatResidualResources(rollbackReport.residuals);
+        return toolText(
+          `${baseMessage} Automatic rollback left residual resource(s): ${residuals}. Do not blindly retry ${name}; inspect or clean up these resource(s) first.`.slice(0, 2000),
+          false,
+        );
+      }
+      return toolText(baseMessage.slice(0, 2000), false);
     });
     this.pending.add(work);
     void work.then(() => this.pending.delete(work));
@@ -1676,8 +1983,14 @@ export class ThreadToolsService {
 
   close(): Promise<void> {
     if (!this.shutdown) {
-      this.closing.abort();
-      this.shutdown = Promise.allSettled([...this.pending, ...this.waitReads]).then(() => { this.received.clear(); });
+      this.closing.abort(new DynamicToolAbortError(
+        'Conversation tools are closed.',
+        { kind: 'cancelled', source: 'host_closing' },
+      ));
+      this.shutdown = Promise.allSettled([...this.pending, ...this.waitReads]).then(() => {
+        this.received.clear();
+        this.createThreadDedup.clear();
+      });
     }
     return this.shutdown;
   }
@@ -1698,7 +2011,8 @@ export class ThreadToolsService {
    */
   private async mutateThread(args: ThreadWriteArguments, context: ThreadToolContext, check: () => void,
     creation?: { hostId: string; path?: string; workspaceId?: string },
-    onFollowUpArmed?: (armed: boolean) => void): Promise<JsonObject> {
+    onFollowUpArmed?: (armed: boolean) => void,
+    onRollback?: (report: ThreadRollbackReport) => void): Promise<JsonObject> {
     check();
     const caller = context.sessionId;
     const attribution = this.deps.botAttribution?.(caller) ?? null;
@@ -1871,13 +2185,13 @@ export class ThreadToolsService {
         };
       }
       case 'create_thread': {
-        const created = await this.createThread(args, context, check, creation);
+        const created = await this.createThread(args, context, check, creation, onRollback);
         return created;
       }
       case 'fork_thread': {
         const source = args.threadId ?? caller;
         if (source !== caller) this.assertTarget(source, caller);
-        return this.forkThread(source, args.environment, check, context.signal);
+        return this.forkThread(source, args.environment, check, context.signal, onRollback);
       }
       case 'set_thread_pinned': {
         this.assertTarget(args.threadId, caller);
@@ -1966,7 +2280,17 @@ export class ThreadToolsService {
   }
 
   private async createThread(args: Extract<ThreadWriteArguments, { tool: 'create_thread' }>, context: ThreadToolContext, check: () => void,
-    creation?: { hostId: string; path?: string; workspaceId?: string }): Promise<JsonObject> {
+    creation?: { hostId: string; path?: string; workspaceId?: string },
+    onRollback?: (report: ThreadRollbackReport) => void): Promise<JsonObject> {
+    const dedupKey = this.buildCreateThreadDedupKey(args, context, creation);
+    return this.runDeduplicatedCreateThread(dedupKey, context.signal, check, onRollback, async recordLeaderRollback => {
+      return this.executeCreateThreadOnce(args, context, check, creation, recordLeaderRollback);
+    });
+  }
+
+  private async executeCreateThreadOnce(args: Extract<ThreadWriteArguments, { tool: 'create_thread' }>, context: ThreadToolContext, check: () => void,
+    creation?: { hostId: string; path?: string; workspaceId?: string },
+    onRollback?: (report: ThreadRollbackReport) => void): Promise<JsonObject> {
     check();
     const isLocalCaller = !context.sourceHostId;
     const rawAttribution = isLocalCaller ? (this.deps.botAttribution?.(context.sessionId) ?? null) : null;
@@ -2046,7 +2370,7 @@ export class ThreadToolsService {
     let pendingBotThreadId: string | undefined;
     let cleanupPendingBotWorker: (() => void) | undefined;
     const rollbackCreatedResources = async (cause: unknown): Promise<void> => {
-      const steps: Array<{ step: string; target: string; ok: boolean; error?: string }> = [];
+      const steps: ThreadRollbackStep[] = [];
       if (cleanupPendingBotWorker) {
         const undo = cleanupPendingBotWorker;
         cleanupPendingBotWorker = undefined;
@@ -2074,6 +2398,8 @@ export class ThreadToolsService {
           } catch (rollbackError) {
             steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: errorMessage(rollbackError) });
           }
+        } else {
+          steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: 'session deletion handler is unavailable' });
         }
       }
       if (createdWorktreePath) {
@@ -2092,14 +2418,19 @@ export class ThreadToolsService {
           } catch (rollbackError) {
             steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: errorMessage(rollbackError) });
           }
+        } else {
+          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: 'worktree removal handler is unavailable' });
         }
       }
+      const report = buildRollbackReport('create_thread', steps);
+      onRollback?.(report);
       if (steps.length > 0) {
         try {
           this.deps.log?.('thread-tools', JSON.stringify({
             event: 'create-thread-rollback',
             callerSessionId: context.sessionId,
             cause: errorMessage(cause),
+            clean: report.clean,
             steps,
           }));
         } catch {
@@ -2218,7 +2549,8 @@ export class ThreadToolsService {
       ...(delivered.ok ? {} : { error: delivered.error }) };
   }
 
-  private async forkThread(source: string, environment: ParsedEnvironment, check: () => void, signal: AbortSignal): Promise<JsonObject> {
+  private async forkThread(source: string, environment: ParsedEnvironment, check: () => void, signal: AbortSignal,
+    onRollback?: (report: ThreadRollbackReport) => void): Promise<JsonObject> {
     check();
     if (environment.kind !== 'worktree') {
       const row = object(await this.deps.sessions.forkSession(source));
@@ -2227,9 +2559,19 @@ export class ThreadToolsService {
       try {
         check();
       } catch (error) {
+        const steps: ThreadRollbackStep[] = [];
         if (this.deps.sessions.deleteSession) {
-          await this.deps.sessions.deleteSession(threadId).catch(() => {});
+          try {
+            const deleted = object(await this.deps.sessions.deleteSession(threadId));
+            const ok = deleted.error === undefined && deleted.ok !== false;
+            steps.push({ step: 'deleteSession', target: threadId, ok, ...(ok ? {} : { error: string(deleted.error, 'session delete refused') }) });
+          } catch (rollbackError) {
+            steps.push({ step: 'deleteSession', target: threadId, ok: false, error: errorMessage(rollbackError) });
+          }
+        } else {
+          steps.push({ step: 'deleteSession', target: threadId, ok: false, error: 'session deletion handler is unavailable' });
         }
+        onRollback?.(buildRollbackReport('fork_thread', steps));
         throw error;
       }
       return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'same-directory' };
@@ -2274,35 +2616,46 @@ export class ThreadToolsService {
       check();
       return { ok: true, threadId, hostId: 'local', kind: 'klaus', environment: 'worktree', workdir: path };
     } catch (error) {
-      const steps: Array<{ step: string; target: string; ok: boolean; error?: string }> = [];
-      if (createdThreadId && this.deps.sessions.deleteSession) {
+      const steps: ThreadRollbackStep[] = [];
+      if (createdThreadId) {
         const sessionToDelete = createdThreadId;
         createdThreadId = undefined;
-        try {
-          const deleted = object(await this.deps.sessions.deleteSession(sessionToDelete));
-          const ok = deleted.error === undefined && deleted.ok !== false;
-          steps.push({ step: 'deleteSession', target: sessionToDelete, ok, ...(ok ? {} : { error: string(deleted.error, 'session delete refused') }) });
-        } catch (rollbackError) {
-          steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: errorMessage(rollbackError) });
+        if (this.deps.sessions.deleteSession) {
+          try {
+            const deleted = object(await this.deps.sessions.deleteSession(sessionToDelete));
+            const ok = deleted.error === undefined && deleted.ok !== false;
+            steps.push({ step: 'deleteSession', target: sessionToDelete, ok, ...(ok ? {} : { error: string(deleted.error, 'session delete refused') }) });
+          } catch (rollbackError) {
+            steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: errorMessage(rollbackError) });
+          }
+        } else {
+          steps.push({ step: 'deleteSession', target: sessionToDelete, ok: false, error: 'session deletion handler is unavailable' });
         }
       }
-      if (createdWorktreePath && this.deps.removeWorktree) {
+      if (createdWorktreePath) {
         const worktreeToRemove = createdWorktreePath;
         createdWorktreePath = undefined;
-        try {
-          const removed = object(await this.deps.removeWorktree({ path: worktreeToRemove }));
-          const ok = removed.ok === true;
-          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok, ...(ok ? {} : { error: string(removed.error, 'worktree remove refused') }) });
-        } catch (rollbackError) {
-          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: errorMessage(rollbackError) });
+        if (this.deps.removeWorktree) {
+          try {
+            const removed = object(await this.deps.removeWorktree({ path: worktreeToRemove }));
+            const ok = removed.ok === true;
+            steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok, ...(ok ? {} : { error: string(removed.error, 'worktree remove refused') }) });
+          } catch (rollbackError) {
+            steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: errorMessage(rollbackError) });
+          }
+        } else {
+          steps.push({ step: 'removeWorktree', target: worktreeToRemove, ok: false, error: 'worktree removal handler is unavailable' });
         }
       }
+      const report = buildRollbackReport('fork_thread', steps);
+      onRollback?.(report);
       if (steps.length > 0) {
         try {
           this.deps.log?.('thread-tools', JSON.stringify({
             event: 'fork-thread-rollback',
             sourceSessionId: source,
             cause: errorMessage(error),
+            clean: report.clean,
             steps,
           }));
         } catch {
@@ -2572,7 +2925,12 @@ export interface ThreadToolRegistry {
   register(
     spec: Json,
     handler: (input: Json, engineSessionId: string, signal: AbortSignal) => Promise<Json>,
-    options?: { timeoutMs?: number; namespace?: { readonly name: string; readonly description: string }; deferLoading?: boolean },
+    options?: {
+      timeoutMs?: number;
+      abortGraceMs?: number;
+      namespace?: { readonly name: string; readonly description: string };
+      deferLoading?: boolean;
+    },
   ): void;
 }
 /**
@@ -2583,6 +2941,7 @@ export interface ThreadToolRegistry {
  * snapshot. Give it head-room past the largest legal wait.
  */
 const WAIT_TOOL_TIMEOUT_MS = 150_000;
+const CREATION_ROLLBACK_GRACE_MS = 5_000;
 const THREAD_TOOLS_NAMESPACE = {
   name: 'threads',
   description: 'Inspect, create, fork, message, wait on, pin, rename, and archive conversations across local and remote hosts.',
@@ -2593,6 +2952,7 @@ export function registerThreadTools(registry: ThreadToolRegistry, service: Threa
     const name = spec.name as ThreadToolName;
     const options = {
       ...(name === 'wait_threads' ? { timeoutMs: WAIT_TOOL_TIMEOUT_MS } : {}),
+      ...(name === 'create_thread' || name === 'fork_thread' ? { abortGraceMs: CREATION_ROLLBACK_GRACE_MS } : {}),
       namespace: THREAD_TOOLS_NAMESPACE,
       deferLoading: true,
     };
