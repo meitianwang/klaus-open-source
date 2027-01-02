@@ -849,6 +849,8 @@ export class BotWorkerLifecycleStore {
         const activity = object(obj?.lastActivity);
         const kind = WORKER_ACTIVITY_KINDS.find(value => value === activity.kind);
         const lastSummary = string(obj?.lastSummary).trim();
+        const status = normalizeWorkerStatus(obj?.status);
+        const isTerminalStatus = status === 'done' || status === 'failed' || status === 'stopped';
         const worker: TrackedBotWorker = {
           ...(kind && typeof activity.at === 'number' && Number.isFinite(activity.at) && activity.at > 0 && activity.at < 8.64e15
             ? { lastActivity: { kind, at: activity.at } } : {}),
@@ -864,17 +866,22 @@ export class BotWorkerLifecycleStore {
             : null,
           title: string(obj?.title).trim() || threadId,
           workdir: typeof obj?.workdir === 'string' && obj.workdir.trim() ? obj.workdir.trim() : null,
-          status: normalizeWorkerStatus(obj?.status),
-          awaitingBotWakeup: obj?.awaitingBotWakeup === true,
+          status,
+          awaitingBotWakeup: !isTerminalStatus && obj?.awaitingBotWakeup === true,
           wasAwaitingBotWakeupBeforeStop: obj?.wasAwaitingBotWakeupBeforeStop === true,
           ...(typeof obj?.lastContinuedAt === 'number' && Number.isFinite(obj.lastContinuedAt) && obj.lastContinuedAt > 0
             ? { lastContinuedAt: Math.round(obj.lastContinuedAt) }
             : {}),
           lastSummary: lastSummary && isLocalizableWorkerFailure(lastSummary)
             ? workerFailureText(lastSummary, this.isChineseLocale()) : lastSummary || null,
-          pendingQuestion: typeof obj?.pendingQuestion === 'string' && obj.pendingQuestion.trim() ? obj.pendingQuestion.trim() : null,
-          pendingRequestIds: normalizeStringArray(obj?.pendingRequestIds, MAX_PENDING_REQUEST_IDS),
-          usageLimitResetAt: typeof obj?.usageLimitResetAt === 'number' && Number.isFinite(obj.usageLimitResetAt) && obj.usageLimitResetAt > 0
+          pendingQuestion: !isTerminalStatus && typeof obj?.pendingQuestion === 'string' && obj.pendingQuestion.trim()
+            ? obj.pendingQuestion.trim()
+            : null,
+          pendingRequestIds: isTerminalStatus ? [] : normalizeStringArray(obj?.pendingRequestIds, MAX_PENDING_REQUEST_IDS),
+          usageLimitResetAt: status === 'waiting'
+            && typeof obj?.usageLimitResetAt === 'number'
+            && Number.isFinite(obj.usageLimitResetAt)
+            && obj.usageLimitResetAt > 0
             ? Math.round(obj.usageLimitResetAt)
             : null,
           reportedTurnKeys: normalizeStringArray(obj?.reportedTurnKeys, MAX_REPORTED_TURN_KEYS),
@@ -2164,15 +2171,22 @@ export class BotWorkerLifecycleStore {
       stream.turnId = eventTurnId;
     }
 
-    if (type === 'stream_mode' && string(ev?.mode) === 'requesting' && worker.status === 'stopped') {
-      return { wakeup: null, statusChange: this.resumeStoppedWorkerOnLiveEvent(worker) };
+    if (type === 'stream_mode' && string(ev?.mode) === 'requesting') {
+      if (worker.status === 'waiting' || worker.status === 'needs_input') {
+        return { wakeup: null, statusChange: this.transitionWaitingToWorking(worker) };
+      }
+      if (worker.status === 'stopped') {
+        return { wakeup: null, statusChange: this.resumeStoppedWorkerOnLiveEvent(worker) };
+      }
     }
 
     if (type === 'text_delta') {
       if (ev?.phase === 'analysis' || ev?.phase === 'reasoning') {
-        const statusChange = worker.status === 'stopped'
-          ? this.resumeStoppedWorkerOnLiveEvent(worker)
-          : null;
+        const statusChange = (worker.status === 'needs_input' || worker.status === 'waiting')
+          ? this.transitionWaitingToWorking(worker)
+          : worker.status === 'stopped'
+            ? this.resumeStoppedWorkerOnLiveEvent(worker)
+            : null;
         return { wakeup: null, statusChange };
       }
       const msgKey = string(ev?.messageId).trim() || `part-${string(ev?.phase).trim() || 'answer'}`;
@@ -2203,7 +2217,12 @@ export class BotWorkerLifecycleStore {
       stream.messagesById.set(msgKey, { phase, text: ev.text });
       stream.lastError = null;
       stream.lastUsageLimit = null;
-      return { wakeup: null, statusChange: null };
+      const statusChange = (worker.status === 'needs_input' || worker.status === 'waiting')
+        ? this.transitionWaitingToWorking(worker)
+        : worker.status === 'stopped'
+          ? this.resumeStoppedWorkerOnLiveEvent(worker)
+          : null;
+      return { wakeup: null, statusChange };
     }
 
     if (type === 'tool_start') {

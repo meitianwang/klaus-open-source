@@ -353,4 +353,230 @@ describe('Cross-device Bot Worker UI cards, right-panel projection, and click ro
       nowMs: now,
     }).kind).toBe('rate_waiting')
   })
+
+  it('keeps completed and working workers immune to multi-session waiting umbrella items, decision items, and stale waiting snapshots', async () => {
+    const React = await import('react')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const {
+      findLinkedItemForDispatchedSession,
+      refreshBotActivity,
+      resolveBotCardStatusBadge,
+      resolveDispatchedSessionDisplayStatus,
+      syncBotSessionsProjection,
+    } = await import('./store')
+    const { BotInlineDispatchedCard, renderBotCreatedThreadListHtml } = await import('./BotsPage')
+
+    const now = 1_798_869_144_000
+    const origActivity = winAny().klaus.bots.activity
+    const origLang = winAny().currentLang
+    winAny().klaus.bots.activity = async () => ({
+      botId: 'default',
+      paused: false,
+      items: [
+        {
+          id: 'item-umbrella-waiting',
+          botId: 'default',
+          title: '发版队列：收口推送后移交发版 Bot',
+          summary: '等待并行子任务收口后统一发版',
+          status: 'waiting' as const,
+          question: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+          linkedSessionIds: ['w-done-1', 'w-done-lagging-item', 'w-working-1'],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: now - 50_000,
+          updatedAt: now,
+        },
+        {
+          id: 'item-decision-ref',
+          botId: 'default',
+          title: '拍板提示词裁剪尺度',
+          summary: '需用户确认边界',
+          status: 'needs_you' as const,
+          purpose: 'decision' as const,
+          needsYouReason: 'decision' as const,
+          question: '确认裁剪方案？',
+          snoozedUntil: null,
+          linkedSessionIds: ['w-done-1'],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: now - 60_000,
+          updatedAt: now - 5_000,
+        },
+        {
+          id: 'item-exec-done-1',
+          botId: 'default',
+          title: '改松屏幕协作与电脑操控提示词确认引导',
+          summary: '已完成三仓无损变基、最小充分回归核验',
+          status: 'done' as const,
+          purpose: 'execution' as const,
+          question: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+          linkedSessionIds: ['w-done-1'],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: now - 120_000,
+          updatedAt: now - 18_000,
+        },
+        {
+          id: 'item-exec-lagging-waiting',
+          botId: 'default',
+          title: '落地日巡检拍板项',
+          summary: '额度或速率受限（旧快照残留）',
+          status: 'waiting' as const,
+          purpose: 'execution' as const,
+          question: null,
+          needsYouReason: null,
+          snoozedUntil: null,
+          linkedSessionIds: ['w-done-lagging-item'],
+          linkedAutomationIds: [],
+          notes: [],
+          createdAt: now - 180_000,
+          updatedAt: now - 30_000,
+        },
+      ],
+      trackedWorkers: [
+        {
+          id: 'w-done-1',
+          threadId: 'w-done-1',
+          hostId: 'local',
+          hostName: null,
+          title: '改松屏幕协作与电脑操控提示词确认引导',
+          workdir: '/Users/dev/.klaus/worktrees/klaus-wt-1',
+          status: 'done' as const,
+          lastSummary: '已完成三仓无损变基、最小充分回归核验，verify_push.py --all 6/6 全绿',
+          pendingQuestion: null,
+          remoteOffline: false,
+          updatedAt: now - 18_000,
+        },
+        {
+          id: 'w-done-lagging-item',
+          threadId: 'w-done-lagging-item',
+          hostId: 'local',
+          hostName: null,
+          title: '落地日巡检拍板项',
+          workdir: '/Users/dev/.klaus/worktrees/klaus-wt-2',
+          status: 'done' as const,
+          usageLimitResetAt: now + 3_600_000,
+          lastSummary: '本地提交与回归单测已通过',
+          pendingQuestion: null,
+          remoteOffline: false,
+          updatedAt: now - 25_000,
+        },
+        {
+          id: 'w-working-1',
+          threadId: 'w-working-1',
+          hostId: 'local',
+          hostName: null,
+          title: 'Phase 0 路由底座实现',
+          workdir: '/Users/dev/.klaus/worktrees/klaus-wt-3',
+          status: 'working' as const,
+          lastSummary: null,
+          pendingQuestion: null,
+          remoteOffline: false,
+          updatedAt: now - 2_000,
+        },
+      ],
+      automations: [],
+      channels: [],
+      connectors: [],
+      channelSessions: [],
+      upNext: { items: [], state: { running: false, seenAt: 0, nextAt: null, error: null } },
+      tidyUp: { running: false, lastTidiedAt: null, nextAt: null, error: null, lastSummary: null },
+    })
+
+    try {
+      await refreshBotActivity('default')
+      syncBotSessionsProjection({
+        dispatched: [
+          {
+            id: 'w-done-1',
+            botId: 'default',
+            botName: '开发 Bot',
+            botTone: 'cobalt',
+            botGlyph: 'code',
+            title: '改松屏幕协作与电脑操控提示词确认引导',
+            projectName: 'klaus',
+            workdir: '/Users/dev/.klaus/worktrees/klaus-wt-1',
+            gitBranch: 'klaus/wt-1',
+            isWorktree: true,
+            updatedAt: now - 18_000,
+            working: false,
+            waiting: false,
+            waitingKind: null,
+            unread: false,
+          },
+          {
+            id: 'w-done-lagging-item',
+            botId: 'default',
+            botName: '开发 Bot',
+            botTone: 'cobalt',
+            botGlyph: 'code',
+            title: '落地日巡检拍板项',
+            projectName: 'klaus',
+            workdir: '/Users/dev/.klaus/worktrees/klaus-wt-2',
+            gitBranch: 'klaus/wt-2',
+            isWorktree: true,
+            updatedAt: now - 25_000,
+            working: false,
+            waiting: false,
+            waitingKind: null,
+            unread: false,
+          },
+          {
+            id: 'w-working-1',
+            botId: 'default',
+            botName: '开发 Bot',
+            botTone: 'cobalt',
+            botGlyph: 'code',
+            title: 'Phase 0 路由底座实现',
+            projectName: 'klaus',
+            workdir: '/Users/dev/.klaus/worktrees/klaus-wt-3',
+            gitBranch: 'klaus/wt-3',
+            isWorktree: true,
+            updatedAt: now - 2_000,
+            working: true,
+            waiting: false,
+            waitingKind: null,
+            unread: false,
+          },
+        ],
+        homeStatus: {},
+        currentSessionId: 'bot-home-default',
+      })
+
+      // Dedicated 1:1 execution item wins over newer multi-session umbrella item and decision item.
+      expect(findLinkedItemForDispatchedSession('w-done-1')?.id).toBe('item-exec-done-1')
+
+      // Even when a worker only matches the multi-session waiting umbrella or a lagging waiting item,
+      // authoritative trackedWorker status (`done` / `working`) wins over `rate_waiting`.
+      expect(resolveDispatchedSessionDisplayStatus({ id: 'w-done-1', botId: 'default', working: false, waiting: false }, undefined, now)).toBe('done')
+      expect(resolveDispatchedSessionDisplayStatus({ id: 'w-done-lagging-item', botId: 'default', working: false, waiting: false }, undefined, now)).toBe('done')
+      expect(resolveDispatchedSessionDisplayStatus({ id: 'w-working-1', botId: 'default', working: false, waiting: false }, undefined, now)).toBe('working')
+
+      expect(resolveBotCardStatusBadge({
+        trackedWorker: { status: 'done', usageLimitResetAt: now + 60_000 },
+        linkedItem: { status: 'waiting', needsYouReason: null, purpose: 'execution', linkedSessionIds: ['w-done-lagging-item'] },
+        nowMs: now,
+      }).kind).toBe('done')
+
+      winAny().currentLang = 'zh'
+      const inlineDoneHtml = renderToStaticMarkup(
+        React.createElement(BotInlineDispatchedCard, { threadId: 'w-done-1', botSessionId: 'bot-home-default' }),
+      )
+      expect(inlineDoneHtml).toContain('已完成')
+      expect(inlineDoneHtml).not.toContain('等待中')
+      expect(inlineDoneHtml).not.toContain('等待并行子任务收口后统一发版')
+
+      const staticHtml = renderBotCreatedThreadListHtml(['w-done-1', 'w-done-lagging-item', 'w-working-1'])
+      expect(staticHtml).toContain('已完成')
+      expect(staticHtml).toContain('进行中')
+      expect(staticHtml).not.toContain('等待中')
+    } finally {
+      winAny().klaus.bots.activity = origActivity
+      winAny().currentLang = origLang
+    }
+  })
 })

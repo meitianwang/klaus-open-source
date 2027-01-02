@@ -599,6 +599,12 @@ function tracksWorkerStatus(item: BotItem): boolean {
   return item.status === 'working' || item.status === 'waiting';
 }
 
+function ownsSingleOrExplicitWorkerExecution(item: BotItem): boolean {
+  if (item.purpose === 'decision' || item.needsYouReason === 'decision') return false;
+  if (item.linkedAutomationIds.length > 0 || item.id.startsWith('run-')) return false;
+  return item.purpose === 'execution' || item.linkedSessionIds.length <= 1;
+}
+
 function parseStoredItems(botId: string, rawText: string, isChinese: () => boolean): BotItem[] {
   try {
     const parsed = JSON.parse(rawText);
@@ -1429,35 +1435,28 @@ export class BotsService {
     if (!bot) return true;
     const workerKey = workerSessionKey(worker.threadId, worker.hostId);
     let updatedAny = false;
-    if (rearmedWakeup) {
-      const items = this.listItems(bot.id);
-      const linkedItems = items.filter(item => {
-        if (
-          item.id.startsWith('run-')
-          || item.linkedAutomationIds.length > 0
-          || item.purpose === 'decision'
-          || item.needsYouReason === 'decision'
-        ) {
-          return false;
-        }
-        const matchesSession = item.linkedSessionIds.includes(workerKey)
-          || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
-        if (!matchesSession) return false;
-        if (item.status === 'canceled') return true;
-        if (options?.forceRearmWakeup && tracksWorkerStatus(item) && item.status === 'done') return true;
-        return tracksWorkerStatus(item) && (item.status === 'waiting' || item.status === 'needs_you');
-      });
-      for (const linked of linkedItems) {
-        this.upsertItem({
-          botId: bot.id,
-          id: linked.id,
-          status: 'working',
-          question: null,
-          needsYouReason: null,
-          snoozedUntil: null,
-        });
-        updatedAny = true;
+    const items = this.listItems(bot.id);
+    const linkedItems = items.filter(item => {
+      if (!ownsSingleOrExplicitWorkerExecution(item)) {
+        return false;
       }
+      const matchesSession = item.linkedSessionIds.includes(workerKey)
+        || (!isRemoteWorkerHostId(worker.hostId) && item.linkedSessionIds.includes(worker.threadId));
+      if (!matchesSession) return false;
+      if (item.status === 'canceled') return true;
+      if (rearmedWakeup && options?.forceRearmWakeup && tracksWorkerStatus(item) && item.status === 'done') return true;
+      return tracksWorkerStatus(item) && (item.status === 'waiting' || item.status === 'needs_you');
+    });
+    for (const linked of linkedItems) {
+      this.upsertItem({
+        botId: bot.id,
+        id: linked.id,
+        status: 'working',
+        question: null,
+        needsYouReason: null,
+        snoozedUntil: null,
+      });
+      updatedAny = true;
     }
     if (!updatedAny) {
       this.notifyChanged();
@@ -3852,7 +3851,7 @@ export class BotsService {
   ): void {
     const stillOpenSessions = new Set<string>();
     for (const item of remainingItems) {
-      if (!tracksWorkerStatus(item)) continue;
+      if (!tracksWorkerStatus(item) || !ownsSingleOrExplicitWorkerExecution(item)) continue;
       if (item.status !== 'working' && item.status !== 'waiting' && item.status !== 'needs_you') continue;
       for (const sid of item.linkedSessionIds) {
         const key = parseWorkerSessionKey(sid).sessionKey;
@@ -5301,13 +5300,20 @@ export class BotsService {
     const openLinkedSessions = new Set<string>();
     const closedStatusBySession = new Map<string, { status: 'done' | 'canceled'; updatedAt: number }>();
     for (const item of items) {
-      if (!tracksWorkerStatus(item) || item.linkedSessionIds.length === 0) continue;
-      if (item.status === 'working' || item.status === 'waiting' || item.status === 'needs_you') {
+      if (item.linkedSessionIds.length === 0) continue;
+      if (
+        tracksWorkerStatus(item)
+        && ownsSingleOrExplicitWorkerExecution(item)
+        && (item.status === 'working' || item.status === 'waiting' || item.status === 'needs_you')
+      ) {
         for (const sid of item.linkedSessionIds) {
           const key = parseWorkerSessionKey(sid).sessionKey;
           if (key) openLinkedSessions.add(key);
         }
-      } else if (item.status === 'done' || item.status === 'canceled') {
+      } else if (
+        ownsSingleOrExplicitWorkerExecution(item)
+        && (item.status === 'done' || item.status === 'canceled')
+      ) {
         for (const sid of item.linkedSessionIds) {
           const key = parseWorkerSessionKey(sid).sessionKey;
           if (!key) continue;
@@ -5428,7 +5434,11 @@ export class BotsService {
 
       if (!allKnownTerminal || verdicts.length === 0) continue;
       const latestTerminalAt = Math.max(...verdicts.map(v => v.updatedAt));
-      if (coordinatorWorking && latestTerminalAt < item.updatedAt) continue;
+      const isDedicatedSingleExecution =
+        item.purpose === 'execution'
+        && item.linkedSessionIds.length === 1
+        && item.linkedAutomationIds.length === 0;
+      if (coordinatorWorking && !isDedicatedSingleExecution && latestTerminalAt < item.updatedAt) continue;
 
       const failed = verdicts.find(v => v.kind === 'failed');
       const allStopped = verdicts.every(v => v.kind === 'stopped');
@@ -6553,26 +6563,31 @@ export class BotsService {
       return nowMs - w.createdAt < 15_000;
     });
 
-    const trackedWorkers: BotTrackedWorkerSummary[] = visibleWorkers.map(w => ({
-      id: workerSessionKey(w.threadId, w.hostId),
-      threadId: w.threadId,
-      hostId: w.hostId,
-      hostName: isRemoteWorkerHostId(w.hostId)
-        ? (w.hostName ?? this.deps.remoteWorkers?.knownHostName?.(w.hostId) ?? null)
-        : null,
-      botId: w.botId,
-      title: w.title,
-      workdir: w.workdir,
-      status: w.status,
-      pendingQuestion: w.pendingQuestion,
-      lastSummary: w.lastSummary,
-      ...(w.status === 'waiting' && typeof w.usageLimitResetAt === 'number' && Number.isFinite(w.usageLimitResetAt) && w.usageLimitResetAt > 0
-        ? { usageLimitResetAt: w.usageLimitResetAt }
-        : {}),
-      ...(w.lastActivity ? { lastActivity: w.lastActivity } : {}),
-      ...(w.remoteOffline ? { remoteOffline: true } : {}),
-      updatedAt: w.updatedAt,
-    }));
+    const trackedWorkers: BotTrackedWorkerSummary[] = visibleWorkers.map(w => {
+      const effectiveStatus = (!isRemoteWorkerHostId(w.hostId) && w.status === 'waiting' && isLocalWorking(w.threadId))
+        ? 'working'
+        : w.status;
+      return {
+        id: workerSessionKey(w.threadId, w.hostId),
+        threadId: w.threadId,
+        hostId: w.hostId,
+        hostName: isRemoteWorkerHostId(w.hostId)
+          ? (w.hostName ?? this.deps.remoteWorkers?.knownHostName?.(w.hostId) ?? null)
+          : null,
+        botId: w.botId,
+        title: w.title,
+        workdir: w.workdir,
+        status: effectiveStatus,
+        pendingQuestion: w.pendingQuestion,
+        lastSummary: w.lastSummary,
+        ...(effectiveStatus === 'waiting' && typeof w.usageLimitResetAt === 'number' && Number.isFinite(w.usageLimitResetAt) && w.usageLimitResetAt > 0
+          ? { usageLimitResetAt: w.usageLimitResetAt }
+          : {}),
+        ...(w.lastActivity ? { lastActivity: w.lastActivity } : {}),
+        ...(w.remoteOffline ? { remoteOffline: true } : {}),
+        updatedAt: w.updatedAt,
+      };
+    });
 
     return {
       botId: bot.id,

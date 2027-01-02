@@ -10,8 +10,9 @@ import { isTurnInProgressRefusal } from '../../chat/send-refusal'
 import { userFacingHostErrorText } from '../../chat/friendly-errors'
 import { t as tGlobal } from '../../i18n'
 import { dismissActiveFieldInfo } from './FieldInfoButton'
-import type {
-  BotActivitySnapshot,
+import {
+  parseWorkerSessionKey,
+  type BotActivitySnapshot,
   BotAutomationSummary,
   BotCreateInput,
   BotDetail,
@@ -1334,16 +1335,45 @@ export async function stopBotMemoryTidyRun(botId: string): Promise<BotMemorySnap
   }
 }
 
+function executionItemLinkRank(
+  item: Pick<BotItem, 'linkedSessionIds'> & Partial<Pick<BotItem, 'purpose' | 'needsYouReason' | 'linkedAutomationIds'>>,
+): number | null {
+  if (item.purpose === 'decision' || item.needsYouReason === 'decision') return null
+  const sessionCount = item.linkedSessionIds.length
+  const hasAutomations = (item.linkedAutomationIds?.length ?? 0) > 0
+  if (item.purpose === 'execution' && sessionCount === 1 && !hasAutomations) return 0
+  if (item.purpose === 'execution' && !hasAutomations) return 1
+  if (sessionCount <= 1) return 2
+  return 3
+}
+
 export function findLinkedItemForDispatchedSession(
   threadId: string,
   s: BotsClientState = state,
 ): BotItem | null {
   if (!threadId) return null
+  const parsed = parseWorkerSessionKey(threadId)
+  const candidateKeys = new Set<string>([threadId])
+  if (parsed.sessionKey) candidateKeys.add(parsed.sessionKey)
+  if (!parsed.isRemote && parsed.threadId) candidateKeys.add(parsed.threadId)
+
+  let bestItem: BotItem | null = null
+  let bestRank = Number.POSITIVE_INFINITY
   for (const act of Object.values(s.activityByBotId)) {
-    const found = act.items.find(item => item.linkedSessionIds.includes(threadId))
-    if (found) return found
+    for (const item of act.items) {
+      if (!item.linkedSessionIds.some(id => candidateKeys.has(id))) continue
+      const rank = executionItemLinkRank(item)
+      if (rank === null) continue
+      if (
+        rank < bestRank
+        || (rank === bestRank && bestItem && item.updatedAt > bestItem.updatedAt)
+      ) {
+        bestItem = item
+        bestRank = rank
+      }
+    }
   }
-  return null
+  return bestItem
 }
 
 export function findTrackedWorkerForDispatchedSession(
@@ -1351,10 +1381,15 @@ export function findTrackedWorkerForDispatchedSession(
   s: BotsClientState = state,
 ): BotTrackedWorkerSummary | null {
   if (!threadId) return null
+  const parsed = parseWorkerSessionKey(threadId)
   for (const act of Object.values(s.activityByBotId)) {
     const workers = act.trackedWorkers
     if (!Array.isArray(workers)) continue
-    const found = workers.find(worker => worker.id === threadId)
+    const found = workers.find(worker => (
+      worker.id === threadId
+      || (parsed.sessionKey && worker.id === parsed.sessionKey)
+      || (!parsed.isRemote && parsed.threadId && worker.threadId === parsed.threadId)
+    ))
     if (found) return found
   }
   return null
@@ -1373,41 +1408,68 @@ export function resolveBotCardStatusBadge(input: {
   waiting?: boolean
   working?: boolean
   hasSessionRecord?: boolean
-  linkedItem?: Pick<BotItem, 'status' | 'needsYouReason'> | null
+  linkedItem?: (Pick<BotItem, 'status' | 'needsYouReason'> & Partial<Pick<BotItem, 'purpose' | 'linkedSessionIds'>>) | null
   trackedWorker?: Pick<BotTrackedWorkerSummary, 'status' | 'usageLimitResetAt'> | null
   nowMs?: number
 }): { kind: BotCardStatusBadgeKind; labelKey: string } {
   const now = input.nowMs ?? Date.now()
-  if (input.waiting || input.trackedWorker?.status === 'needs_input') {
+  const itemSessionCount = input.linkedItem?.linkedSessionIds?.length ?? 0
+  const itemIsDecision = input.linkedItem?.purpose === 'decision' || input.linkedItem?.needsYouReason === 'decision'
+  const itemTracksSingleExecution =
+    Boolean(input.linkedItem)
+    && !itemIsDecision
+    && (input.linkedItem?.purpose === 'execution' || itemSessionCount <= 1)
+  const itemTracksSingleSession = Boolean(input.linkedItem) && !itemIsDecision && itemSessionCount <= 1
+  const exclusiveItemCanceled = itemTracksSingleExecution && input.linkedItem?.status === 'canceled'
+  const exclusiveItemDone = itemTracksSingleExecution && input.linkedItem?.status === 'done'
+  const exclusiveItemClosed = exclusiveItemCanceled || exclusiveItemDone
+
+  if (input.waiting || (input.trackedWorker?.status === 'needs_input' && !exclusiveItemClosed)) {
     return { kind: 'waiting', labelKey: 'bots_card_status_waiting' }
   }
-  const itemIsClosed = input.linkedItem?.status === 'done' || input.linkedItem?.status === 'canceled'
+  if (input.working || input.trackedWorker?.status === 'working') {
+    return { kind: 'working', labelKey: 'bots_card_status_working' }
+  }
   const workerRateLimitExpired =
     input.trackedWorker?.status === 'waiting'
     && typeof input.trackedWorker.usageLimitResetAt === 'number'
     && Number.isFinite(input.trackedWorker.usageLimitResetAt)
     && input.trackedWorker.usageLimitResetAt > 0
     && input.trackedWorker.usageLimitResetAt <= now
-  const workerRateWaiting =
-    input.trackedWorker?.status === 'waiting'
-    && !itemIsClosed
-    && !workerRateLimitExpired
-  if (input.linkedItem?.status === 'waiting' || workerRateWaiting) {
+
+  if (input.trackedWorker) {
+    if (input.trackedWorker.status === 'waiting') {
+      if (!exclusiveItemClosed && !workerRateLimitExpired) {
+        return { kind: 'rate_waiting', labelKey: 'bots_item_status_waiting' }
+      }
+      if (exclusiveItemCanceled || workerRateLimitExpired) {
+        return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
+      }
+      return { kind: 'done', labelKey: 'bots_card_status_done' }
+    }
+    if (input.trackedWorker.status === 'failed') {
+      return { kind: 'failed', labelKey: 'bots_card_status_failed' }
+    }
+    if (input.trackedWorker.status === 'stopped') {
+      return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
+    }
+    return { kind: 'done', labelKey: 'bots_card_status_done' }
+  }
+
+  if (itemTracksSingleSession && input.linkedItem?.status === 'waiting') {
     return { kind: 'rate_waiting', labelKey: 'bots_item_status_waiting' }
   }
-  if (input.working || input.trackedWorker?.status === 'working') {
-    return { kind: 'working', labelKey: 'bots_card_status_working' }
-  }
   if (
-    input.trackedWorker?.status === 'failed'
-    || (input.linkedItem?.status === 'needs_you' && input.linkedItem.needsYouReason === 'worker_failed')
+    itemTracksSingleExecution
+    && input.linkedItem?.status === 'needs_you'
+    && input.linkedItem.needsYouReason === 'worker_failed'
   ) {
     return { kind: 'failed', labelKey: 'bots_card_status_failed' }
   }
-  if (input.trackedWorker?.status === 'stopped' || input.linkedItem?.status === 'canceled' || workerRateLimitExpired) {
+  if (exclusiveItemCanceled) {
     return { kind: 'stopped', labelKey: 'bots_card_status_stopped' }
   }
-  if (!input.trackedWorker && !input.linkedItem && input.hasSessionRecord !== true) {
+  if (!input.linkedItem && input.hasSessionRecord !== true) {
     return { kind: 'unknown', labelKey: '' }
   }
   return { kind: 'done', labelKey: 'bots_card_status_done' }
@@ -1426,19 +1488,54 @@ export type BotDispatchedSessionDisplayStatus =
 export function resolveDispatchedSessionDisplayStatus(
   row: Pick<BotDispatchedSessionInfo, 'id' | 'botId' | 'working' | 'waiting'>,
   s: BotsClientState = state,
+  nowMs: number = Date.now(),
 ): BotDispatchedSessionDisplayStatus {
   if (row.waiting) return 'waiting'
   if (row.working) return 'working'
   const linkedItem = findLinkedItemForDispatchedSession(row.id, s)
-  if (linkedItem) {
+  const trackedWorker = findTrackedWorkerForDispatchedSession(row.id, s)
+  const itemSessionCount = linkedItem?.linkedSessionIds.length ?? 0
+  const itemIsDecision = linkedItem?.purpose === 'decision' || linkedItem?.needsYouReason === 'decision'
+  const itemTracksSingleExecution =
+    Boolean(linkedItem)
+    && !itemIsDecision
+    && (linkedItem?.purpose === 'execution' || itemSessionCount <= 1)
+  const itemTracksSingleSession = Boolean(linkedItem) && !itemIsDecision && itemSessionCount <= 1
+  const exclusiveItemCanceled = itemTracksSingleExecution && linkedItem?.status === 'canceled'
+  const exclusiveItemDone = itemTracksSingleExecution && linkedItem?.status === 'done'
+  const exclusiveItemClosed = exclusiveItemCanceled || exclusiveItemDone
+
+  if (trackedWorker) {
+    if (trackedWorker.status === 'needs_input') {
+      if (!exclusiveItemClosed) return 'waiting'
+      return exclusiveItemCanceled ? 'canceled' : 'done'
+    }
+    if (trackedWorker.status === 'working') return 'working'
+    if (trackedWorker.status === 'waiting') {
+      if (exclusiveItemCanceled) return 'canceled'
+      if (exclusiveItemDone) return 'done'
+      const expired =
+        typeof trackedWorker.usageLimitResetAt === 'number'
+        && Number.isFinite(trackedWorker.usageLimitResetAt)
+        && trackedWorker.usageLimitResetAt > 0
+        && trackedWorker.usageLimitResetAt <= nowMs
+      return expired ? 'stopped' : 'rate_waiting'
+    }
+    if (trackedWorker.status === 'failed') {
+      return itemTracksSingleExecution && linkedItem?.status === 'needs_you' ? 'needs_you' : 'failed'
+    }
+    if (trackedWorker.status === 'stopped') {
+      return exclusiveItemCanceled ? 'canceled' : 'stopped'
+    }
+    return 'done'
+  }
+
+  if (linkedItem && itemTracksSingleExecution) {
     if (linkedItem.status === 'needs_you') return 'needs_you'
-    if (linkedItem.status === 'waiting') return 'rate_waiting'
+    if (itemTracksSingleSession && linkedItem.status === 'waiting') return 'rate_waiting'
     if (linkedItem.status === 'canceled') return 'canceled'
     if (linkedItem.status === 'done') return 'done'
   }
-  const trackedWorker = findTrackedWorkerForDispatchedSession(row.id, s)
-  if (trackedWorker?.status === 'failed') return 'failed'
-  if (trackedWorker?.status === 'stopped') return 'stopped'
   const automations = s.activityByBotId[row.botId]?.automations ?? []
   const matchingAuto = automations.find(a => a.lastRun?.sessionId === row.id) ?? null
   if (matchingAuto?.lastRun?.status === 'failed') return 'needs_you'

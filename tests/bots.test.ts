@@ -8969,6 +8969,176 @@ test('answer_thread_question routes async/blocking/planning questions with attri
   });
 });
 
+test('rate-limited worker recovery on stream/continue, multi-session waiting umbrella isolation, and residual ledger hydration self-heal', async () => {
+  await withTempEnv(async dir => {
+    let nowMs = 1_798_869_120_000;
+    const liveSessions = new Set<string>();
+    const workingSessions = new Set<string>();
+    const wakeups: Array<{ sessionId: string; text: string }> = [];
+
+    const createService = () => new BotsService({
+      configRoot: dir,
+      now: () => nowMs,
+      localSessionsCacheTtlMs: 0,
+      sessions: {
+        async newSession() {
+          const id = 'bot-home-umbrella';
+          liveSessions.add(id);
+          return { id };
+        },
+        async rename() { return null; },
+        async deliverDelegation(targetId, req) {
+          wakeups.push({ sessionId: targetId, text: req.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async listSessions() {
+          return [...liveSessions].map(id => ({ id, title: id }));
+        },
+        isSessionWorking(sid) {
+          return workingSessions.has(sid);
+        },
+      },
+    });
+
+    const bots = createService();
+    const { bot } = await bots.create({ name: 'Dev Coordinator', role: 'Coordinator' });
+    const homeId = (await bots.ensureHomeSession(bot.id)).sessionId;
+    liveSessions.add(homeId);
+
+    // 1. Worker hits rate limit -> waiting + usageLimitResetAt, then resumes via stream_mode(requesting) + reasoning + done.
+    const wRecover = 'worker-rl-recover';
+    liveSessions.add(wRecover);
+    bots.recordDispatchedThread(bot.id, {
+      callerSessionId: homeId,
+      threadId: wRecover,
+      title: 'Recovering worker',
+      prompt: 'Implement fix',
+    });
+    bots.observeChatEvents([
+      {
+        type: 'api_error',
+        sessionId: wRecover,
+        turnId: 'turn-rl-a',
+        terminal: true,
+        kind: 'rate_limit',
+        resetAt: nowMs + 3_600_000,
+        error: 'Rate limit exceeded. Resets in 1h0m0s.',
+      },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.workerLifecycle.ownerForWorker(wRecover)?.status, 'waiting');
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wRecover))?.status, 'waiting');
+    assert.equal(wakeups.length, 1);
+
+    // Resumed turn starts with stream_mode: requesting and reasoning delta (no user_message).
+    nowMs += 5_000;
+    bots.observeChatEvents([
+      { type: 'stream_mode', sessionId: wRecover, mode: 'requesting', turnId: 'turn-rl-b' },
+      { type: 'text_delta', sessionId: wRecover, turnId: 'turn-rl-b', phase: 'reasoning', text: 'Checking files...' },
+    ]);
+    assert.equal(bots.workerLifecycle.ownerForWorker(wRecover)?.status, 'working');
+    assert.equal(bots.workerLifecycle.ownerForWorker(wRecover)?.usageLimitResetAt, null);
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wRecover))?.status, 'working');
+
+    // Resumed turn finishes via message_complete + done -> clears waiting permanently and wakes coordinator once.
+    nowMs += 4_000;
+    bots.observeChatEvents([
+      { type: 'message_complete', sessionId: wRecover, turnId: 'turn-rl-b', messageId: 'msg-final', phase: 'final_answer', text: 'All three repositories verified green.' },
+      { type: 'done', sessionId: wRecover, turnId: 'turn-rl-b' },
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(bots.workerLifecycle.ownerForWorker(wRecover)?.status, 'done');
+    assert.equal(bots.workerLifecycle.ownerForWorker(wRecover)?.usageLimitResetAt, null);
+    assert.match(String(bots.workerLifecycle.ownerForWorker(wRecover)?.lastSummary ?? ''), /All three repositories verified green/);
+    assert.equal(bots.listItems(bot.id).find(i => i.linkedSessionIds.includes(wRecover))?.status, 'done');
+    assert.equal(wakeups.length, 2);
+
+    // 2. Multi-session coordinator umbrella board item in `waiting` does not block closing a dedicated 1:1 execution item
+    //    or settling a completed worker's 1:1 execution item while coordinator is actively running.
+    const wClose = 'worker-rl-umbrella-close';
+    const wActive = 'worker-umbrella-active';
+    liveSessions.add(wClose);
+    liveSessions.add(wActive);
+    workingSessions.add(wActive);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wClose, title: 'Closable task', prompt: 'Task A' });
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wActive, title: 'Running sibling', prompt: 'Task B' });
+    bots.observeChatEvents([
+      { type: 'api_error', sessionId: wClose, turnId: 'turn-close-1', terminal: true, kind: 'rate_limit', resetAt: nowMs + 3_600_000, error: 'Rate limit exceeded.' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bots.workerLifecycle.ownerForWorker(wClose)?.status, 'waiting');
+
+    // Coordinator creates an umbrella release-queue item in `waiting` linking wRecover, wClose, and wActive.
+    nowMs += 2_000;
+    const umbrella = bots.upsertItem({
+      botId: bot.id,
+      title: 'Release queue umbrella',
+      summary: 'Waiting on sibling tasks before release handoff',
+      status: 'waiting',
+      linkedSessionIds: [wRecover, wClose, wActive],
+    }).item;
+    assert.equal(umbrella.purpose, undefined);
+
+    // Closing wClose's dedicated 1:1 execution item settles wClose immediately despite the open umbrella item.
+    const dedicatedCloseItem = bots.listItems(bot.id).find(
+      i => i.purpose === 'execution' && i.linkedSessionIds.length === 1 && i.linkedSessionIds[0] === wClose,
+    )!;
+    bots.upsertItem({ botId: bot.id, id: dedicatedCloseItem.id, status: 'canceled', note: 'Superseded', noteRole: 'bot' });
+    assert.equal(bots.workerLifecycle.ownerForWorker(wClose)?.status, 'stopped');
+    assert.equal(bots.workerLifecycle.ownerForWorker(wClose)?.usageLimitResetAt, null);
+
+    // Even while coordinator home session is working, a dedicated 1:1 execution item accidentally left in `waiting`
+    // for an already-completed worker reconciles immediately to `done` on activity().
+    const dedicatedRecoverItem = bots.listItems(bot.id).find(
+      i => i.purpose === 'execution' && i.linkedSessionIds.length === 1 && i.linkedSessionIds[0] === wRecover,
+    )!;
+    nowMs += 2_000;
+    bots.upsertItem({ botId: bot.id, id: dedicatedRecoverItem.id, status: 'waiting' });
+    workingSessions.add(homeId);
+    const snapDuringCoord = await bots.activity({ id: bot.id });
+    assert.equal(snapDuringCoord.items.find(i => i.id === dedicatedRecoverItem.id)?.status, 'done');
+    assert.equal(snapDuringCoord.items.find(i => i.id === umbrella.id)?.status, 'waiting');
+    workingSessions.delete(homeId);
+
+    // 3. If a local worker in `waiting` resumes executing live before chat events arrive, activity() projects `working` without usageLimitResetAt.
+    const wLiveResume = 'worker-rl-live-resume';
+    liveSessions.add(wLiveResume);
+    bots.recordDispatchedThread(bot.id, { callerSessionId: homeId, threadId: wLiveResume, title: 'Live resumed worker', prompt: 'Resume' });
+    bots.observeChatEvents([
+      { type: 'api_error', sessionId: wLiveResume, turnId: 'turn-lr-1', terminal: true, kind: 'rate_limit', resetAt: nowMs + 3_600_000, error: 'Rate limit exceeded.' },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    workingSessions.add(wLiveResume);
+    const snapLive = await bots.activity({ id: bot.id });
+    const projectedLive = snapLive.trackedWorkers?.find(w => w.threadId === wLiveResume);
+    assert.equal(projectedLive?.status, 'working');
+    assert.equal(projectedLive?.usageLimitResetAt, undefined);
+    workingSessions.delete(wLiveResume);
+
+    await bots.close();
+
+    // 4. Cold hydration from workers.json strips residual usageLimitResetAt/pendingQuestion/awaitingBotWakeup on terminal workers.
+    const ledgerPath = join(bot.botDir, 'workers.json');
+    const rawLedger = JSON.parse(readFileSync(ledgerPath, 'utf8')) as { workers: Array<Record<string, unknown>> };
+    const doneEntry = rawLedger.workers.find(w => w.threadId === wRecover)!;
+    doneEntry.status = 'done';
+    doneEntry.usageLimitResetAt = nowMs + 7_200_000;
+    doneEntry.pendingQuestion = 'Stale question?';
+    doneEntry.pendingRequestIds = ['req-stale'];
+    doneEntry.awaitingBotWakeup = true;
+    writeFileSync(ledgerPath, JSON.stringify(rawLedger, null, 2), 'utf8');
+
+    const reloaded = createService();
+    const hydrated = reloaded.workerLifecycle.ownerForWorker(wRecover);
+    assert.equal(hydrated?.status, 'done');
+    assert.equal(hydrated?.usageLimitResetAt, null);
+    assert.equal(hydrated?.pendingQuestion, null);
+    assert.deepEqual(hydrated?.pendingRequestIds, []);
+    assert.equal(hydrated?.awaitingBotWakeup, false);
+    await reloaded.close();
+  });
+});
+
 
 
 
