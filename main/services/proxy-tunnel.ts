@@ -452,6 +452,201 @@ export async function probeHttpThroughProxy(
   });
 }
 
+function normalizeRequestBody(body: RequestInit['body']): Buffer | undefined {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  throw new Error('Unsupported request body type for proxy transport');
+}
+
+function abortReasonOf(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Execute a standard `fetch`-compatible HTTP/HTTPS request through `proxy`
+ * (supporting HTTP forward/CONNECT, SOCKS5, proxy credentials, request bodies,
+ * redirects, and `AbortSignal`).
+ */
+export async function fetchThroughProxy(
+  rawUrl: string,
+  init: RequestInit,
+  proxy: ResolvedProxyEndpoint,
+  options: { connectTimeoutMs?: number; maxRedirects?: number } = {},
+): Promise<Response> {
+  const connectTimeoutMs = options.connectTimeoutMs ?? 15_000;
+  const maxRedirects = options.maxRedirects ?? 5;
+  const signal = init.signal ?? undefined;
+  if (signal?.aborted) throw abortReasonOf(signal);
+
+  let currentUrl = new URL(rawUrl);
+  let method = (init.method ?? 'GET').toUpperCase();
+  let bodyBuf = normalizeRequestBody(init.body);
+  const baseHeaders = new Headers(init.headers);
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (signal?.aborted) throw abortReasonOf(signal);
+    const hopUrl = currentUrl;
+    const hopMethod = method;
+    const hopBody = bodyBuf;
+    const reqHeaders: Record<string, string> = {};
+    baseHeaders.forEach((value, key) => {
+      reqHeaders[key] = value;
+    });
+    if (!Object.keys(reqHeaders).some(k => k.toLowerCase() === 'user-agent')) {
+      reqHeaders['User-Agent'] = 'Klaus/1.0';
+    }
+    if (hopBody && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(hopBody.byteLength);
+    }
+
+    const reply = await new Promise<{
+      status: number;
+      statusMessage: string;
+      headers: http.IncomingHttpHeaders;
+      body: Buffer;
+    }>((resolve, reject) => {
+      let settled = false;
+      let req: http.ClientRequest | undefined;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        const err = signal ? abortReasonOf(signal) : new Error('Aborted');
+        req?.destroy(err);
+        reject(err);
+      };
+      const finish = (
+        result?: { status: number; statusMessage: string; headers: http.IncomingHttpHeaders; body: Buffer },
+        error?: unknown,
+      ): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        if (result) resolve(result);
+        else reject(error instanceof Error ? error : new Error(String(error)));
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+
+      const handleResponse = (res: http.IncomingMessage): void => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on('error', err => finish(undefined, err));
+        res.on('end', () => {
+          finish({
+            status: res.statusCode ?? 0,
+            statusMessage: res.statusMessage ?? '',
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      };
+
+      if (proxy.protocol === 'http' && hopUrl.protocol === 'http:') {
+        const auth = basicProxyAuthHeader(proxy.username, proxy.password);
+        req = http.request(
+          {
+            host: proxy.host.replace(/^\[|\]$/gu, ''),
+            port: proxy.port,
+            method: hopMethod,
+            path: hopUrl.toString(),
+            headers: {
+              ...reqHeaders,
+              Host: hopUrl.host,
+              Connection: 'close',
+              ...(auth ? { 'Proxy-Authorization': auth } : {}),
+            },
+            timeout: connectTimeoutMs,
+          },
+          handleResponse,
+        );
+      } else {
+        const secure = hopUrl.protocol === 'https:';
+        const agent = new ProxyTunnelAgent(proxy, connectTimeoutMs, secure);
+        const transport = secure ? https : http;
+        req = transport.request(
+          hopUrl,
+          {
+            method: hopMethod,
+            agent: agent as unknown as http.Agent,
+            headers: {
+              ...reqHeaders,
+              Connection: 'close',
+            },
+            timeout: connectTimeoutMs,
+          },
+          handleResponse,
+        );
+      }
+
+      req.once('timeout', () => req?.destroy(new Error('Proxy request timed out')));
+      req.once('error', err => finish(undefined, err));
+      if (hopBody && hopBody.byteLength > 0) {
+        req.write(hopBody);
+      }
+      req.end();
+    });
+
+    const location = typeof reply.headers.location === 'string' ? reply.headers.location.trim() : '';
+    const isRedirect =
+      location.length > 0 &&
+      init.redirect !== 'manual' &&
+      (reply.status === 301 || reply.status === 302 || reply.status === 303 || reply.status === 307 || reply.status === 308);
+    if (isRedirect && hop < maxRedirects) {
+      if (init.redirect === 'error') {
+        throw new Error(`Unexpected redirect (${reply.status})`);
+      }
+      const nextUrl = new URL(location, hopUrl);
+      if (nextUrl.origin !== hopUrl.origin) {
+        baseHeaders.delete('authorization');
+        baseHeaders.delete('cookie');
+      }
+      if (
+        reply.status === 303 ||
+        ((reply.status === 301 || reply.status === 302) && method !== 'GET' && method !== 'HEAD')
+      ) {
+        method = 'GET';
+        bodyBuf = undefined;
+        baseHeaders.delete('content-type');
+        baseHeaders.delete('content-length');
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    const responseHeaders = new Headers();
+    for (const [key, val] of Object.entries(reply.headers)) {
+      if (val === undefined) continue;
+      if (Array.isArray(val)) {
+        for (const item of val) responseHeaders.append(key, item);
+      } else {
+        responseHeaders.set(key, val);
+      }
+    }
+    const nullBodyStatus = reply.status === 204 || reply.status === 205 || reply.status === 304 || hopMethod === 'HEAD';
+    return new Response(nullBodyStatus ? null : new Uint8Array(reply.body), {
+      status: reply.status,
+      statusText: reply.statusMessage,
+      headers: responseHeaders,
+    });
+  }
+
+  throw new Error('Maximum redirect count exceeded');
+}
+
 async function probeSocks5Port(host: string, port: number, timeoutMs: number): Promise<number | null> {
   const startedAt = Date.now();
   try {

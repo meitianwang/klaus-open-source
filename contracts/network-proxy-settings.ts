@@ -490,6 +490,90 @@ export function isLocalOrPrivateEndpointUrl(baseUrl?: string | null): boolean {
   return isLocalOrPrivateIpv6(host);
 }
 
+function ipv4ToUint32([a, b, c, d]: [number, number, number, number]): number {
+  return (((a << 24) | (b << 16) | (c << 8) | d) >>> 0);
+}
+
+/**
+ * Evaluate whether `rawUrl` bypasses the configured proxy under built-in
+ * loopback/private exclusions plus user or OS `extraBypass` entries.
+ */
+export function shouldBypassProxyUrl(
+  rawUrl: string,
+  extraBypass: readonly string[] = [],
+): boolean {
+  if (isLocalOrPrivateEndpointUrl(rawUrl)) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.replace(/^\[|\]$/gu, '').replace(/\.$/u, '').toLowerCase();
+  if (!host) return false;
+  const effectivePort = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === 'https:'
+      ? 443
+      : 80;
+  const hostV4 = parseIpv4Octets(host);
+
+  for (const rawRule of extraBypass) {
+    const trimmed = rawRule.trim().toLowerCase();
+    if (!trimmed || trimmed === '<-loopback>') continue;
+    if (trimmed === '*') return true;
+    if (trimmed === '<local>') {
+      if (!host.includes('.') && !host.includes(':')) return true;
+      continue;
+    }
+
+    const slashIdx = trimmed.indexOf('/');
+    if (slashIdx > 0) {
+      const cidrV4 = parseIpv4Octets(trimmed.slice(0, slashIdx));
+      const prefix = Number(trimmed.slice(slashIdx + 1));
+      if (hostV4 && cidrV4 && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : ((0xffffffff << (32 - prefix)) >>> 0);
+        if ((ipv4ToUint32(hostV4) & mask) === (ipv4ToUint32(cidrV4) & mask)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    let ruleHost = trimmed.replace(/^[a-z0-9+.-]+:\/\//iu, '').replace(/\/.*$/u, '');
+    let rulePort: number | null = null;
+    const bracketMatch = /^\[([^\]]+)\](?::(\d+))?$/u.exec(ruleHost);
+    if (bracketMatch) {
+      ruleHost = bracketMatch[1]!;
+      rulePort = bracketMatch[2] ? normalizeProxyPort(bracketMatch[2]) : null;
+    } else {
+      const colonIdx = ruleHost.lastIndexOf(':');
+      if (colonIdx > 0 && ruleHost.indexOf(':') === colonIdx) {
+        const maybePort = normalizeProxyPort(ruleHost.slice(colonIdx + 1));
+        if (maybePort !== null) {
+          rulePort = maybePort;
+          ruleHost = ruleHost.slice(0, colonIdx);
+        }
+      }
+    }
+    ruleHost = ruleHost.replace(/\.$/u, '');
+    if (!ruleHost) continue;
+    if (rulePort !== null && rulePort !== effectivePort) continue;
+
+    if (ruleHost.startsWith('*.')) {
+      const suffix = ruleHost.slice(1);
+      if (host.endsWith(suffix)) return true;
+    } else if (ruleHost.startsWith('.')) {
+      const bare = ruleHost.slice(1);
+      if (host === bare || host.endsWith(ruleHost)) return true;
+    } else if (host === ruleHost) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Only local/private OpenAI-compatible endpoints may omit an API key. */
 export function allowsEmptyApiKeyForCustomEndpoint(
   provider?: string | null,

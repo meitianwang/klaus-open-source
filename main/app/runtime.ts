@@ -3091,6 +3091,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     configRoot, request, push: emit, appVersion: app.getVersion(),
     clientConfigCacheTtlMs: 30_000,
     locale: () => app.getLocale(),
+    fetch: (input, init) => (networkProxy ? networkProxy.accountFetch(input, init) : fetch(input, init)),
     subscriptionCredentials: credentials, subscriptionFetch,
     checkSourceEgress: source => networkProxy.ensureSourceEgressAllowed(source),
     beforeWipeLocal: async () => {

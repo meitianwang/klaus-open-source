@@ -10,6 +10,7 @@
 // Auto-update UI lives in `app/update`.
 
 import { isServerRegion, type ServerRegion } from '../../../shared/cloud-region'
+import type { NetworkProxySnapshot } from '../../../contracts/network-proxy-settings'
 import { loadDesktopDistribution, reloadDesktopDistribution, desktopServiceUrl } from '../app/distribution'
 import { writeClipboardText } from '../clipboard'
 import { t as tt } from '../i18n'
@@ -49,6 +50,9 @@ interface KlausAuthApi {
     kv: {
       set: (key: string, value: string) => Promise<unknown>
     }
+    networkProxy?: {
+      get?: () => Promise<NetworkProxySnapshot | null>
+    }
   }
   on?: {
     klausAuthLoginPending?: (cb: (payload: { url?: string }) => void) => unknown
@@ -72,6 +76,10 @@ interface LoginDom {
   loginHelpEl: HTMLElement | null
   loginCopyLinkBtn: HTMLButtonElement | null
   loginCancelBtn: HTMLButtonElement | null
+  loginProxyBtn: HTMLButtonElement | null
+  loginProxyDot: HTMLElement | null
+  loginProxyLabel: HTMLElement | null
+  loginProxyRoot: HTMLElement | null
   loginGuestBtn: HTMLButtonElement | null
   loginRegionWrap: HTMLElement | null
   loginRegionBtn: HTMLButtonElement | null
@@ -96,6 +104,10 @@ function queryDom(): LoginDom {
     loginHelpEl: document.getElementById('login-help'),
     loginCopyLinkBtn: document.getElementById('login-copy-link') as HTMLButtonElement | null,
     loginCancelBtn: document.getElementById('login-cancel') as HTMLButtonElement | null,
+    loginProxyBtn: document.getElementById('login-proxy-btn') as HTMLButtonElement | null,
+    loginProxyDot: document.getElementById('login-proxy-dot'),
+    loginProxyLabel: document.getElementById('login-proxy-label'),
+    loginProxyRoot: document.getElementById('login-proxy-root'),
     loginGuestBtn: document.getElementById('login-guest') as HTMLButtonElement | null,
     loginRegionWrap: document.getElementById('login-region-wrap'),
     loginRegionBtn: document.getElementById('login-region-btn') as HTMLButtonElement | null,
@@ -117,6 +129,65 @@ let regionSwitchable = true
 let copyResetTimer: ReturnType<typeof setTimeout> | null = null
 let boundRoot: HTMLElement | null = null
 let globalListenersBound = false
+let proxyActive = false
+let cachedProxySnapshot: NetworkProxySnapshot | null = null
+let loadedProxyDialogModule: typeof import('./login-proxy-dialog') | null = null
+
+function computeProxyActive(snapshot: NetworkProxySnapshot | null | undefined): boolean {
+  if (!snapshot) return false
+  const { config, system } = snapshot
+  if (config.mode === 'direct') return false
+  if (config.mode === 'manual') return Boolean(config.host?.trim() && typeof config.port === 'number' && config.port > 0)
+  return Boolean(system?.detected || system?.tunActive || system?.pacEnabled)
+}
+
+function syncLoginProxyUi(): void {
+  const { loginProxyDot, loginProxyLabel } = queryDom()
+  if (loginProxyDot) {
+    loginProxyDot.hidden = !proxyActive
+  }
+  if (loginProxyLabel) {
+    loginProxyLabel.textContent = tt('login_proxy_btn')
+  }
+}
+
+async function refreshLoginProxyState(): Promise<void> {
+  const reader = klausApi()?.settings?.networkProxy?.get
+  if (typeof reader !== 'function') {
+    syncLoginProxyUi()
+    return
+  }
+  try {
+    const snap = await reader()
+    if (snap) {
+      cachedProxySnapshot = snap
+      proxyActive = computeProxyActive(snap)
+    }
+  } catch {
+    // Keep last known proxy badge state when IPC is unavailable in unit tests.
+  }
+  syncLoginProxyUi()
+}
+
+async function openProxySettingsFromLogin(): Promise<void> {
+  closeLoginMenus()
+  try {
+    loadedProxyDialogModule ??= await import('./login-proxy-dialog')
+    loadedProxyDialogModule.openLoginProxyDialog({
+      container: queryDom().loginProxyRoot,
+      initialSnapshot: null,
+      onSaved: (updated) => {
+        cachedProxySnapshot = updated
+        proxyActive = computeProxyActive(updated)
+        syncLoginProxyUi()
+        setLoginMessage('')
+        void reloadDesktopDistribution().catch(() => {})
+      },
+    })
+  } catch (err) {
+    setLoginMessage((err as Error | null)?.message || String(err))
+  }
+}
 
 export function hideBootScreen(): void {
   const { bootScreen } = queryDom()
@@ -264,6 +335,7 @@ export function showLoginScreen(): void {
   syncLoginControls()
   syncLoginLangLabel()
   syncLoginRegionUi()
+  syncLoginProxyUi()
   closeLoginMenus()
   dom.loginScreen.hidden = false
   dom.loginScreen.style.display = 'flex'
@@ -274,6 +346,7 @@ export function showLoginScreen(): void {
   }
   startLoginVisual()
   void refreshLoginRegion()
+  void refreshLoginProxyState()
   void loadDesktopDistribution()
 }
 
@@ -281,6 +354,7 @@ export function hideLoginScreen(): void {
   const dom = queryDom()
   hideBootScreen()
   stopLoginVisual()
+  loadedProxyDialogModule?.closeLoginProxyDialog()
   loginBusy = false
   loginRetry = false
   pendingLoginUrl = ''
@@ -433,13 +507,19 @@ function bindLoginDomControls(): void {
   dom.loginBtnLabel?.removeAttribute('data-i18n')
   dom.loginCopyLinkBtn?.removeAttribute('data-i18n')
   dom.loginRegionLabel?.removeAttribute('data-i18n')
+  dom.loginProxyLabel?.removeAttribute('data-i18n')
   syncLoginControls()
   syncLoginLangLabel()
   syncLoginRegionUi()
+  syncLoginProxyUi()
 
   dom.loginBtn?.addEventListener('click', () => {
     if (dom.loginBtn?.disabled) return
     void startLoginFromScreen()
+  })
+  dom.loginProxyBtn?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    void openProxySettingsFromLogin()
   })
   dom.loginGuestBtn?.addEventListener('click', () => {
     void enterAsGuest()
@@ -485,6 +565,7 @@ function bindLoginDomControls(): void {
     document.documentElement.lang = lang
     syncLoginLangLabel()
     syncLoginRegionUi()
+    syncLoginProxyUi()
     syncLoginControls()
     void klausApi()?.settings.kv.set('language', lang)?.catch?.(() => {})
   })
@@ -498,9 +579,11 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
   w.hideLoginScreen = hideLoginScreen
   currentLoginRegion = 'domestic'
   regionSwitchable = true
+  proxyActive = computeProxyActive(cachedProxySnapshot)
 
   bindLoginDomControls()
   void refreshLoginRegion()
+  void refreshLoginProxyState()
 
   if (!globalListenersBound) {
     globalListenersBound = true
@@ -513,6 +596,7 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
     window.addEventListener('klaus:lang-change', () => {
       syncLoginLangLabel()
       syncLoginRegionUi()
+      syncLoginProxyUi()
       syncLoginControls()
     })
 
@@ -527,6 +611,8 @@ export function initAuthScreen(deps?: AuthScreenDeps): void {
         currentLoginRegion = value
         syncLoginRegionUi()
         void reloadDesktopDistribution().catch(() => {})
+      } else if (key === 'desktop.networkProxy') {
+        void refreshLoginProxyState()
       }
     })
 

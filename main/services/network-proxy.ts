@@ -12,6 +12,7 @@ import {
   normalizeBypassList,
   normalizeNetworkProxyConfig,
   normalizeProxyPort,
+  shouldBypassProxyUrl,
   type LocalProxyCandidate,
   type NetworkProxyConfig,
   type NetworkProxyProtectionStatus,
@@ -27,6 +28,7 @@ import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
 import { detectSystemProxy, isLoopbackProxyHost, probeLoopbackProxyPort, toElectronProxyConfig, type ExecCommand } from '../app/system-proxy';
 import {
+  fetchThroughProxy,
   probeHttpThroughProxy,
   ProxyTunnelAgent,
   scanLocalProxyPorts,
@@ -169,6 +171,9 @@ export class NetworkProxyService {
   private modelPartition?: Session;
   private subscriptionPartition?: Session;
   private channelPartition?: Session;
+  private accountPartition?: Session;
+  private accountHydrated = false;
+  private hydratingAccount?: Promise<void>;
   private systemWatchTimer?: NodeJS.Timeout;
   private pollingSystem = false;
 
@@ -325,10 +330,24 @@ export class NetworkProxyService {
     }
   }
 
-  private getOrCreatePartition(kind: 'subscription' | 'channel' | 'model'): Session | undefined {
-    const current = kind === 'model' ? this.modelPartition : kind === 'subscription' ? this.subscriptionPartition : this.channelPartition;
+  private getOrCreatePartition(kind: 'subscription' | 'channel' | 'model' | 'account'): Session | undefined {
+    const current =
+      kind === 'model'
+        ? this.modelPartition
+        : kind === 'subscription'
+          ? this.subscriptionPartition
+          : kind === 'account'
+            ? this.accountPartition
+            : this.channelPartition;
     if (current) return current;
-    const name = kind === 'model' ? 'network-proxy-models' : kind === 'subscription' ? 'network-proxy-subscriptions' : 'network-proxy-channels';
+    const name =
+      kind === 'model'
+        ? 'network-proxy-models'
+        : kind === 'subscription'
+          ? 'network-proxy-subscriptions'
+          : kind === 'account'
+            ? 'network-proxy-account'
+            : 'network-proxy-channels';
     try {
       const created = this.deps.createPartitionSession
         ? this.deps.createPartitionSession(name)
@@ -337,6 +356,7 @@ export class NetworkProxyService {
           : undefined;
       if (kind === 'model') this.modelPartition = created;
       else if (kind === 'subscription') this.subscriptionPartition = created;
+      else if (kind === 'account') this.accountPartition = created;
       else this.channelPartition = created;
       return created;
     } catch {
@@ -536,6 +556,82 @@ export class NetworkProxyService {
     return fetch(input, init);
   };
 
+  /** Fetch helper for Klaus account sign-in polling, region config, and profile endpoints. */
+  accountFetch: typeof fetch = async (input, init = {}): Promise<Response> => {
+    await this.ensureAccountConfigHydrated();
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const config = this.cachedConfig;
+    if (config.mode === 'direct') {
+      return fetch(input, init);
+    }
+    const isDomesticTarget = (() => {
+      try {
+        const host = new URL(rawUrl).hostname.replace(/^\[|\]$/gu, '').replace(/\.$/u, '').toLowerCase();
+        return host.endsWith('.cn');
+      } catch {
+        return false;
+      }
+    })();
+
+    if (config.mode === 'manual') {
+      if (shouldBypassProxyUrl(rawUrl, config.bypass)) {
+        return fetch(input, init);
+      }
+      const endpoint = this.resolveEffectiveEndpoint(config, this.cachedSystem);
+      if (endpoint) {
+        return fetchThroughProxy(rawUrl, init, endpoint);
+      }
+      if (config.failClosed && !isDomesticTarget) {
+        throw new Error('proxy_guard_blocked');
+      }
+      return fetch(input, init);
+    }
+
+    if (this.getProtectionStatus().blocked) {
+      await this.refreshSystemDetection();
+    }
+    const system = this.cachedSystem;
+    const bypass = [...system.bypass, ...config.bypass];
+    if (shouldBypassProxyUrl(rawUrl, bypass)) {
+      return fetch(input, init);
+    }
+    const endpoint = this.resolveEffectiveEndpoint(config, system);
+    if (endpoint) {
+      return fetchThroughProxy(rawUrl, init, endpoint);
+    }
+    if (this.getProtectionStatus().blocked && !isDomesticTarget) {
+      throw new Error('proxy_guard_blocked');
+    }
+    if (system.pacEnabled) {
+      const sess = this.getOrCreatePartition('account');
+      if (sess && typeof sess.fetch === 'function') {
+        await this.applyToSession(sess, 'system', true, null, bypass);
+        return sess.fetch(rawUrl, { ...init, credentials: 'omit' });
+      }
+    }
+    return fetch(input, init);
+  };
+
+  private ensureAccountConfigHydrated(): Promise<void> {
+    if (this.accountHydrated) return Promise.resolve();
+    if (!this.hydratingAccount) {
+      this.hydratingAccount = (async () => {
+        const [system] = await Promise.all([
+          this.readSystemProxy(),
+          this.readConfigFromEngine(),
+        ]);
+        if (!this.accountHydrated) {
+          this.setSystemDetection(system);
+          await this.updateGuard();
+          this.accountHydrated = true;
+        }
+      })().finally(() => {
+        this.hydratingAccount = undefined;
+      });
+    }
+    return this.hydratingAccount;
+  }
+
   /** Optional WebSocket tunnel agent for Discord Gateway when `channels` proxy is enabled. */
   externalChannelWsAgent = (): http.Agent | undefined => {
     if (!this.cachedConfig.channels || this.cachedConfig.mode === 'direct') return undefined;
@@ -627,6 +723,7 @@ export class NetworkProxyService {
       this.inspectSourceStates(),
     ]);
     await this.updateGuard();
+    this.accountHydrated = true;
     await this.applyHostRuntime(config, system);
     await this.pushEngineRuntime(config, system, sourceState.internationalSources, options);
   }
@@ -639,6 +736,7 @@ export class NetworkProxyService {
     ]);
     this.setSystemDetection(system);
     await this.updateGuard();
+    this.accountHydrated = true;
     await this.applyHostRuntime(config, system);
     return {
       ok: true,
@@ -777,6 +875,7 @@ export class NetworkProxyService {
       else if (patch.mode !== undefined || patch.failClosed !== undefined) this.ignoredUnreachableProxyUrl = undefined;
       const reset = patch.allowDirectOnce === true || persisted.mode === 'direct' || (current.failClosed && !persisted.failClosed);
       await this.updateGuard(reset);
+      this.accountHydrated = true;
       await this.applyHostRuntime(persisted, system);
       await this.pushEngineRuntime(persisted, system, sourceState.internationalSources, {
         ...(passwordForEngine !== undefined ? { password: passwordForEngine } : {}),

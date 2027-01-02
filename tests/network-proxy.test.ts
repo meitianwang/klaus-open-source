@@ -14,6 +14,7 @@ import {
   toElectronProxyConfig,
 } from '../main/app/system-proxy';
 import { NetworkProxyService, type SecretCipher } from '../main/services/network-proxy';
+import { AccountService } from '../main/services/account-service';
 import { probeHttpThroughProxy, scanLocalProxyPorts } from '../main/services/proxy-tunnel';
 import type { Json } from '../main/ipc/contract';
 import { Harness, assert, assertDeepEqual, assertEqual } from './harness';
@@ -58,9 +59,10 @@ function createHttpProxyServer(expectedBasicToken?: string) {
     }
     const targetUrl = new URL(req.url ?? 'http://127.0.0.1/');
     seenRequests.push(`${req.method} ${targetUrl.href}`);
+    const forwardHost = targetUrl.hostname.endsWith('.example.invalid') ? '127.0.0.1' : targetUrl.hostname;
     const proxyReq = http.request(
       {
-        hostname: targetUrl.hostname,
+        hostname: forwardHost,
         port: Number(targetUrl.port) || 80,
         path: `${targetUrl.pathname}${targetUrl.search}`,
         method: req.method,
@@ -174,7 +176,7 @@ function createSocks5ProxyServer(auth?: { username: string; password: string }) 
         stage = 'tunnel';
         seenTargets.push(`${targetHost}:${targetPort}`);
 
-        const connectHost = targetHost === 'trace.example.invalid' || targetHost === 'anthropic.example.invalid'
+        const connectHost = targetHost.endsWith('.example.invalid')
           ? '127.0.0.1'
           : targetHost;
         const upstream = net.connect(targetPort, connectHost, () => {
@@ -925,6 +927,174 @@ void h.test('isolates per-source checks and classifies all four environment stat
     await Promise.all([
       closeServer(targetServer, targetSockets),
       closeServer(httpProxy.server, httpSockets),
+    ]);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+void h.test('AccountService routes pre-login clientConfig and desktop poll requests through NetworkProxyService.accountFetch', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-account-proxy-test-'));
+  const authRequests: Array<{ method: string; url: string; body: string }> = [];
+  let pollCounter = 0;
+
+  const authServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      authRequests.push({ method: req.method ?? 'GET', url: req.url ?? '/', body });
+      if (req.url?.startsWith('/api/client/config')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ featureGates: { proxyReady: true } }));
+        return;
+      }
+      if (req.url === '/api/auth/desktop/poll' && req.method === 'POST') {
+        pollCounter += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (pollCounter === 1) {
+          res.end(JSON.stringify({ status: 'pending' }));
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            token: 'tok-proxied-login',
+            user: { id: 'u-proxy-1', email: 'proxy-user@example.com', displayName: 'Proxy User' },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  const authSockets = trackSockets(authServer);
+
+  const httpProxy = createHttpProxyServer();
+  const httpSockets = trackSockets(httpProxy.server);
+  const socksCreds = { username: 'corp-user', password: ['p', 'a', 's', 's', '77'].join('-') };
+  const socksProxy = createSocks5ProxyServer(socksCreds);
+  const socksSockets = trackSockets(socksProxy.server);
+
+  const deadServer = net.createServer();
+  const [authPort, httpProxyPort, socksProxyPort, closedPort] = await Promise.all([
+    listenServer(authServer),
+    listenServer(httpProxy.server),
+    listenServer(socksProxy.server),
+    listenServer(deadServer),
+  ]);
+  await closeServer(deadServer);
+
+  let persistedProxy: Json = {
+    mode: 'manual',
+    failClosed: true,
+    protocol: 'http',
+    host: '127.0.0.1',
+    port: closedPort,
+  };
+
+  const cipher: SecretCipher = {
+    isAvailable: () => true,
+    encrypt: plain => Buffer.from(plain, 'utf8'),
+    decrypt: buf => buf.toString('utf8'),
+  };
+
+  const networkProxy = new NetworkProxyService({
+    configRoot: scratch,
+    platform: 'darwin',
+    exec: async () => '',
+    cipher,
+    request: async (method, params) => {
+      if (method === 'config/read') {
+        return { values: { desktop: { networkProxy: persistedProxy } }, version: 'v1' };
+      }
+      if (method === 'config/batchWrite') {
+        const edits = (params as { edits?: Array<{ value?: Json }> })?.edits ?? [];
+        if (edits[0]?.value !== undefined) {
+          persistedProxy = edits[0].value;
+        }
+        return { values: { desktop: { networkProxy: persistedProxy } }, version: 'v2' };
+      }
+      return { ok: true };
+    },
+  });
+
+  const account = new AccountService({
+    configRoot: scratch,
+    serverUrl: `http://auth.klaus.example.invalid:${authPort}`,
+    appVersion: '0.8.18',
+    pollIntervalMs: 10,
+    requestTimeoutMs: 1200,
+    fetch: (input, init) => networkProxy.accountFetch(input, init),
+    request: async () => ({ ok: true }),
+    openExternal: async () => {},
+    push: () => {},
+    onAuthChanged: async () => {},
+  });
+
+  try {
+    // 1. Before syncToEngine runs, accountFetch hydrates persisted manual proxy (dead port) and blocks direct leak.
+    const blockedCfg = (await account.clientConfig()) as { ok: boolean; error?: string };
+    assertEqual(blockedCfg.ok, false, 'unreachable manual proxy blocks clientConfig without leaking direct');
+    assertEqual(authRequests.length, 0, 'zero direct requests reached authServer while manual proxy was down');
+
+    const blockedLogin = (await account.login()) as { ok: boolean; error?: string };
+    assertEqual(blockedLogin.ok, false, 'unreachable manual proxy fails login poll cleanly');
+    assertEqual(blockedLogin.error, 'login_server_unreachable', 'unreachable manual proxy surfaces login_server_unreachable');
+    assertEqual(authRequests.length, 0, 'still zero direct requests reached authServer');
+
+    // 2. User saves working local HTTP proxy on #login-screen -> clientConfig and login poll route through HTTP proxy.
+    await networkProxy.updateConfig({
+      mode: 'manual',
+      protocol: 'http',
+      host: '127.0.0.1',
+      port: httpProxyPort,
+    });
+
+    const httpCfg = (await account.clientConfig()) as { ok: boolean; config?: { featureGates?: { proxyReady?: boolean } } };
+    assertEqual(httpCfg.ok, true, 'clientConfig succeeds through manual HTTP proxy');
+    assertEqual(httpCfg.config?.featureGates?.proxyReady, true, 'clientConfig payload parsed');
+    assert(
+      httpProxy.seenRequests.some(r => r.startsWith(`GET http://auth.klaus.example.invalid:${authPort}/api/client/config`)),
+      'HTTP proxy observed GET /api/client/config',
+    );
+
+    const httpLogin = (await account.login()) as { ok: boolean; user?: { email?: string } };
+    assertEqual(httpLogin.ok, true, 'desktop login completes over manual HTTP proxy');
+    assertEqual(httpLogin.user?.email, 'proxy-user@example.com', 'authenticated user persisted');
+    assert(
+      httpProxy.seenRequests.filter(r => r === `POST http://auth.klaus.example.invalid:${authPort}/api/auth/desktop/poll`).length >= 2,
+      'HTTP proxy forwarded POST /api/auth/desktop/poll requests with JSON body',
+    );
+    assert(
+      authRequests.some(r => r.url === '/api/auth/desktop/poll' && r.body.includes('"code_verifier"')),
+      'upstream received PKCE code_verifier JSON body through proxy',
+    );
+
+    // 3. Switch to authenticated SOCKS5 proxy -> logout & subsequent clientConfig route through SOCKS5 tunnel.
+    await networkProxy.updateConfig({
+      mode: 'manual',
+      protocol: 'socks5',
+      host: '127.0.0.1',
+      port: socksProxyPort,
+      authEnabled: true,
+      username: socksCreds.username,
+      password: socksCreds.password,
+    });
+    await account.logout(false);
+    const socksCfg = (await account.clientConfig()) as { ok: boolean };
+    assertEqual(socksCfg.ok, true, 'clientConfig succeeds through authenticated SOCKS5 proxy');
+    assert(
+      socksProxy.seenTargets.includes(`auth.klaus.example.invalid:${authPort}`),
+      'SOCKS5 proxy forwarded account requests with ATYP 0x03 hostname',
+    );
+  } finally {
+    await account.close();
+    networkProxy.close();
+    await Promise.all([
+      closeServer(authServer, authSockets),
+      closeServer(httpProxy.server, httpSockets),
+      closeServer(socksProxy.server, socksSockets),
     ]);
     rmSync(scratch, { recursive: true, force: true });
   }

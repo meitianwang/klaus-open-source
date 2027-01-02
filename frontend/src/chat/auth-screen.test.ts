@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { I18N as MESSAGES } from '../i18n/messages'
+import type { NetworkProxySnapshot } from '../../../contracts/network-proxy-settings'
+import { accountLoginErrorText } from './account-login-error'
 import {
   hideLoginScreen,
   initAuthScreen,
@@ -158,9 +160,11 @@ interface HarnessState {
   enterWorkbenchCalls: number
   bootstrapProfileCalls: number
   regionState: KlausRegionInfo
+  proxySnapshot: NetworkProxySnapshot | null
   loginImpl: () => Promise<{ ok?: boolean; error?: string; user?: KlausUser } | null>
   guestEnterImpl: () => Promise<{ ok?: boolean; error?: string } | null>
   emitPending: (url: string) => void
+  emitPreferencesChanged: (payload: { key?: string; value?: string }) => void
   emitAuthUpdated: (user: KlausUser | null, extra?: { keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void>
 }
 
@@ -196,6 +200,11 @@ function buildFakeDom(): HarnessState {
   helpEl.style.display = 'none'
   add(new FakeElement('login-copy-link', ['login-link'], { 'data-i18n': 'login_copy_link' }))
   add(new FakeElement('login-cancel', ['login-link']))
+  add(new FakeElement('login-proxy-btn', ['login-link', 'login-proxy-trigger']))
+  const proxyDot = add(new FakeElement('login-proxy-dot', ['login-proxy-dot']))
+  proxyDot.hidden = true
+  add(new FakeElement('login-proxy-label', [], { 'data-i18n': 'login_proxy_btn' }))
+  add(new FakeElement('login-proxy-root'))
   add(new FakeElement('login-guest', ['login-link', 'login-guest']))
   add(new FakeElement('login-region-wrap', ['login-region-select']))
   add(new FakeElement('login-region-btn', ['login-lang-trigger', 'login-region-trigger']))
@@ -225,9 +234,11 @@ function buildFakeDom(): HarnessState {
     enterWorkbenchCalls: 0,
     bootstrapProfileCalls: 0,
     regionState: { region: 'domestic', manual: false, switchable: true },
+    proxySnapshot: null,
     loginImpl: async () => ({ ok: true }),
     guestEnterImpl: async () => ({ ok: true }),
     emitPending: () => {},
+    emitPreferencesChanged: () => {},
     emitAuthUpdated: async () => {},
   }
 }
@@ -236,6 +247,7 @@ beforeAll(() => {
   const docListeners = new Map<string, Listener[]>()
   const winListeners = new Map<string, Listener[]>()
   const pendingCbs: Array<(payload: { url?: string }) => void> = []
+  const prefCbs: Array<(payload: { key?: string; value?: string }) => void> = []
   const updatedCbs: Array<(payload: { user?: KlausUser | null; keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void> | void> = []
 
   harness = buildFakeDom()
@@ -306,10 +318,16 @@ beforeAll(() => {
             harness.kvWrites.push([key, value])
           },
         },
+        networkProxy: {
+          get: async () => harness.proxySnapshot,
+        },
       },
       on: {
         klausAuthLoginPending: (cb: (payload: { url?: string }) => void) => {
           pendingCbs.push(cb)
+        },
+        preferencesChanged: (cb: (payload: { key?: string; value?: string }) => void) => {
+          prefCbs.push(cb)
         },
         klausAuthUpdated: (cb: (payload: { user?: KlausUser | null; keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => Promise<void> | void) => {
           updatedCbs.push(cb)
@@ -331,6 +349,9 @@ beforeAll(() => {
     harness.emitPending = (url: string) => {
       for (const cb of pendingCbs) cb({ url })
     }
+    harness.emitPreferencesChanged = (payload: { key?: string; value?: string }) => {
+      for (const cb of prefCbs) cb(payload)
+    }
     harness.emitAuthUpdated = async (user: KlausUser | null, extra?: { keepWorkbench?: boolean; signedOut?: boolean; region?: string }) => {
       for (const cb of updatedCbs) await cb({ user, ...extra })
     }
@@ -341,9 +362,11 @@ beforeAll(() => {
 beforeEach(() => {
   hideLoginScreen()
   const prevEmitPending = harness.emitPending
+  const prevEmitPreferencesChanged = harness.emitPreferencesChanged
   const prevEmitAuthUpdated = harness.emitAuthUpdated
   harness = buildFakeDom()
   harness.emitPending = prevEmitPending
+  harness.emitPreferencesChanged = prevEmitPreferencesChanged
   harness.emitAuthUpdated = prevEmitAuthUpdated
   ;(globalThis as any).window.currentLang = 'en'
   ;(globalThis as any).document.documentElement.lang = 'en'
@@ -372,6 +395,9 @@ describe('boot login screen static contract', () => {
     expect(indexHtml).toContain('id="login-lang-btn"')
     expect(indexHtml).toContain('id="login-copy-link"')
     expect(indexHtml).toContain('id="login-cancel"')
+    expect(indexHtml).toContain('id="login-proxy-btn"')
+    expect(indexHtml).toContain('id="login-proxy-dot"')
+    expect(indexHtml).toContain('id="login-proxy-root"')
     expect(indexHtml).toContain('id="login-visual-canvas"')
     const loginSectionStart = indexHtml.indexOf('<div id="login-screen"')
     const appSectionStart = indexHtml.indexOf('<div id="app"')
@@ -400,6 +426,13 @@ describe('boot login screen static contract', () => {
       'cloud_region_domestic',
       'cloud_region_international',
       'profile_region_switch_confirm_body',
+      'login_proxy_btn',
+      'login_proxy_dialog_subtitle',
+      'login_proxy_mode_system',
+      'login_proxy_mode_manual',
+      'login_proxy_mode_direct',
+      'login_proxy_browser_hint',
+      'login_proxy_save_btn',
     ] as const
     for (const key of keys) {
       expect(MESSAGES.en[key]).toBeTruthy()
@@ -554,5 +587,49 @@ describe('boot login screen runtime behavior', () => {
     showLoginScreen()
     await new Promise((r) => setTimeout(r, 0))
     expect(harness.elements.get('login-region-wrap')!.hidden).toBe(true)
+  })
+
+  test('login proxy entry tracks active manual/system/direct proxy status and maps proxy_guard_blocked errors', async () => {
+    harness.proxySnapshot = {
+      ok: true,
+      config: {
+        mode: 'direct',
+        failClosed: true,
+        protocol: 'http',
+        host: '127.0.0.1',
+        port: null,
+        authEnabled: false,
+        username: '',
+        hasPassword: false,
+        bypass: [],
+        sourceOverrides: {},
+        browserAndSearch: true,
+        channels: true,
+        terminal: false,
+      },
+      system: { detected: false, bypass: [], tunActive: false, tunInterfaces: [] },
+      protection: { failClosed: true, armed: false, blocked: false },
+      connectedSources: {},
+      internationalSources: [],
+    }
+    showLoginScreen()
+    await new Promise((r) => setTimeout(r, 0))
+
+    expect(harness.elements.get('login-proxy-label')!.textContent).toBe('Network proxy')
+    expect(harness.elements.get('login-proxy-dot')!.hidden).toBe(true)
+
+    harness.proxySnapshot = {
+      ...harness.proxySnapshot,
+      config: { ...harness.proxySnapshot.config, mode: 'manual', host: '127.0.0.1', port: 7890 },
+    }
+    harness.emitPreferencesChanged({ key: 'desktop.networkProxy' })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(harness.elements.get('login-proxy-dot')!.hidden).toBe(false)
+
+    ;(globalThis as any).window.setLanguage('zh')
+    expect(harness.elements.get('login-proxy-label')!.textContent).toBe('网络代理')
+
+    const msgZh = accountLoginErrorText('proxy_guard_blocked', (k) => (MESSAGES.zh as Record<string, string>)[k] ?? k, 'international')
+    expect(msgZh).toBe(MESSAGES.zh.proxy_guard_blocked)
   })
 })

@@ -111,7 +111,13 @@
               <button id="login-copy-link" class="login-link" type="button" style="display:none" data-i18n="login_copy_link">复制登录链接</button>
               <button id="login-cancel" class="login-link" type="button" style="display:none" data-i18n="login_cancel">取消</button>
             </span>
-            <button id="login-guest" class="login-link login-guest" type="button" data-i18n="login_guest_btn">以游客身份使用</button>
+            <div class="login-footer-actions">
+              <button id="login-proxy-btn" class="login-link login-proxy-trigger" type="button" aria-haspopup="dialog">
+                <span id="login-proxy-dot" class="login-proxy-dot" hidden aria-hidden="true"></span>
+                <span id="login-proxy-label" data-i18n="login_proxy_btn">网络代理</span>
+              </button>
+              <button id="login-guest" class="login-link login-guest" type="button" data-i18n="login_guest_btn">以游客身份使用</button>
+            </div>
           </div>
         </div>
       </div>
@@ -120,6 +126,7 @@
         <div class="login-slogan">The desktop workspace<br>for real tasks</div>
       </div>
     </div>
+    <div id="login-proxy-root"></div>
   </div>
   <div id="app" style="visibility:hidden" data-pip-anchor-host="klaus-main-thread">
     <div class="app-titlebar-drag-strip" aria-hidden="true"></div>

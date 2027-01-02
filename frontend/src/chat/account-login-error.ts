@@ -23,6 +23,7 @@ export function accountLoginErrorText(
   regionOrServerUrl: ServerRegion | string = desktopDistribution().serverUrl,
 ): string {
   if (!error) return t('login_unknown_error')
+  if (error === 'proxy_guard_blocked') return t('proxy_guard_blocked')
   if (error === 'login_service_unavailable') return t('login_service_unavailable')
   if (error === 'login_server_unreachable') return t('login_server_unreachable')
   if (error === 'login_timed_out') return t('login_timed_out')

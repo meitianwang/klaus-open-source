@@ -205,8 +205,13 @@ export class AccountService {
           }, Math.min(this.deps.requestTimeoutMs ?? 30_000, remaining), signal, targetServerUrl);
         } catch (error) {
           this.active(epoch, signal);
+          const detail = errorMessage(error);
+          if (detail === 'proxy_guard_blocked') {
+            this.deps.log?.('login-proxy-guard-blocked', targetRegion);
+            return { ok: false, error: 'proxy_guard_blocked' };
+          }
           if (++failures >= MAX_CONSECUTIVE_LOGIN_FAILURES) {
-            this.deps.log?.('login-unreachable', errorMessage(error).slice(0, 500));
+            this.deps.log?.('login-unreachable', detail.slice(0, 500));
             return { ok: false, error: 'login_server_unreachable' };
           }
           await pause(Math.min(this.deps.pollIntervalMs ?? 1000, Math.max(1, deadline - Date.now())), signal);
