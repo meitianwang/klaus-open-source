@@ -1269,6 +1269,83 @@ h.test('Screen Companion fast execution: single-island banner suppression, lowes
   await connector.close();
 });
 
+h.test('createComputerUseRuntime triggers enabledChanged only when master enabled or companionEnabled flags change', async () => {
+  const rtRoot = tempRoot();
+  const registry = new ChannelRegistry();
+  let enabledChangedCalls = 0;
+  const rt = await createComputerUseRuntime(registry, {
+    configRoot: rtRoot,
+    currentTurn: () => undefined,
+    pip: () => undefined,
+    enabledChanged: async () => { enabledChangedCalls += 1; },
+    createRecorderWindow: () => ({} as never),
+    registerRecorderOwner: () => {},
+    unregisterRecorderOwner: () => {},
+    recordingEnded: async () => {},
+    log: () => {},
+  });
+
+  const setWorkspaceOptionsHandler = registry.lookup('settings:computer-use:set-workspace-options');
+  const setEnabledHandler = registry.lookup('settings:computer-use:set-enabled');
+  const resetOnboardingHandler = registry.lookup('computer-use:reset-onboarding-tcc');
+  strict.ok(setWorkspaceOptionsHandler);
+  strict.ok(setEnabledHandler);
+  strict.ok(resetOnboardingHandler);
+
+  const callWorkspaceOptions = (patch: Record<string, import('../main/ipc/contract').Json>) =>
+    setWorkspaceOptionsHandler!({
+      role: 'main',
+      senderId: 1,
+      channel: 'settings:computer-use:set-workspace-options',
+      args: [patch],
+    });
+  const callSetEnabled = (enabled: boolean) =>
+    setEnabledHandler!({
+      role: 'main',
+      senderId: 1,
+      channel: 'settings:computer-use:set-enabled',
+      args: [{ enabled }],
+    });
+
+  // Sub-option updates must not refresh MCP bindings or broadcast computer_use.enabled.
+  await callWorkspaceOptions({ companionVoiceSpeed: 1.25 });
+  await callWorkspaceOptions({ companionCaptureFps: 60, companionCursorStyle: 'cua' });
+  await callWorkspaceOptions({ keepActiveOnHide: false, companionAutoVoice: false, companionDefaultInput: 'text' });
+  await resetOnboardingHandler!({
+    role: 'main',
+    senderId: 1,
+    channel: 'computer-use:reset-onboarding-tcc',
+    args: [],
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  strict.equal(enabledChangedCalls, 0);
+
+  // Toggling companionEnabled off -> on triggers enabledChanged once per real transition, ignoring no-op repeats.
+  await callWorkspaceOptions({ companionEnabled: false });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  strict.equal(enabledChangedCalls, 1);
+
+  await callWorkspaceOptions({ companionEnabled: false, companionVoiceSpeed: 1.1 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  strict.equal(enabledChangedCalls, 1);
+
+  await callWorkspaceOptions({ companionEnabled: true });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  strict.equal(enabledChangedCalls, 2);
+
+  // Toggling Computer Use master enabled off -> on triggers enabledChanged once per real transition, ignoring no-op repeats.
+  await callSetEnabled(false);
+  strict.equal(enabledChangedCalls, 3);
+
+  await callSetEnabled(false);
+  strict.equal(enabledChangedCalls, 3);
+
+  await callSetEnabled(true);
+  strict.equal(enabledChangedCalls, 4);
+
+  await rt.shutdown();
+});
+
 const resultDir = tempRoot();
 void h.finish(join(resultDir, 'result.json'), 'computer-use-batch3')
   .then(code => {

@@ -139,4 +139,67 @@ describe('appearance preference application', () => {
       delete appWindow.loadSettingsTab
     }
   })
+
+  test('computer_use.enabled preference broadcasts notify in place without remounting Screen Companion or Computer Use settings tabs', async () => {
+    const { handleAppPreferencesChanged } = await import('./i18n')
+    const dispatched: Event[] = []
+    let loadSettingsCalls = 0
+    let kvReads = 0
+    const prevDispatch = appWindow.dispatchEvent
+    const prevKvGet = appWindow.klaus.settings.kv.get
+    appWindow.settingsVisible = true
+    appWindow.loadSettingsTab = () => { loadSettingsCalls += 1 }
+    appWindow.dispatchEvent = (event: Event) => { dispatched.push(event) }
+    appWindow.klaus.settings.kv.get = async (key: string) => {
+      kvReads += 1
+      return preferences.get(key) ?? null
+    }
+    try {
+      appWindow.currentSettingsTab = 'screenCompanion'
+      handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+      appWindow.currentSettingsTab = 'computerUse'
+      handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(loadSettingsCalls).toBe(0)
+      expect(kvReads).toBe(0)
+      expect(dispatched).toHaveLength(2)
+      expect(dispatched.map(event => event.type)).toEqual([
+        'klaus:computer-use-settings-changed',
+        'klaus:computer-use-settings-changed',
+      ])
+      expect(dispatched.map(event => (event as CustomEvent<{ key?: string; external?: boolean }>).detail)).toEqual([
+        { key: 'computer_use.enabled', external: true },
+        { key: 'computer_use.enabled', external: true },
+      ])
+    } finally {
+      appWindow.dispatchEvent = prevDispatch
+      appWindow.klaus.settings.kv.get = prevKvGet
+      appWindow.settingsVisible = false
+      delete appWindow.currentSettingsTab
+      delete appWindow.loadSettingsTab
+    }
+  })
+
+  test('unexempted external preference writes reload the active settings tab at most once instead of twice', async () => {
+    const { handleAppPreferencesChanged } = await import('./i18n')
+    const loadedTabs: string[] = []
+    appWindow.settingsVisible = true
+    appWindow.loadSettingsTab = (tab: string) => { loadedTabs.push(tab) }
+    try {
+      appWindow.currentSettingsTab = 'instructions'
+      handleAppPreferencesChanged({ key: 'instructions' })
+      await new Promise(resolve => setTimeout(resolve, 15))
+      expect(loadedTabs).toEqual(['instructions'])
+
+      loadedTabs.length = 0
+      appWindow.currentSettingsTab = 'runtime'
+      handleAppPreferencesChanged({ key: 'klaus.sandbox' })
+      await new Promise(resolve => setTimeout(resolve, 15))
+      expect(loadedTabs).toEqual([])
+    } finally {
+      appWindow.settingsVisible = false
+      delete appWindow.currentSettingsTab
+      delete appWindow.loadSettingsTab
+    }
+  })
 })

@@ -863,15 +863,28 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     : undefined;
   const managedPolicy = new ManagedComputerUsePolicyReader();
   let serverLaunchRecorded = false;
+  let lastKnownEnabled: boolean | undefined;
+  let lastKnownCompanionEnabled: boolean | undefined;
   const policy: ComputerUsePolicyService = new ComputerUsePolicyService({ configRoot: deps.configRoot, availability: () => backend.availability(),
     loginPassword: native.loginPassword, taskScope: deps.taskScope, managedPolicy: () => managedPolicy.read(), telemetry,
     enabledChanged: async (enabled, signal) => {
-      if (!enabled && !policy.get().companionEnabled) {
+      const current = policy.get();
+      const masterChanged = lastKnownEnabled !== current.enabled || lastKnownCompanionEnabled !== current.companionEnabled;
+      lastKnownEnabled = current.enabled;
+      lastKnownCompanionEnabled = current.companionEnabled;
+      if (!enabled && !current.companionEnabled) {
         await Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession));
       }
-      signal.throwIfAborted(); await deps.enabledChanged(signal);
+      if (masterChanged) {
+        signal.throwIfAborted(); await deps.enabledChanged(signal);
+      }
     },
   });
+  {
+    const initialPolicy = policy.get();
+    lastKnownEnabled = initialPolicy.enabled;
+    lastKnownCompanionEnabled = initialPolicy.companionEnabled;
+  }
   for (const id of knownCompanionSessions) {
     policy.markCompanionSession(id);
   }
@@ -2099,11 +2112,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       syncWorkspaceSettings();
       syncOcclusionPoll();
       const current = policy.get();
+      const masterChanged = lastKnownEnabled !== current.enabled || lastKnownCompanionEnabled !== current.companionEnabled;
+      lastKnownEnabled = current.enabled;
+      lastKnownCompanionEnabled = current.companionEnabled;
       if (!current.companionEnabled) screenGuide.clearAll();
       if (!current.enabled && !current.companionEnabled) {
         report(Promise.all([...owners.keys()].filter(id => policy.taskScope(id) === undefined).map(releaseSession)));
       }
-      report(deps.enabledChanged(new AbortController().signal));
+      if (masterChanged) {
+        report(deps.enabledChanged(new AbortController().signal));
+      }
       deps.onWorkspaceOptionsChanged?.();
       deps.onControlStateChange?.();
     },

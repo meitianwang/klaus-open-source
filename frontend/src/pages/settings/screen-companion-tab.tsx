@@ -438,12 +438,91 @@ export function ScreenCompanionSettingsTab() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshotRow | null>(null)
   const [realtimeAvailability, setRealtimeAvailability] = useState<CompanionRealtimeAvailabilityRow | null>(null)
   const [realtimeVoiceSaving, setRealtimeVoiceSaving] = useState(false)
-  const [workspaceSaving, setWorkspaceSaving] = useState(false)
 
   const alive = useRef(true)
   const revision = useRef(0)
+  const pendingSavesRef = useRef(0)
+  const inFlightWorkspaceKeysRef = useRef(new Set<string>())
+  const customRulesDirtyRef = useRef(false)
+  customRulesDirtyRef.current = customRules !== savedCustomRules
+  const settingsSnapshotRef = useRef<CompanionSettings>({
+    companionEnabled: true,
+    managedDisabled: false,
+    pointerSpeed: 'fast',
+    keepActiveOnHide: true,
+    companionModelSpeed: 'fast',
+    companionDefaultInput: 'voice',
+    companionAutoVoice: true,
+    companionSoundCue: true,
+    companionTtsSummary: false,
+    companionFocusLock: true,
+    companionCursorStyle: 'companion',
+    softYieldPointerMs: 0,
+    softYieldKeyboardMs: 0,
+    softYieldClickMs: 0,
+    companionCaptureQuality: 'standard',
+    companionCaptureFps: 30,
+    companionWaveformPreset: 'balanced',
+    companionHaloBrightenMs: 220,
+    companionHaloDimMs: 480,
+    companionWaveformFallSpeed: 0.32,
+    companionVoiceSpeed: 1.0,
+    companionNotesAlwaysOnTop: true,
+    companionOnboardingCompleted: false,
+    companionAllowModelSeeUi: false,
+    customRules: '',
+    customRulesBytes: 0,
+    fallbackQueueEnabled: false,
+    fallbackQueue: [],
+    reviewRecordingEnabled: false,
+    reviewRecordingDir: '',
+    reviewRecordingRetentionMinutes: 60,
+    reviewRecordingMaxMb: 250,
+    diagnosticsHudEnabled: false,
+    drawingTraceEnabled: false,
+  })
 
-  const applySettings = useCallback((next: CompanionSettings) => {
+  const applyWorkspacePatch = useCallback((patch: Partial<CompanionSettings>) => {
+    settingsSnapshotRef.current = { ...settingsSnapshotRef.current, ...patch }
+    if (patch.companionEnabled !== undefined) setCompanionEnabled(patch.companionEnabled)
+    if (patch.managedDisabled !== undefined) setManagedDisabled(patch.managedDisabled)
+    if (patch.pointerSpeed !== undefined) setPointerSpeed(patch.pointerSpeed)
+    if (patch.keepActiveOnHide !== undefined) setKeepActiveOnHide(patch.keepActiveOnHide)
+    if (patch.companionModelSpeed !== undefined) setCompanionModelSpeed(patch.companionModelSpeed)
+    if (patch.companionDefaultInput !== undefined) setCompanionDefaultInput(patch.companionDefaultInput)
+    if (patch.companionAutoVoice !== undefined) setCompanionAutoVoice(patch.companionAutoVoice)
+    if (patch.companionSoundCue !== undefined) setCompanionSoundCue(patch.companionSoundCue)
+    if (patch.companionTtsSummary !== undefined) setCompanionTtsSummary(patch.companionTtsSummary)
+    if (patch.companionFocusLock !== undefined) setCompanionFocusLock(patch.companionFocusLock)
+    if (patch.companionCursorStyle !== undefined) setCompanionCursorStyle(patch.companionCursorStyle)
+    if (patch.softYieldPointerMs !== undefined) setSoftYieldPointerMs(patch.softYieldPointerMs)
+    if (patch.softYieldKeyboardMs !== undefined) setSoftYieldKeyboardMs(patch.softYieldKeyboardMs)
+    if (patch.softYieldClickMs !== undefined) setSoftYieldClickMs(patch.softYieldClickMs)
+    if (patch.companionCaptureQuality !== undefined) setCompanionCaptureQuality(patch.companionCaptureQuality)
+    if (patch.companionCaptureFps !== undefined) setCompanionCaptureFps(patch.companionCaptureFps)
+    if (patch.companionWaveformPreset !== undefined) setCompanionWaveformPreset(patch.companionWaveformPreset)
+    if (patch.companionHaloBrightenMs !== undefined) setCompanionHaloBrightenMs(patch.companionHaloBrightenMs)
+    if (patch.companionHaloDimMs !== undefined) setCompanionHaloDimMs(patch.companionHaloDimMs)
+    if (patch.companionWaveformFallSpeed !== undefined) setCompanionWaveformFallSpeed(patch.companionWaveformFallSpeed)
+    if (patch.companionVoiceSpeed !== undefined) setCompanionVoiceSpeed(patch.companionVoiceSpeed)
+    if (patch.companionNotesAlwaysOnTop !== undefined) setCompanionNotesAlwaysOnTop(patch.companionNotesAlwaysOnTop)
+    if (patch.companionOnboardingCompleted !== undefined) setCompanionOnboardingCompleted(patch.companionOnboardingCompleted)
+    if (patch.companionAllowModelSeeUi !== undefined) setCompanionAllowModelSeeUi(patch.companionAllowModelSeeUi)
+    if (patch.fallbackQueueEnabled !== undefined) setFallbackQueueEnabled(patch.fallbackQueueEnabled)
+    if (patch.fallbackQueue !== undefined) setFallbackQueue(patch.fallbackQueue)
+    if (patch.reviewRecordingEnabled !== undefined) setReviewRecordingEnabled(patch.reviewRecordingEnabled)
+    if (patch.reviewRecordingDir !== undefined) setReviewRecordingDir(patch.reviewRecordingDir)
+    if (patch.reviewRecordingRetentionMinutes !== undefined) setReviewRecordingRetentionMinutes(patch.reviewRecordingRetentionMinutes)
+    if (patch.reviewRecordingMaxMb !== undefined) setReviewRecordingMaxMb(patch.reviewRecordingMaxMb)
+    if (patch.diagnosticsHudEnabled !== undefined) setDiagnosticsHudEnabled(patch.diagnosticsHudEnabled)
+    if (patch.drawingTraceEnabled !== undefined) setDrawingTraceEnabled(patch.drawingTraceEnabled)
+  }, [])
+
+  const applySettings = useCallback((next: CompanionSettings, options?: { preserveDirtyRules?: boolean }) => {
+    const keepDirtyRules = Boolean(options?.preserveDirtyRules && customRulesDirtyRef.current)
+    settingsSnapshotRef.current = keepDirtyRules
+      ? { ...next, customRules: settingsSnapshotRef.current.customRules }
+      : next
     setCompanionEnabled(next.companionEnabled)
     setManagedDisabled(next.managedDisabled)
     setPointerSpeed(next.pointerSpeed)
@@ -468,7 +547,7 @@ export function ScreenCompanionSettingsTab() {
     setCompanionNotesAlwaysOnTop(next.companionNotesAlwaysOnTop)
     setCompanionOnboardingCompleted(next.companionOnboardingCompleted)
     setCompanionAllowModelSeeUi(next.companionAllowModelSeeUi)
-    setCustomRules(next.customRules)
+    if (!keepDirtyRules) setCustomRules(next.customRules)
     setSavedCustomRules(next.customRules)
     setFallbackQueueEnabled(next.fallbackQueueEnabled)
     setFallbackQueue(next.fallbackQueue)
@@ -540,44 +619,100 @@ export function ScreenCompanionSettingsTab() {
     }
   }, [applySettings, loadWorkspaceExtras])
 
+  const refreshSilently = useCallback(async () => {
+    if (!alive.current || pendingSavesRef.current > 0) return
+    const client = api()
+    if (typeof client?.get !== 'function') return
+    const start = revision.current
+    try {
+      const next = parseCompanionSettings(await client.get())
+      if (alive.current && pendingSavesRef.current === 0 && revision.current === start) {
+        applySettings(next, { preserveDirtyRules: true })
+        setError(false)
+        setLoaded(true)
+      }
+    } catch {
+      // Silent refresh preserves already-rendered controls on transient errors.
+    }
+  }, [applySettings])
+
   useEffect(() => {
     alive.current = true
     void load()
     return () => { alive.current = false; revision.current++ }
   }, [load])
 
-  const updateWorkspaceOptions = async (patch: Record<string, unknown>) => {
+  useEffect(() => {
+    const onSettingsChanged = () => {
+      void refreshSilently()
+    }
+    window.addEventListener('klaus:computer-use-settings-changed', onSettingsChanged)
+    return () => window.removeEventListener('klaus:computer-use-settings-changed', onSettingsChanged)
+  }, [refreshSilently])
+
+  const updateWorkspaceOptions = async (patch: Partial<CompanionSettings> & Record<string, unknown>) => {
     const client = api()
-    if (workspaceSaving || typeof client?.setWorkspaceOptions !== 'function') return
-    setWorkspaceSaving(true)
+    if (!loaded || error || typeof client?.setWorkspaceOptions !== 'function') return
+    const patchKeys = Object.keys(patch) as Array<keyof CompanionSettings>
+    if (!patchKeys.length || patchKeys.some(key => inFlightWorkspaceKeysRef.current.has(key))) return
+    const previousPatch: Partial<CompanionSettings> = {}
+    for (const key of patchKeys) {
+      ;(previousPatch as Record<string, unknown>)[key] = settingsSnapshotRef.current[key]
+      inFlightWorkspaceKeysRef.current.add(key)
+    }
+    applyWorkspacePatch(patch)
+    pendingSavesRef.current += 1
+    const seq = ++revision.current
     try {
       const result = await client.setWorkspaceOptions(patch)
-      if (alive.current && result?.settings) applySettings(parseCompanionSettings(result.settings))
-      void loadWorkspaceExtras()
-    } catch {
-      if (alive.current) showToast(t('settings_failed'), { tone: 'danger' })
+      if (result?.ok === false) {
+        throw new Error(typeof result.error === 'string' && result.error.trim() ? result.error.trim() : '')
+      }
+      if (alive.current && result?.settings) {
+        const persisted = parseCompanionSettings(result.settings)
+        if (seq === revision.current) {
+          applySettings(persisted, { preserveDirtyRules: true })
+        } else {
+          const persistedPatch: Partial<CompanionSettings> = {}
+          for (const key of patchKeys) {
+            ;(persistedPatch as Record<string, unknown>)[key] = persisted[key]
+          }
+          applyWorkspacePatch(persistedPatch)
+        }
+      }
+      if (alive.current) void loadWorkspaceExtras()
+    } catch (err) {
+      if (alive.current) {
+        applyWorkspacePatch(previousPatch)
+        const detail = err instanceof Error && err.message.trim() ? err.message.trim() : ''
+        showToast(detail || t('settings_failed'), { tone: 'danger' })
+      }
     } finally {
-      if (alive.current) setWorkspaceSaving(false)
+      for (const key of patchKeys) inFlightWorkspaceKeysRef.current.delete(key)
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
     }
   }
 
   const updatePointerSpeed = async (next: PointerSpeed) => {
     if (speedSaving || next === pointerSpeed) return
     const previous = pointerSpeed
-    setPointerSpeed(next)
+    applyWorkspacePatch({ pointerSpeed: next })
     setSpeedSaving(true)
-    revision.current++
+    pendingSavesRef.current += 1
+    const seq = ++revision.current
     try {
       const result = await api().setPointerSpeed(next)
       const persisted = parseCompanionSettings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
-      applySettings(persisted)
+      if (seq === revision.current) applySettings(persisted, { preserveDirtyRules: true })
+      else applyWorkspacePatch({ pointerSpeed: persisted.pointerSpeed })
     } catch {
       if (alive.current) {
-        setPointerSpeed(previous)
+        applyWorkspacePatch({ pointerSpeed: previous })
         showToast(t('computer_use_pointer_speed_save_error'), { tone: 'danger' })
       }
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setSpeedSaving(false)
     }
   }
@@ -590,6 +725,7 @@ export function ScreenCompanionSettingsTab() {
       return
     }
     setRulesSaving(true)
+    pendingSavesRef.current += 1
     revision.current++
     try {
       const result = await client.setCustomRules(customRules)
@@ -600,6 +736,7 @@ export function ScreenCompanionSettingsTab() {
     } catch {
       if (alive.current) showToast(t('computer_use_custom_rules_save_error'), { tone: 'danger' })
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setRulesSaving(false)
     }
   }
@@ -608,6 +745,7 @@ export function ScreenCompanionSettingsTab() {
     const client = api()
     if (rulesSaving || typeof client?.resetCustomRules !== 'function') return
     setRulesSaving(true)
+    pendingSavesRef.current += 1
     revision.current++
     try {
       const result = await client.resetCustomRules()
@@ -618,6 +756,7 @@ export function ScreenCompanionSettingsTab() {
     } catch {
       if (alive.current) showToast(t('computer_use_custom_rules_save_error'), { tone: 'danger' })
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setRulesSaving(false)
     }
   }
@@ -677,22 +816,23 @@ export function ScreenCompanionSettingsTab() {
     if (routingSaving || typeof client?.setRouting !== 'function') return
     const prevEnabled = fallbackQueueEnabled
     const prevQueue = fallbackQueue
-    if (patch.fallbackQueueEnabled !== undefined) setFallbackQueueEnabled(patch.fallbackQueueEnabled)
-    if (patch.fallbackQueue !== undefined) setFallbackQueue(patch.fallbackQueue)
+    if (patch.fallbackQueueEnabled !== undefined) applyWorkspacePatch({ fallbackQueueEnabled: patch.fallbackQueueEnabled })
+    if (patch.fallbackQueue !== undefined) applyWorkspacePatch({ fallbackQueue: patch.fallbackQueue })
     setRoutingSaving(true)
-    revision.current++
+    pendingSavesRef.current += 1
+    const seq = ++revision.current
     try {
       const result = await client.setRouting(patch)
       const persisted = parseCompanionSettings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
-      applySettings(persisted)
+      if (seq === revision.current) applySettings(persisted, { preserveDirtyRules: true })
     } catch {
       if (alive.current) {
-        setFallbackQueueEnabled(prevEnabled)
-        setFallbackQueue(prevQueue)
+        applyWorkspacePatch({ fallbackQueueEnabled: prevEnabled, fallbackQueue: prevQueue })
         showToast(t('computer_use_routing_save_error'), { tone: 'danger' })
       }
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setRoutingSaving(false)
     }
   }
@@ -850,8 +990,9 @@ export function ScreenCompanionSettingsTab() {
               className={styles.switch}
               aria-labelledby="screen-companion-enable-title"
               aria-checked={companionEnabled}
-              disabled={!loaded || error || workspaceSaving || managedDisabled}
+              disabled={!loaded || error || managedDisabled}
               onClick={() => {
+                if (inFlightWorkspaceKeysRef.current.has('companionEnabled')) return
                 const nextEnabled = !companionEnabled
                 void updateWorkspaceOptions({ companionEnabled: nextEnabled })
                 if (nextEnabled && !companionOnboardingCompleted) {
@@ -877,7 +1018,7 @@ export function ScreenCompanionSettingsTab() {
               className={styles.switch}
               aria-labelledby="screen-companion-keep-active-title"
               aria-checked={keepActiveOnHide}
-              disabled={!loaded || error || workspaceSaving}
+              disabled={!loaded || error}
               onClick={() => void updateWorkspaceOptions({ keepActiveOnHide: !keepActiveOnHide })}
             >
               <span className={styles.switchThumb} aria-hidden="true" />
@@ -898,7 +1039,7 @@ export function ScreenCompanionSettingsTab() {
               className={styles.switch}
               aria-labelledby="screen-companion-auto-voice-title"
               aria-checked={autoListen}
-              disabled={!loaded || error || workspaceSaving}
+              disabled={!loaded || error}
               onClick={() => void updateWorkspaceOptions({
                 companionDefaultInput: autoListen ? 'text' : 'voice',
                 companionAutoVoice: !autoListen,
@@ -1205,11 +1346,19 @@ export function ScreenCompanionSettingsTab() {
                   <StorageButton
                     id="screen-companion-reset-tcc"
                     tone="outline"
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={async () => {
-                      await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
-                      setCompanionOnboardingCompleted(false)
-                      setOnboardingOpen(true)
+                      pendingSavesRef.current += 1
+                      revision.current++
+                      try {
+                        await (window as any).klaus?.settings?.computerUse?.resetOnboardingAndTcc?.()
+                        if (alive.current) {
+                          applyWorkspacePatch({ companionOnboardingCompleted: false })
+                          setOnboardingOpen(true)
+                        }
+                      } finally {
+                        pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
+                      }
                     }}
                   >
                     {t('screen_companion_onboarding_reset')}
@@ -1277,7 +1426,7 @@ export function ScreenCompanionSettingsTab() {
                         className={styles.segBtn}
                         data-companion-model-speed={option}
                         aria-checked={companionModelSpeed === option}
-                        disabled={!loaded || error || workspaceSaving}
+                        disabled={!loaded || error}
                         onClick={() => void updateWorkspaceOptions({ companionModelSpeed: option })}
                       >
                         {t(`screen_companion_model_speed_${option}`)}
@@ -1300,7 +1449,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-sound-cue-title"
                     aria-checked={companionSoundCue}
-                    disabled={!loaded || error || workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ companionSoundCue: !companionSoundCue })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1321,7 +1470,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-tts-summary-title"
                     aria-checked={companionTtsSummary}
-                    disabled={!loaded || error || workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ companionTtsSummary: !companionTtsSummary })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1340,7 +1489,7 @@ export function ScreenCompanionSettingsTab() {
                       min={0.8}
                       max={1.4}
                       step={0.05}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       ariaLabel={t('screen_companion_voice_speed_title')}
                       formatValue={v => `${v.toFixed(2)}×`}
                       onChange={setCompanionVoiceSpeed}
@@ -1363,7 +1512,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-focus-lock-title"
                     aria-checked={companionFocusLock}
-                    disabled={!loaded || error || workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ companionFocusLock: !companionFocusLock })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1384,7 +1533,7 @@ export function ScreenCompanionSettingsTab() {
                     align="end"
                     value={companionCursorStyle}
                     items={cursorItems}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     ariaLabelledBy="screen-companion-cursor-style-label"
                     onChange={val => void updateWorkspaceOptions({ companionCursorStyle: val as CompanionCursorStyle })}
                   />
@@ -1410,7 +1559,7 @@ export function ScreenCompanionSettingsTab() {
                         className={styles.segBtn}
                         data-capture-quality={q}
                         aria-checked={companionCaptureQuality === q}
-                        disabled={workspaceSaving}
+                        disabled={!loaded || error}
                         onClick={() => void updateWorkspaceOptions({ companionCaptureQuality: q })}
                       >
                         {t(`screen_companion_capture_quality_${q}`)}
@@ -1439,7 +1588,7 @@ export function ScreenCompanionSettingsTab() {
                         className={styles.segBtn}
                         data-capture-fps={fpsOpt}
                         aria-checked={companionCaptureFps === fpsOpt}
-                        disabled={workspaceSaving}
+                        disabled={!loaded || error}
                         onClick={() => void updateWorkspaceOptions({ companionCaptureFps: fpsOpt })}
                       >
                         {t('screen_companion_capture_fps_unit').replace('{fps}', String(fpsOpt))}
@@ -1462,7 +1611,7 @@ export function ScreenCompanionSettingsTab() {
                     align="end"
                     value={companionWaveformPreset}
                     items={waveformItems}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     ariaLabelledBy="screen-companion-waveform-preset-label"
                     onChange={val => void updateWorkspaceOptions({ companionWaveformPreset: val as CompanionWaveformPreset })}
                   />
@@ -1482,7 +1631,7 @@ export function ScreenCompanionSettingsTab() {
                       min={80}
                       max={800}
                       step={20}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => `${Math.round(v)} ms`}
                       onChange={setCompanionHaloBrightenMs}
                       onCommit={v => void updateWorkspaceOptions({ companionHaloBrightenMs: Math.round(v) })}
@@ -1495,7 +1644,7 @@ export function ScreenCompanionSettingsTab() {
                       min={120}
                       max={1400}
                       step={40}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => `${Math.round(v)} ms`}
                       onChange={setCompanionHaloDimMs}
                       onCommit={v => void updateWorkspaceOptions({ companionHaloDimMs: Math.round(v) })}
@@ -1508,7 +1657,7 @@ export function ScreenCompanionSettingsTab() {
                       min={0.3}
                       max={0.95}
                       step={0.05}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => v.toFixed(2)}
                       onChange={setCompanionWaveformFallSpeed}
                       onCommit={v => void updateWorkspaceOptions({ companionWaveformFallSpeed: v })}
@@ -1530,7 +1679,7 @@ export function ScreenCompanionSettingsTab() {
                       min={0}
                       max={3000}
                       step={100}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => `${(v / 1000).toFixed(1)}s`}
                       onChange={setSoftYieldPointerMs}
                       onCommit={v => void updateWorkspaceOptions({ softYieldPointerMs: Math.round(v) })}
@@ -1543,7 +1692,7 @@ export function ScreenCompanionSettingsTab() {
                       min={0}
                       max={5000}
                       step={100}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => `${(v / 1000).toFixed(1)}s`}
                       onChange={setSoftYieldKeyboardMs}
                       onCommit={v => void updateWorkspaceOptions({ softYieldKeyboardMs: Math.round(v) })}
@@ -1556,7 +1705,7 @@ export function ScreenCompanionSettingsTab() {
                       min={0}
                       max={3000}
                       step={100}
-                      disabled={workspaceSaving}
+                      disabled={!loaded || error}
                       formatValue={v => `${(v / 1000).toFixed(1)}s`}
                       onChange={setSoftYieldClickMs}
                       onCommit={v => void updateWorkspaceOptions({ softYieldClickMs: Math.round(v) })}
@@ -1578,7 +1727,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-notes-top-label"
                     aria-checked={companionNotesAlwaysOnTop}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ companionNotesAlwaysOnTop: !companionNotesAlwaysOnTop })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1797,7 +1946,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-archive-enable-label"
                     aria-checked={reviewRecordingEnabled}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ reviewRecordingEnabled: !reviewRecordingEnabled })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1812,7 +1961,7 @@ export function ScreenCompanionSettingsTab() {
                   <StorageButton
                     id="screen-companion-archive-pick-dir"
                     tone="outline"
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void pickArchiveDir()}
                   >
                     {t('computer_use_archive_pick_dir')}
@@ -1839,7 +1988,7 @@ export function ScreenCompanionSettingsTab() {
                         className={styles.segBtn}
                         data-archive-retention={mins}
                         aria-checked={reviewRecordingRetentionMinutes === mins}
-                        disabled={workspaceSaving}
+                        disabled={!loaded || error}
                         onClick={() => void updateWorkspaceOptions({ reviewRecordingRetentionMinutes: mins })}
                       >
                         {t('screen_companion_archive_minutes_unit').replace('{mins}', String(mins))}
@@ -1868,7 +2017,7 @@ export function ScreenCompanionSettingsTab() {
                         className={styles.segBtn}
                         data-archive-max-mb={mb}
                         aria-checked={reviewRecordingMaxMb === mb}
-                        disabled={workspaceSaving}
+                        disabled={!loaded || error}
                         onClick={() => void updateWorkspaceOptions({ reviewRecordingMaxMb: mb })}
                       >
                         {mb} MB
@@ -1903,7 +2052,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-diagnostics-hud-label"
                     aria-checked={diagnosticsHudEnabled}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ diagnosticsHudEnabled: !diagnosticsHudEnabled })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1931,7 +2080,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-drawing-trace-label"
                     aria-checked={drawingTraceEnabled}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ drawingTraceEnabled: !drawingTraceEnabled })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1952,7 +2101,7 @@ export function ScreenCompanionSettingsTab() {
                     className={styles.switch}
                     aria-labelledby="screen-companion-allow-see-ui-label"
                     aria-checked={companionAllowModelSeeUi}
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={() => void updateWorkspaceOptions({ companionAllowModelSeeUi: !companionAllowModelSeeUi })}
                   >
                     <span className={styles.switchThumb} aria-hidden="true" />
@@ -1967,7 +2116,7 @@ export function ScreenCompanionSettingsTab() {
                   <StorageButton
                     id="screen-companion-clear-hourly-stats"
                     tone="outline"
-                    disabled={workspaceSaving}
+                    disabled={!loaded || error}
                     onClick={async () => {
                       await (window as any).klaus?.settings?.computerUse?.clearHourlyStats?.()
                       const fresh = await (window as any).klaus?.settings?.computerUse?.diagnosticsGet?.()

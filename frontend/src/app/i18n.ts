@@ -677,10 +677,18 @@ export function handleAppPreferencesChanged(payload?: { key?: string }): void {
     window.dispatchEvent(new CustomEvent('klaus:realtime-settings-changed', { detail: { key, external: true } }))
     return
   }
+  // Computer Use and Screen Companion updates do not affect language or theme;
+  // notify those settings tabs in place instead of tearing down #settings-content.
+  if (key === 'computer_use.enabled' || key?.startsWith('computer_use.')) {
+    window.dispatchEvent(new CustomEvent('klaus:computer-use-settings-changed', { detail: { key, external: true } }))
+    return
+  }
   const refreshModels = key === 'model_tiers:global' || key === 'advisor' || key === 'orchestrator'
     || key === 'feature_models' || key?.startsWith('model_catalog:')
     || (w().settingsVisible && w().currentSettingsTab === 'modelTiers')
-  Promise.resolve(loadPreferences(!refreshModels)).then(() => {
+  // Pass reloadSettings=false so setLanguage does not trigger an extra loadSettingsTab
+  // before appearance tokens finish loading (and before the .then tab reload below).
+  Promise.resolve(loadPreferences(false)).then(() => {
     if (refreshModels) {
       window.dispatchEvent(new Event('klaus:models-changed'))
       return

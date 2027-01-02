@@ -22,6 +22,8 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
   let ScreenCompanionSettingsTab: typeof import('./screen-companion-tab').ScreenCompanionSettingsTab
   let CompanionOnboardingModal: typeof import('../companion-onboarding/CompanionOnboardingModal').default
   let mountComputerUseStatusPill: typeof import('../../chat/panels/computer-use-status-pill').mountComputerUseStatusPill
+  let handleAppPreferencesChanged: typeof import('../../app/i18n').handleAppPreferencesChanged
+  let useEffectHook: typeof import('react').useEffect
 
   beforeAll(async () => {
     domWindow = new Window({ url: 'http://localhost/' })
@@ -39,10 +41,12 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
       unobserve() {}
       disconnect() {}
     }
+    ;({ useEffect: useEffectHook } = await import('react'))
     ;({ ComputerUseSettingsTab } = await import('./computer-use-tab'))
     ;({ ScreenCompanionSettingsTab } = await import('./screen-companion-tab'))
     ;({ default: CompanionOnboardingModal } = await import('../companion-onboarding/CompanionOnboardingModal'))
     ;({ mountComputerUseStatusPill } = await import('../../chat/panels/computer-use-status-pill'))
+    ;({ handleAppPreferencesChanged } = await import('../../app/i18n'))
   })
 
   afterAll(async () => {
@@ -476,5 +480,256 @@ describe('Screen Companion & Computer Use settings split (Plan A)', () => {
     modalRoot.unmount()
     unmountPill()
     pillBtn.remove()
+  })
+
+  test('toggling Screen Companion and receiving computer_use.enabled broadcasts keeps mount count at 1, preserves disclosures and onboarding modal, avoids bouncing or graying unrelated switches, and rolls back on error', async () => {
+    const state: Record<string, unknown> = {
+      enabled: true,
+      managedDisabled: false,
+      companionEnabled: true,
+      companionOnboardingCompleted: false,
+      allowedApps: ['Notes'],
+      pointerSpeed: 'fast',
+      yieldOnInput: true,
+      keepActiveOnHide: true,
+      companionDefaultInput: 'voice',
+      companionAutoVoice: true,
+      companionSoundCue: true,
+      companionFocusLock: true,
+      fallbackQueueEnabled: false,
+      fallbackQueue: [],
+      quotaGuardEnabled: true,
+      quotaPausePercent: 50,
+      sessionBudgetMinutes: 30,
+      customRules: '',
+      customRulesBytes: 0,
+      reviewRecordingEnabled: false,
+      reviewRecordingDir: '',
+      reviewRecordingRetentionMinutes: 60,
+      reviewRecordingMaxMb: 250,
+      diagnosticsHudEnabled: false,
+      drawingTraceEnabled: false,
+    }
+
+    let pendingSaveResolve: ((res: unknown) => void) | null = null
+    let failNextSaveWith: Error | null = null
+
+    ;(domWindow as any).klaus = {
+      platform: 'darwin',
+      settings: {
+        kv: { get: async () => 'zh' },
+        computerUse: {
+          controlState: async () => ({ mode: 'new-conversation', guideCount: 0 }),
+          openCompanion: async () => ({ ok: true }),
+        },
+      },
+      on: {
+        computerUseControlStateChanged: () => () => {},
+      },
+    }
+    ;(domWindow as any).settingsApi = {
+      computerUse: {
+        get: async () => ({ ...state }),
+        setEnabled: async (next: boolean) => {
+          state.enabled = next
+          return { ok: true, settings: { ...state } }
+        },
+        setYieldOnInput: async (next: boolean) => {
+          state.yieldOnInput = next
+          return { ok: true, settings: { ...state } }
+        },
+        setPointerSpeed: async (next: string) => {
+          state.pointerSpeed = next
+          return { ok: true, settings: { ...state } }
+        },
+        setQuotaGuard: async () => ({ ok: true, settings: { ...state } }),
+        setRouting: async () => ({ ok: true, settings: { ...state } }),
+        setCustomRules: async () => ({ ok: true, settings: { ...state } }),
+        resetCustomRules: async () => ({ ok: true, settings: { ...state } }),
+        setWorkspaceOptions: (patch: Record<string, unknown>) => {
+          if (failNextSaveWith) {
+            const err = failNextSaveWith
+            failNextSaveWith = null
+            return Promise.reject(err)
+          }
+          return new Promise(resolve => {
+            pendingSaveResolve = resolve
+            void patch
+          })
+        },
+        ledgerList: async () => ({ entries: [] }),
+        ledgerClear: async () => ({ ok: true }),
+        clearCompletedHistory: async () => ({ ok: true, removedNotes: 0, removedLedgerEntries: 0 }),
+        taskNotesList: async () => ({ notes: [] }),
+        shortcutConflicts: async () => ({ states: [] }),
+        diagnosticsGet: async () => ({ foregroundApp: 'Notes', frameGate: { totalFrames: 0, skippedFrames: 0, hitRatePct: 0 }, softYieldState: 'idle' }),
+        openCompanion: async () => ({ ok: true }),
+        appDetails: async (app: string) => ({ name: app }),
+        listApps: async () => ({ apps: [] }),
+      },
+    }
+
+    let scMountCount = 0
+    let scUnmountCount = 0
+    function TrackedScreenCompanionTab() {
+      useEffectHook(() => {
+        scMountCount += 1
+        return () => { scUnmountCount += 1 }
+      }, [])
+      return <ScreenCompanionSettingsTab />
+    }
+
+    let host = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(host)
+    let root = createRoot(host as unknown as Element)
+
+    // Wire realistic loadSettingsTab teardown/remount so any unexempted broadcast would increment mount & unmount counts.
+    let loadSettingsTabCalls = 0
+    ;(domWindow as any).settingsVisible = true
+    ;(domWindow as any).currentSettingsTab = 'screenCompanion'
+    ;(domWindow as any).loadSettingsTab = (tab: string) => {
+      loadSettingsTabCalls += 1
+      if (tab === 'screenCompanion') {
+        flushSync(() => { root.unmount() })
+        host.remove()
+        host = domWindow.document.createElement('div')
+        domWindow.document.body.appendChild(host)
+        root = createRoot(host as unknown as Element)
+        flushSync(() => { root.render(<TrackedScreenCompanionTab />) })
+      }
+    }
+
+    try {
+      flushSync(() => { root.render(<TrackedScreenCompanionTab />) })
+      await new Promise(resolve => setTimeout(resolve, 25))
+      expect(scMountCount).toBe(1)
+      expect(scUnmountCount).toBe(0)
+
+      // Expand both disclosures and open the onboarding modal.
+      const optionsToggle = host.querySelector('#screen-companion-options-toggle') as unknown as HTMLButtonElement
+      const advancedToggle = host.querySelector('#screen-companion-advanced-toggle') as unknown as HTMLButtonElement
+      flushSync(() => {
+        optionsToggle.click()
+        advancedToggle.click()
+      })
+      expect(optionsToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true')
+
+      const launchOnboardingBtn = host.querySelector('#screen-companion-launch-onboarding') as unknown as HTMLButtonElement
+      flushSync(() => { launchOnboardingBtn.click() })
+      let onboardingVideoBefore = domWindow.document.body.querySelector('video[data-onboarding-video="true"]')
+      for (let attempt = 0; attempt < 20 && !onboardingVideoBefore; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 15))
+        onboardingVideoBefore = domWindow.document.body.querySelector('video[data-onboarding-video="true"]')
+      }
+      expect(onboardingVideoBefore).not.toBeNull()
+
+      const enabledSwitch = host.querySelector('#screen-companion-enabled-toggle') as unknown as HTMLButtonElement
+      const keepActiveSwitch = host.querySelector('#screen-companion-keep-active') as unknown as HTMLButtonElement
+      const autoVoiceSwitch = host.querySelector('#screen-companion-auto-voice') as unknown as HTMLButtonElement
+      const soundCueSwitch = host.querySelector('#screen-companion-sound-cue') as unknown as HTMLButtonElement
+      const focusLockSwitch = host.querySelector('#screen-companion-focus-lock') as unknown as HTMLButtonElement
+
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('true')
+      expect(keepActiveSwitch.disabled).toBe(false)
+      expect(autoVoiceSwitch.disabled).toBe(false)
+
+      // Toggle Screen Companion OFF while setWorkspaceOptions stays in flight.
+      flushSync(() => { enabledSwitch.click() })
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('false')
+      expect(enabledSwitch.disabled).toBe(false)
+      expect(keepActiveSwitch.disabled).toBe(false)
+      expect(autoVoiceSwitch.disabled).toBe(false)
+      expect(soundCueSwitch.disabled).toBe(false)
+      expect(focusLockSwitch.disabled).toBe(false)
+
+      // Simulate app:preferences-changed { key: 'computer_use.enabled' } arriving mid-save (while state.companionEnabled is still true in store).
+      handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(loadSettingsTabCalls).toBe(0)
+      expect(scMountCount).toBe(1)
+      expect(scUnmountCount).toBe(0)
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('false')
+      expect(optionsToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(domWindow.document.body.querySelector('video[data-onboarding-video="true"]')).toBe(onboardingVideoBefore)
+
+      // Complete the save and emit a second post-save broadcast; state must never bounce or remount.
+      state.companionEnabled = false
+      const resolvePendingSave = pendingSaveResolve as ((res: unknown) => void) | null
+      resolvePendingSave?.({ ok: true, settings: { ...state } })
+      pendingSaveResolve = null
+      await new Promise(resolve => setTimeout(resolve, 15))
+      handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      expect(loadSettingsTabCalls).toBe(0)
+      expect(scMountCount).toBe(1)
+      expect(scUnmountCount).toBe(0)
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('false')
+      expect(keepActiveSwitch.disabled).toBe(false)
+      expect(autoVoiceSwitch.disabled).toBe(false)
+      expect(optionsToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(domWindow.document.body.querySelector('video[data-onboarding-video="true"]')).toBe(onboardingVideoBefore)
+
+      // External update when idle updates React state silently in place without remounting or closing disclosures/modal.
+      state.companionEnabled = true
+      handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(scMountCount).toBe(1)
+      expect(scUnmountCount).toBe(0)
+      expect(enabledSwitch.getAttribute('aria-checked')).toBe('true')
+      expect(optionsToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(advancedToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(domWindow.document.body.querySelector('video[data-onboarding-video="true"]')).toBe(onboardingVideoBefore)
+
+      // Failed workspace save rolls back optimistic toggle and surfaces the real error message.
+      failNextSaveWith = new Error('Workspace policy rejected keepActiveOnHide')
+      expect(keepActiveSwitch.getAttribute('aria-checked')).toBe('true')
+      flushSync(() => { keepActiveSwitch.click() })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(keepActiveSwitch.getAttribute('aria-checked')).toBe('true')
+      expect(domWindow.document.getElementById('settings-toast-viewport')?.textContent ?? '').toContain(
+        'Workspace policy rejected keepActiveOnHide',
+      )
+    } finally {
+      flushSync(() => { root.unmount() })
+      host.remove()
+      domWindow.document.getElementById('settings-toast-viewport')?.remove()
+    }
+
+    // Also verify ComputerUseSettingsTab updates in place on computer_use.enabled broadcasts without remounting.
+    let cuMountCount = 0
+    let cuUnmountCount = 0
+    function TrackedComputerUseTab() {
+      useEffectHook(() => {
+        cuMountCount += 1
+        return () => { cuUnmountCount += 1 }
+      }, [])
+      return <ComputerUseSettingsTab />
+    }
+    const cuHost = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(cuHost)
+    const cuRoot = createRoot(cuHost as unknown as Element)
+    ;(domWindow as any).currentSettingsTab = 'computerUse'
+    flushSync(() => { cuRoot.render(<TrackedComputerUseTab />) })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const cuToggle = cuHost.querySelector('#computer-use-enabled-toggle') as unknown as HTMLButtonElement
+    expect(cuMountCount).toBe(1)
+    expect(cuToggle.getAttribute('aria-checked')).toBe('true')
+
+    state.enabled = false
+    handleAppPreferencesChanged({ key: 'computer_use.enabled' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(loadSettingsTabCalls).toBe(0)
+    expect(cuMountCount).toBe(1)
+    expect(cuUnmountCount).toBe(0)
+    expect(cuToggle.getAttribute('aria-checked')).toBe('false')
+
+    cuRoot.unmount()
+    cuHost.remove()
+    ;(domWindow as any).settingsVisible = false
   })
 })

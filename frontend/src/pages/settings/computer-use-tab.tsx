@@ -71,7 +71,6 @@ export function ComputerUseSettingsTab() {
   const t = useT()
   const [enabled, setEnabled] = useState(true)
   const [managedDisabled, setManagedDisabled] = useState(false)
-  const [enabledSaving, setEnabledSaving] = useState(false)
   const [apps, setApps] = useState<string[] | null>(null)
   const [error, setError] = useState(false)
   const [yieldOnInput, setYieldOnInput] = useState(true)
@@ -97,6 +96,8 @@ export function ComputerUseSettingsTab() {
 
   const alive = useRef(false)
   const locked = useRef(false)
+  const enabledSavingRef = useRef(false)
+  const pendingSavesRef = useRef(0)
   const revision = useRef(0)
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLDivElement>(null)
@@ -107,7 +108,13 @@ export function ComputerUseSettingsTab() {
   const applySettings = useCallback((loaded: Settings) => {
     setEnabled(loaded.enabled)
     setManagedDisabled(loaded.managedDisabled)
-    setApps(loaded.allowedApps)
+    setApps(previous => (
+      previous
+      && previous.length === loaded.allowedApps.length
+      && previous.every((item, idx) => item === loaded.allowedApps[idx])
+        ? previous
+        : loaded.allowedApps
+    ))
     setYieldOnInput(loaded.yieldOnInput)
     setQuotaGuardEnabled(loaded.quotaGuardEnabled)
     setQuotaPausePercent(loaded.quotaPausePercent)
@@ -138,10 +145,32 @@ export function ComputerUseSettingsTab() {
     } catch { if (alive.current && current === revision.current) setError(true) }
   }, [applySettings, loadLedger])
 
+  const refreshSilently = useCallback(async () => {
+    if (!alive.current || pendingSavesRef.current > 0 || locked.current) return
+    const client = api()
+    if (typeof client?.get !== 'function') return
+    const current = revision.current
+    try {
+      const result = parseSettings(await client.get())
+      if (alive.current && pendingSavesRef.current === 0 && !locked.current && current === revision.current) {
+        applySettings(result)
+        setError(false)
+      }
+    } catch { /* Silent refresh keeps existing UI mounted on transient failures. */ }
+  }, [applySettings])
+
   useEffect(() => {
     alive.current = true; void load()
     return () => { alive.current = false; revision.current++ }
   }, [load])
+
+  useEffect(() => {
+    const onSettingsChanged = () => {
+      void refreshSilently()
+    }
+    window.addEventListener('klaus:computer-use-settings-changed', onSettingsChanged)
+    return () => window.removeEventListener('klaus:computer-use-settings-changed', onSettingsChanged)
+  }, [refreshSilently])
 
   useLayoutEffect(() => {
     if (pending || adding || saving || focusAfter.current === null) return
@@ -189,23 +218,27 @@ export function ComputerUseSettingsTab() {
 
   const updateEnabled = async (next: boolean) => {
     const client = api()
-    if (enabledSaving || managedDisabled || typeof client?.setEnabled !== 'function' || next === enabled) return
+    if (enabledSavingRef.current || managedDisabled || typeof client?.setEnabled !== 'function' || next === enabled) return
     const previous = enabled
     setEnabled(next)
-    setEnabledSaving(true)
-    revision.current++
+    enabledSavingRef.current = true
+    pendingSavesRef.current += 1
+    const current = ++revision.current
     try {
       const result = await client.setEnabled(next)
       const persisted = parseSettings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
-      applySettings(persisted)
-    } catch {
+      if (current === revision.current) applySettings(persisted)
+      else setEnabled(persisted.enabled)
+    } catch (err) {
       if (alive.current) {
         setEnabled(previous)
-        showToast(t('settings_failed'), { tone: 'danger' })
+        const detail = err instanceof Error && err.message.trim() ? err.message.trim() : ''
+        showToast(detail || t('settings_failed'), { tone: 'danger' })
       }
     } finally {
-      if (alive.current) setEnabledSaving(false)
+      enabledSavingRef.current = false
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
     }
   }
 
@@ -214,18 +247,21 @@ export function ComputerUseSettingsTab() {
     const previous = yieldOnInput
     setYieldOnInput(next)
     setYieldSaving(true)
-    revision.current++
+    pendingSavesRef.current += 1
+    const current = ++revision.current
     try {
       const result = await api().setYieldOnInput(next)
       const persisted = parseSettings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
-      applySettings(persisted)
+      if (current === revision.current) applySettings(persisted)
+      else setYieldOnInput(persisted.yieldOnInput)
     } catch {
       if (alive.current) {
         setYieldOnInput(previous)
         showToast(t('computer_use_yield_on_input_save_error'), { tone: 'danger' })
       }
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setYieldSaving(false)
     }
   }
@@ -240,12 +276,13 @@ export function ComputerUseSettingsTab() {
     if (patch.pausePercent !== undefined) setQuotaPausePercent(patch.pausePercent)
     if (patch.sessionBudgetMinutes !== undefined) setSessionBudgetMinutes(patch.sessionBudgetMinutes)
     setQuotaSaving(true)
-    revision.current++
+    pendingSavesRef.current += 1
+    const current = ++revision.current
     try {
       const result = await client.setQuotaGuard(patch)
       const persisted = parseSettings(result?.ok === false ? result : result?.settings)
       if (!alive.current) return
-      applySettings(persisted)
+      if (current === revision.current) applySettings(persisted)
     } catch {
       if (alive.current) {
         setQuotaGuardEnabled(prevEnabled)
@@ -254,13 +291,14 @@ export function ComputerUseSettingsTab() {
         showToast(t('computer_use_quota_guard_save_error'), { tone: 'danger' })
       }
     } finally {
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
       if (alive.current) setQuotaSaving(false)
     }
   }
 
   const remove = async () => {
     if (!pending || locked.current) return
-    locked.current = true; setSaving(true); setSaveError(false); revision.current++
+    locked.current = true; pendingSavesRef.current += 1; setSaving(true); setSaveError(false); revision.current++
     const app = pending, index = apps!.indexOf(app), name = details[app]?.name ?? label(app)
     try {
       const result = await api().removeAllowedApp(app)
@@ -271,13 +309,17 @@ export function ComputerUseSettingsTab() {
       showToast(t('computer_use_app_removed').replace('{name}', name), { tone: 'success' })
     } catch {
       if (alive.current) setSaveError(true)
-    } finally { locked.current = false; if (alive.current) setSaving(false) }
+    } finally {
+      locked.current = false
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
+      if (alive.current) setSaving(false)
+    }
   }
 
   const add = async (value: string) => {
     const selector = value.trim()
     if (!selector || locked.current) return
-    locked.current = true; setSaving(true); setAddError(false); revision.current++
+    locked.current = true; pendingSavesRef.current += 1; setSaving(true); setAddError(false); revision.current++
     try {
       const result = await api().addAllowedApp(selector)
       const next = parseSettings(result?.ok === false ? result : result?.settings).allowedApps
@@ -286,7 +328,11 @@ export function ComputerUseSettingsTab() {
       showToast(t('computer_use_app_added'), { tone: 'success' })
     } catch {
       if (alive.current) setAddError(true)
-    } finally { locked.current = false; if (alive.current) setSaving(false) }
+    } finally {
+      locked.current = false
+      pendingSavesRef.current = Math.max(0, pendingSavesRef.current - 1)
+      if (alive.current) setSaving(false)
+    }
   }
 
   const undoLedgerEntry = async (entryId: string) => {
@@ -370,7 +416,7 @@ export function ComputerUseSettingsTab() {
             className={styles.switch}
             aria-labelledby="computer-use-master-toggle-title"
             aria-checked={enabled}
-            disabled={apps === null || error || enabledSaving || managedDisabled}
+            disabled={apps === null || error || managedDisabled}
             onClick={() => void updateEnabled(!enabled)}
           >
             <span className={styles.switchThumb} aria-hidden="true" />
