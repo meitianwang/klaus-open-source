@@ -1026,6 +1026,173 @@ void (async () => {
       });
       assert.equal(JSON.parse(text(singleRes)).options[0].value, 'antigravity:single-model');
     });
+
+    await h.test('computerUse.setCompanionPreferences hot-updates B-tier & core fields and rejects invalid payloads', async () => {
+      const receivedPatches: Array<Record<string, unknown>> = [];
+      const f = fixture({
+        computerUse: {
+          setCompanionPreferences: async patch => {
+            receivedPatches.push({ ...patch });
+            return { ok: true, applied: { ...patch } as unknown as Json };
+          },
+        },
+      });
+
+      const surfaceHelp = text(await f.run('klaus_query', { key: 'computerUse' }));
+      assert.match(surfaceHelp, /setCompanionPreferences:/);
+
+      // Valid comprehensive hot-update patch across core switches + hidden B-tier preferences
+      const okRes = await f.action('computerUse', 'setCompanionPreferences', {
+        companionEnabled: true,
+        companionVoiceReply: true,
+        companionAutoVoice: false,
+        keepActiveOnHide: true,
+        companionModelSpeed: 'fast',
+        companionVoiceSpeed: 1.24,
+        realtimeVoice: ' marin ',
+        companionCursorStyle: 'cua',
+        companionFocusLock: true,
+        softYieldPointerMs: 1200.4,
+        softYieldKeyboardMs: 1800,
+        softYieldClickMs: 2400,
+        reviewRecordingEnabled: true,
+        reviewRecordingDir: ' /tmp/companion-reviews ',
+        reviewRecordingRetentionMinutes: 60,
+        reviewRecordingMaxMb: 512,
+      });
+      assert.equal(object(okRes).success, true);
+      assert.equal(f.calls.length, 0, 'must route through live computerUse hot-update handler rather than raw settings KV');
+      assert.deepEqual(receivedPatches, [{
+        companionEnabled: true,
+        companionVoiceReply: true,
+        companionAutoVoice: false,
+        keepActiveOnHide: true,
+        companionModelSpeed: 'fast',
+        companionVoiceSpeed: 1.25,
+        realtimeVoice: 'marin',
+        companionCursorStyle: 'cua',
+        companionFocusLock: true,
+        softYieldPointerMs: 1200,
+        softYieldKeyboardMs: 1800,
+        softYieldClickMs: 2400,
+        reviewRecordingEnabled: true,
+        reviewRecordingDir: '/tmp/companion-reviews',
+        reviewRecordingRetentionMinutes: 60,
+        reviewRecordingMaxMb: 512,
+      }]);
+
+      // Reject empty, unknown, wrong-type, and out-of-range fields without invoking the handler
+      for (const badPayload of [
+        {},
+        { unknownKnob: true },
+        { companionVoiceReply: 'yes' },
+        { companionModelSpeed: 'turbo' },
+        { companionVoiceSpeed: 0.5 },
+        { companionVoiceSpeed: 2.0 },
+        { realtimeVoice: '   ' },
+        { companionCursorStyle: 'neon' },
+        { softYieldPointerMs: 8000 },
+        { reviewRecordingRetentionMinutes: 5 },
+        { reviewRecordingMaxMb: 4096 },
+      ]) {
+        const res = await f.action('computerUse', 'setCompanionPreferences', badPayload as any);
+        assert.equal(object(res).success, false);
+      }
+      assert.equal(receivedPatches.length, 1);
+    });
+
+    await h.test('quickInput.setShortcut supports screenCompanion and screenCompanionStop slots with canonical matching and conflict reporting', async () => {
+      const savedSlots: Array<{ which: string; value: string }> = [];
+      let shortcutStates: Array<Record<string, unknown>> = [
+        { slot: 'screenCompanion', stored: 'Alt+Space', effective: 'Alt+Space', active: 'Alt+Space' },
+        { slot: 'screenCompanionStop', stored: 'CommandOrControl+Shift+.', effective: 'CommandOrControl+Shift+.', active: 'CommandOrControl+Shift+.' },
+      ];
+
+      const f = fixture({
+        quickInput: {
+          shortcuts: () => shortcutStates as any,
+          card: () => ({}),
+          show: async () => ({ ok: true }),
+          hide: async () => ({ ok: true }),
+          setShortcut: async (which, value) => {
+            savedSlots.push({ which, value });
+            if (which === 'screenCompanion' && value === 'Alt+Space' && shortcutStates[0]?.conflict) {
+              return;
+            }
+            shortcutStates = shortcutStates.map(row => {
+              if (row.slot !== which) return row;
+              if (value === 'off') return { slot: which, stored: 'off', effective: null, active: null };
+              const resolved = value === 'default'
+                ? (which === 'screenCompanion' ? 'Alt+Space' : 'CommandOrControl+Shift+.')
+                : value;
+              // Simulate canonical formatting stored by keymap (e.g. CommandOrControl+Shift+. vs CmdOrCtrl+Shift+Period)
+              const active = resolved === 'CmdOrCtrl+Shift+Period' ? 'CommandOrControl+Shift+.' : resolved;
+              return { slot: which, stored: resolved, effective: active, active };
+            });
+          },
+        },
+      });
+
+      // Reject bare or Shift-only chord on new slots
+      assert.equal(object(await f.action('quickInput', 'setShortcut', { which: 'screenCompanion', accelerator: 'Space' })).success, false);
+      assert.equal(object(await f.action('quickInput', 'setShortcut', { which: 'screenCompanionStop', accelerator: 'Shift+Period' })).success, false);
+      assert.equal(savedSlots.length, 0);
+
+      // Set concrete accelerator and canonical Period alias
+      const setSummon = await f.action('quickInput', 'setShortcut', { which: 'screenCompanion', accelerator: 'Control+Alt+Space' });
+      assert.equal(object(setSummon).success, true);
+      assert.match(text(setSummon), /screenCompanion is now Control\+Alt\+Space/);
+
+      const setStopCanonical = await f.action('quickInput', 'setShortcut', { which: 'screenCompanionStop', accelerator: 'CmdOrCtrl+Shift+Period' });
+      assert.equal(object(setStopCanonical).success, true);
+
+      // Reset to default and turn off
+      assert.equal(object(await f.action('quickInput', 'setShortcut', { which: 'screenCompanion', accelerator: 'default' })).success, true);
+      assert.equal(object(await f.action('quickInput', 'setShortcut', { which: 'screenCompanionStop', accelerator: 'off' })).success, true);
+      assert.deepEqual(savedSlots, [
+        { which: 'screenCompanion', value: 'Control+Alt+Space' },
+        { which: 'screenCompanionStop', value: 'CmdOrCtrl+Shift+Period' },
+        { which: 'screenCompanion', value: 'default' },
+        { which: 'screenCompanionStop', value: 'off' },
+      ]);
+
+      // When Screen Companion is currently disabled, hotkey is persisted cleanly without false conflict error
+      shortcutStates = [
+        { slot: 'screenCompanion', stored: '', effective: null, active: null },
+      ];
+      const fDisabled = fixture({
+        quickInput: {
+          shortcuts: () => shortcutStates as any,
+          card: () => ({}),
+          show: async () => ({ ok: true }),
+          hide: async () => ({ ok: true }),
+          setShortcut: async () => {},
+        },
+      });
+      const disabledSave = await fDisabled.action('quickInput', 'setShortcut', { which: 'screenCompanion', accelerator: 'Control+Option+Space' });
+      assert.equal(object(disabledSave).success, true);
+      assert.match(text(disabledSave), /will register once Screen Companion is enabled/);
+
+      // When OS registration fails due to launcher conflict, surfaces reasonEn + safe suggestions
+      shortcutStates = [
+        {
+          slot: 'screenCompanion',
+          stored: 'Alt+Space',
+          effective: 'Alt+Space',
+          active: null,
+          conflict: {
+            source: 'launcher',
+            reasonEn: 'Conflicts with Raycast.',
+            reasonZh: '与 Raycast 冲突。',
+            suggestions: ['Control+Option+Space'],
+          },
+        },
+      ];
+      const conflictRes = await f.action('quickInput', 'setShortcut', { which: 'screenCompanion', accelerator: 'Alt+Space' });
+      assert.equal(object(conflictRes).success, false);
+      assert.match(text(conflictRes), /Conflicts with Raycast\./);
+      assert.match(text(conflictRes), /Control\+Option\+Space/);
+    });
   } finally { await Promise.all(services.map(service => service.close())); await rm(directory, { recursive: true, force: true }); }
   process.exitCode = await h.finish(join(__dirname, 'klaus-control-result.json'), 'klaus-control');
 })();

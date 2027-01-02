@@ -105,7 +105,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
   },
   {
     "key": "quickInput",
-    "about": "Two of the system-wide hotkeys and the Quick Input card: summon Klaus from inside another app, or hand it a task without leaving what you are doing. A third OS-global hotkey, Show or hide Mini (`toggleDesktopPet`; default Alt+Shift+Space on macOS, Super+Alt+P elsewhere), is not settable here: the user changes it in Settings → Mini & Pets or Settings → Keyboard shortcuts.",
+    "about": "System-wide hotkeys and the Quick Input card: summon Klaus (`main`), open the Quick Input card (`quickInput`), summon or hide Screen Companion (`screenCompanion`), or trigger Screen Companion emergency stop (`screenCompanionStop`). Another OS-global hotkey, Show or hide Mini (`toggleDesktopPet`; default Alt+Shift+Space on macOS, Super+Alt+P elsewhere), is changed in Settings → Mini & Pets or Settings → Keyboard shortcuts.",
     "reads": [
       {
         "action": "shortcuts",
@@ -126,7 +126,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setShortcut",
         "channel": "@quickInput.setShortcut",
-        "args": "{ which: 'main' | 'quickInput', accelerator: string } — a chord in Electron spelling (`CommandOrControl+Shift+K`, `Alt+Space`), or `off` to disable it, or `default` to go back to the built-in one. Read `shortcuts` first: this takes the chord away from every other app on the machine, so replacing the wrong one of the two leaves the user unable to reach what they were using",
+        "args": "{ which: 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop', accelerator: string } — a chord in Electron spelling (`CommandOrControl+Shift+K`, `Alt+Space`, `CommandOrControl+Shift+.`), or `off` to disable it, or `default` to go back to the built-in one. Read `shortcuts` first: this takes the chord away from every other app on the machine, so replacing the wrong chord leaves the user unable to reach what they were using",
         "confirm": false,
         "currentSession": false
       },
@@ -146,7 +146,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       }
     ],
     "manualHeading": "快速输入与全局热键",
-    "elsewhere": "Settings → Keyboard shortcuts lists both chords in the editable shortcut list (`summonMainWindow`, `openQuickInput`), and the card itself floats over the desktop with no window chrome. Use `setShortcut` when the user asks you to change one; `nav.open` { view: 'settings', tab: 'keyboard' } shows them the editor instead."
+    "elsewhere": "Settings → Keyboard shortcuts and Settings → Screen Companion list these chords (`summonMainWindow`, `openQuickInput`, `toggleScreenCompanion`, `stopScreenCompanion`). Use `setShortcut` when the user asks you to change one; `nav.open` { view: 'settings', tab: 'keyboard' } or { view: 'settings', tab: 'screenCompanion' } shows them the editor instead."
   },
   {
     "key": "nav",
@@ -1406,6 +1406,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "action": "setEnabled",
         "channel": "settings:computer-use:set-enabled",
         "args": "{ enabled: boolean }",
+        "confirm": false,
+        "currentSession": false
+      },
+      {
+        "action": "setCompanionPreferences",
+        "channel": "@computerUse.setCompanionPreferences",
+        "args": "{ companionEnabled?: boolean, companionVoiceReply?: boolean, companionAutoVoice?: boolean, keepActiveOnHide?: boolean, companionModelSpeed?: 'fast' | 'balanced' | 'deliberate', companionVoiceSpeed?: number, realtimeVoice?: string, companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects', companionFocusLock?: boolean, softYieldPointerMs?: number, softYieldKeyboardMs?: number, softYieldClickMs?: number, reviewRecordingEnabled?: boolean, reviewRecordingDir?: string, reviewRecordingRetentionMinutes?: number, reviewRecordingMaxMb?: number } — live-updates Screen Companion preferences, floating bar state, and active voice transport",
         "confirm": false,
         "currentSession": false
       },

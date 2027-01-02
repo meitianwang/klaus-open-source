@@ -30,6 +30,25 @@ export interface ControlCallContext {
   currentBrowserSessionId(): string | null;
 }
 export type ThreadToolName = 'list_threads' | 'list_archived_threads' | 'read_thread';
+export type ControlShortcutSlot = 'main' | 'quickInput' | 'screenCompanion' | 'screenCompanionStop';
+export interface CompanionPreferencesPatch {
+  companionEnabled?: boolean;
+  companionVoiceReply?: boolean;
+  companionAutoVoice?: boolean;
+  keepActiveOnHide?: boolean;
+  companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+  companionVoiceSpeed?: number;
+  realtimeVoice?: string;
+  companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects';
+  companionFocusLock?: boolean;
+  softYieldPointerMs?: number;
+  softYieldKeyboardMs?: number;
+  softYieldClickMs?: number;
+  reviewRecordingEnabled?: boolean;
+  reviewRecordingDir?: string;
+  reviewRecordingRetentionMinutes?: number;
+  reviewRecordingMaxMb?: number;
+}
 export interface KlausControlDependencies {
   context(engineSessionId: string, signal: AbortSignal): ControlCallContext;
   manual(): Promise<string>;
@@ -56,7 +75,10 @@ export interface KlausControlDependencies {
      * `value` is `'off'` to disable, `'default'` to drop the custom row and fall
      * back to the registry default, or a concrete Electron accelerator string.
      */
-    setShortcut(which: 'main' | 'quickInput', value: string): Promise<void>;
+    setShortcut(which: ControlShortcutSlot, value: string): Promise<void>;
+  };
+  computerUse?: {
+    setCompanionPreferences(payload: CompanionPreferencesPatch, context: ControlCallContext): Promise<Json>;
   };
   bots?: {
     list(): BotListSnapshot | Promise<BotListSnapshot>;
@@ -297,27 +319,70 @@ export class KlausControlService {
     }
     if (action.startsWith('preference.')) return this.preference(action.slice(11), payload, context);
     if (action.startsWith('bot.')) return this.bot(action.slice(4), payload, context);
+    if (action === 'computerUse.setCompanionPreferences') {
+      if (!this.deps.computerUse) {
+        throw new Error('Screen Companion preferences are unavailable in this runtime.');
+      }
+      const patch = parseCompanionPreferencesPayload(payload);
+      const value = await this.deps.computerUse.setCompanionPreferences(patch, context);
+      context.assertCurrent();
+      if (failedResult(value)) throw new Error(renderResult(action, value));
+      return toolText(renderResult(action, value));
+    }
     if (action === 'quickInput.shortcuts' || action === 'quickInput.card') {
       const value = await (action.endsWith('shortcuts') ? this.deps.quickInput.shortcuts() : this.deps.quickInput.card());
       context.assertCurrent(); return toolText(renderResult(action, value));
     }
     if (action === 'quickInput.setShortcut') {
       const which = string(payload.which).trim(), raw = string(payload.accelerator).trim();
-      if (!['main', 'quickInput'].includes(which) || !raw) throw new Error('setShortcut requires which:main|quickInput and an accelerator, off or default.');
-      const defaults = which === 'main' ? 'CommandOrControl+Shift+K' : 'CommandOrControl+Shift+Space';
-      const value = ['off', 'none', 'disable', 'disabled', 'false'].includes(raw.toLowerCase()) ? 'off' : raw.toLowerCase() === 'default' ? defaults : raw;
+      const defaultBySlot: Record<ControlShortcutSlot, string> = {
+        main: 'CommandOrControl+Shift+K',
+        quickInput: 'CommandOrControl+Shift+Space',
+        screenCompanion: 'Alt+Space',
+        screenCompanionStop: 'CommandOrControl+Shift+.',
+      };
+      if (!(which in defaultBySlot) || !raw) {
+        throw new Error('setShortcut requires which:main|quickInput|screenCompanion|screenCompanionStop and an accelerator, off or default.');
+      }
+      const slot = which as ControlShortcutSlot;
+      const isDefault = raw.toLowerCase() === 'default';
+      const value = ['off', 'none', 'disable', 'disabled', 'false'].includes(raw.toLowerCase()) ? 'off' : isDefault ? defaultBySlot[slot] : raw;
       if (value !== 'off') validateAccelerator(value);
       // The keymap store owns the system hotkeys now, so the write goes through
       // it (not the legacy settings.db row). `default` is expressed as a `reset`,
       // `off` as a `clear`, a concrete chord as a `set`. The host re-applies the
       // Electron registration inside onKeymapChanged.
-      await this.deps.quickInput.setShortcut(which as 'main' | 'quickInput', value);
+      await this.deps.quickInput.setShortcut(slot, isDefault ? 'default' : value);
       context.assertCurrent();
       const states = await this.deps.quickInput.shortcuts(); context.assertCurrent();
       const items = Array.isArray(states) ? states : Array.isArray(object(states).shortcuts) ? object(states).shortcuts as Json[] : [];
-      const state = items.map(object).find(state => state.slot === which);
-      if (!state || (value !== 'off' && state.active !== value) || (value === 'off' && state.active != null)) throw new Error('The shortcut was saved but its effective OS registration was not confirmed. Choose another accelerator.');
-      return toolText(value === 'off' ? `${which} is disabled.` : `${which} is now ${value}, registered immediately.`);
+      const state = items.map(object).find(entry => entry.slot === slot);
+      if (value === 'off') {
+        if (!state || state.active != null) {
+          throw new Error('The shortcut was saved as off, but OS unregistration was not confirmed.');
+        }
+        return toolText(`${slot} is disabled.`);
+      }
+      if (
+        (slot === 'screenCompanion' || slot === 'screenCompanionStop')
+        && state
+        && state.stored === ''
+        && state.effective == null
+        && !state.error
+        && !state.conflict
+      ) {
+        return toolText(`${slot} is saved as ${value} and will register once Screen Companion is enabled.`);
+      }
+      if (!state || typeof state.active !== 'string' || canonicalAccelerator(state.active) !== canonicalAccelerator(value)) {
+        const conflict = state ? object(state.conflict) : {};
+        const reason = string(conflict.reasonEn).trim();
+        const suggestions = Array.isArray(conflict.suggestions) ? conflict.suggestions.filter((s): s is string => typeof s === 'string' && s.length > 0) : [];
+        const detail = reason
+          ? ` ${reason}${suggestions.length ? ` Safe alternatives: ${suggestions.join(', ')}.` : ''}`
+          : ' Choose another accelerator.';
+        throw new Error(`The shortcut was saved but its effective OS registration was not confirmed.${detail}`);
+      }
+      return toolText(`${slot} is now ${value}, registered immediately.`);
     }
     if (action === 'quickInput.showCard' || action === 'quickInput.hideCard') {
       const value = await (action.endsWith('showCard') ? this.deps.quickInput.show(context) : this.deps.quickInput.hide(context));
@@ -382,6 +447,128 @@ export class KlausControlService {
     }
     throw new Error(`Unknown bot control action: ${action}.`);
   }
+}
+function canonicalAccelerator(value: string): string {
+  const parts = value.split('+').map(part => part.trim().toLowerCase()).filter(Boolean);
+  const rawKey = parts.pop() ?? '';
+  const keyAliases: Record<string, string> = {
+    period: '.',
+    comma: ',',
+    minus: '-',
+    equal: '=',
+    slash: '/',
+    backslash: '\\',
+    semicolon: ';',
+    quote: "'",
+    bracketleft: '[',
+    bracketright: ']',
+    backquote: '`',
+    esc: 'escape',
+    return: 'enter',
+  };
+  const modAliases: Record<string, string> = {
+    commandorcontrol: 'cmdorctrl',
+    cmdorctrl: 'cmdorctrl',
+    command: 'cmd',
+    cmd: 'cmd',
+    super: 'meta',
+    meta: 'meta',
+    control: 'ctrl',
+    ctrl: 'ctrl',
+    option: 'alt',
+    alt: 'alt',
+    altgr: 'altgr',
+    shift: 'shift',
+  };
+  const mods = [...new Set(parts.map(m => modAliases[m] ?? m))].sort();
+  return [...mods, keyAliases[rawKey] ?? rawKey].join('+');
+}
+const COMPANION_PREFERENCE_KEYS = new Set([
+  'companionEnabled',
+  'companionVoiceReply',
+  'companionAutoVoice',
+  'keepActiveOnHide',
+  'companionModelSpeed',
+  'companionVoiceSpeed',
+  'realtimeVoice',
+  'companionCursorStyle',
+  'companionFocusLock',
+  'softYieldPointerMs',
+  'softYieldKeyboardMs',
+  'softYieldClickMs',
+  'reviewRecordingEnabled',
+  'reviewRecordingDir',
+  'reviewRecordingRetentionMinutes',
+  'reviewRecordingMaxMb',
+]);
+export function parseCompanionPreferencesPayload(payload: JsonObject): CompanionPreferencesPatch {
+  const keys = Object.keys(payload).filter(key => payload[key] !== undefined);
+  if (keys.length === 0) {
+    throw new Error(`setCompanionPreferences requires at least one field (${[...COMPANION_PREFERENCE_KEYS].join(', ')}).`);
+  }
+  const unknown = keys.filter(key => !COMPANION_PREFERENCE_KEYS.has(key));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown Screen Companion preference field(s): ${unknown.join(', ')}. Allowed: ${[...COMPANION_PREFERENCE_KEYS].join(', ')}.`);
+  }
+  const patch: CompanionPreferencesPatch = {};
+  const boolFields = [
+    'companionEnabled',
+    'companionVoiceReply',
+    'companionAutoVoice',
+    'keepActiveOnHide',
+    'companionFocusLock',
+    'reviewRecordingEnabled',
+  ] as const;
+  for (const field of boolFields) {
+    if (payload[field] !== undefined) {
+      if (typeof payload[field] !== 'boolean') throw new Error(`${field} must be a boolean.`);
+      patch[field] = payload[field] as boolean;
+    }
+  }
+  if (payload.companionModelSpeed !== undefined) {
+    if (typeof payload.companionModelSpeed !== 'string' || !['fast', 'balanced', 'deliberate'].includes(payload.companionModelSpeed)) {
+      throw new Error("companionModelSpeed must be 'fast', 'balanced', or 'deliberate'.");
+    }
+    patch.companionModelSpeed = payload.companionModelSpeed as CompanionPreferencesPatch['companionModelSpeed'];
+  }
+  if (payload.companionVoiceSpeed !== undefined) {
+    if (typeof payload.companionVoiceSpeed !== 'number' || !Number.isFinite(payload.companionVoiceSpeed) || payload.companionVoiceSpeed < 0.8 || payload.companionVoiceSpeed > 1.5) {
+      throw new Error('companionVoiceSpeed must be a number between 0.8 and 1.5.');
+    }
+    patch.companionVoiceSpeed = Math.round(payload.companionVoiceSpeed * 20) / 20;
+  }
+  if (payload.realtimeVoice !== undefined) {
+    if (typeof payload.realtimeVoice !== 'string' || !payload.realtimeVoice.trim() || payload.realtimeVoice.length > 128) {
+      throw new Error("realtimeVoice must be a non-empty voice name (or 'default' to reset).");
+    }
+    patch.realtimeVoice = payload.realtimeVoice.trim();
+  }
+  if (payload.companionCursorStyle !== undefined) {
+    if (typeof payload.companionCursorStyle !== 'string' || !['companion', 'system', 'black', 'cua', 'clickEffects'].includes(payload.companionCursorStyle)) {
+      throw new Error("companionCursorStyle must be 'companion', 'system', 'black', 'cua', or 'clickEffects'.");
+    }
+    patch.companionCursorStyle = payload.companionCursorStyle as CompanionPreferencesPatch['companionCursorStyle'];
+  }
+  const checkRangeInt = (field: 'softYieldPointerMs' | 'softYieldKeyboardMs' | 'softYieldClickMs' | 'reviewRecordingRetentionMinutes' | 'reviewRecordingMaxMb', min: number, max: number): void => {
+    const raw = payload[field];
+    if (raw === undefined) return;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < min || raw > max) {
+      throw new Error(`${field} must be a number between ${min} and ${max}.`);
+    }
+    patch[field] = Math.round(raw);
+  };
+  checkRangeInt('softYieldPointerMs', 0, 5000);
+  checkRangeInt('softYieldKeyboardMs', 0, 6000);
+  checkRangeInt('softYieldClickMs', 0, 6000);
+  checkRangeInt('reviewRecordingRetentionMinutes', 10, 1440);
+  checkRangeInt('reviewRecordingMaxMb', 25, 2048);
+  if (payload.reviewRecordingDir !== undefined) {
+    if (typeof payload.reviewRecordingDir !== 'string' || payload.reviewRecordingDir.length > 2048) {
+      throw new Error('reviewRecordingDir must be a string path (or empty string for default).');
+    }
+    patch.reviewRecordingDir = payload.reviewRecordingDir.trim();
+  }
+  return patch;
 }
 /** Reject a bare key, malformed modifier chain or an unknown key before changing a global binding. */
 export function validateAccelerator(value: string): void {

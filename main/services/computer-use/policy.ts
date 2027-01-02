@@ -39,6 +39,7 @@ const DIAGNOSTICS_HUD_ENABLED = 'computer_use.diagnostics_hud_enabled';
 const DRAWING_TRACE_ENABLED = 'computer_use.drawing_trace_enabled';
 const COMPANION_MODEL_SPEED = 'computer_use.companion_model_speed';
 const COMPANION_DEFAULT_INPUT = 'computer_use.companion_default_input';
+const COMPANION_VOICE_REPLY = 'computer_use.companion_voice_reply';
 const COMPANION_AUTO_VOICE = 'computer_use.companion_auto_voice';
 const COMPANION_SOUND_CUE = 'computer_use.companion_sound_cue';
 const COMPANION_TTS_SUMMARY = 'computer_use.companion_tts_summary';
@@ -136,6 +137,8 @@ export interface ComputerUseSettings {
   companionModelSpeed: CompanionModelSpeed;
   /** Default Screen Companion input mode when summoned (default voice). */
   companionDefaultInput: CompanionDefaultInput;
+  /** Speak Screen Companion replies aloud by default (default false). */
+  companionVoiceReply: boolean;
   /** Auto-start microphone listening when Screen Companion opens in voice mode (default true). */
   companionAutoVoice: boolean;
   /** Play subtle audio cue tones for listening/completion states (default true). */
@@ -601,6 +604,7 @@ export class ComputerUsePolicyService {
       drawingTraceEnabled: readBoolFlag(db, DRAWING_TRACE_ENABLED, false),
       companionModelSpeed: readCompanionModelSpeed(db),
       companionDefaultInput: readCompanionDefaultInput(db),
+      companionVoiceReply: readBoolFlag(db, COMPANION_VOICE_REPLY, false),
       companionAutoVoice: readBoolFlag(db, COMPANION_AUTO_VOICE, true),
       companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
       companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
@@ -730,6 +734,7 @@ export class ComputerUsePolicyService {
         drawingTraceEnabled: readBoolFlag(db, DRAWING_TRACE_ENABLED, false),
         companionModelSpeed: readCompanionModelSpeed(db),
         companionDefaultInput: readCompanionDefaultInput(db),
+        companionVoiceReply: readBoolFlag(db, COMPANION_VOICE_REPLY, false),
         companionAutoVoice: readBoolFlag(db, COMPANION_AUTO_VOICE, true),
         companionSoundCue: readBoolFlag(db, COMPANION_SOUND_CUE, true),
         companionTtsSummary: readBoolFlag(db, COMPANION_TTS_SUMMARY, false),
@@ -1072,7 +1077,10 @@ export class ComputerUsePolicyService {
         }
         if (typeof value.companionDefaultInput === 'string' && COMPANION_DEFAULT_INPUTS.has(value.companionDefaultInput as CompanionDefaultInput)) {
           write(db, COMPANION_DEFAULT_INPUT, value.companionDefaultInput);
+        } else if (typeof value.companionAutoVoice === 'boolean') {
+          write(db, COMPANION_DEFAULT_INPUT, value.companionAutoVoice ? 'voice' : 'text');
         }
+        if (typeof value.companionVoiceReply === 'boolean') write(db, COMPANION_VOICE_REPLY, value.companionVoiceReply ? '1' : '0');
         if (typeof value.companionAutoVoice === 'boolean') write(db, COMPANION_AUTO_VOICE, value.companionAutoVoice ? '1' : '0');
         if (typeof value.companionSoundCue === 'boolean') write(db, COMPANION_SOUND_CUE, value.companionSoundCue ? '1' : '0');
         if (typeof value.companionTtsSummary === 'boolean') write(db, COMPANION_TTS_SUMMARY, value.companionTtsSummary ? '1' : '0');

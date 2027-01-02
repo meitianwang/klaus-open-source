@@ -59,6 +59,7 @@ const SETTINGS_TAB_ALIASES: Record<string, string> = {
   'remote-control': 'mobile',
   'computer-use': 'screenCompanion',
   'screen-companion': 'screenCompanion',
+  voice: 'voiceInput',
 }
 
 export const SETTINGS_TAB_IDS = [
@@ -162,15 +163,9 @@ export function handleTrayOpenSettings(
     isActive?: () => boolean
     open?: (tab?: string) => void
     loadTab?: (tab: string) => void
-    dispatchOnboarding?: () => void
   },
 ): void {
   const targetTab = payload?.tab ? resolveSettingsTab(payload.tab) : undefined
-  if (payload?.openOnboarding) {
-    if (typeof window !== 'undefined') {
-      w().__klausPendingCompanionOnboarding = true
-    }
-  }
   const active = overrides?.isActive ? overrides.isActive() : isSettingsViewActive()
   if (active) {
     if (targetTab) {
@@ -180,12 +175,6 @@ export function handleTrayOpenSettings(
   } else {
     if (overrides?.open) overrides.open(targetTab)
     else openSettings(targetTab)
-  }
-  if (payload?.openOnboarding) {
-    if (overrides?.dispatchOnboarding) overrides.dispatchOnboarding()
-    else if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('klaus:open-companion-onboarding'))
-    }
   }
 }
 

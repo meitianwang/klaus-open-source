@@ -1420,7 +1420,29 @@ expose('klaus', {
         call('computer-use:ledger:clear'),
       setWorkspaceOptions: (payload: {
         companionEnabled?: boolean;
+        companionVoiceReply?: boolean;
+        companionDefaultInput?: 'voice' | 'text';
+        companionAutoVoice?: boolean;
         keepActiveOnHide?: boolean;
+        companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
+        companionVoiceSpeed?: number;
+        companionSoundCue?: boolean;
+        companionTtsSummary?: boolean;
+        companionFocusLock?: boolean;
+        companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects';
+        softYieldPointerMs?: number;
+        softYieldKeyboardMs?: number;
+        softYieldClickMs?: number;
+        companionDisplayId?: string;
+        companionCaptureQuality?: 'fast' | 'balanced' | 'high';
+        companionCaptureFps?: number;
+        companionWaveformPreset?: 'calm' | 'balanced' | 'reactive' | 'vivid';
+        companionHaloBrightenMs?: number;
+        companionHaloDimMs?: number;
+        companionWaveformFallSpeed?: number;
+        companionNotesAlwaysOnTop?: boolean;
+        companionOnboardingCompleted?: boolean;
+        companionAllowModelSeeUi?: boolean;
         reviewRecordingEnabled?: boolean;
         reviewRecordingDir?: string;
         reviewRecordingRetentionMinutes?: number;

@@ -1,9 +1,22 @@
 import strict from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Harness, waitFor } from './harness';
 import { withSettingsDb } from '../main/services/settings';
+import {
+  applyCompanionVoiceSettingsToTargets,
+  isCompanionVoiceReplyEnabled,
+  toggleCompanionVoiceReplyFromOverlay,
+} from '../main/app/companion-voice-sync';
+import { NativeCompanionVoice } from '../main/app/native-companion-voice';
+import {
+  DEFAULT_SCREEN_RTC_SAY_BASE_WPM,
+  ScreenRtc,
+  normalizeCompanionVoiceSpeed,
+  sayRateWpmForVoiceSpeed,
+} from '../main/app/screen-rtc';
 import { ComputerUsePolicyService, DEFAULT_COMPUTER_USE_ALLOWED_APP, COMPUTER_USE_SAFETY_FORBIDDEN_BUNDLE_IDS, COMPUTER_USE_GOVERNANCE_MESSAGES, computerUseAppMatches, computerUseSelfAppMatches, computerUseTaskAppMatches, type ComputerUseTaskScope, type ComputerUsePolicyDependencies,
   type ComputerUseApprovalContext, type ComputerUseApp } from '../main/services/computer-use/policy';
 import { MANAGED_COMPUTER_USE_UNREADABLE, type ManagedPolicySnapshot } from '../main/services/computer-use/managed-policy';
@@ -600,6 +613,146 @@ h.test('approval questions are recorded in the local usage ledger', async () => 
   events.length = 0;
   await strict.rejects(f.service.approve({ ...mail, pid: 45 }, { ...f.context('b', async () => { throw new Error('gone'); }), toolName: 'click' }), /gone/);
   strict.equal(events.at(-1)!.approvalResult, 'cancelled');
+});
+
+h.test('companionVoiceReply defaults to false, persists across store reloads, bidirectionally syncs ScreenRtc & NativeCompanionVoice, and forwards -r rate to /usr/bin/say', async () => {
+  const f = fixture();
+  strict.equal(f.service.get().companionVoiceReply, false);
+  strict.equal(f.service.get().companionVoiceSpeed, 1.0);
+  strict.equal(f.stored()['computer_use.companion_voice_reply'], undefined);
+
+  const saySpawns: Array<{ command: string; args: string[]; text: string; killed: boolean }> = [];
+  const fakeSpawnSay = ((command: string, args: readonly string[]) => {
+    const entry = { command, args: [...args], text: '', killed: false };
+    saySpawns.push(entry);
+    const proc = new EventEmitter() as any;
+    const stdin = new EventEmitter() as any;
+    stdin.end = (chunk?: string) => {
+      if (typeof chunk === 'string') entry.text += chunk;
+    };
+    proc.stdin = stdin;
+    proc.kill = () => {
+      entry.killed = true;
+      return true;
+    };
+    return proc;
+  }) as any;
+
+  const screenRtc = new ScreenRtc({
+    openChannel: () => undefined,
+    negotiate: async () => 'v=0\r\n',
+    subscribe: () => () => {},
+    execute: (async () => ({ status: 'ok' })) as any,
+    microphone: async () => true,
+    review: (() => ({ pending: () => false })) as any,
+    label: () => {},
+    telemetry: () => {},
+    current: () => true,
+    trace: () => {},
+    spawnSay: fakeSpawnSay,
+  });
+
+  const nativeVoice = new NativeCompanionVoice({
+    openChannel: () => undefined,
+    voice: {
+      attachOwner: () => {},
+      cancel: async () => {},
+    } as any,
+    realtime: {
+      release: async () => {},
+      control: async () => {},
+    } as any,
+    visible: () => false,
+    telemetry: () => {},
+    log: () => {},
+  } as any);
+
+  // Startup defaults: both ScreenRtc.speaker and NativeCompanionVoice.speakerEnabled (readAloud) start false.
+  strict.equal(screenRtc.speaker, false);
+  strict.equal(nativeVoice.speakerEnabled, false);
+  applyCompanionVoiceSettingsToTargets(f.service.get(), { screenRtc, nativeVoice });
+  strict.equal(screenRtc.speaker, false);
+  strict.equal(nativeVoice.speakerEnabled, false);
+  screenRtc.speakText('silent while off');
+  strict.equal(saySpawns.length, 0);
+
+  // Settings toggle enables companionVoiceReply + sets companionVoiceSpeed = 1.25 -> persists & drives both engines.
+  const enabledRes = await f.service.setWorkspaceOptions({
+    companionVoiceReply: true,
+    companionVoiceSpeed: 1.25,
+    companionAutoVoice: false,
+  });
+  strict.equal(enabledRes.ok, true);
+  strict.equal(enabledRes.settings.companionVoiceReply, true);
+  strict.equal(enabledRes.settings.companionVoiceSpeed, 1.25);
+  strict.equal(enabledRes.settings.companionAutoVoice, false);
+  strict.equal(enabledRes.settings.companionDefaultInput, 'text');
+  strict.equal(f.stored()['computer_use.companion_voice_reply'], '1');
+
+  applyCompanionVoiceSettingsToTargets(enabledRes.settings, { screenRtc, nativeVoice });
+  strict.equal(screenRtc.speaker, true);
+  strict.equal(nativeVoice.speakerEnabled, true);
+  strict.equal(isCompanionVoiceReplyEnabled({ policy: f.service, screenRtc, nativeVoice, useScreenRtc: () => true }), true);
+  strict.equal(isCompanionVoiceReplyEnabled({ policy: f.service, screenRtc, nativeVoice, useScreenRtc: () => false }), true);
+
+  // ScreenRtc passes -r <wpm> to /usr/bin/say (180 * 1.25 = 225 wpm).
+  strict.equal(DEFAULT_SCREEN_RTC_SAY_BASE_WPM, 180);
+  strict.equal(normalizeCompanionVoiceSpeed(1.25), 1.25);
+  strict.equal(sayRateWpmForVoiceSpeed(1.0), 180);
+  strict.equal(sayRateWpmForVoiceSpeed(1.25), 225);
+  strict.equal(sayRateWpmForVoiceSpeed(0.5), 144);
+  strict.equal(sayRateWpmForVoiceSpeed(2.0), 270);
+
+  screenRtc.speakText('read aloud at 1.25x');
+  strict.equal(saySpawns.length, 1);
+  strict.equal(saySpawns[0]!.command, '/usr/bin/say');
+  strict.deepEqual(saySpawns[0]!.args, ['-r', '225']);
+  strict.equal(saySpawns[0]!.text, 'read aloud at 1.25x');
+
+  screenRtc.setVoiceSpeed(1.0);
+  screenRtc.speakText('default rate');
+  strict.equal(saySpawns.length, 2);
+  strict.deepEqual(saySpawns[1]!.args, ['-r', '180']);
+  strict.equal(saySpawns[0]!.killed, true);
+
+  // Floating capsule right-click menu ("Read replies aloud" / togglePlayback) flips both engines immediately and persists back to SQLite.
+  let uiRefreshes = 0;
+  let persistedCallbacks = 0;
+  const toggledOff = await toggleCompanionVoiceReplyFromOverlay({
+    policy: f.service,
+    screenRtc,
+    nativeVoice,
+    useScreenRtc: () => true,
+    onImmediateUiRefresh: () => { uiRefreshes += 1; },
+    onPersisted: () => { persistedCallbacks += 1; },
+  });
+  strict.equal(toggledOff, false);
+  strict.equal(uiRefreshes, 1);
+  strict.equal(persistedCallbacks, 1);
+  strict.equal(screenRtc.speaker, false);
+  strict.equal(nativeVoice.speakerEnabled, false);
+  strict.equal(f.service.get().companionVoiceReply, false);
+  strict.equal(f.stored()['computer_use.companion_voice_reply'], '0');
+
+  const toggledOn = await toggleCompanionVoiceReplyFromOverlay({
+    policy: f.service,
+    screenRtc,
+    nativeVoice,
+    useScreenRtc: () => false,
+  });
+  strict.equal(toggledOn, true);
+  strict.equal(screenRtc.speaker, true);
+  strict.equal(nativeVoice.speakerEnabled, true);
+
+  // Reopen a fresh ComputerUsePolicyService on the same configRoot to prove restart persistence.
+  const reopened = new ComputerUsePolicyService({
+    configRoot: f.root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  strict.equal(reopened.get().companionVoiceReply, true);
+  strict.equal(reopened.get().companionVoiceSpeed, 1.25);
+  await reopened.close();
 });
 
 void h.finish(join(__dirname, 'computer-use-policy-results.json'), 'computer-use-policy').then(async code => {

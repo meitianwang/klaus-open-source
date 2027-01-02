@@ -16,6 +16,17 @@ const VOICE_FRAME_TAIL_MS = 2200;
 const DEFAULT_RESERVE_TTL_MS = 55_000;
 const MAX_RESERVE_TTL_MS = 300_000;
 const RESERVE_SAFETY_MARGIN_MS = 4_000;
+export const DEFAULT_SCREEN_RTC_SAY_BASE_WPM = 180;
+
+export function normalizeCompanionVoiceSpeed(speed?: number): number {
+  return typeof speed === 'number' && Number.isFinite(speed)
+    ? Math.max(0.8, Math.min(1.5, Math.round(speed * 20) / 20))
+    : 1.0;
+}
+
+export function sayRateWpmForVoiceSpeed(speed?: number): number {
+  return Math.round(DEFAULT_SCREEN_RTC_SAY_BASE_WPM * normalizeCompanionVoiceSpeed(speed));
+}
 
 export type NegotiateScreenOfferResult = string | {
   sdp: string;
@@ -51,6 +62,7 @@ interface Dependencies {
   onReconnectWait?(seconds: number, attempt: number): void;
   onInputIssue?(kind: 'reject' | 'limit' | 'conflict' | 'denied'): void;
   onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
+  spawnSay?: typeof spawn;
 }
 
 function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
@@ -598,6 +610,7 @@ export class ScreenRtc {
   private wantsMicrophone = false;
   private submission = 0;
   speaker = false;
+  voiceSpeed = 1.0;
   constructor(private readonly deps: Dependencies) {}
   get busy(): boolean { return !!this.call || !!this.recovery; }
   get active(): boolean { return !!this.call?.activation || !!this.recovery; }
@@ -630,10 +643,16 @@ export class ScreenRtc {
     if (!value) this.reader?.kill();
   }
 
-  private read(text: string): void {
+  setVoiceSpeed(speed: number): void {
+    this.voiceSpeed = normalizeCompanionVoiceSpeed(speed);
+  }
+
+  speakText(text: string): void {
     if (!this.speaker || !text || this.call?.review.pending()) return;
     this.reader?.kill();
-    const reader = this.reader = spawn('/usr/bin/say', [], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const rateWpm = sayRateWpmForVoiceSpeed(this.voiceSpeed);
+    const spawnFn = this.deps.spawnSay ?? spawn;
+    const reader = this.reader = spawnFn('/usr/bin/say', ['-r', String(rateWpm)], { stdio: ['pipe', 'ignore', 'ignore'] });
     reader.on('error', () => this.setSpeaker(false));
     reader.stdin?.on('error', () => {});
     reader.stdin?.end(text);
@@ -644,7 +663,7 @@ export class ScreenRtc {
       if (this.call !== call) return;
       if (failed && this.recovery && !terminal) call.close();
       else this.stop(failed && !!call.activation);
-    }, cause => this.reconnect(call, cause), text => this.read(text));
+    }, cause => this.reconnect(call, cause), text => this.speakText(text));
     this.call = call;
     return call;
   }

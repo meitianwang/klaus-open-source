@@ -1,6 +1,11 @@
 import { requireInterruptConfirmation } from '../sessions/turn-interrupt';
 import { autoUpdater, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, webContents, type App, type WebContents } from 'electron';
 import { VoiceChatPresentationRuntime } from './voice-chat-presentation';
+import {
+  applyCompanionVoiceSettingsToTargets,
+  isCompanionVoiceReplyEnabled,
+  toggleCompanionVoiceReplyFromOverlay,
+} from './companion-voice-sync';
 import { createPowerSaveRuntime } from './power-save-runtime';
 import { createDisplayMetricsCoordinator } from './display-metrics';
 import { execFile } from 'node:child_process';
@@ -3855,6 +3860,33 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const computerHelper = computerUseHelperPath(), recordingHelper = recordingHelperPath();
   let quickInputRef: QuickInputRuntime | undefined;
   let syncCompanionHotkey: (() => void) | undefined;
+  const syncCompanionWorkspaceOptions = (): void => {
+    const cuSettings = computerUse?.policy.get();
+    if (!cuSettings) return;
+    applyCompanionVoiceSettingsToTargets(cuSettings, { screenRtc, nativeVoice });
+    const instructions = buildCompanionRealtimeInstructions({
+      textReplies: !cuSettings.companionVoiceReply,
+      language: menuChinese() ? 'zh' : 'en',
+      voiceSpeed: cuSettings.companionVoiceSpeed,
+    });
+    const sessionPatch: Record<string, unknown> = {
+      ...(instructions ? { instructions } : {}),
+      speed: cuSettings.companionVoiceSpeed,
+    };
+    if (!cuSettings.companionEnabled) {
+      stopScreenRtc();
+      void nativeVoice?.stop();
+      if (quickInputRef?.isNativePanelVisible()) {
+        void quickInputRef.hide(undefined, undefined, 'companion').catch(() => {});
+      }
+    } else {
+      nativeVoice?.update(sessionPatch);
+    }
+    void companionRealtime?.updateSession(sessionPatch).catch(() => {});
+    quickInputRef?.refreshCompanionState();
+    broadcaster.emit('screen-companion:realtime-session-update', { session: sessionPatch } as unknown as Json);
+    syncCompanionHotkey?.();
+  };
   let recordingShortcuts = 0;
   let cachedCustomModels: CustomModelCapabilityRow[] = [];
   const refreshCustomModelCache = (): void => {
@@ -4133,22 +4165,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return { ok: true, resetServices };
     },
     onWorkspaceOptionsChanged: () => {
-      const cuSettings = computerUse?.policy.get();
-      if (!cuSettings) return;
-      const instructions = buildCompanionRealtimeInstructions({
-        textReplies: !!nativeVoice && !nativeVoice.speakerEnabled,
-        language: menuChinese() ? 'zh' : 'en',
-        voiceSpeed: cuSettings.companionVoiceSpeed,
-      });
-      const sessionPatch: Record<string, unknown> = {
-        ...(instructions ? { instructions } : {}),
-        speed: cuSettings.companionVoiceSpeed,
-      };
-      if (!cuSettings.companionEnabled) { stopScreenRtc(); void nativeVoice?.stop(); }
-      else nativeVoice?.update(sessionPatch);
-      void companionRealtime?.updateSession(sessionPatch).catch(() => {});
-      broadcaster.emit('screen-companion:realtime-session-update', { session: sessionPatch } as unknown as Json);
-      syncCompanionHotkey?.();
+      syncCompanionWorkspaceOptions();
     },
     pickArchiveDirectory: async () => {
       const picked = await dialog.showOpenDialog(focusedMainWindow(), {
@@ -4672,7 +4689,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       return Boolean(tel && (tel.phase === 'active' || tel.phase === 'connecting' || tel.phase === 'dictating'));
     },
     isVoiceMuted: () => quickInputRef?.nativeVoiceSnapshot()?.muted === true,
-    isSpeakerEnabled: () => useScreenRtc() ? screenRtc?.speaker === true : nativeVoice?.speakerEnabled === true,
+    isSpeakerEnabled: () => computerUse
+      ? isCompanionVoiceReplyEnabled({ policy: computerUse.policy, screenRtc, nativeVoice, useScreenRtc })
+      : (useScreenRtc() ? screenRtc?.speaker === true : nativeVoice?.speakerEnabled === true),
     autoStartCall: shouldStartCompanionCall,
     nativePanel: computerUse?.nativeOverlay
       ? {
@@ -4712,10 +4731,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           quickInput.setNativeForm('collapsed');
           computerUse?.syncBannerVisibility();
         }
-      } else if (ev.action === 'togglePlayback' && nativeVoice) {
-        if (useScreenRtc() && screenRtc) screenRtc.setSpeaker(!screenRtc.speaker);
-        else nativeVoice.setSpeakerEnabled(!nativeVoice.speakerEnabled);
-        quickInput.refreshCompanionState();
+      } else if (ev.action === 'togglePlayback' && computerUse) {
+        void toggleCompanionVoiceReplyFromOverlay({
+          policy: computerUse.policy,
+          screenRtc,
+          nativeVoice,
+          useScreenRtc,
+          onImmediateUiRefresh: () => quickInput.refreshCompanionState(),
+          onPersisted: () => syncCompanionWorkspaceOptions(),
+        }).catch(error => log.write('companion-toggle-playback', String(error)));
       } else if (ev.action === 'muteMicrophone' || ev.action === 'unmuteMicrophone') {
         // The connection may have changed while the menu was open.
         sendCompanionVoiceCommand({
@@ -5605,7 +5629,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!engineId) throw new Error('The Screen Companion session is not active.');
       const cuSettings = computerUse?.policy.get();
       const instructions = buildCompanionRealtimeInstructions({
-        textReplies: companionRealtime ? companionRealtime.snapshot().speakerMuted : (!!nativeVoice && !nativeVoice.speakerEnabled),
+        textReplies: cuSettings
+          ? !cuSettings.companionVoiceReply
+          : (companionRealtime ? companionRealtime.snapshot().speakerMuted : (!!nativeVoice && !nativeVoice.speakerEnabled)),
         appName: fgContext?.appName,
         windowTitle: fgContext?.windowTitle,
         language: menuChinese() ? 'zh' : 'en',
@@ -6102,6 +6128,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
       early.add(() => screenRtc?.stop());
     }
+    if (computerUse) {
+      applyCompanionVoiceSettingsToTargets(computerUse.policy.get(), { screenRtc, nativeVoice });
+    }
     early.add(() => nativeVoice?.stop());
   }
   registerCompanionRealtimeHandlers(registry, companionRealtime);
@@ -6184,15 +6213,64 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       });
     },
     quickInput: {
-      shortcuts: () => ['main', 'quickInput'].map(slot => ({ ...shortcuts!.state(slot as 'main' | 'quickInput') })) as unknown as Json,
+      shortcuts: () => (['main', 'quickInput', 'screenCompanion', 'screenCompanionStop'] as const)
+        .map(slot => ({ ...shortcuts!.state(slot) })) as unknown as Json,
       card: () => quickInput.snapshot(),
       show: async context => { context.assertCurrent(); return await quickInput.show(); },
       hide: async context => { context.assertCurrent(); return await quickInput.hide(undefined, undefined, 'quick-input'); },
       setShortcut: async (which, value) => {
-        const commandId = which === 'main' ? 'summonMainWindow' : 'openQuickInput';
+        const commandBySlot = {
+          main: 'summonMainWindow',
+          quickInput: 'openQuickInput',
+          screenCompanion: 'toggleScreenCompanion',
+          screenCompanionStop: 'stopScreenCompanion',
+        } as const;
+        const commandId = commandBySlot[which];
         if (value === 'off') await keymap.update(commandId, { type: 'clear' });
         else if (value === 'default') await keymap.update(commandId, { type: 'reset' });
         else await keymap.update(commandId, { type: 'set', accelerator: value });
+        shortcuts?.apply(which);
+      },
+    },
+    computerUse: {
+      setCompanionPreferences: async (patch, context) => {
+        if (!computerUse) throw new IpcHandlerError('CHANNEL_UNAVAILABLE', 'Computer Use policy is unavailable');
+        context.assertCurrent();
+        const { realtimeVoice, ...workspacePatch } = patch;
+        let appliedRealtimeVoice: string | undefined;
+        if (realtimeVoice !== undefined) {
+          const rtOptions = await companionRealtimeOptions();
+          context.assertCurrent();
+          const isReset = realtimeVoice.toLowerCase() === 'default';
+          if (!isReset && rtOptions.voices.length > 0 && !rtOptions.voices.includes(realtimeVoice)) {
+            throw new IpcHandlerError('BAD_REQUEST', `Unsupported realtimeVoice '${realtimeVoice}'. Available voices: ${rtOptions.voices.join(', ')}`);
+          }
+          const suffix = rtOptions.sourceId.startsWith('subscription:')
+            ? rtOptions.sourceId.slice('subscription:'.length)
+            : (activeCompanionAuthSource() || 'codex');
+          const voiceKey = `desktop_pet.realtime_voice.${suffix}`;
+          const saved = kvSet(voiceKey, isReset ? '' : realtimeVoice, configRoot);
+          if (isFailure(saved)) throw new IpcHandlerError(saved.code, saved.message);
+          stopScreenRtc();
+          invalidateCompanionRealtimeOptions();
+          await Promise.allSettled([
+            petRealtime?.refreshAvailability(),
+            chatRealtime?.refreshAvailability(),
+            companionRealtime?.refreshAvailability(),
+          ]);
+          emit('app:preferences-changed', { key: voiceKey });
+          appliedRealtimeVoice = isReset ? (rtOptions.defaultVoice ?? '') : realtimeVoice;
+        }
+        const hasWorkspaceKeys = Object.keys(workspacePatch).length > 0;
+        const updated = hasWorkspaceKeys
+          ? await computerUse.policy.setWorkspaceOptions(workspacePatch as Record<string, unknown>)
+          : { ok: true, settings: computerUse.policy.get() };
+        syncCompanionWorkspaceOptions();
+        return {
+          ok: true,
+          settings: updated.settings,
+          ...(appliedRealtimeVoice !== undefined ? { realtimeVoice: appliedRealtimeVoice } : {}),
+        } as unknown as Json;
       },
     },
     bots: {
@@ -6669,15 +6747,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       { label: labels.newChat, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:new-chat'); } },
       { label: labels.show, click: show },
       { label: screenCompanionTrayLabel, click: () => { void openScreenCompanion().catch(error => log.write('screen-companion-tray', String(error))); } },
-      ...(!cuSettings?.companionOnboardingCompleted
-        ? [{
-            label: chinese ? '继续新手引导…' : 'Continue Setup…',
-            click: () => {
-              show();
-              sendToMainWindow(focusedMainWindow(), 'tray:open-settings', { tab: 'computer-use', openOnboarding: true });
-            },
-          }]
-        : []),
       { label: labels.mini, click: () => { void desktopPet?.toggleFromShortcut().catch(error => log.write('desktop-pet', String(error))); } },
       { label: labels.settings, click: () => { show(); sendToMainWindow(focusedMainWindow(), 'tray:open-settings'); } },
       { type: 'separator' }, { label: labels.quit, click: () => app.quit() },
