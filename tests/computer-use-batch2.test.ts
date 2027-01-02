@@ -489,7 +489,7 @@ h.test('P0-5: clamps confirm card inside multi-display Retina safe work area wit
   strict.ok(card2.x >= disp2.workArea.x && card2.x + card2.width <= disp2.workArea.x + disp2.workArea.width);
   strict.ok(card2.y >= disp2.workArea.y && card2.y + card2.height <= disp2.workArea.y + disp2.workArea.height);
 
-  // High-risk classifier positive & negative coverage.
+  // High-risk classifier positive & negative coverage (ordinary chat MCP vs Screen Companion explicitOnly).
   strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Delete Permanently', role: 'AXButton' } }).category, 'delete');
   strict.equal(classifyHighRiskAction({ action: 'click', element: { name: '确认支付 ¥199', role: 'AXButton' } }).category, 'payment');
   strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Send Email', role: 'AXButton' } }).category, 'send');
@@ -497,6 +497,17 @@ h.test('P0-5: clamps confirm card inside multi-display Retina safe work area wit
   strict.equal(classifyHighRiskAction({ action: 'press_key', key: 'cmd+backspace' }).highRisk, true);
   strict.equal(classifyHighRiskAction({ action: 'desktop_click', confirmReason: 'Confirm wire transfer' }).category, 'explicit');
   strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Open Settings', role: 'AXButton' } }).highRisk, false);
+
+  // Screen Companion (`explicitOnly: true`) skips local keyword and shortcut prompts while honoring explicit `confirmReason`.
+  strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Delete Permanently', role: 'AXButton' }, explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'click', element: { name: '确认支付 ¥199', role: 'AXButton' }, explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Send Email', role: 'AXButton' }, explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'click', element: { name: 'Overwrite All', role: 'AXButton' }, explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'press_key', key: 'cmd+backspace', explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'press_key', key: 'cmd+w', explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'press_key', key: 'cmd+return', explicitOnly: true }).highRisk, false);
+  strict.equal(classifyHighRiskAction({ action: 'desktop_click', confirmReason: 'Confirm wire transfer', explicitOnly: true }).highRisk, true);
+  strict.equal(classifyHighRiskAction({ action: 'desktop_click', confirmReason: 'Confirm wire transfer', explicitOnly: true }).category, 'explicit');
 });
 
 h.test('P0-5: coordinator allows click/Tab/voice and fails closed on Esc/blur/abort; connector blocks denied input', async () => {
@@ -551,12 +562,15 @@ h.test('P0-5: coordinator allows click/Tab/voice and fails closed on Esc/blur/ab
   strict.equal(tabResult.decision, 'allow');
   strict.equal(tabResult.method, 'tab');
 
-  // 2. Blur fail-closed deny.
+  // 2. Blur is ignored (never falsely denies), while explicit cancel resolves deny.
   const blurPromise = coordinator.request({
     sessionId: 's1', turnId: 't1', actionLabel: 'Send', reason: 'Send', riskCategory: 'send',
     targetPoint: { x: 300, y: 300 }, signal: new AbortController().signal,
   });
-  coordinator.respond(presented!.requestId, 'deny', 'blur');
+  strict.equal(coordinator.respond(presented!.requestId, 'deny', 'blur'), false);
+  strict.equal(coordinator.cancelSession('s1', 'blur'), false);
+  strict.equal(coordinator.pending, true);
+  strict.equal(coordinator.respond(presented!.requestId, 'deny', 'cancel'), true);
   strict.equal((await blurPromise).decision, 'deny');
 
   // 3. Escape fail-closed deny.

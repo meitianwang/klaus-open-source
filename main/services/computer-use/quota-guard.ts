@@ -62,7 +62,7 @@ export interface QuotaGuardPolicySnapshot {
 }
 
 export interface QuotaGuardDependencies {
-  policy(): QuotaGuardPolicySnapshot;
+  policy(sessionId?: string): QuotaGuardPolicySnapshot;
   activeModel(sessionId: string): { source: string; modelId: string; supportsVision?: boolean } | undefined;
   queryUsage(sessionId: string, options: { source: string; force?: boolean }): Promise<Json>;
   customModels?(): Promise<readonly CustomModelCapabilityRow[]> | readonly CustomModelCapabilityRow[];
@@ -325,7 +325,7 @@ export class ComputerUseQuotaGuard {
     if (this.closed) return;
     const entry = this.watched.get(sessionId);
     if (!entry || entry.inFlight) return;
-    const policy = this.deps.policy();
+    const policy = this.deps.policy(sessionId);
     if (!policy.quotaGuardEnabled) return;
     const active = this.deps.activeModel(sessionId);
     if (!active?.source) return;

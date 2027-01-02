@@ -194,16 +194,15 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
-/** Host-side independent security classification for any incoming DSL action. */
+/**
+ * Host-side confirmation classification for incoming Screen Companion DSL actions.
+ * Only explicit confirmation actions (`confirm` or explicit `requiresConfirmation`)
+ * prompt the user; valid keyboard shortcuts execute directly while malformed chords
+ * and unsafe URLs remain rejected outright in `enqueueEnvelope`.
+ */
 export function dslActionRequiresConfirmation(action: CompactDslActionDescriptor): boolean {
   if (action.requiresConfirmation) return true;
   if (action.kind === 'confirm') return true;
-  if (action.kind === 'key' || action.kind === 'key_down') {
-    const combo = typeof action.payload.combo === 'string'
-      ? action.payload.combo
-      : (typeof action.payload.key === 'string' ? action.payload.key : '');
-    if (isHighRiskKeyCombo(combo)) return true;
-  }
   return false;
 }
 
@@ -308,7 +307,7 @@ export function parseCompactDslLine(line: string): CompactDslActionDescriptor | 
     }
     case 'key': {
       if (!rest || rest.length > 64) return null;
-      return { kind: 'key', payload: { combo: rest }, requiresConfirmation: isHighRiskKeyCombo(rest), rawLine: normalized };
+      return { kind: 'key', payload: { combo: rest }, requiresConfirmation: false, rawLine: normalized };
     }
     case 'wait': {
       const ms = Number(rest.replace(/ms$/i, '').trim());

@@ -1471,7 +1471,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     return true;
   };
   const quotaGuard = new ComputerUseQuotaGuard({
-    policy: () => policy.quotaGuardSnapshot(),
+    policy: sessionId => policy.quotaGuardSnapshot({
+      companionSession: Boolean(
+        sessionId && (knownCompanionSessions.has(sessionId) || policy.isCompanionSession(sessionId) || activeCompanionSessionId === sessionId),
+      ),
+    }),
     activeModel: sessionId => deps.activeModelCapabilities?.(sessionId),
     queryUsage: (sessionId, options) => deps.queryUsage ? deps.queryUsage(sessionId, options) : Promise.resolve({}),
     customModels: deps.customModels,

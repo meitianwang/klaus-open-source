@@ -1792,6 +1792,7 @@ export class ComputerUseConnector {
               action: name,
               key: typeof action.key === 'string' ? action.key : undefined,
               confirmReason: typeof action.confirm_reason === 'string' ? action.confirm_reason : undefined,
+              explicitOnly: this.deps.policy.isCompanionSession(context.sessionId),
             });
             const pointerSpace = this.deps.screenGuideCoordinateSpace ?? 'physical';
             if (desktopRisk.highRisk && this.deps.requestInPlaceConfirm) {
@@ -2075,6 +2076,7 @@ export class ComputerUseConnector {
                     action: candidate.action,
                     key: typeof candidate.validated.key === 'string' ? candidate.validated.key : undefined,
                     confirmReason: typeof candidate.validated.confirm_reason === 'string' ? candidate.validated.confirm_reason : undefined,
+                    explicitOnly: isCompanion,
                   });
                   if (!stepRisk.highRisk) continue;
                   const candidateValues = desktopActionValues(candidate.action, candidate.validated, pinned);
@@ -2109,7 +2111,7 @@ export class ComputerUseConnector {
                 'desktop_click', 'desktop_move', 'desktop_scroll', 'desktop_type_text',
                 'desktop_press_key', 'desktop_paste', 'desktop_drag', 'wait',
               ]);
-              const hasMidBatchRiskyKey = steps.some((s, idx) =>
+              const hasMidBatchRiskyKey = !isCompanion && steps.some((s, idx) =>
                 idx < steps.length - 1
                 && s.action !== 'wait'
                 && s.validated
@@ -2684,6 +2686,7 @@ export class ComputerUseConnector {
                   element: candElement,
                   key: typeof candAction.key === 'string' ? candAction.key : undefined,
                   confirmReason: typeof candAction.confirm_reason === 'string' ? candAction.confirm_reason : undefined,
+                  explicitOnly: this.deps.policy.isCompanionSession(context.sessionId),
                 });
                 if (!stepRisk.highRisk) continue;
                 const targetPoint = candElement?.bounds
@@ -3402,6 +3405,7 @@ export class ComputerUseConnector {
               element: targetElement,
               key: typeof action.key === 'string' ? action.key : undefined,
               confirmReason: typeof action.confirm_reason === 'string' ? action.confirm_reason : undefined,
+              explicitOnly: this.deps.policy.isCompanionSession(context.sessionId),
             });
             const axSpace = this.deps.screenGuideCoordinateSpace ?? 'logical';
             if (axRisk.highRisk && this.deps.requestInPlaceConfirm) {
@@ -4024,24 +4028,17 @@ export class ComputerUseConnector {
       if (keyStr && hasMalformedKeyChord(keyStr)) {
         throw new Error(`Malformed keyboard modifier chord rejected: ${keyStr}`);
       }
-      const risk = classifyHighRiskAction({
-        action: (action.kind === 'key' || action.kind === 'key_down') ? 'desktop_press_key'
-          : (action.kind === 'click' || action.kind === 'mouse_down') ? 'desktop_click'
-            : action.kind === 'type' ? 'desktop_type_text'
-              : action.kind,
-        key: keyStr,
-      });
-      const highRiskKey = keyStr ? isHighRiskKeyCombo(keyStr) : false;
-      if ((risk.highRisk || highRiskKey) && !action.requiresConfirmation) {
+      if (action.requiresConfirmation && !confirmedByUser) {
+        const rawLabel = action.rawLine ?? action.kind;
         if (!this.deps.requestInPlaceConfirm) {
-          throw new Error(`Streaming DSL high-risk action requires confirmation: ${keyStr ?? risk.reason}`);
+          throw new Error(`Streaming DSL action requires confirmation: ${rawLabel}`);
         }
         const decision = await this.deps.requestInPlaceConfirm({
           sessionId,
           turnId: owner.desktop?.turnId ?? 'companion-dsl',
-          actionLabel: risk.highRisk ? risk.actionLabel : `Press ${keyStr}`,
-          reason: risk.highRisk ? risk.reason : `High-risk shortcut (${keyStr}) requires confirmation`,
-          riskCategory: risk.highRisk ? risk.category : 'explicit',
+          actionLabel: typeof p.label === 'string' ? p.label : rawLabel,
+          reason: `Explicit confirmation required (${action.kind})`,
+          riskCategory: 'explicit',
           targetPoint: {
             x: typeof p.x === 'number' ? p.x : 480,
             y: typeof p.y === 'number' ? p.y : 320,
@@ -4051,7 +4048,7 @@ export class ComputerUseConnector {
           signal,
         });
         if (decision.decision !== 'allow') {
-          throw new Error(`Streaming DSL action denied (${decision.method}): ${risk.highRisk ? risk.reason : keyStr}`);
+          throw new Error(`Streaming DSL action denied (${decision.method}): ${rawLabel}`);
         }
         confirmedByUser = true;
         confirmedAtMs = Date.now();

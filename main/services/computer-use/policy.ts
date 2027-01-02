@@ -418,6 +418,15 @@ function readQuotaGuardEnabled(db: DatabaseSync): boolean {
   try { return read(db, QUOTA_GUARD_ENABLED) !== '0'; }
   catch { return true; }
 }
+function hasExplicitQuotaGuardConfig(db: DatabaseSync): boolean {
+  try {
+    return read(db, QUOTA_GUARD_ENABLED) !== undefined
+      || read(db, QUOTA_PAUSE_PERCENT) !== undefined
+      || read(db, SESSION_BUDGET_MINUTES) !== undefined;
+  } catch {
+    return false;
+  }
+}
 function readQuotaPausePercent(db: DatabaseSync): ComputerUseQuotaPausePercent {
   try {
     const parsed = Number(read(db, QUOTA_PAUSE_PERCENT));
@@ -658,10 +667,11 @@ export class ComputerUsePolicyService {
       return { text, bytes: Buffer.byteLength(text, 'utf8'), revision: readCustomRulesRevision(db) };
     });
   }
-  quotaGuardSnapshot(): QuotaGuardPolicySnapshot {
+  quotaGuardSnapshot(options?: { companionSession?: boolean }): QuotaGuardPolicySnapshot {
+    const companionSession = options?.companionSession === true;
     if (this.closed) {
       return {
-        quotaGuardEnabled: true,
+        quotaGuardEnabled: !companionSession,
         quotaPausePercent: DEFAULT_COMPUTER_USE_QUOTA_PAUSE_PERCENT,
         sessionBudgetMinutes: DEFAULT_COMPUTER_USE_SESSION_BUDGET_MINUTES,
         fallbackQueueEnabled: false,
@@ -669,7 +679,9 @@ export class ComputerUsePolicyService {
       };
     }
     return withSettingsDb(this.deps.configRoot, db => ({
-      quotaGuardEnabled: readQuotaGuardEnabled(db),
+      quotaGuardEnabled: companionSession
+        ? (hasExplicitQuotaGuardConfig(db) && readQuotaGuardEnabled(db))
+        : readQuotaGuardEnabled(db),
       quotaPausePercent: readQuotaPausePercent(db),
       sessionBudgetMinutes: readSessionBudgetMinutes(db),
       fallbackQueueEnabled: readFallbackQueueEnabled(db),

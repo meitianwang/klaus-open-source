@@ -33,8 +33,8 @@ export interface ComputerUseConfirmCardDependencies {
   log(message: string): void;
   onDecision(requestId: string, decision: InPlaceConfirmDecision, method: InPlaceConfirmMethod): void;
   /**
-   * Returns true when the companion quick-input / voice confirmation surface
-   * holds focus. Prevents blur auto-deny while the user opens voice confirmation.
+   * Optional observer hook for the companion quick-input / voice confirmation surface.
+   * Non-focus-stealing confirmation cards never auto-deny on window focus loss.
    */
   isVoiceConfirmSurfaceFocused?(): boolean;
   canConfirmByVoice?(sessionId: string): boolean;
@@ -323,16 +323,13 @@ export function parseConfirmCardNavigation(url: string): {
 
 /**
  * Compact floating confirmation card anchored near the target screen coordinate.
- * Supports mouse click, bare unmodified Tab quick-confirm, Escape safe-deny,
- * and fail-closed denial on window blur/close (with focus grace only when
- * focus moves to the companion voice confirmation bar).
+ * Supports mouse click, bare unmodified Tab quick-confirm, voice confirmation,
+ * Escape safe-deny, and explicit timeout — never auto-denying on window blur.
  */
 export class ComputerUseConfirmCard {
   private window?: BrowserWindow;
   private activeRequestId?: string;
   private destroyed = false;
-  private blurTimer?: NodeJS.Timeout;
-  private deferredBlurRequestId?: string;
   private nativeUnsub?: () => void;
   private nativeActive = false;
   private visibleNativeRequestId?: string;
@@ -345,6 +342,7 @@ export class ComputerUseConfirmCard {
     if (deps.nativeOverlay) {
       this.nativeUnsub = deps.nativeOverlay.onAction(ev => {
         if (ev.surface !== 'confirmPill') return;
+        if (ev.method === 'blur' || ev.action === 'blur') return;
         const reqId = ev.requestId;
         if (!reqId || reqId !== this.activeRequestId) return;
         this.activeRequestId = undefined;
@@ -386,7 +384,6 @@ export class ComputerUseConfirmCard {
   present(card: InPlaceConfirmCardPresentation): void {
     if (this.destroyed) return;
     if (this.deps.nativeOverlay?.available) {
-      this.clearBlurGrace();
       this.activeRequestId = card.requestId;
       this.nativeActive = true;
       void this.deps.nativeOverlay.confirmPill({
@@ -412,7 +409,6 @@ export class ComputerUseConfirmCard {
       return;
     }
     try {
-      this.clearBlurGrace();
       const win = this.ensureWindow();
       this.activeRequestId = card.requestId;
       win.setBounds({
@@ -436,9 +432,7 @@ export class ComputerUseConfirmCard {
 
   /**
    * Called when the companion quick-input / voice confirmation surface gains
-   * or loses focus. If the confirm card previously deferred a blur because
-   * focus moved to the companion bar, leaving the companion bar to any
-   * external window immediately fails closed with `blur`.
+   * or loses focus. Non-focus-stealing confirmation cards never auto-deny on blur.
    */
   onVoiceSurfaceFocusChanged(_focused: boolean): void {
     // Non-focus-stealing panels remain visible across focus changes; only explicit
@@ -447,7 +441,6 @@ export class ComputerUseConfirmCard {
 
   dismiss(requestId: string): void {
     if (this.activeRequestId && this.activeRequestId !== requestId) return;
-    this.clearBlurGrace();
     this.unbindScopedKeyShortcuts();
     this.activeRequestId = undefined;
     if (this.deps.nativeOverlay?.available && this.nativeActive) {
@@ -461,7 +454,6 @@ export class ComputerUseConfirmCard {
 
   destroy(): void {
     this.destroyed = true;
-    this.clearBlurGrace();
     this.unbindScopedKeyShortcuts();
     this.nativeUnsub?.();
     this.nativeUnsub = undefined;
@@ -511,14 +503,6 @@ export class ComputerUseConfirmCard {
     this.shortcutsBound = false;
     try { globalShortcut.unregister('Tab'); } catch { /* ignore */ }
     try { globalShortcut.unregister('Escape'); } catch { /* ignore */ }
-  }
-
-  private clearBlurGrace(): void {
-    if (this.blurTimer) {
-      clearTimeout(this.blurTimer);
-      this.blurTimer = undefined;
-    }
-    this.deferredBlurRequestId = undefined;
   }
 
   private ensureWindow(): BrowserWindow {
@@ -572,7 +556,6 @@ export class ComputerUseConfirmCard {
       if (!keyDecision) return;
       const reqId = this.activeRequestId;
       event.preventDefault();
-      this.clearBlurGrace();
       this.unbindScopedKeyShortcuts();
       this.activeRequestId = undefined;
       if (!win.isDestroyed() && win.isVisible()) win.hide();

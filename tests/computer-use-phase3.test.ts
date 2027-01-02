@@ -1019,6 +1019,83 @@ h.test('Batch B: batch_actions executes multi-step AX form fill in one call with
   await connector.close();
 });
 
+h.test('Screen Companion sessions skip default quota auto-pause and local keyword/shortcut popups while honoring explicit confirm_reason and manual quota settings', async () => {
+  const root = freshRoot('klaus-cu-companion-confirm-');
+  const calls: NativeRequest[] = [];
+  const policy = new ComputerUsePolicyService({
+    configRoot: root,
+    availability: () => ({ available: true }),
+    enabledChanged: async () => {},
+  });
+  await policy.setEnabled({ enabled: true });
+  policy.markCompanionSession('s-companion');
+
+  // 1) Quota guard: Screen Companion does not pause or mute microphone at 50% quota, 30 min, or 200k tokens by default.
+  let nowMs = 1_000_000;
+  let paused = 0;
+  let micMuted = false;
+  const prompts: QuotaGuardPromptEvent[] = [];
+  const guard = new ComputerUseQuotaGuard({
+    intervalMs: 60_000,
+    now: () => nowMs,
+    policy: sid => policy.quotaGuardSnapshot({ companionSession: Boolean(sid && policy.isCompanionSession(sid)) }),
+    activeModel: () => ({ source: 'custom', modelId: 'gpt-4o', supportsVision: true }),
+    queryUsage: async () => ({ snapshot: { provider: { state: 'ok', quotaAvailable: false } } }) as unknown as Json,
+    pauseControl: () => { paused += 1; },
+    muteMicrophone: () => { micMuted = true; return true; },
+    onPrompt: p => prompts.push(p),
+  });
+  guard.startSession('s-companion', 't-c1', true);
+  guard.noteEstimatedTokens('s-companion', 220_000);
+  nowMs += 35 * 60_000;
+  await guard.checkSession('s-companion');
+  strict.equal(paused, 0, 'Screen Companion does not auto-pause by default even past 30 min and 200k tokens');
+  strict.equal(micMuted, false, 'Screen Companion microphone is never muted by default quota guard');
+  strict.equal(prompts.length, 0);
+
+  // Manual configuration in Computer Use settings activates quota guard for Screen Companion too.
+  await policy.setQuotaGuard({ pausePercent: 50, sessionBudgetMinutes: 30 });
+  await guard.checkSession('s-companion');
+  strict.equal(paused, 1, 'manual Computer Use quota setting enables protection for Screen Companion');
+  strict.equal(prompts.length, 1);
+  guard.close();
+
+  // 2) Connector AX/shortcut actions: Screen Companion skips local keyword & shortcut popups unless confirm_reason is explicit.
+  let confirmCount = 0;
+  const elements = [
+    { index: '1', path: '0/0', depth: 1, role: 'AXButton', name: 'Delete Permanently', settable: false, focused: false, bounds: { x: 100, y: 100, width: 80, height: 28 }, actions: [{ raw: 'AXPress', description: 'press' }] },
+    { index: '2', path: '0/1', depth: 1, role: 'AXButton', name: '确认支付', settable: false, focused: false, bounds: { x: 200, y: 100, width: 80, height: 28 }, actions: [{ raw: 'AXPress', description: 'press' }] },
+  ];
+  const connector = new ComputerUseConnector({
+    policy,
+    backend: fakeBackend(calls, { elements }),
+    saveScreenshot: () => join(root, 'shot.jpg'),
+    requestInPlaceConfirm: async req => {
+      confirmCount += 1;
+      return { decision: 'allow', method: 'click', requestId: `req-${req.turnId}` };
+    },
+  });
+  connector.attachSession('s-companion');
+  const companionCtx = {
+    sessionId: 's-companion',
+    turnId: 't-comp-1',
+    signal: new AbortController().signal,
+    elicit: async () => ({ action: 'accept' as const }),
+  };
+  await connector.call('get_app_state', { app: 'Notes' }, companionCtx);
+  await connector.call('click', { app: 'Notes', element_index: '1' }, companionCtx);
+  await connector.call('click', { app: 'Notes', element_index: '2' }, companionCtx);
+  await connector.call('press_key', { app: 'Notes', key: 'cmd+backspace' }, companionCtx);
+  await connector.call('press_key', { app: 'Notes', key: 'cmd+w' }, companionCtx);
+  await connector.call('press_key', { app: 'Notes', key: 'cmd+return' }, companionCtx);
+  strict.equal(confirmCount, 0, 'Screen Companion skips local AX keyword and shortcut popups');
+
+  await connector.call('click', { app: 'Notes', element_index: '1', confirm_reason: 'Confirm permanent file deletion' }, companionCtx);
+  strict.equal(confirmCount, 1, 'Screen Companion still prompts when explicit confirm_reason is supplied');
+
+  await connector.close();
+});
+
 h.test('Batch B: batch_actions enforces allowlist, mode isolation, 16-step cap, and early-stops on focus change, risky boundary, and physical yield', async () => {
   const root = freshRoot('klaus-cu-batch-guard-');
   const calls: NativeRequest[] = [];

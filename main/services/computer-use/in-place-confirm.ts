@@ -198,6 +198,11 @@ export function classifyHighRiskAction(input: {
   element?: Pick<Element, 'name' | 'title' | 'label' | 'description' | 'role'>;
   key?: string;
   confirmReason?: string;
+  /**
+   * When true (Screen Companion sessions), skip local keyword and shortcut
+   * heuristics and prompt only when the model explicitly supplies `confirmReason`.
+   */
+  explicitOnly?: boolean;
 }): HighRiskClassification {
   const explicitReason = typeof input.confirmReason === 'string' ? input.confirmReason.trim() : '';
   const elementLabel = [input.element?.name, input.element?.title, input.element?.label, input.element?.description]
@@ -210,6 +215,10 @@ export function classifyHighRiskAction(input: {
       reason: explicitReason,
       actionLabel: elementLabel || input.action,
     };
+  }
+
+  if (input.explicitOnly) {
+    return { highRisk: false, category: 'submit', reason: '', actionLabel: elementLabel || input.action };
   }
 
   if (elementLabel) {
@@ -293,8 +302,9 @@ interface PendingConfirm {
 
 /**
  * Coordinates single-slot in-place safety confirmations anchored near the target
- * screen coordinate. Timeout, focus loss (blur), Escape, and signal abort all
- * fail closed (`decision: 'deny'`).
+ * screen coordinate. Explicit Cancel click, Escape, timeout, voice cancellation,
+ * and signal abort fail closed (`decision: 'deny'`), whereas window focus loss
+ * (`blur`) is ignored so clicking elsewhere never falsely denies an active prompt.
  */
 export class InPlaceConfirmCoordinator {
   private active?: PendingConfirm;
@@ -427,8 +437,12 @@ export class InPlaceConfirmCoordinator {
     });
   }
 
-  /** Resolve the active confirmation card from UI click, Tab confirm, Escape, or blur. */
+  /**
+   * Resolve the active confirmation card from UI click, Tab confirm, Escape, or timeout.
+   * Window focus loss (`blur`) is ignored and leaves the prompt pending.
+   */
   respond(requestId: string, decision: InPlaceConfirmDecision, method: InPlaceConfirmMethod): boolean {
+    if (method === 'blur') return false;
     if (!this.active || this.active.requestId !== requestId) return false;
     this.settle(requestId, method === 'timeout' ? this.active.timeoutDecision : decision, method);
     return true;
@@ -445,6 +459,7 @@ export class InPlaceConfirmCoordinator {
 
   /** Deny any active confirmation card for the given session (or all sessions). */
   cancelSession(sessionId?: string, method: InPlaceConfirmMethod = 'cancel'): boolean {
+    if (method === 'blur') return false;
     if (!this.active) return false;
     if (sessionId && this.active.sessionId !== sessionId) return false;
     this.settle(this.active.requestId, 'deny', method);

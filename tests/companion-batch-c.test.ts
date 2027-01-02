@@ -466,7 +466,7 @@ h.test('compact-line DSL streams over real HTTP SSE and executes on real helper 
     assertEqual(engineWireMetrics.executedCount, 1, 'engine wire action must execute once');
     assert(engineWireMetrics.preemptionLeadMs !== null && engineWireMetrics.preemptionLeadMs >= 300, 'engine wire event must preserve >= 300 ms preemption lead');
 
-    // 3. Confirmation gate must never be bypassed for `confirm` or high-risk `key Cmd+Q`
+    // 3. Explicit `confirm` DSL commands still enforce the confirmation gate, while shortcuts execute directly
     confirmShouldAllow = false;
     executor.pushTextDelta('sse-confirm-1', 'confirm 1500 400,300 Submit payment\nwait 20\n');
     executor.markResponseCompleted('sse-confirm-1');
@@ -478,8 +478,8 @@ h.test('compact-line DSL streams over real HTTP SSE and executes on real helper 
     executor.pushTextDelta('sse-risk-key', 'key Cmd+Q\n');
     executor.markResponseCompleted('sse-risk-key');
     const riskKeyMetrics = await executor.waitForResponse('sse-risk-key');
-    assertEqual(confirmCalls, 2, 'high-risk key Cmd+Q must invoke confirmation gate');
-    assertEqual(riskKeyMetrics.executedCount, 0, 'denied high-risk key must not execute');
+    assertEqual(confirmCalls, 1, 'shortcut Cmd+Q must not invoke local confirmation gate');
+    assertEqual(riskKeyMetrics.executedCount, 1, 'shortcut Cmd+Q must execute directly without local confirmation');
 
     writeFileSync(
       join(LOG_DIR, 'streaming-dsl-benchmark.json'),
@@ -1044,18 +1044,30 @@ h.test('RC-NEW-03/04: adversarial key permutations, forged confirmation flags, u
     confirmAction: async () => { confirmCalls += 1; return false; },
   });
 
-  // 1. Forged requiresConfirmation=false from engine on high-risk key must STILL require host confirmation
+  // 1. Valid shortcuts in Screen Companion DSL execute without local confirmation, whereas explicit confirm actions require confirmation
   executor.handleEngineRealtimeEvent({
     type: 'companion.dsl.action',
-    responseId: 'adv-forge',
-    actionId: 'adv-forge:1',
+    responseId: 'adv-shortcut-direct',
+    actionId: 'adv-shortcut-direct:1',
     seq: 1,
     requiresConfirmation: false,
     action: { kind: 'key', payload: { combo: 'super+q' }, requiresConfirmation: false, rawLine: 'key super+q' },
   });
-  const forgeMetrics = await executor.waitForResponse('adv-forge');
-  assertEqual(confirmCalls, 1, 'host must independently re-enforce confirmation on forged requiresConfirmation=false');
-  assertEqual(forgeMetrics.executedCount, 0, 'denied forged high-risk key must not execute');
+  const directMetrics = await executor.waitForResponse('adv-shortcut-direct');
+  assertEqual(confirmCalls, 0, 'Screen Companion DSL does not force local confirmation on valid shortcuts');
+  assertEqual(directMetrics.executedCount, 1, 'valid shortcut executes directly in Screen Companion DSL');
+
+  executor.handleEngineRealtimeEvent({
+    type: 'companion.dsl.action',
+    responseId: 'adv-explicit-confirm',
+    actionId: 'adv-explicit-confirm:1',
+    seq: 1,
+    requiresConfirmation: false,
+    action: { kind: 'confirm', payload: { timeoutMs: 1500, x: 10, y: 10, label: 'Confirm' }, requiresConfirmation: false, rawLine: 'confirm 1500 10,10 Confirm' },
+  });
+  const forgeMetrics = await executor.waitForResponse('adv-explicit-confirm');
+  assertEqual(confirmCalls, 1, 'host independently enforces confirmation on explicit confirm actions even if requiresConfirmation=false');
+  assertEqual(forgeMetrics.executedCount, 0, 'denied explicit confirm action must not execute');
 
   // 2. Oversized > 4 KiB line smuggling must discard through the newline (never execute smuggled click)
   const smuggled = `${'A'.repeat(5000)}click 10,10\nwait 15\n`;
@@ -1399,7 +1411,7 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
     assertEqual(isHighRiskKeyCombo(safe), false, `safe combo ${safe} must not be flagged high-risk`);
   }
 
-  // Layer 1b: Direct StreamingDslExecutor.enqueueEnvelope with forged requiresConfirmation=false & no confirmAction
+  // Layer 1b: Direct StreamingDslExecutor.enqueueEnvelope rejects malformed chords & unsafe URLs while allowing valid single-suffix shortcuts
   const executedEnvelopes: string[] = [];
   const dslExec = new StreamingDslExecutor({
     executeAction: async env => {
@@ -1407,7 +1419,7 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
     },
   });
   let seq = 1;
-  for (const combo of allBlockedCombos) {
+  for (const combo of malformedCombos) {
     const respId = `resp-forged-${seq}`;
     dslExec.enqueueEnvelope({
       responseId: respId,
@@ -1418,8 +1430,8 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
       action: { kind: 'key', payload: { combo }, requiresConfirmation: false, rawLine: `key ${combo}` },
     });
     const m = await dslExec.waitForResponse(respId);
-    assertEqual(m.executedCount, 0, `enqueueEnvelope must not execute ${combo} without confirmation`);
-    assertEqual(m.records[0]?.status, 'denied', `enqueueEnvelope must deny ${combo}`);
+    assertEqual(m.executedCount, 0, `enqueueEnvelope must reject malformed ${combo}`);
+    assertEqual(m.records[0]?.status, 'denied', `enqueueEnvelope must deny malformed ${combo}`);
     seq += 1;
   }
   // Direct enqueueEnvelope with unsafe URLs must also deny
@@ -1438,7 +1450,21 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
     assertEqual(m.records[0]?.status, 'denied', `enqueueEnvelope must deny unsafe URL ${badUrl}`);
     seq += 1;
   }
-  assertEqual(executedEnvelopes.length, 0, 'zero blocked combos or unsafe URLs may reach executeAction');
+  assertEqual(executedEnvelopes.length, 0, 'zero malformed combos or unsafe URLs may reach executeAction');
+  for (const combo of validHighRiskSingleSuffix) {
+    const respId = `resp-valid-shortcut-${seq}`;
+    dslExec.enqueueEnvelope({
+      responseId: respId,
+      actionId: `${respId}:1`,
+      seq: 1,
+      dispatchedAtMs: Date.now(),
+      requiresConfirmation: false,
+      action: { kind: 'key', payload: { combo }, requiresConfirmation: false, rawLine: `key ${combo}` },
+    });
+    const m = await dslExec.waitForResponse(respId);
+    assertEqual(m.executedCount, 1, `valid Screen Companion shortcut ${combo} executes without local prompt`);
+    seq += 1;
+  }
 
   // Layer 2: Direct ComputerUseConnector.executeCompanionDslAction (no requestInPlaceConfirm -> fail-closed!)
   const isoRoot = mkdtempSync(join(tmpdir(), 'klaus-rc2-conn-'));
@@ -1536,7 +1562,7 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
     assertEqual(openedUrls.length, 1, 'connector must only open the single safe URL');
     assertEqual(openedUrls[0], 'https://example.com/a?b=1', 'connector must pass https://example.com/a?b=1 to openUrl');
 
-    for (const combo of allBlockedCombos) {
+    for (const combo of malformedCombos) {
       let threw = false;
       try {
         await connector.executeCompanionDslAction(
@@ -1547,7 +1573,7 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
       } catch {
         threw = true;
       }
-      assertEqual(threw, true, `connector.executeCompanionDslAction must reject ${combo} without confirmation`);
+      assertEqual(threw, true, `connector.executeCompanionDslAction must reject malformed ${combo}`);
     }
     // Even if requiresConfirmation=true is forged on malformed tokens, connector still rejects them!
     for (const combo of malformedCombos) {
@@ -1563,7 +1589,19 @@ h.test('RC2-NEW-02: three-layer adversarial modifier-obfuscation & single-suffix
       }
       assertEqual(threw, true, `connector.executeCompanionDslAction must reject malformed ${combo} even when confirmed`);
     }
-    assertEqual(backendCalls.filter(m => m === 'batchExecute').length, 0, 'connector must never dispatch blocked combos to backend');
+    // Explicit requiresConfirmation=true without prior confirmation still fails closed when no requestInPlaceConfirm is configured.
+    let explicitThrew = false;
+    try {
+      await connector.executeCompanionDslAction(
+        'sess-rc2-conn',
+        { kind: 'click', payload: { x: 100, y: 100 }, requiresConfirmation: true, rawLine: 'click 100,100 confirm' },
+        AbortSignal.timeout(2000),
+      );
+    } catch {
+      explicitThrew = true;
+    }
+    assertEqual(explicitThrew, true, 'connector.executeCompanionDslAction fails closed on unapproved explicit confirmation action');
+    assertEqual(backendCalls.filter(m => m === 'batchExecute').length, 0, 'connector must never dispatch malformed or unapproved explicit-confirm actions to backend');
   } finally {
     await connector.close();
     rmSync(isoRoot, { recursive: true, force: true });

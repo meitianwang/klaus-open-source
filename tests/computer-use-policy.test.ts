@@ -574,6 +574,29 @@ h.test('an unreadable organization policy fails closed until repaired', async ()
   strict.equal(f.service.get().managedDisabled, false);
 });
 
+h.test('Screen Companion disables default quota auto-pause until manually configured in Computer Use settings', async () => {
+  const f = fixture({}, false);
+  strict.equal(f.service.quotaGuardSnapshot().quotaGuardEnabled, true, 'ordinary Computer Use keeps default quota protection');
+  strict.equal(
+    f.service.quotaGuardSnapshot({ companionSession: true }).quotaGuardEnabled,
+    false,
+    'Screen Companion disables default 50% / 30m quota pause when unconfigured',
+  );
+
+  await f.service.setQuotaGuard({ pausePercent: 70, sessionBudgetMinutes: 45 });
+  const configuredCompanion = f.service.quotaGuardSnapshot({ companionSession: true });
+  strict.equal(configuredCompanion.quotaGuardEnabled, true, 'manual threshold adjustment enables quota guard for Screen Companion');
+  strict.equal(configuredCompanion.quotaPausePercent, 70);
+  strict.equal(configuredCompanion.sessionBudgetMinutes, 45);
+
+  await f.service.setQuotaGuard({ enabled: false });
+  strict.equal(f.service.quotaGuardSnapshot({ companionSession: true }).quotaGuardEnabled, false);
+  strict.equal(f.service.quotaGuardSnapshot().quotaGuardEnabled, false);
+
+  await f.service.setQuotaGuard({ enabled: true });
+  strict.equal(f.service.quotaGuardSnapshot({ companionSession: true }).quotaGuardEnabled, true);
+});
+
 h.test('friend task authorization cannot bypass an organization disable', () => {
   const snapshot: ManagedPolicySnapshot = { status: 'active', policy: { computerUseEnabled: false, computerHistoryEnabled: true, blockedApps: [] } };
   const f = fixture({ managedPolicy: () => snapshot, taskScope: () => ({ active: true, apps: ['bundle:com.apple.Notes'] }) });

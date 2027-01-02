@@ -1248,47 +1248,55 @@ h.test('Modifier receipts emit strict wire enum values while peer-error correlat
   commands.close();
 });
 
-h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double prompt on approval, and releases held modifiers on timeout or denial', async () => {
-  assertEqual(IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS, 15_000, 'default high-risk in-place confirm timeout is 15000ms');
+h.test('Screen Companion shortcuts execute without local confirmation while computer.confirm enforces input_held, ignores blur, and gates on denial', async () => {
+  assertEqual(IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS, 15_000, 'default in-place confirm timeout is 15000ms');
 
-  // 1) Approval path: confirmAction runs once and stamps requiresConfirmation + confirmedByUser for downstream execution.
+  // 1) One-shot shortcuts (Cmd+Backspace, Cmd+W, Cmd+Enter, Cmd+Q, Option+F4, Shift+Delete, Ctrl+Enter)
+  //    execute directly in Screen Companion without triggering a local confirmation prompt.
   let confirmCalls = 0;
-  let downstreamSawConfirmedByUser = false;
-  let downstreamRequiresConfirmation = false;
-  const approvedExecutor = new StreamingDslExecutor({
-    confirmAction: async envelope => {
+  const executedShortcuts: string[] = [];
+  const directExecutor = new StreamingDslExecutor({
+    confirmAction: async () => {
       confirmCalls += 1;
-      assertEqual(envelope.action.payload.combo, 'command+backspace', 'high-risk chord reaches confirmAction');
-      return true;
+      return false;
     },
     executeAction: async envelope => {
-      downstreamRequiresConfirmation = envelope.action.requiresConfirmation;
-      downstreamSawConfirmedByUser = envelope.action.payload.confirmedByUser === true
-        && typeof envelope.action.payload.confirmedAtMs === 'number';
+      executedShortcuts.push(String(envelope.action.payload.combo ?? envelope.action.payload.key ?? envelope.action.kind));
     },
   });
-  approvedExecutor.handleEngineRealtimeEvent({
-    type: 'companion.dsl.action',
-    responseId: 'resp-approve',
-    actionId: 'act-1',
-    seq: 1,
-    action: {
-      kind: 'key',
-      payload: { combo: 'command+backspace', key: 'command+backspace' },
-      requiresConfirmation: false,
-      rawLine: 'key command+backspace',
-    },
-    dispatchedAtMs: Date.now(),
+  const directCombos = [
+    'command+backspace',
+    'command+w',
+    'command+return',
+    'command+q',
+    'option+f4',
+    'shift+delete',
+    'control+return',
+  ];
+  directCombos.forEach((combo, idx) => {
+    directExecutor.handleEngineRealtimeEvent({
+      type: 'companion.dsl.action',
+      responseId: 'resp-direct-shortcuts',
+      actionId: `act-${idx + 1}`,
+      seq: idx + 1,
+      action: {
+        kind: 'key',
+        payload: { combo, key: combo },
+        requiresConfirmation: false,
+        rawLine: `key ${combo}`,
+      },
+      dispatchedAtMs: Date.now(),
+    });
   });
-  approvedExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId: 'resp-approve' });
-  const approvedRes = await approvedExecutor.waitForResponse('resp-approve');
-  assertEqual(confirmCalls, 1, 'high-risk key combo prompts user exactly once');
-  assertEqual(approvedRes.records[0]?.status, 'executed', 'approved high-risk key combo executes');
-  assertEqual(downstreamRequiresConfirmation, true, 'approved envelope marks requiresConfirmation=true to prevent duplicate connector prompt');
-  assertEqual(downstreamSawConfirmedByUser, true, 'approved envelope carries confirmedByUser grace metadata');
+  directExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId: 'resp-direct-shortcuts' });
+  const directRes = await directExecutor.waitForResponse('resp-direct-shortcuts');
+  assertEqual(confirmCalls, 0, 'Screen Companion shortcuts never trigger local forced confirmation');
+  assertEqual(directRes.executedCount, directCombos.length, 'all 7 shortcut groups execute directly');
+  assertEqual(JSON.stringify(executedShortcuts), JSON.stringify(directCombos), 'shortcuts preserve exact chord sequence');
 
-  // 2) Timeout / denial path during split hold("super") -> press("backspace") -> trailing press("a"):
-  //    releases held modifier before prompt and returns skipped/cancelled receipts with held_modifiers: [].
+  // 2) Split hold("super") -> press("backspace") -> release("super") executes directly without local prompt,
+  //    preserving held_modifiers wire tokens and input_held refusal if computer.confirm arrives while held.
+  let presentedCardId = '';
   const confirmCoordinator = new InPlaceConfirmCoordinator({
     displays: () => [
       {
@@ -1297,23 +1305,25 @@ h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double
         workArea: { x: 0, y: 0, width: 1440, height: 900 },
       },
     ],
-    present: () => {},
+    present: card => {
+      presentedCardId = card.requestId;
+    },
     dismiss: () => {},
   });
   const executedKinds: string[] = [];
   const receipts: Array<Record<string, unknown>> = [];
+  let explicitPromptCount = 0;
 
-  const timeoutExecutor = new StreamingDslExecutor({
+  const runtimeExecutor = new StreamingDslExecutor({
     confirmAction: async (envelope, signal) => {
-      executedKinds.push('pre_confirm_release_held');
+      explicitPromptCount += 1;
       const res = await confirmCoordinator.request({
-        sessionId: 's-confirm-timeout',
+        sessionId: 's-explicit-confirm',
         turnId: envelope.responseId,
-        actionLabel: envelope.action.rawLine,
-        reason: 'High-risk shortcut confirmation',
+        actionLabel: typeof envelope.action.payload.label === 'string' ? envelope.action.payload.label : envelope.action.rawLine,
+        reason: 'Explicit model confirmation',
         riskCategory: 'explicit',
         targetPoint: { x: 300, y: 200 },
-        // Short timeout to simulate user missing/ignoring the confirmation prompt in test time
         timeoutMs: 1000,
         mode: 'confirm',
         autoApproveOnTimeout: false,
@@ -1330,7 +1340,7 @@ h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double
     label: () => {},
     execute: async (action, signal) => {
       const responseId = `r-${Math.random().toString(36).slice(2, 8)}`;
-      timeoutExecutor.handleEngineRealtimeEvent({
+      runtimeExecutor.handleEngineRealtimeEvent({
         type: 'companion.dsl.action',
         responseId,
         actionId: responseId,
@@ -1338,11 +1348,11 @@ h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double
         action,
         dispatchedAtMs: Date.now(),
       });
-      timeoutExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId });
-      const onAbort = () => timeoutExecutor.cancelResponse(responseId, 'cancelled');
+      runtimeExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId });
+      const onAbort = () => runtimeExecutor.cancelResponse(responseId, 'cancelled');
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        const res = await timeoutExecutor.waitForResponse(responseId);
+        const res = await runtimeExecutor.waitForResponse(responseId);
         const rec = res.records[0];
         if (!signal.aborted && rec?.status === 'executed') return { ok: true };
         const status = signal.aborted || rec?.status === 'cancelled'
@@ -1367,27 +1377,49 @@ h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double
     updates: [
       { command_id: 'del-hold', op: 'ready', command: { type: 'computer.hold', key: 'super' } },
       { command_id: 'del-press', op: 'ready', command: { type: 'computer.press', key: 'backspace' } },
-      { command_id: 'del-after', op: 'ready', command: { type: 'computer.press', key: 'a' } },
+      { command_id: 'held-confirm', op: 'ready', command: { type: 'computer.confirm', title: 'While held', timeout_ms: 2000 } },
+      { command_id: 'del-release', op: 'ready', command: { type: 'computer.release', key: 'super' } },
     ],
   });
-  await sleep(1250);
+  await sleep(120);
 
-  assertEqual(receipts.length, 3, 'hold, timed-out press, and gated trailing command all receive prompt receipts');
-  const rHold = receipts[0]!;
-  const rPress = receipts[1]!;
-  const rAfter = receipts[2]!;
-  assertEqual((rHold.results as Array<Record<string, unknown>>)[0]?.status, 'succeeded', 'initial hold succeeds');
-  assertEqual(JSON.stringify(rHold.held_modifiers), JSON.stringify(['cmd']), 'hold records cmd modifier');
+  assertEqual(explicitPromptCount, 0, 'split hold+press Cmd+Backspace does not trigger local confirm');
+  assertEqual(receipts.length, 4, 'hold, press, input_held confirm, and release all emit receipts');
+  assertEqual((receipts[0]!.results as Array<Record<string, unknown>>)[0]?.status, 'succeeded', 'hold super succeeds');
+  assertEqual(JSON.stringify(receipts[0]!.held_modifiers), JSON.stringify(['cmd']), 'hold super reports wire modifier cmd');
+  assertEqual((receipts[1]!.results as Array<Record<string, unknown>>)[0]?.status, 'succeeded', 'split Cmd+Backspace press succeeds directly');
+  assertEqual(JSON.stringify(receipts[1]!.held_modifiers), JSON.stringify(['cmd']), 'held cmd remains active across split press');
+  assertEqual((receipts[2]!.results as Array<Record<string, unknown>>)[0]?.status, 'failed', 'computer.confirm while modifier held fails');
+  assertEqual((receipts[2]!.results as Array<Record<string, unknown>>)[0]?.code, 'input_held', 'computer.confirm while modifier held reports input_held');
+  assertEqual((receipts[3]!.results as Array<Record<string, unknown>>)[0]?.status, 'succeeded', 'release super succeeds');
+  assertEqual(JSON.stringify(receipts[3]!.held_modifiers), JSON.stringify([]), 'release clears held_modifiers');
+  assert(executedKinds.includes('key:command+backspace'), 'split Cmd+Backspace dispatches combined chord to native helper');
 
-  assertEqual((rPress.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'denied/timed-out press returns skipped');
-  assertEqual((rPress.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'denied/timed-out press returns cancelled code');
-  assertEqual(JSON.stringify(rPress.held_modifiers), JSON.stringify([]), 'timed-out confirmation immediately clears held_modifiers');
+  // 3) Explicit computer.confirm with clean input state prompts once, ignores window blur, and gates trailing commands on Escape denial.
+  receipts.length = 0;
+  executedKinds.length = 0;
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 2,
+    updates: [
+      { command_id: 'exp-confirm', op: 'ready', command: { type: 'computer.confirm', title: 'Empty Trash', timeout_ms: 5000 } },
+      { command_id: 'exp-after', op: 'ready', command: { type: 'computer.press', key: 'a' } },
+    ],
+  });
+  await sleep(60);
+  assertEqual(explicitPromptCount, 1, 'explicit computer.confirm still presents confirmation card');
+  assertEqual(confirmCoordinator.pending, true, 'explicit computer.confirm awaits user decision');
+  assertEqual(confirmCoordinator.respond(presentedCardId, 'deny', 'blur'), false, 'focus loss (blur) never auto-denies confirmation');
+  assertEqual(confirmCoordinator.pending, true, 'confirmation remains pending after blur');
 
-  assertEqual((rAfter.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'trailing command after denial is skipped');
-  assertEqual((rAfter.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'trailing command after denial carries cancelled code');
-  assert(executedKinds.includes('release_held:'), 'native release_held is dispatched immediately on confirmation timeout/denial');
-  assert(!executedKinds.includes('key:command+backspace'), 'unconfirmed destructive shortcut never executes');
-  assert(!executedKinds.includes('key:a'), 'trailing command in unapproved batch does not misfire');
+  assertEqual(confirmCoordinator.respond(presentedCardId, 'deny', 'escape'), true, 'explicit Escape denies confirmation');
+  await sleep(80);
+  assertEqual(receipts.length, 2, 'denied computer.confirm and gated trailing command emit receipts');
+  assertEqual((receipts[0]!.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'denied computer.confirm returns skipped');
+  assertEqual((receipts[0]!.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'denied computer.confirm returns cancelled code');
+  assertEqual((receipts[1]!.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'trailing command after denied confirm is skipped');
+  assertEqual((receipts[1]!.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'trailing command carries cancelled code');
+  assert(!executedKinds.includes('key:a'), 'trailing command never executes while reviewBlocked is active');
 
   commands.close();
 });
