@@ -355,10 +355,18 @@ export class EngineSettings {
       const current = object((await this.providers())[id]);
       if (!Object.hasOwn(payload, 'realtime') && current.realtime !== undefined) entry.realtime = current.realtime;
       if (!Object.hasOwn(payload, 'useProxy') && typeof current.useProxy === 'boolean') entry.useProxy = current.useProxy;
+      if (!Object.hasOwn(payload, 'workspaceId') && typeof current.workspaceId === 'string' && current.workspaceId.trim()) {
+        entry.workspaceId = current.workspaceId.trim();
+      }
+      const apiKey = string(payload.apiKey).trim();
+      if (apiKey) {
+        if (/^sk-sp-/i.test(apiKey)) entry.apiKeyPrefix = 'sk-sp-';
+      } else if (payload.clearApiKey !== true && current.apiKeyPrefix === 'sk-sp-') {
+        entry.apiKeyPrefix = 'sk-sp-';
+      }
       const previousCapabilities = object(current.capabilities), suppliedCapabilities = object(payload.capabilities), capabilities = object(entry.capabilities);
       for (const key of MODEL_METADATA_KEYS) if (!Object.hasOwn(suppliedCapabilities, key) && Object.hasOwn(previousCapabilities, key)) capabilities[key] = previousCapabilities[key]!;
       await this.request('config/batchWrite', { edits: [edit(modelProviderPath(id), entry)] });
-      const apiKey = string(payload.apiKey).trim();
       if (apiKey) await this.request('model/credential/write', { id, apiKey });
       else if (payload.clearApiKey === true) {
         if (!allowsEmptyApiKeyForCustomEndpoint(string(entry.provider), string(entry.baseUrl))) {
@@ -395,6 +403,16 @@ export function modelEntry(payload: JsonObject): JsonObject {
   };
   if (typeof payload.baseUrl === 'string') entry.baseUrl = payload.baseUrl;
   if (typeof payload.useProxy === 'boolean') entry.useProxy = payload.useProxy;
+  if (typeof payload.workspaceId === 'string') {
+    const trimmedWorkspaceId = payload.workspaceId.trim();
+    if (
+      trimmedWorkspaceId
+      && trimmedWorkspaceId.toLowerCase() !== 'token-plan'
+      && /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/.test(trimmedWorkspaceId)
+    ) {
+      entry.workspaceId = trimmedWorkspaceId;
+    }
+  }
   if (payload.realtime !== undefined && payload.realtime !== null) {
     const realtime = object(payload.realtime), keys = ['model', 'voice', 'transcriptionModel', 'protocol'];
     if (string(payload.provider) !== 'openai' || !string(realtime.model).trim() || !string(realtime.transcriptionModel).trim() || Object.keys(realtime).some(key => !keys.includes(key))
@@ -460,6 +478,8 @@ export function modelRow(id: string, entry: JsonObject): JsonObject {
   };
   if (typeof entry.baseUrl === 'string') row.baseUrl = entry.baseUrl;
   if (typeof entry.useProxy === 'boolean') row.useProxy = entry.useProxy;
+  if (typeof entry.workspaceId === 'string' && entry.workspaceId.trim()) row.workspaceId = entry.workspaceId.trim();
+  if (entry.apiKeyPrefix === 'sk-sp-') row.apiKeyPrefix = 'sk-sp-';
   if (entry.realtime !== undefined) row.realtime = entry.realtime;
   if (entry.openaiApi === 'responses' || entry.openaiApi === 'chat') row.openaiApi = entry.openaiApi;
   if (entry.authScheme === 'bearer') row.authScheme = 'bearer';

@@ -138,6 +138,30 @@ function presetRegionOf(provider: string | undefined, baseUrl: string | undefine
   return (regions.find(item => item.baseUrl === (baseUrl || '')) || regions[0]).value
 }
 
+export function supportsDashScopeWorkspaceIdField(
+  baseUrl?: string | null,
+  existingWorkspaceId?: string | null,
+): boolean {
+  if (typeof existingWorkspaceId === 'string' && existingWorkspaceId.trim().length > 0) {
+    return true
+  }
+  if (typeof baseUrl !== 'string' || !baseUrl.trim()) return false
+  try {
+    const parsed = new URL(baseUrl.trim())
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'wss:') return false
+    const host = parsed.hostname.toLowerCase()
+    const path = parsed.pathname.toLowerCase()
+    if (host.startsWith('token-plan.') || path.includes('/coding-plan')) return false
+    return (
+      host === 'dashscope.aliyuncs.com'
+      || host === 'dashscope-intl.aliyuncs.com'
+      || host.endsWith('.maas.aliyuncs.com')
+    )
+  } catch {
+    return false
+  }
+}
+
 // Add/edit 二合一：editing=null 是 add，带 model 是 edit（后端 upsert 支持带 id 更新）。
 // `embedded` hosts the form inside the unified add dialog, which owns the
 // overlay and head; the form then contributes only its body and foot.
@@ -152,6 +176,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
   const modelRef = useRef<HTMLInputElement>(null)
   const apiKeyRef = useRef<HTMLInputElement>(null)
   const baseUrlRef = useRef<HTMLInputElement>(null)
+  const workspaceIdRef = useRef<HTMLInputElement>(null)
   const tokensRef = useRef<HTMLInputElement>(null)
   // 上下文窗口走档位下拉：厂商公布的窗口就那几个固定值，让用户背数字没有意义。
   // 档位是 state 因为它决定「自定义」数字输入行的显隐；入库值仍是 maxContextTokens。
@@ -199,6 +224,8 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
     const openaiApi = provider === 'openai' ? (openaiApiRef.current || 'chat') : undefined
     // authScheme 只对 Anthropic wire 有意义；其他端点清掉避免切换后残留。
     const authScheme = provider === 'anthropic' && authSchemeRef.current === 'bearer' ? 'bearer' : undefined
+    const showWorkspaceField = supportsDashScopeWorkspaceIdField(currentBaseUrl, existing?.workspaceId)
+    const workspaceId = showWorkspaceField ? (workspaceIdRef.current?.value?.trim() ?? '') : ''
     setSaving(true)
     setSaveError('')
     try {
@@ -209,6 +236,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
         model: modelRef.current?.value?.trim() || 'claude-sonnet-4-20250514',
         apiKey: apiKeyRef.current?.value?.trim() || undefined,
         baseUrl: baseUrlRef.current?.value?.trim() || undefined,
+        workspaceId,
         openaiApi,
         authScheme,
         maxContextTokens: contextTier === CONTEXT_TIER_CUSTOM
@@ -282,6 +310,7 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
 
   const regions = MODEL_FORM_PROVIDER_PRESETS[provider]?.regions
   const optionalLocalApiKey = allowsEmptyApiKeyForCustomEndpoint(provider, baseUrlValue)
+  const showWorkspaceId = supportsDashScopeWorkspaceIdField(baseUrlValue, existing?.workspaceId)
 
   const formBody = (
     <>
@@ -368,6 +397,18 @@ export function ModelFormModal({ existing, onClose, onSaved, embedded }: { exist
                 }}
               />
             </div>
+            {showWorkspaceId ? (
+              <div className="form-row">
+                <label>{t('model_field_workspace_id')}</label>
+                <input
+                  id="mf-workspace-id"
+                  placeholder={t('model_field_workspace_id_placeholder')}
+                  defaultValue={existing?.workspaceId ?? ''}
+                  ref={workspaceIdRef}
+                />
+                <div className="card-meta">{t('model_field_workspace_id_hint')}</div>
+              </div>
+            ) : null}
             <div className="form-row" id="mf-network-row">
               <div className={proxyStyles['inline-model-network']}>
                 <label>{t('model_field_network')}</label>
