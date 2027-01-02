@@ -43,8 +43,8 @@ export class MediaGenerationError extends Error {
 }
 
 export class MediaGenerationTimeout extends MediaGenerationError {
-  constructor() {
-    super('Media generation timed out. An accepted remote job may still finish.', { stage: 'generation', code: 'GENERATION_TIMEOUT' });
+  constructor(message = 'Media generation timed out. An accepted remote job may still finish.') {
+    super(message, { stage: 'generation', code: 'GENERATION_TIMEOUT' });
   }
 }
 

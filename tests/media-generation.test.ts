@@ -1052,4 +1052,235 @@ h.test('SSH workspace conversations publish all four media tools to the local sc
   }
 });
 
+h.test('a failed image or video generation trips a per-turn circuit breaker without blocking later user turns', async () => {
+  let baseUrl = '';
+  let imageCalls = 0;
+  const f = await mediaFixture({
+    respond: (request, response) => {
+      if (request.path === '/v1/t2a_v2') {
+        response.end(JSON.stringify({ data: { audio: mp3.toString('hex') }, base_resp: { status_code: 0 } }));
+        return;
+      }
+      imageCalls++;
+      if (imageCalls === 1) {
+        response.writeHead(502, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'upstream unavailable' } }));
+        return;
+      }
+      response.end(JSON.stringify({ data: [{ b64_json: png.toString('base64') }] }));
+    },
+    deps: { minimax: { credential: async () => ({ apiKey: 'fixture-subscription-key', baseUrl, region: 'cn' }) } },
+  });
+  try {
+    baseUrl = f.origin;
+    f.select('minimax');
+    f.selectAudio('minimax');
+
+    const turnOne = { ...f.context('custom', 'chat-a'), turnId: 'turn-1' };
+    const first = failure(await f.service.execute('generate_image', { prompt: 'First attempt' }, turnOne));
+    match(first, /502|failed|provider/i);
+    equal(imageCalls, 1);
+
+    const retrySameTurn = failure(await f.service.execute('generate_image', { prompt: 'Rewritten prompt retry' }, turnOne));
+    match(retrySameTurn, /already failed earlier in this turn/);
+    equal(imageCalls, 1, 'same-turn retry is blocked before touching the upstream endpoint');
+
+    const otherToolSameTurn = await f.service.execute('generate_audio', { text: 'Independent tool still works' }, turnOne);
+    equal(object(otherToolSameTurn).success, true, resultText(otherToolSameTurn));
+
+    const turnTwo = { ...f.context('custom', 'chat-a'), turnId: 'turn-2' };
+    const nextTurnResult = output(await f.service.execute('generate_image', { prompt: 'Next user message' }, turnTwo));
+    equal(object(nextTurnResult).success, true);
+    equal(imageCalls, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+h.test('timed-out MiniMax video retains an opaque task_id and retrieves completion without resubmitting', async () => {
+  const boundary = object((await generationVector()).conversationBoundary);
+  let baseUrl = '';
+  let submits = 0;
+  let polls = 0;
+  let downloads = 0;
+  let ready = false;
+  const f = await mediaFixture({
+    deps: {
+      providerOptions: { pollMs: 1, videoPolls: 2 },
+      minimax: { credential: async () => ({ apiKey: 'fixture-subscription-key', baseUrl, region: 'cn' }) },
+      fetch: async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname === '/v2/video_generation' && init?.method === 'POST') {
+          submits++;
+          return json({ task_id: 'remote-mm-job-42' });
+        }
+        if (parsed.pathname === '/v2/query/video_generation/remote-mm-job-42') {
+          polls++;
+          return json({
+            task: ready
+              ? { id: 'remote-mm-job-42', status: 'succeeded', content: { url: baseUrl + '/video.mp4' } }
+              : { id: 'remote-mm-job-42', status: 'running' },
+          });
+        }
+        if (parsed.pathname === '/video.mp4') {
+          downloads++;
+          return new Response(new Uint8Array(mp4));
+        }
+        return new Response('{}', { status: 404 });
+      },
+    },
+  });
+  try {
+    baseUrl = f.origin;
+    f.selectVideo('minimax');
+    const firstTurn = { ...f.context('custom', 'video-chat'), turnId: 'turn-submit' };
+    const timedOut = failure(await f.service.execute('generate_video', { prompt: 'Ocean waves at dusk', seconds: 5 }, firstTurn));
+    match(timedOut, /may still complete/);
+    const idMatch = /task_id:\s*(media-task-[A-Za-z0-9-]+)/.exec(timedOut);
+    ok(idMatch, `expected opaque task_id in timeout message: ${timedOut}`);
+    const taskId = idMatch[1]!;
+    equal(taskId.includes('remote-mm-job-42'), false, 'raw provider job id stays private');
+    for (const hidden of boundary.hiddenIdentities as string[]) {
+      equal(timedOut.toLowerCase().includes(hidden.toLowerCase()), false, hidden);
+    }
+    equal(submits, 1);
+    equal(f.generated.length, 0);
+
+    // Same-turn retry after timeout is blocked without another submission.
+    const sameTurnRetry = failure(await f.service.execute('generate_video', { prompt: 'Retry ocean waves' }, firstTurn));
+    match(sameTurnRetry, /already failed earlier in this turn/);
+    equal(submits, 1);
+
+    // Non-deletion session release (such as switching chat models) and disabling new video selection keep the pending task retrievable.
+    await f.service.releaseSession('video-chat');
+    f.selectVideo('none');
+
+    // Another conversation cannot claim this task_id, and generation modifiers cannot be mixed with task_id.
+    match(
+      failure(await f.service.execute('generate_video', { task_id: taskId }, { ...f.context('custom', 'other-chat'), turnId: 'turn-other' })),
+      /Unknown or expired media task_id/,
+    );
+    match(
+      failure(await f.service.execute('generate_video', { task_id: taskId, seconds: 6 }, { ...f.context('custom', 'video-chat'), turnId: 'turn-bad-args' })),
+      /Pass only task_id/,
+    );
+    equal(submits, 1);
+
+    // Once the remote task finishes, passing task_id retrieves and saves the video with zero duplicate POST submissions.
+    ready = true;
+    const pollsBeforeResume = polls;
+    const resumed = await f.service.execute('generate_video', { task_id: taskId }, { ...f.context('custom', 'video-chat'), turnId: 'turn-resume' });
+    equal(object(resumed).success, true, resultText(resumed));
+    equal(submits, 1, 'resuming by task_id never submits a second generation job');
+    equal(polls, pollsBeforeResume + 1);
+    equal(downloads, 1);
+    equal(f.generated.length, 1);
+    deepEqual(await readFile(f.generated[0]!.paths[0]!), mp4);
+
+    // Consumed task_id cannot be replayed.
+    match(
+      failure(await f.service.execute('generate_video', { task_id: taskId }, { ...f.context('custom', 'video-chat'), turnId: 'turn-replay' })),
+      /Unknown or expired media task_id/,
+    );
+    equal(submits, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+h.test('Bailian and Google Vertex video tasks resume via task_id without duplicate submissions', async () => {
+  // 1. Bailian async video task
+  let bailianOrigin = '';
+  let bailianSubmits = 0;
+  let bailianReady = false;
+  const bailianFixture = await mediaFixture({
+    deps: {
+      providerOptions: { pollMs: 1, videoPolls: 1 },
+      bailian: { credential: async () => ({ apiKey: 'fixture-plan-key', baseUrl: bailianOrigin, region: 'cn' }) },
+      fetch: async (url, init) => {
+        const parsed = new URL(String(url));
+        if (parsed.pathname.endsWith('/video-synthesis') && init?.method === 'POST') {
+          bailianSubmits++;
+          return json({ output: { task_id: 'bailian-job-99', task_status: 'PENDING' } });
+        }
+        if (parsed.pathname === '/api/v1/tasks/bailian-job-99') {
+          return json({
+            output: bailianReady
+              ? { task_id: 'bailian-job-99', task_status: 'SUCCEEDED', video_url: bailianOrigin + '/bailian.mp4' }
+              : { task_id: 'bailian-job-99', task_status: 'RUNNING' },
+          });
+        }
+        if (parsed.pathname === '/bailian.mp4') return new Response(new Uint8Array(mp4));
+        return new Response('{}', { status: 404 });
+      },
+    },
+  });
+  try {
+    bailianOrigin = bailianFixture.origin;
+    bailianFixture.selectVideo('bailian');
+    const first = failure(await bailianFixture.service.execute('generate_video', { prompt: 'Mountain clouds' }, { ...bailianFixture.context('custom', 'bl-chat'), turnId: 't1' }));
+    const idMatch = /task_id:\s*(media-task-[A-Za-z0-9-]+)/.exec(first);
+    ok(idMatch, first);
+    equal(bailianSubmits, 1);
+
+    bailianReady = true;
+    const resumed = await bailianFixture.service.execute('generate_video', { task_id: idMatch[1]!, prompt: 'Optional echoed prompt' }, { ...bailianFixture.context('custom', 'bl-chat'), turnId: 't2' });
+    equal(object(resumed).success, true, resultText(resumed));
+    equal(bailianSubmits, 1);
+    equal(bailianFixture.generated.length, 1);
+  } finally {
+    await bailianFixture.close();
+  }
+
+  // 2. Google Vertex Veo long-running operation
+  const operation = 'projects/123456789/locations/us-central1/publishers/google/models/veo-3.1-generate-001/operations/op-77';
+  let veoSubmits = 0;
+  let veoPolls = 0;
+  let veoReady = false;
+  const googleFixture = await mediaFixture({
+    deps: {
+      providerOptions: { pollMs: 1, videoPolls: 1 },
+      google: {
+        models: async () => [{ id: 'bound', provider: 'vertex' }],
+        credential: async () => 'fixture-vertex-key',
+        fetch: async url => {
+          if (url.endsWith(':predictLongRunning')) {
+            veoSubmits++;
+            return Response.json({ name: operation });
+          }
+          if (url.endsWith(':fetchPredictOperation')) {
+            veoPolls++;
+            return Response.json(veoReady ? { done: true, response: { videos: [{ bytesBase64Encoded: mp4.toString('base64') }] } } : { done: false });
+          }
+          return new Response('{}', { status: 404 });
+        },
+      },
+    },
+  });
+  try {
+    googleFixture.selectVideo('vertex');
+    googleFixture.features.setMedia('video', { source: 'vertex', model: 'veo-3.1-generate-001', credentialId: 'bound', projectId: 'demo-project' });
+    const first = failure(await googleFixture.service.execute('generate_video', { prompt: 'Sunrise over lake', seconds: 8 }, { ...googleFixture.context('custom', 'veo-chat'), turnId: 'v1' }));
+    const idMatch = /task_id:\s*(media-task-[A-Za-z0-9-]+)/.exec(first);
+    ok(idMatch, first);
+    const taskId = idMatch[1]!;
+    equal(veoSubmits, 1);
+
+    // Polling while still running preserves the same task_id without resubmitting.
+    const stillRunning = failure(await googleFixture.service.execute('generate_video', { task_id: taskId }, { ...googleFixture.context('custom', 'veo-chat'), turnId: 'v2' }));
+    ok(stillRunning.includes(taskId), stillRunning);
+    equal(veoSubmits, 1);
+
+    veoReady = true;
+    const completed = await googleFixture.service.execute('generate_video', { task_id: taskId }, { ...googleFixture.context('custom', 'veo-chat'), turnId: 'v3' });
+    equal(object(completed).success, true, resultText(completed));
+    equal(veoSubmits, 1, ':predictLongRunning was called only once');
+    ok(veoPolls >= 3);
+    equal(googleFixture.generated.length, 1);
+    deepEqual(await readFile(googleFixture.generated[0]!.paths[0]!), mp4);
+  } finally {
+    await googleFixture.close();
+  }
+});
+
 void h.finish(join(__dirname, 'media-generation-results.json'), 'media-generation').then(code => { process.exitCode = code; });

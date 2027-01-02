@@ -1,4 +1,4 @@
-import { MediaGenerationError } from './errors';
+import { MediaGenerationError, MediaGenerationTimeout } from './errors';
 import { release } from 'node:os';
 import { CODEX_IMAGE_MODEL } from '../../../contracts/effective-media-models';
 import type { Json } from '../../ipc/contract';
@@ -12,6 +12,8 @@ export interface ProviderOptions {
   videoPolls?: number;
   /** The final outbound image model, after applying defaults. Never a chat model. */
   onImageRequest?(model?: string): void;
+  /** Invoked once an asynchronous provider returns an accepted remote job id before polling begins. */
+  onTaskAccepted?(remoteTaskId: string): void;
 }
 export function imageFile(bytes: Buffer): GeneratedFile {
   const mime = sniffMime(bytes), extensions: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
@@ -365,6 +367,14 @@ export class MediaProviders {
     if (status < 200 || status > 299) throw minimaxVideoFailure(status, created);
     const taskId = string(created.task_id);
     if (!taskId || taskId.length > 1024) throw new MediaGenerationError('The video provider returned no valid job id.');
+    this.options.onTaskAccepted?.(taskId);
+    return this.resumeMinimaxVideo(config, taskId, signal);
+  }
+  async resumeMinimaxVideo(config: JsonObject, taskId: string, signal: AbortSignal): Promise<{ file: GeneratedFile }> {
+    const base = endpoint(string(config.baseUrl), 'https://api.minimax.cn');
+    const apiKey = string(config.apiKey);
+    if (!apiKey) throw new MediaGenerationError('Video generation has no subscription credential. Check Settings.');
+    const headers: Record<string, string> = { Authorization: 'Bearer ' + apiKey };
     const task = await this.pollMinimaxTask(`${base}${MINIMAX_VIDEO_TASK_PATH}/${encodeURIComponent(taskId)}`, headers, signal);
     const url = string(object(task.content).url);
     if (!url) throw new MediaGenerationError('The video task finished without a download URL.');
@@ -400,7 +410,7 @@ export class MediaProviders {
       if (MINIMAX_VIDEO_FAILED_STATES.includes(state)) throw minimaxVideoFailure(undefined, task);
       // Anything unrecognised counts as still working until the budget runs out,
       // because abandoning an accepted task wastes allowance that is already spent.
-      if (i >= maximum) throw new MediaGenerationError('Video generation timed out; an accepted remote job may still complete at the provider.');
+      if (i >= maximum) throw new MediaGenerationTimeout('Video generation timed out; an accepted remote job may still complete at the provider.');
     }
   }
   /**
@@ -543,6 +553,14 @@ export class MediaProviders {
     if (status < 200 || status > 299) throw bailianVideoFailure(status, created);
     const taskId = string(object(created.output).task_id);
     if (!taskId || taskId.length > 1024) throw new MediaGenerationError('The video provider returned no valid job id.');
+    this.options.onTaskAccepted?.(taskId);
+    return this.resumeBailianVideo(config, taskId, signal);
+  }
+  async resumeBailianVideo(config: JsonObject, taskId: string, signal: AbortSignal): Promise<{ file: GeneratedFile }> {
+    const base = endpoint(string(config.baseUrl), 'https://dashscope.aliyuncs.com');
+    const apiKey = string(config.apiKey);
+    if (!apiKey) throw new MediaGenerationError('Video generation has no subscription credential. Check Settings.');
+    const headers: Record<string, string> = { Authorization: 'Bearer ' + apiKey };
     const output = await this.pollBailianTask(`${base}${BAILIAN_VIDEO_TASK_PATH}/${encodeURIComponent(taskId)}`, headers, signal);
     const url = string(output.video_url);
     if (!url) throw new MediaGenerationError('The video task finished without a download URL.');
@@ -564,7 +582,7 @@ export class MediaProviders {
       const state = string(output.task_status).toLowerCase();
       if (state === 'succeeded') return output;
       if (BAILIAN_VIDEO_FAILED_STATES.includes(state)) throw bailianVideoFailure(undefined, reply);
-      if (i >= maximum) throw new MediaGenerationError('Video generation timed out; an accepted remote job may still complete at the provider.');
+      if (i >= maximum) throw new MediaGenerationTimeout('Video generation timed out; an accepted remote job may still complete at the provider.');
     }
   }
   /**

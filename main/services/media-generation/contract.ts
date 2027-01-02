@@ -22,18 +22,20 @@ export const LIMITS = {
   pollMs: 5000, videoPolls: 120, transportRetries: 6,
 } as const;
 export const GENERATION_TOOL_SPECS: JsonObject[] = [
-  { type: 'function', name: 'generate_image', description: 'Generate an image from a text prompt, or edit existing images when source_images is given. Use when the user requests an image or image modification; generate directly without another confirmation unless required source images are missing. For edits, always include every required source as an absolute path in source_images. Inspect the images first when image viewing is available. If the current language model cannot view images, forward the reference paths to this tool directly; the image backend can receive references independently of the language model. Do not omit references or claim visual inspection in that case. If a required image is unavailable, ask the user to provide it. Omit source_images for a new image. Use this tool for image editing unless the user explicitly requests another method. Returns the image and the actual absolute path of the saved file; use that returned path when presenting it.',
+  { type: 'function', name: 'generate_image', description: 'Generate an image from a text prompt, or edit existing images when source_images is given. Use when the user requests an image or image modification; generate directly without another confirmation unless required source images are missing. For edits, always include every required source as an absolute path in source_images. Inspect the images first when image viewing is available. If the current language model cannot view images, forward the reference paths to this tool directly; the image backend can receive references independently of the language model. Do not omit references or claim visual inspection in that case. If a required image is unavailable, ask the user to provide it. Omit source_images for a new image. Use this tool for image editing unless the user explicitly requests another method. Returns the image and the actual absolute path of the saved file; use that returned path when presenting it. Do not retry a failed call in the same turn; report the failure to the user. Pass task_id only to retrieve a previously timed-out job in this chat.',
     inputSchema: { type: 'object', properties: {
       prompt: { type: 'string', minLength: 1, maxLength: 32000 },
       source_images: { type: 'array', maxItems: LIMITS.sourceCount, items: { type: 'string', maxLength: 4096 }, description: 'Absolute paths of source images. Omit for text-to-image. The tool validates reference limits before submission.' },
       size: { type: 'string', maxLength: 100, description: 'Optional output size such as 1024x1024 or 1536x1024.' },
-    }, required: ['prompt'], additionalProperties: false } },
-  { type: 'function', name: 'generate_video', description: 'Generate a short video from a text prompt, optionally using source_images when the selected backend supports reference images. Rendering takes minutes; waits for completion and returns the absolute path of the saved video.',
+      task_id: { type: 'string', minLength: 1, maxLength: 256, description: 'Opaque task_id returned by an earlier timed-out or interrupted request in this chat. Retrieves the existing job without submitting a new generation; omit source_images and size.' },
+    }, additionalProperties: false } },
+  { type: 'function', name: 'generate_video', description: 'Generate a short video from a text prompt, optionally using source_images when the selected backend supports reference images. Rendering takes minutes; waits for completion and returns the absolute path of the saved video. If waiting times out after a remote job is accepted, the response includes a task_id; call generate_video with that task_id later to retrieve the finished video without submitting a duplicate job. Do not retry a failed call in the same turn.',
     inputSchema: { type: 'object', properties: {
       prompt: { type: 'string', minLength: 1, maxLength: 32000 },
       source_images: { type: 'array', maxItems: LIMITS.sourceCount, items: { type: 'string', maxLength: 4096 }, description: 'Absolute reference image paths. The selected video backend must support references.' },
       seconds: { type: 'integer', minimum: 1, maximum: 60, description: 'Requested duration in seconds. The tool validates this against the active generation settings before submission; do not inspect routing settings or retry guessed values.' }, size: { type: 'string', maxLength: 100, description: 'Preferred output dimensions such as 1280x720 or 720x1280. The tool adapts dimensions to supported resolution and framing options automatically. Omit for the configured default; do not look up implementation-specific parameters.' },
-    }, required: ['prompt'], additionalProperties: false } },
+      task_id: { type: 'string', minLength: 1, maxLength: 256, description: 'Opaque task_id returned by an earlier timed-out or interrupted video request in this chat. Polls and downloads the existing remote job without submitting a new generation; omit source_images, seconds and size.' },
+    }, additionalProperties: false } },
   { type: 'function', name: 'generate_audio', description: 'Synthesize spoken text with the configured global speech backend and return the saved audio file path. For music, use generate_music.',
     inputSchema: { type: 'object', properties: {
       text: { type: 'string', minLength: 1, maxLength: 10000, description: 'The words to speak. Shorter limits apply on some backends.' },
@@ -54,7 +56,7 @@ export const GENERATION_TOOL_SPECS: JsonObject[] = [
  * image and video, spoken text for speech, or a music description for music.
  * Speech-only fields never reach the music route.
  */
-export function generationArguments(name: GenerationTool, input: Json): { prompt: string; paths: string[]; size?: string; seconds?: number; voice?: string; emotion?: string; speed?: number; lyrics?: string } {
+export function generationArguments(name: GenerationTool, input: Json): { prompt: string; paths: string[]; taskId?: string; size?: string; seconds?: number; voice?: string; emotion?: string; speed?: number; lyrics?: string } {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new MediaGenerationError('Generation requires an object.');
   if (name === 'generate_music') {
     if (Object.keys(input).some(key => !['prompt', 'lyrics'].includes(key))) throw new MediaGenerationError('Music accepts only a prompt and optional lyrics.');
@@ -70,8 +72,20 @@ export function generationArguments(name: GenerationTool, input: Json): { prompt
     if (input.speed !== undefined && (typeof input.speed !== 'number' || !Number.isFinite(input.speed) || input.speed < SPEECH_SPEED_RANGE.min || input.speed > SPEECH_SPEED_RANGE.max)) throw new MediaGenerationError(`Invalid speech rate; expected a multiplier between ${SPEECH_SPEED_RANGE.min} and ${SPEECH_SPEED_RANGE.max}.`);
     return { prompt: input.text.trim(), paths: [], ...(input.voice === undefined ? {} : { voice: (input.voice as string).trim() }), ...(input.emotion === undefined ? {} : { emotion: input.emotion as string }), ...(input.speed === undefined ? {} : { speed: input.speed as number }) };
   }
-  const allowed = ['prompt', 'source_images', 'size', ...(name === 'generate_video' ? ['seconds'] : [])];
+  const allowed = ['prompt', 'source_images', 'size', 'task_id', ...(name === 'generate_video' ? ['seconds'] : [])];
   if (Object.keys(input).some(key => !allowed.includes(key))) throw new MediaGenerationError('Unknown generation argument.');
+  if (input.task_id !== undefined) {
+    if (typeof input.task_id !== 'string' || !input.task_id.trim() || input.task_id.length > 256 || !/^[A-Za-z0-9._:-]+$/u.test(input.task_id.trim())) {
+      throw new MediaGenerationError('Invalid media task_id.');
+    }
+    if (input.source_images !== undefined || input.size !== undefined || input.seconds !== undefined) {
+      throw new MediaGenerationError('Pass only task_id when retrieving an existing media task; omit generation parameters.');
+    }
+    if (input.prompt !== undefined && (typeof input.prompt !== 'string' || input.prompt.length > 32000)) {
+      throw new MediaGenerationError('Invalid generation prompt.');
+    }
+    return { prompt: typeof input.prompt === 'string' ? input.prompt.trim() : '', paths: [], taskId: input.task_id.trim() };
+  }
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 32000) throw new MediaGenerationError('Generation requires a nonempty prompt of at most 32000 characters.');
   if (input.size !== undefined && (typeof input.size !== 'string' || !input.size.trim() || input.size.length > 100)) throw new MediaGenerationError('Invalid generation size.');
   if (input.seconds !== undefined && (typeof input.seconds !== 'number' || !Number.isInteger(input.seconds) || input.seconds < 1 || input.seconds > 60)) throw new MediaGenerationError('Video seconds must be a whole number between 1 and 60.');

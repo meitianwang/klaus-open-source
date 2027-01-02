@@ -1,13 +1,13 @@
 import { MediaGenerationError, mediaGenerationErrorText, MediaGenerationTimeout } from './errors';
 import { isGoogleMediaSource } from '../../../contracts/effective-media-models';
-import { generateGoogle, googleMediaConnection, type GoogleMediaAccess } from './google';
+import { generateGoogle, googleMediaConnection, resumeGoogleVideo, type GoogleMediaAccess } from './google';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, mkdir, open, realpath, rm } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import type { Json } from '../../ipc/contract';
 import { providerCapabilities } from '../../../contracts/provider-capabilities';
-import type { DynamicTools } from '../../sessions/dynamic-tools';
+import { inspectDynamicToolAbort, type DynamicTools } from '../../sessions/dynamic-tools';
 import { toolText } from '../cron-tools';
 import { AUTH_MODES } from '../model-sources';
 import type { ModelFeatureSettings } from '../model-features';
@@ -66,10 +66,37 @@ export interface MediaGenerationDeps {
 }
 interface Operation { sessionId: string; controller: AbortController; work: Promise<Json> }
 
+type RecoverableMediaTask =
+  | {
+      id: string;
+      sessionId: string;
+      tool: GenerationTool;
+      kind: 'video';
+      createdAt: number;
+      route: 'minimax' | 'bailian';
+      remoteTaskId: string;
+    }
+  | {
+      id: string;
+      sessionId: string;
+      tool: GenerationTool;
+      kind: 'video';
+      createdAt: number;
+      route: 'google-veo';
+      remoteTaskId: string;
+      googleConfig: JsonObject;
+    };
+
+const MAX_FAILED_TURN_ENTRIES = 512;
+const MAX_RECOVERABLE_TASKS = 256;
+const RECOVERABLE_TASK_TTL_MS = 24 * 60 * 60 * 1000;
+
 /** Each media kind runs on the global backend selected in default model settings,
  *  independently of the conversation's language source. */
 export class MediaGenerationService {
   private readonly operations = new Set<Operation>();
+  private readonly failedTurnTools = new Map<string, string>();
+  private readonly recoverableTasks = new Map<string, RecoverableMediaTask>();
   private readonly lifetime = new AbortController();
   private closing?: Promise<void>;
   constructor(private readonly deps: MediaGenerationDeps) {}
@@ -92,10 +119,36 @@ export class MediaGenerationService {
     const secrets: string[] = [];
     const trace = name === 'generate_image' ? new ImageTrace(this.deps.imageTrace) : undefined;
     const onImageRequest = (model?: string): void => trace?.start(context, model, secrets);
+    const turnId = context.turnId?.trim();
+    const turnKey = turnId ? `${context.sessionId}\0${turnId}\0${name}` : undefined;
+    let activeTaskId: string | undefined;
     try {
       current();
       if (!context.sessionId || !AUTH_MODES.some(source => source === context.source)) throw new MediaGenerationError('The conversation has no valid model source.');
+      const priorFailure = turnKey ? this.failedTurnTools.get(turnKey) : undefined;
+      if (priorFailure) {
+        return toolText(
+          `${name} already failed earlier in this turn (${priorFailure}). Do not retry ${name} in this turn; report the failure to the user and wait for their next message.`,
+          false,
+        );
+      }
       const kind: MediaKind = name === 'generate_image' ? 'image' : name === 'generate_video' ? 'video' : name === 'generate_music' ? 'music' : 'audio', args = generationArguments(name, raw);
+      const milliseconds = kind === 'image' ? this.deps.deadlines?.image ?? LIMITS.imageMs
+        : kind === 'video' ? this.deps.deadlines?.video ?? LIMITS.videoMs
+        : this.deps.deadlines?.audio ?? LIMITS.audioMs;
+      if (args.taskId) {
+        const entry = this.lookupRecoverableTask(args.taskId, context.sessionId, name);
+        activeTaskId = entry.id;
+        timer = setTimeout(() => deadline.abort(new MediaGenerationTimeout()), milliseconds);
+        const files = await this.resumeRecoverableTask(entry, combined, current, secrets);
+        current();
+        const published = await this.publish(files, kind, context.sessionId, current, paths => {
+          trace?.published(paths);
+          context.onPublished?.(paths);
+        });
+        this.recoverableTasks.delete(entry.id);
+        return published;
+      }
       // Every media kind reads its own global backend selection: which route runs is
       // a settings choice, independent of the conversation's language source.
       const selection = kind === 'image'
@@ -125,12 +178,33 @@ export class MediaGenerationService {
       // selection reads the stored endpoint row.
       let config: JsonObject = cursor || nativeSource || !googleSource && kind === 'image' && selection !== 'custom' && selection !== MINIMAX_MEDIA_SOURCE && selection !== BAILIAN_MEDIA_SOURCE ? {} : object(this.deps.features.getMedia(kind, { source: selection })); current();
       if (string(config.apiKey)) secrets.push(string(config.apiKey));
-      const milliseconds = kind === 'image' ? this.deps.deadlines?.image ?? LIMITS.imageMs
-        : kind === 'video' ? this.deps.deadlines?.video ?? LIMITS.videoMs
-        : this.deps.deadlines?.audio ?? LIMITS.audioMs;
       timer = setTimeout(() => deadline.abort(new MediaGenerationTimeout()), milliseconds);
+      const onTaskAccepted = (remoteTaskId: string): void => {
+        if (kind !== 'video' || !remoteTaskId) return;
+        const id = `media-task-${randomUUID()}`;
+        if (google && google.source === 'vertex') {
+          this.registerRecoverableTask({
+            id, sessionId: context.sessionId, tool: name, kind: 'video', createdAt: Date.now(),
+            route: 'google-veo', remoteTaskId,
+            googleConfig: { source: 'vertex', credentialId: string(config.credentialId), projectId: google.project, model: google.model },
+          });
+          activeTaskId = id;
+        } else if (string(config.provider) === 'bailian') {
+          this.registerRecoverableTask({
+            id, sessionId: context.sessionId, tool: name, kind: 'video', createdAt: Date.now(),
+            route: 'bailian', remoteTaskId,
+          });
+          activeTaskId = id;
+        } else if (string(config.provider) === MINIMAX_VIDEO_PROVIDER) {
+          this.registerRecoverableTask({
+            id, sessionId: context.sessionId, tool: name, kind: 'video', createdAt: Date.now(),
+            route: 'minimax', remoteTaskId,
+          });
+          activeTaskId = id;
+        }
+      };
       const providers = new MediaProviders(new MediaHttp(async (url, init) => { current(); return (this.deps.fetch ?? fetch)(url, init); }, this.deps.deadlines?.request),
-        { ...this.deps.providerOptions, onImageRequest });
+        { ...this.deps.providerOptions, onImageRequest, onTaskAccepted });
       const input: GenerationInput = { prompt: args.prompt, sources: [], ...(args.size ? { size: args.size } : {}), ...(args.seconds ? { seconds: args.seconds } : {}), ...(args.voice ? { voice: args.voice } : {}), ...(args.emotion ? { emotion: args.emotion } : {}), ...(args.speed !== undefined ? { speed: args.speed } : {}) };
       // Reject an unavailable backend before reading source bytes. The image
       // backend is the global selection; a subscription choice must still be
@@ -214,7 +288,7 @@ export class MediaGenerationService {
       }
       let files: GeneratedFile[];
       if (google) {
-        files = [await generateGoogle(google, kind, input, args.lyrics, combined, { ...this.deps.providerOptions, onImageRequest })];
+        files = [await generateGoogle(google, kind, input, args.lyrics, combined, { ...this.deps.providerOptions, onImageRequest, onTaskAccepted })];
       } else if (nativeSource) {
         const references: JsonObject = input.sources.length ? { referenceImages: input.sources.map(source => ({ dataBase64: source.bytes.toString('base64'), mimeType: source.mime })) } : {};
         const session: JsonObject = nativeSource === 'workbuddy' || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(context.sessionId) ? { sessionId: context.sessionId } : {};
@@ -284,10 +358,12 @@ export class MediaGenerationService {
       else if (string(config.provider) === 'minimax') files = await providers.minimaxImage(config, input, combined);
       else throw new MediaGenerationError('Unknown image generation provider.');
       current();
-      return await this.publish(files, kind, context.sessionId, current, paths => {
+      const published = await this.publish(files, kind, context.sessionId, current, paths => {
         trace?.published(paths);
         context.onPublished?.(paths);
       });
+      if (activeTaskId) this.recoverableTasks.delete(activeTaskId);
+      return published;
     } catch (error) {
       if (timer) clearTimeout(timer);
       // Record only settled failures, not user cancellation, session teardown or a retried poll.
@@ -296,14 +372,82 @@ export class MediaGenerationService {
       if (name === 'generate_image' && !signal.aborted && failure instanceof MediaGenerationError && failure.diagnostic) {
         await this.deps.imageFailures.record(context.sessionId, failure.diagnostic);
       }
-      if (combined.aborted) return toolText('Media generation was cancelled or timed out. An accepted remote job may still finish at the provider; no later result will be saved by this request.', false);
+      const timedOutOrAborted = combined.aborted || error instanceof MediaGenerationTimeout || failure instanceof MediaGenerationTimeout;
+      const shouldTripTurnBreaker = !this.lifetime.signal.aborted && (!signal.aborted || inspectDynamicToolAbort(signal)?.kind === 'timeout');
+      if (timedOutOrAborted && activeTaskId && !this.lifetime.signal.aborted) {
+        if (shouldTripTurnBreaker) this.recordTurnFailure(turnKey, 'timed out waiting for remote task');
+        return toolText(
+          `Media generation was cancelled or timed out; an accepted remote job may still complete at the provider. Retrieve it later without resubmitting by calling ${name} with task_id: ${activeTaskId}`,
+          false,
+        );
+      }
+      if (!timedOutOrAborted && activeTaskId && !(error instanceof TransportFailure)) {
+        this.recoverableTasks.delete(activeTaskId);
+      }
+      if (combined.aborted) {
+        if (shouldTripTurnBreaker) this.recordTurnFailure(turnKey, 'timed out');
+        return toolText('Media generation was cancelled or timed out. An accepted remote job may still finish at the provider; no later result will be saved by this request.', false);
+      }
       let message = mediaGenerationErrorText(error);
       if (name === 'generate_image' && error instanceof TransportFailure && error.diagnostic && error.diagnostic.code !== 'NETWORK_ERROR') {
         message += ` Network code: ${error.diagnostic.code}.`;
       }
       for (const secret of secrets) if (secret) message = message.split(secret).join('[redacted]');
-      return toolText(message.slice(0, 2000), false);
+      const clipped = message.slice(0, 2000);
+      if (shouldTripTurnBreaker) this.recordTurnFailure(turnKey, clipped.slice(0, 240));
+      return toolText(clipped, false);
     } finally { if (timer) clearTimeout(timer); }
+  }
+  private recordTurnFailure(turnKey: string | undefined, summary: string): void {
+    if (!turnKey) return;
+    if (!this.failedTurnTools.has(turnKey) && this.failedTurnTools.size >= MAX_FAILED_TURN_ENTRIES) {
+      const oldest = this.failedTurnTools.keys().next().value;
+      if (oldest !== undefined) this.failedTurnTools.delete(oldest);
+    }
+    this.failedTurnTools.set(turnKey, summary);
+  }
+  private registerRecoverableTask(entry: RecoverableMediaTask): void {
+    const now = Date.now();
+    for (const [key, item] of this.recoverableTasks) {
+      if (now - item.createdAt > RECOVERABLE_TASK_TTL_MS) this.recoverableTasks.delete(key);
+    }
+    if (!this.recoverableTasks.has(entry.id) && this.recoverableTasks.size >= MAX_RECOVERABLE_TASKS) {
+      const oldest = this.recoverableTasks.keys().next().value;
+      if (oldest !== undefined) this.recoverableTasks.delete(oldest);
+    }
+    this.recoverableTasks.set(entry.id, entry);
+  }
+  private lookupRecoverableTask(taskId: string, sessionId: string, tool: GenerationTool): RecoverableMediaTask {
+    const entry = this.recoverableTasks.get(taskId);
+    if (!entry || Date.now() - entry.createdAt > RECOVERABLE_TASK_TTL_MS) {
+      if (entry) this.recoverableTasks.delete(taskId);
+      throw new MediaGenerationError('Unknown or expired media task_id. Report this to the user instead of starting a duplicate generation.');
+    }
+    if (entry.sessionId !== sessionId || entry.tool !== tool) {
+      throw new MediaGenerationError('Unknown or expired media task_id. Report this to the user instead of starting a duplicate generation.');
+    }
+    return entry;
+  }
+  private async resumeRecoverableTask(entry: RecoverableMediaTask, combined: AbortSignal, current: () => void, secrets: string[]): Promise<GeneratedFile[]> {
+    const providers = new MediaProviders(new MediaHttp(async (url, init) => { current(); return (this.deps.fetch ?? fetch)(url, init); }, this.deps.deadlines?.request),
+      { ...this.deps.providerOptions });
+    if (entry.route === 'google-veo') {
+      if (!this.deps.google) throw new MediaGenerationError('Generation connection unavailable. Check Settings → Multimodal Models.');
+      const google = await googleMediaConnection(this.deps.google, 'vertex', 'video', entry.googleConfig, combined, current, this.deps.deadlines?.request);
+      return [await resumeGoogleVideo(google, entry.remoteTaskId, combined, this.deps.providerOptions)];
+    }
+    if (entry.route === 'bailian') {
+      const bailian = await (this.deps.bailian?.credential(combined) ?? Promise.resolve(undefined)); current();
+      if (!bailian) throw new MediaGenerationError('Video generation needs a subscription credential. Open Settings → Multimodal Models and check the generation account.');
+      if (string(bailian.apiKey)) secrets.push(string(bailian.apiKey));
+      const result = await providers.resumeBailianVideo({ provider: 'bailian', baseUrl: bailian.baseUrl, apiKey: bailian.apiKey }, entry.remoteTaskId, combined);
+      return [result.file];
+    }
+    const minimax = await (this.deps.minimax?.credential(combined) ?? Promise.resolve(undefined)); current();
+    if (!minimax) throw new MediaGenerationError('Video generation needs an eligible subscription credential. Open Settings → Multimodal Models and check the generation account.');
+    if (string(minimax.apiKey)) secrets.push(string(minimax.apiKey));
+    const result = await providers.resumeMinimaxVideo({ provider: MINIMAX_VIDEO_PROVIDER, baseUrl: minimax.baseUrl, apiKey: minimax.apiKey }, entry.remoteTaskId, combined);
+    return [result.file];
   }
   private resolvePublishDirectory(sessionId: string): { path: string; isRemoteWorkspace: boolean } {
     const bound = this.deps.workspaces.resolveSessionDirectory(sessionId);
@@ -365,13 +509,28 @@ export class MediaGenerationService {
       }
     });
   }
-  async releaseSession(sessionId: string): Promise<void> {
+  async releaseSession(sessionId: string, options?: { deleted?: boolean }): Promise<void> {
     const operations = [...this.operations].filter(operation => operation.sessionId === sessionId);
     for (const operation of operations) operation.controller.abort();
     await Promise.all(operations.map(operation => operation.work));
+    const prefix = `${sessionId}\0`;
+    for (const key of this.failedTurnTools.keys()) {
+      if (key.startsWith(prefix)) this.failedTurnTools.delete(key);
+    }
+    if (options?.deleted) {
+      for (const [taskId, entry] of this.recoverableTasks) {
+        if (entry.sessionId === sessionId) this.recoverableTasks.delete(taskId);
+      }
+    }
   }
   close(): Promise<void> {
-    if (!this.closing) { this.lifetime.abort(); this.closing = Promise.all([...this.operations].map(operation => operation.work)).then(() => undefined); }
+    if (!this.closing) {
+      this.lifetime.abort();
+      this.closing = Promise.all([...this.operations].map(operation => operation.work)).then(() => {
+        this.failedTurnTools.clear();
+        this.recoverableTasks.clear();
+      });
+    }
     return this.closing;
   }
 }

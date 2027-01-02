@@ -99,7 +99,8 @@ function output(body: JsonObject, type: string) {
   return invalid('The service returned no generated file. Check content restrictions.');
 }
 
-async function veo({ http, project, model }: Connection, input: GenerationInput, signal: AbortSignal, options: ProviderOptions) {
+async function veo(connection: Connection, input: GenerationInput, signal: AbortSignal, options: ProviderOptions) {
+  const { http, project, model } = connection;
   const { ratio, resolution } = dimensions(input.size, true);
   const durationSeconds = input.seconds ?? 8;
   if (![4, 6, 8].includes(durationSeconds) || resolution === '1080p' && durationSeconds !== 8) invalid('Use 4, 6 or 8 seconds for video, or 8 seconds for 1080p.');
@@ -113,12 +114,26 @@ async function veo({ http, project, model }: Connection, input: GenerationInput,
   const parameters = { sampleCount: 1, generateAudio: true, durationSeconds, aspectRatio: ratio ?? '16:9', resolution: resolution ?? '720p' };
   const { body } = await http.json(url + ':predictLongRunning', jsonPost({ instances: [instance], parameters }), signal);
   const operationName = string(body.name);
+  validateVeoOperationName(operationName, project, model);
+  options.onTaskAccepted?.(operationName);
+  return pollVeoOperation(connection, operationName, signal, options, true);
+}
+
+function validateVeoOperationName(operationName: string, project: string, model: string): void {
   // The service may canonicalize a project ID to its numeric project number. Never follow an arbitrary URL.
   const fields = operationName.split('/');
   if (fields.length !== 10 || fields[0] !== 'projects' || fields[1] !== project && !/^\d+$/u.test(fields[1]!)
     || fields.slice(2, 7).join('/') !== 'locations/' + region + '/publishers/google/models' || fields[7] !== model || fields[8] !== 'operations' || !/^[A-Za-z0-9_-]+$/u.test(fields[9]!)) invalid('Invalid video operation.');
-  for (let i = 0; i < (options.videoPolls ?? LIMITS.videoPolls); i++) {
-    await wait(options.pollMs ?? LIMITS.pollMs, signal);
+}
+
+async function pollVeoOperation(connection: Connection, operationName: string, signal: AbortSignal,
+  options: ProviderOptions, waitBeforeFirst: boolean): Promise<GeneratedFile> {
+  const { http, project, model } = connection;
+  validateVeoOperationName(operationName, project, model);
+  const url = videoHost + '/v1/projects/' + project + '/locations/' + region + '/publishers/google/models/' + model;
+  const maxPolls = options.videoPolls ?? LIMITS.videoPolls;
+  for (let i = 0; i < maxPolls; i++) {
+    if (waitBeforeFirst || i > 0) await wait(options.pollMs ?? LIMITS.pollMs, signal);
     const poll = await http.json(url + ':fetchPredictOperation', jsonPost({ operationName }), signal, LIMITS.videoBytes * 1.4, true);
     if (poll.status !== 200) throw mediaHttpFailure(poll.status, poll.body);
     if (poll.body.error) invalid('Video rendering failed. Check region, quota, permissions and content restrictions.');
@@ -129,6 +144,19 @@ async function veo({ http, project, model }: Connection, input: GenerationInput,
     return videoFile(base64Bytes(video.bytesBase64Encoded, LIMITS.videoBytes), 'mp4');
   }
   throw new MediaGenerationTimeout();
+}
+
+export async function resumeGoogleVideo(connection: Connection, operationName: string,
+  signal: AbortSignal, options: ProviderOptions = {}): Promise<GeneratedFile> {
+  try {
+    return await pollVeoOperation(connection, operationName, signal, options, false);
+  } catch (error) {
+    if (!(error instanceof MediaGenerationError)) throw error;
+    const status = error.diagnostic?.httpStatus;
+    if (status === 403 || status === 401) throw new MediaGenerationError('Access denied. Check key restrictions, billing, project permissions and region.', error.diagnostic);
+    if (status === 429) throw new MediaGenerationError('Generation quota or rate limit reached. Check project quotas or try later.', error.diagnostic);
+    throw error;
+  }
 }
 
 export async function generateGoogle(connection: Connection, kind: MediaKind, input: GenerationInput, lyrics: string | undefined,
