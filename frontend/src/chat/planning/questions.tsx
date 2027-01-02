@@ -13,12 +13,14 @@ const messages = {
     answered: 'Answered', skipped: 'Skipped', cancelled: 'Cancelled', expired: 'Expired',
     unavailable: 'This question cannot be shown. Request a new question to continue.',
     unanswered: 'No answer',
+    answeredByBot: 'Answered by "{name}"',
   },
   zh: {
     askedOne: '已询问 1 个问题', askedMany: '已询问 {count} 个问题', other: '其他', secret: '私密答案',
     answered: '已回答', skipped: '已跳过', cancelled: '已取消', expired: '已过期',
     unavailable: '无法显示此问题。请请求一个新问题以继续。',
     unanswered: '未回答',
+    answeredByBot: '由「{name}」代为回答',
   },
 }
 
@@ -53,10 +55,14 @@ export function PlanningQuestionHistory({ request, language }: { request: Planni
   const t = (key: QuestionMessage, values?: Record<string, string | number>) => planningQuestionText(language || observedLanguage, key, values)
   const label = t(request.questions.length === 1 ? 'askedOne' : 'askedMany', { count: request.questions.length })
   const terminal = request.status !== 'pending'
+  const botName = request.status === 'answered' && typeof request.answeredBy?.botName === 'string'
+    ? request.answeredBy.botName.trim()
+    : ''
   return <details className={styles.history} data-planning-question-status={request.status} data-planning-request-id={request.requestId}>
     <summary aria-label={terminal ? `${label} · ${t(request.status as Exclude<typeof request.status, 'pending'>)}` : label}>
       <Icon name="tool-ask-user" size={15} /><span>{label}</span><Icon name="chevron-down" size={12} />
       {terminal && request.status !== 'answered' && <span className={styles.historyOutcome}>{t(request.status as Exclude<typeof request.status, 'pending'>)}</span>}
+      {botName && <span className={styles.answeredBy} data-answered-by-bot={request.answeredBy?.botId}><Icon name="chat-user-reply" size={12} /><span>{t('answeredByBot', { name: botName })}</span></span>}
     </summary>
     <dl className={styles.historyAnswers}>{request.questions.map(item => <div key={item.id}>
       <dt>{item.question}</dt>

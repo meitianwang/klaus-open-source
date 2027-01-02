@@ -17,6 +17,7 @@ import { toolText } from './cron-tools';
 import { errorMessage, object, string, type JsonObject } from './service-types';
 import { projectThreadRead, replyPreview, THREAD_RESPONSE_MAX_CHARS, toolActivity } from './thread-tool-projection';
 import { DELEGATION_TAG_OPEN, buildBotDelegationProvenanceReminder, encodeDelegationEnvelope, parseDelegationEnvelope } from '../../contracts/thread-delegation';
+import type { CoordinatorQuestionAnswerOutcome, CoordinatorThreadPromptSnapshot, QuestionAnsweredBy } from '../../contracts/user-questions';
 import type { DelegationContinueRequest, DelegationContinueResult, DelegationDeliveryRequest, DelegationDeliveryResult } from '../sessions/service';
 import { ThreadWaitCoordinator, type ThreadWaitState, type WaitOutcome } from './thread-wait';
 import type { RemoteThreadClient, RemoteThreadOperation } from './remote-thread-client';
@@ -33,7 +34,7 @@ import { SIDEBAR_ORGANIZE_MODES, SIDEBAR_SORT_MODES, type SidebarOrganizeMode, t
  */
 export type ThreadToolName =
   | 'list_threads' | 'list_archived_threads' | 'read_thread' | 'wait_threads' | 'list_hosts' | 'list_projects'
-  | 'send_message_to_thread' | 'continue_thread' | 'create_thread' | 'fork_thread'
+  | 'send_message_to_thread' | 'continue_thread' | 'answer_thread_question' | 'create_thread' | 'fork_thread'
   | 'set_thread_pinned' | 'set_thread_archived' | 'set_thread_title'
   | 'move_thread_to_project'
   | 'create_sidebar_section' | 'rename_sidebar_section' | 'delete_sidebar_section'
@@ -42,7 +43,7 @@ export type ThreadToolName =
   | 'update_sidebar_preferences';
 
 /** Tools that mutate another conversation (or create one). */
-export const THREAD_WRITE_TOOLS = ['send_message_to_thread', 'continue_thread', 'create_thread', 'fork_thread',
+export const THREAD_WRITE_TOOLS = ['send_message_to_thread', 'continue_thread', 'answer_thread_question', 'create_thread', 'fork_thread',
   'set_thread_pinned', 'set_thread_archived', 'set_thread_title',
   'move_thread_to_project',
   'create_sidebar_section', 'rename_sidebar_section', 'delete_sidebar_section',
@@ -91,6 +92,21 @@ export interface ThreadToolsDeps {
     listArchivedSessions(): Promise<Json[]>;
     deliverDelegation(targetId: string, request: DelegationDeliveryRequest): Promise<DelegationDeliveryResult>;
     continueDelegation?(targetId: string, request: DelegationContinueRequest): Promise<DelegationContinueResult>;
+    inspectCoordinatorThreadPrompts?(
+      rendererId: string,
+      assertCurrent?: () => void,
+      options?: { bestEffort?: boolean },
+    ): Promise<CoordinatorThreadPromptSnapshot>;
+    answerCoordinatorQuestion?(
+      rendererId: string,
+      request: {
+        requestId?: string;
+        answers?: Record<string, string | string[]>;
+        answer?: string;
+        answeredBy: QuestionAnsweredBy;
+      },
+      assertCurrent?: () => void,
+    ): Promise<CoordinatorQuestionAnswerOutcome>;
     newSession(options: ThreadCreateSessionOptions): Promise<Json>;
     forkSession(rendererId: string, beforeMessageUuid?: string): Promise<Json>;
     deleteSession?(rendererId: string): Promise<Json>;
@@ -233,6 +249,16 @@ export interface ThreadToolsDeps {
     steered?: boolean;
     requestedAt?: number;
     messageId?: string;
+    remainingPendingRequestIds?: readonly string[];
+  }): boolean | void;
+  /** Optional notification when a Bot coordinator answers and closes a pending Worker question card. */
+  onBotThreadQuestionAnswered?(botId: string, info: {
+    callerSessionId: string;
+    threadId: string;
+    hostId?: string;
+    hostName?: string | null;
+    requestId: string;
+    remainingRequestIds?: readonly string[];
   }): boolean | void;
   /** Optional notification when a Bot resumes a local or remote conversation from its checkpoint via `continue_thread`. */
   onBotThreadContinued?(botId: string, info: {
@@ -337,6 +363,24 @@ export const THREAD_TOOL_SPECS: JsonObject[] = [
       model: { ...text(256), description: 'Optional destination-only model override, passed only when the user explicitly requested or previously authorized switching that conversation to a specific model. Prefer a source-qualified value such as "<source>:<modelId>"; it never changes the new-chat default.' },
       thinking: { type: 'string', description: 'Optional reasoning effort override for the destination only. Must be supported by the destination model.', enum: [...THINKING_ARGUMENTS] },
       note: { ...text(2000), description: 'Optional brief system-level continuation context for the resumed turn (not rendered as a user message bubble).' },
+    }, required: ['threadId'], additionalProperties: false } },
+  { type: 'function', name: 'answer_thread_question', readOnly: false,
+    description: 'Answer and close a pending user question card (`ask_user_async`, `ask_user`, or `request_user_input`) in a Worker conversation on the user\'s behalf as an attended Resident Bot coordinator. Omit `requestId` when the target conversation has exactly one pending user question. Provide structured `answers` keyed by question `id` (or `answer` shorthand when the card asks a single question). Never rely on `send_message_to_thread` alone to answer an open question card because plain messages leave the card pending. Tool permission approvals, confirm-gated host actions, cross-model switch approvals, MCP elicitations, MCP OAuth authorizations, and unattended scheduled runs are strictly refused; surface those to the user via `bot_manage_item` (`needs_you`).',
+    inputSchema: { type: 'object', properties: {
+      threadId: { type: 'string', description: 'Target Worker thread id carrying the pending question card.' },
+      hostId: { type: 'string', description: 'Optional host id returned by create_thread or list_threads.' },
+      requestId: { ...text(256), description: 'Optional pending question requestId (from wakeup details or read_thread pendingQuestions). Auto-matched when omitted and exactly one question is pending.' },
+      answers: {
+        type: 'object',
+        description: 'Structured answers keyed by question id (or question text), mapping each question to a selected option label / free-text string or an array of option labels for multi-select questions.',
+        additionalProperties: {
+          anyOf: [
+            { type: 'string', minLength: 1, maxLength: 32_000 },
+            { type: 'array', minItems: 1, maxItems: 32, items: { type: 'string', minLength: 1, maxLength: 8000 } },
+          ],
+        },
+      },
+      answer: { ...text(32_000), description: 'Shorthand answer string when the pending question card contains a single question.' },
     }, required: ['threadId'], additionalProperties: false } },
   { type: 'function', name: 'create_thread', readOnly: false,
     description: 'Create a separate task only when the user explicitly asks for a new task. The prompt appears as a user-visible message in the new task. Write clear, cohesive, human-readable prose. Use project for repository work, or projectless for work without a repository. Set hostId on the projectless target to create it on another computer. Use attachments for initial files. Call list_projects before using project; a project row carries the hostId of the computer it lives on, and creating against a remote project row creates the conversation on that computer. Default to the local environment; use worktree only when the user explicitly requests it and isGitRepository is true. Do not specify a model unless the user explicitly requests a specific model; otherwise omit it to use the configured default. Creation starts the first turn and returns the new threadId together with the hostId of the computer that runs it; a worktree environment is created before the conversation starts, so the call returns only once both exist. For subtasks of the CURRENT request use a sub-agent instead, even when the user says "subagent". After a successful call, emit ::created-thread{threadId="..."} on its own line in your final response (also include hostId="..." when created on another computer).',
@@ -485,6 +529,7 @@ export function withThreadToolsGate(definitions: Json[], enabled: boolean): Json
 export type ThreadWriteArguments =
   | { tool: 'send_message_to_thread'; threadId: string; prompt: string; attachments?: string[]; model?: string; thinking?: string }
   | { tool: 'continue_thread'; threadId: string; model?: string; thinking?: string; note?: string }
+  | { tool: 'answer_thread_question'; threadId: string; requestId?: string; answers?: Record<string, string | string[]>; answer?: string }
   | { tool: 'create_thread'; prompt: string; attachments?: string[]; title?: string; target: ParsedTarget; model?: string; thinking?: string }
   | { tool: 'fork_thread'; threadId?: string; environment: ParsedEnvironment }
   | { tool: 'set_thread_pinned'; threadId: string; pinned: boolean }
@@ -729,6 +774,53 @@ function parseWriteArguments(name: string, input: Json, hasVerifiedAttachments =
         ...(model === undefined ? {} : { model }),
         ...(thinking === undefined ? {} : { thinking }),
         ...(note === undefined ? {} : { note }),
+      };
+    }
+    case 'answer_thread_question': {
+      const requestId = optionalString(fields, 'requestId');
+      const answer = optionalString(fields, 'answer');
+      let answers: Record<string, string | string[]> | undefined;
+      if (fields.answers !== undefined) {
+        if (fields.answers === null || typeof fields.answers !== 'object' || Array.isArray(fields.answers)) {
+          throw new Error('answer_thread_question requires answers to be an object keyed by question id.');
+        }
+        const entries = Object.entries(fields.answers as Record<string, unknown>);
+        if (entries.length < 1 || entries.length > 32) {
+          throw new Error('answer_thread_question requires answers to contain 1 to 32 question entries.');
+        }
+        const parsedAnswers: Record<string, string | string[]> = {};
+        for (const [rawKey, rawValue] of entries) {
+          const key = rawKey.trim();
+          if (!key || key.length > 2000) {
+            throw new Error('answer_thread_question answer keys must be nonempty bounded strings.');
+          }
+          if (typeof rawValue === 'string') {
+            if (!rawValue.trim() || rawValue.length > 32_000) {
+              throw new Error(`answer_thread_question answer for "${key.slice(0, 60)}" must be a nonempty bounded string.`);
+            }
+            parsedAnswers[key] = rawValue.trim();
+          } else if (
+            Array.isArray(rawValue)
+            && rawValue.length >= 1
+            && rawValue.length <= 32
+            && rawValue.every(item => typeof item === 'string' && !!item.trim() && item.length <= 8000)
+          ) {
+            parsedAnswers[key] = rawValue.map(item => (item as string).trim());
+          } else {
+            throw new Error(`answer_thread_question answer for "${key.slice(0, 60)}" must be a nonempty string or array of strings.`);
+          }
+        }
+        answers = parsedAnswers;
+      }
+      if (answers === undefined && answer === undefined) {
+        throw new Error('answer_thread_question requires either answers or answer.');
+      }
+      return {
+        tool: name,
+        threadId: requiredString(fields, 'threadId', name),
+        ...(requestId === undefined ? {} : { requestId }),
+        ...(answers === undefined ? {} : { answers }),
+        ...(answer === undefined ? {} : { answer }),
       };
     }
     case 'create_thread': {
@@ -1236,6 +1328,14 @@ export class ThreadToolsService {
       check();
       if (WRITE_TOOLS.includes(name)) {
         const args = writeArgumentsFor(name, input);
+        if (args.tool === 'answer_thread_question') {
+          if (context.unattended) {
+            throw new Error('Safety boundary blocked: unattended scheduled runs cannot answer pending conversation questions.');
+          }
+          if (!botCaller || botCaller.role === 'automation') {
+            throw new Error('Safety boundary blocked: answer_thread_question is restricted to attended Resident Bot coordinator sessions.');
+          }
+        }
         // A project target names the computer it lives on, so the creation route
         // follows the resolved row rather than a hostId argument the schema does
         // not have. Every other write keeps the explicit argument.
@@ -1331,6 +1431,9 @@ export class ThreadToolsService {
                     steered: result.delivered === 'steered',
                     requestedAt: sendStartedAt,
                     ...(typeof result.messageId === 'string' ? { messageId: result.messageId } : {}),
+                    ...(Array.isArray(result.pendingQuestionRequestIds)
+                      ? { remainingPendingRequestIds: result.pendingQuestionRequestIds.filter((id): id is string => typeof id === 'string') }
+                      : {}),
                     unattended: context.unattended,
                   }) === true;
                 } catch { /* Never fail a confirmed remote follow-up if Bot tracking errors. */ }
@@ -1369,11 +1472,36 @@ export class ThreadToolsService {
                   }) === true;
                 } catch { /* Never fail a confirmed remote continuation if Bot tracking errors. */ }
               }
+            } else if (args.tool === 'answer_thread_question') {
+              if (args.threadId.startsWith('__')) throw new Error('The conversation was not found.');
+              const payload: JsonObject = {
+                ...object(input),
+                senderBot: { id: botCaller!.botId, name: botCaller!.botName },
+              };
+              result = await this.remoteRequest(hostId, 'answer_thread_question', payload, context, signal);
+              if (result.ok !== true || result.threadId !== args.threadId || typeof result.requestId !== 'string' || !result.requestId) {
+                throw new Error('The remote host returned an invalid question resolution acknowledgement.');
+              }
+              if (botCaller && botCaller.role !== 'automation') {
+                const peerName = route.hostName;
+                try {
+                  followUpTrackingArmed = this.deps.onBotThreadQuestionAnswered?.(botCaller.botId, {
+                    callerSessionId: context.sessionId,
+                    threadId: args.threadId,
+                    hostId,
+                    ...(peerName ? { hostName: peerName } : {}),
+                    requestId: String(result.requestId),
+                    ...(Array.isArray(result.remainingQuestionRequestIds)
+                      ? { remainingRequestIds: result.remainingQuestionRequestIds.filter((id): id is string => typeof id === 'string') }
+                      : {}),
+                  }) === true;
+                } catch { /* Never fail a confirmed remote question answer if Bot tracking errors. */ }
+              }
             } else throw new Error('This conversation operation is available only on the local host.');
           }
         } else result = await this.mutateThread(args, context, check, creation ?? undefined, armed => { followUpTrackingArmed = armed; }, recordRollback);
         check();
-        if ((args.tool === 'send_message_to_thread' || args.tool === 'continue_thread') && result.ok === true) {
+        if ((args.tool === 'send_message_to_thread' || args.tool === 'continue_thread' || args.tool === 'answer_thread_question') && result.ok === true) {
           result.followUp = deliveryFollowUp(
             args.threadId,
             hostId,
@@ -1405,7 +1533,7 @@ export class ThreadToolsService {
       check();
       const result = hostId !== 'local'
         ? await this.remoteRequest(hostId, name as RemoteThreadOperation, object(input), context, signal)
-        : name === 'read_thread' ? await this.read(args, check)
+        : name === 'read_thread' ? await this.read(args, check, true)
         : name === 'list_threads' && args.hostId === undefined ? await this.listAcrossHosts(args, context, signal, check)
         : await this.list(name, args, check);
       check();
@@ -1888,8 +2016,71 @@ export class ThreadToolsService {
           }
           throw new Error(delivered.error);
         }
-        return { ok: true, threadId: parsed.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started', overridesApplied: delivered.overridesApplied,
-          archived: delivered.archived, ...(delivered.messageId === undefined ? {} : { messageId: delivered.messageId }), ...(delivered.notice === undefined ? {} : { notice: delivered.notice }) };
+        let openRemoteQuestionIds: string[] = [];
+        if (this.deps.sessions.inspectCoordinatorThreadPrompts) {
+          const promptSnap = await this.deps.sessions
+            .inspectCoordinatorThreadPrompts(parsed.threadId, check, { bestEffort: true })
+            .catch(() => ({ questions: [], restricted: [] }));
+          openRemoteQuestionIds = promptSnap.questions.map(q => q.requestId);
+        }
+        return {
+          ok: true,
+          threadId: parsed.threadId,
+          delivered: delivered.route === 'steer' ? 'steered' : 'started',
+          overridesApplied: delivered.overridesApplied,
+          archived: delivered.archived,
+          ...(delivered.messageId === undefined ? {} : { messageId: delivered.messageId }),
+          ...(delivered.notice === undefined ? {} : { notice: delivered.notice }),
+          ...(openRemoteQuestionIds.length > 0
+            ? {
+                questionRequestId: openRemoteQuestionIds[0]!,
+                pendingQuestionRequestIds: openRemoteQuestionIds,
+                warning: `Conversation "${parsed.threadId}" still has pending user question card(s) (${openRemoteQuestionIds.join(', ')}). Plain messages via send_message_to_thread do NOT close pending question cards; call answer_thread_question with requestId "${openRemoteQuestionIds[0]!}" to settle the card if you are answering it.`,
+              }
+            : {}),
+        };
+      }
+      if (name === 'answer_thread_question') {
+        if (!this.deps.sessions.answerCoordinatorQuestion) {
+          throw new Error('Coordinator question answering is unavailable on this host.');
+        }
+        const { senderBot: rawSenderBot, ...rawFields } = args;
+        const senderBotObj = object(rawSenderBot);
+        const botId = typeof senderBotObj?.id === 'string' && senderBotObj.id.trim() && senderBotObj.id.length <= 256
+          ? senderBotObj.id.trim()
+          : '';
+        const botName = typeof senderBotObj?.name === 'string' && senderBotObj.name.trim() && senderBotObj.name.length <= 256
+          ? senderBotObj.name.trim()
+          : '';
+        if (!botId || !botName) {
+          throw new Error('Safety boundary blocked: answer_thread_question requires host-verified Bot coordinator attribution.');
+        }
+        const parsed = parseWriteArguments(name, rawFields);
+        if (parsed.tool !== 'answer_thread_question') throw new Error('Invalid remote question answer.');
+        const localCallerId = caller.hostId === context.localHostId ? caller.threadId as string : '';
+        this.assertTarget(parsed.threadId, localCallerId);
+        const outcome = await this.deps.sessions.answerCoordinatorQuestion(
+          parsed.threadId,
+          {
+            ...(parsed.requestId === undefined ? {} : { requestId: parsed.requestId }),
+            ...(parsed.answers === undefined ? {} : { answers: parsed.answers }),
+            ...(parsed.answer === undefined ? {} : { answer: parsed.answer }),
+            answeredBy: { kind: 'bot', botId, botName },
+          },
+          check,
+        );
+        return {
+          ok: true,
+          threadId: outcome.threadId,
+          requestId: outcome.requestId,
+          channel: outcome.channel,
+          state: outcome.state,
+          ...(outcome.turnId ? { turnId: outcome.turnId } : {}),
+          ...(outcome.userMessageId ? { userMessageId: outcome.userMessageId } : {}),
+          answers: outcome.answers as unknown as Json,
+          answeredBy: outcome.answeredBy as unknown as Json,
+          remainingQuestionRequestIds: outcome.remainingQuestionRequestIds,
+        };
       }
       if (name === 'continue_thread') {
         if (!this.deps.sessions.continueDelegation) throw new Error('Checkpoint continuation is unavailable on this host.');
@@ -1957,11 +2148,11 @@ export class ThreadToolsService {
       }
       if (!['list_threads', 'list_archived_threads', 'read_thread'].includes(name)) throw new Error('Unsupported remote conversation operation.');
       const parsed = argumentsFor(name, args);
-      const result = name === 'read_thread' ? await this.read(parsed, check) : await this.list(name, parsed, check);
+      const result = name === 'read_thread' ? await this.read(parsed, check, true) : await this.list(name, parsed, check);
       check(); return result;
     };
     const key = addressKey(callerId, input.requestId), body = createHash('sha256').update(JSON.stringify({ name, args })).digest('hex');
-    const idempotentRemoteWrite = name === 'send_message_to_thread' || name === 'continue_thread';
+    const idempotentRemoteWrite = name === 'send_message_to_thread' || name === 'continue_thread' || name === 'answer_thread_question';
     if (idempotentRemoteWrite) {
       const now = Date.now();
       for (const [id, entry] of this.received) if (entry.settled && entry.expiresAt < now) this.received.delete(id);
@@ -2091,6 +2282,13 @@ export class ThreadToolsService {
           if (delivered.unconfirmed || delivered.removed) return { ...delivered, threadId: args.threadId, delivered: delivered.removed ? 'removed' : 'unconfirmed' };
           throw new Error(delivered.error);
         }
+        let openQuestionIds: string[] | undefined;
+        if (this.deps.sessions.inspectCoordinatorThreadPrompts) {
+          const promptSnap = await this.deps.sessions
+            .inspectCoordinatorThreadPrompts(args.threadId, check, { bestEffort: true })
+            .catch(() => ({ questions: [], restricted: [] }));
+          openQuestionIds = promptSnap.questions.map(q => q.requestId);
+        }
         if (stampBotFollowUp && attribution) {
           let armed = false;
           try {
@@ -2101,16 +2299,73 @@ export class ThreadToolsService {
               steered: delivered.route === 'steer',
               requestedAt: sendStartedAt,
               messageId: delivered.messageId,
+              ...(openQuestionIds !== undefined ? { remainingPendingRequestIds: openQuestionIds } : {}),
               ...(targetWorkdir ? { workdir: targetWorkdir } : {}),
               ...(context.unattended ? { unattended: true } : {}),
             }) === true;
           } catch { /* Never fail a confirmed local follow-up if Bot tracking errors. */ }
           onFollowUpArmed?.(armed);
         }
-        return { ok: true, threadId: args.threadId, delivered: delivered.route === 'steer' ? 'steered' : 'started',
-          overridesApplied: delivered.overridesApplied, archived: delivered.archived,
+        return {
+          ok: true,
+          threadId: args.threadId,
+          delivered: delivered.route === 'steer' ? 'steered' : 'started',
+          overridesApplied: delivered.overridesApplied,
+          archived: delivered.archived,
           ...(delivered.messageId === undefined ? {} : { messageId: delivered.messageId }),
-          ...(delivered.notice === undefined ? {} : { notice: delivered.notice }) };
+          ...(delivered.notice === undefined ? {} : { notice: delivered.notice }),
+          ...(openQuestionIds && openQuestionIds.length > 0
+            ? {
+                questionRequestId: openQuestionIds[0]!,
+                pendingQuestionRequestIds: openQuestionIds,
+                warning: `Conversation "${args.threadId}" still has pending user question card(s) (${openQuestionIds.join(', ')}). Plain messages via send_message_to_thread do NOT close pending question cards; call answer_thread_question with requestId "${openQuestionIds[0]!}" to settle the card if you are answering it.`,
+              }
+            : {}),
+        };
+      }
+      case 'answer_thread_question': {
+        if (context.unattended) {
+          throw new Error('Safety boundary blocked: unattended scheduled runs cannot answer pending conversation questions.');
+        }
+        if (!attribution || attribution.role === 'automation') {
+          throw new Error('Safety boundary blocked: answer_thread_question is restricted to attended Resident Bot coordinator sessions.');
+        }
+        this.assertTarget(args.threadId, caller);
+        if (!this.deps.sessions.answerCoordinatorQuestion) {
+          throw new Error('Coordinator question answering is unavailable on this host.');
+        }
+        const outcome = await this.deps.sessions.answerCoordinatorQuestion(
+          args.threadId,
+          {
+            ...(args.requestId === undefined ? {} : { requestId: args.requestId }),
+            ...(args.answers === undefined ? {} : { answers: args.answers }),
+            ...(args.answer === undefined ? {} : { answer: args.answer }),
+            answeredBy: { kind: 'bot', botId: attribution.botId, botName: attribution.botName },
+          },
+          check,
+        );
+        let armed = false;
+        try {
+          armed = this.deps.onBotThreadQuestionAnswered?.(attribution.botId, {
+            callerSessionId: caller,
+            threadId: args.threadId,
+            requestId: outcome.requestId,
+            remainingRequestIds: outcome.remainingQuestionRequestIds,
+          }) === true;
+        } catch { /* Never fail a confirmed question resolution if Bot tracking errors. */ }
+        onFollowUpArmed?.(armed);
+        return {
+          ok: true,
+          threadId: outcome.threadId,
+          requestId: outcome.requestId,
+          channel: outcome.channel,
+          state: outcome.state,
+          ...(outcome.turnId ? { turnId: outcome.turnId } : {}),
+          ...(outcome.userMessageId ? { userMessageId: outcome.userMessageId } : {}),
+          answers: outcome.answers as unknown as Json,
+          answeredBy: outcome.answeredBy as unknown as Json,
+          remainingQuestionRequestIds: outcome.remainingQuestionRequestIds,
+        };
       }
       case 'continue_thread': {
         this.assertTarget(args.threadId, caller);
@@ -2665,7 +2920,7 @@ export class ThreadToolsService {
       throw error;
     }
   }
-  private async read(args: Arguments, check: () => void): Promise<JsonObject> {
+  private async read(args: Arguments, check: () => void, includePendingPrompts = false): Promise<JsonObject> {
     const id = args.threadId!;
     this.assertReadable(id);
     // The facade returns one turn page. Do not read full history or follow its cursor here.
@@ -2683,6 +2938,14 @@ export class ThreadToolsService {
     }
     const result = projectThreadRead({ thread: { ...thread, ...(this.deps.runtimeStatus ? { status: this.deps.runtimeStatus(id, thread.status ?? { type: 'notLoaded' }) } : {}) },
       page: { order: page.order!, limit: page.limit!, nextCursor: page.nextCursor!, hasMore: page.hasMore! }, turns }, args.includeOutputs, args.maxOutputChars);
+    if (includePendingPrompts && this.deps.sessions.inspectCoordinatorThreadPrompts) {
+      const promptSnap = await this.deps.sessions
+        .inspectCoordinatorThreadPrompts(id, check, { bestEffort: true })
+        .catch(() => ({ questions: [], restricted: [] }));
+      if (promptSnap.questions.length > 0) {
+        result.pendingQuestions = promptSnap.questions as unknown as Json;
+      }
+    }
     this.assertReadable(id);
     return result;
   }

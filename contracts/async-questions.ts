@@ -1,3 +1,5 @@
+import type { QuestionAnsweredBy } from './user-questions';
+
 /** A question keeps its original index while partial answers arrive. */
 export interface AsyncUserQuestion {
   id?: string;
@@ -14,6 +16,7 @@ export interface QuestionAnswerMetadata {
   clientResponseId: string;
   questions: AsyncUserQuestion[];
   answers: Record<string, string>;
+  answeredBy?: QuestionAnsweredBy;
 }
 
 export interface AsyncQuestionRequest {
@@ -38,6 +41,7 @@ export interface AsyncQuestionResolution {
   answers: Record<string, string>;
   userMessageId?: string;
   clientResponseId?: string;
+  answeredBy?: QuestionAnsweredBy;
 }
 
 export interface AsyncQuestionAnswerReply {

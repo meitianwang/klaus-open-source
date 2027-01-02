@@ -820,8 +820,11 @@ export function renderOwnerSenderAvatarHtml(): string {
  * renders as cards), so copy follows it; rows without a snapshot fall back to
  * the same envelope parse the bubble body uses.
  */
-export function userCopyText(msg: { text?: unknown; localRender?: unknown } | null | undefined, composerAuthored: boolean): string {
-  const text = typeof msg?.text === 'string' ? msg.text : ''
+export function userCopyText(msg: { text?: unknown; localRender?: unknown; questionAnswer?: unknown } | null | undefined, composerAuthored: boolean): string {
+  const rawText = typeof msg?.text === 'string' ? msg.text : ''
+  const text = msg?.questionAnswer
+    ? rawText.replace(/^\[Answered by Resident Bot Coordinator "[^\r\n"]*"\]\r?\n\r?\n/, '')
+    : rawText
   const local = msg?.localRender !== null && typeof msg?.localRender === 'object' && !Array.isArray(msg?.localRender)
     ? msg.localRender as Record<string, unknown> : null
   const document = restoreComposerDocument(local?.composerDocument)
@@ -946,7 +949,13 @@ export function renderResolvedAskUserCardHtml(block: any): { className: string; 
     const resultClass = `${styles['question-summary-answer']}${row.answer ? '' : ` ${styles['question-summary-skipped']}`}`
     return `<div class="${styles['question-summary-row']}"><div class="${styles['question-summary-question']}"><span class="${styles['question-summary-index']}">${row.index}.</span><span>${escapeHtml(row.question)}</span></div><div class="${resultClass}">${escapeHtml(row.answer || tGlobal('question_skipped'))}</div></div>`
   }).join('')
-  return { className: styles['question-summary'], innerHtml: chip + rows }
+  const botName = resolution.mode === 'submitted' && typeof resolution.answeredBy?.botName === 'string'
+    ? resolution.answeredBy.botName.trim()
+    : ''
+  const answeredByHtml = botName
+    ? `<div class="${styles['question-answered-by']}" data-answered-by-bot="${escapeHtml(String(resolution.answeredBy?.botId || ''))}">${rawIconHtml('chat-user-reply')}<span>${escapeHtml(tGlobal('question_answered_by_bot').replace('{name}', botName))}</span></div>`
+    : ''
+  return { className: styles['question-summary'], innerHtml: chip + rows + answeredByHtml }
 }
 
 /**

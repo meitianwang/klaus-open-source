@@ -1,4 +1,5 @@
 import type { DelegationEnvelope } from '../../../contracts/thread-delegation'
+import type { QuestionAnsweredBy } from '../../../contracts/user-questions'
 import type { ComposerDocumentSnapshot } from './composer/document-model'
 import type { ApprovalReview } from '../../../contracts/approval-review'
 import type { ThreadGoal } from '../../../contracts/planning-goals'
@@ -220,11 +221,13 @@ export interface CompactionEndEvent extends SessionScoped { type: 'compaction_en
 export interface CompactionErrorEvent extends SessionScoped { type: 'compaction_error'; error: string }
 export interface PermissionResolvedEvent extends SessionScoped {
   type: 'permission_resolved'; requestId: string; decision: 'allow' | 'deny'; toolCallId?: string;
-  allowSession?: boolean; savedRules?: boolean; updatedInput?: Record<string, unknown> | null
+  allowSession?: boolean; savedRules?: boolean; updatedInput?: Record<string, unknown> | null;
+  answeredBy?: QuestionAnsweredBy
 }
 export interface ElicitResolvedEvent extends SessionScoped {
   type: 'elicit_resolved'; requestId: string;
-  response?: { kind?: string; answers?: Record<string, string>; values?: string[] | Record<string, unknown>; reason?: string } | null
+  response?: { kind?: string; answers?: Record<string, string>; values?: string[] | Record<string, unknown>; reason?: string } | null;
+  answeredBy?: QuestionAnsweredBy
 }
 export interface PermissionCancelledEvent extends SessionScoped { type: 'permission_cancelled'; requestId: string }
 export interface ElicitCancelledEvent extends SessionScoped { type: 'elicit_cancelled'; requestId: string }

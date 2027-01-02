@@ -13,6 +13,7 @@ const chatFollowUpCalls: Array<{ sessionId: string; text: string }> = []
 const cronRunNowCalls: string[] = []
 const permissionRespondCalls: Array<{ requestId: string; decision: string; message?: string; updatedInput?: unknown }> = []
 const elicitRespondCalls: Array<{ requestId: string; response: unknown }> = []
+const questionAnswerCalls: Array<{ sessionId: string; requestId: string; turnId: string; clientResponseId: string; answers: Record<string, string> }> = []
 const untrackCalls: string[] = []
 let ensureHomeCalls = 0
 let nextSendBehavior: 'ok' | 'turn_in_progress' | 'network_error' | 'session_not_found_once' = 'ok'
@@ -42,6 +43,12 @@ beforeAll(() => {
         respond: async (requestId: string, response: unknown) => {
           elicitRespondCalls.push({ requestId, response })
           return { ok: true }
+        },
+      },
+      question: {
+        answer: async (sessionId: string, requestId: string, turnId: string, clientResponseId: string, answers: Record<string, string>) => {
+          questionAnswerCalls.push({ sessionId, requestId, turnId, clientResponseId, answers })
+          return { accepted: true, state: 'answered' }
         },
       },
       bots: {
@@ -1527,5 +1534,153 @@ describe('Bot right-panel Needs You inline reply routing', () => {
     } finally {
       Object.assign((globalThis as any).window.klaus.bots, previousBotsApi)
     }
+  })
+
+  test('renders Bot answer attribution on user answers, resolved question cards, and planning history, and enables async-question answering in BotRightPanel', async () => {
+    const { StaticTranscriptView } = await import('../../chat/transcript/TranscriptView')
+    const { renderResolvedAskUserCardHtml, userCopyText } = await import('../../chat/transcript/factories')
+    const { AskUserQuestionCard } = await import('../../chat/transcript/ask-user-question')
+    const { PlanningQuestionHistory } = await import('../../chat/planning/questions')
+    const { extractLiveSingleWorkerAsk } = await import('./BotRightPanel')
+    const { respondToLiveWorkerAskPrompt } = await import('./store')
+
+    ;(globalThis as any).window.currentLang = 'zh'
+    questionAnswerCalls.length = 0
+    untrackCalls.length = 0
+
+    // 1. Transcript user row with questionAnswer.answeredBy renders right-aligned attribution and hides edit action; legacy/human omits attribution.
+    const botAnsweredMsg: any = {
+      role: 'user',
+      uuid: 'u-bot-ans-1',
+      turnId: 't-bot-1',
+      text: '[Answered by Resident Bot Coordinator "开发 Bot"]\n\nWhich DB?\nPostgreSQL 16',
+      questionAnswer: {
+        requestId: 'q-async-1',
+        questions: [{ id: 'db', question: 'Which DB?' }],
+        answers: { db: 'PostgreSQL 16' },
+        answeredBy: { kind: 'bot', botId: 'bot-dev', botName: '开发 Bot' },
+      },
+    }
+    const botUserHtml = renderToStaticMarkup(
+      <StaticTranscriptView container={{} as HTMLElement} running={false} msgs={[botAnsweredMsg]} />,
+    )
+    expect(botUserHtml).toContain('data-answered-by-bot="bot-dev"')
+    expect(botUserHtml).toContain('由「开发 Bot」代为回答')
+    expect(botUserHtml).not.toContain('data-edit-msg-uuid')
+    expect(userCopyText(botAnsweredMsg, true)).toBe('Which DB?\nPostgreSQL 16')
+
+    const humanAnsweredMsg: any = {
+      role: 'user',
+      uuid: 'u-human-ans-1',
+      turnId: 't-human-1',
+      text: 'Which DB?\nSQLite',
+      questionAnswer: {
+        requestId: 'q-async-2',
+        questions: [{ id: 'db', question: 'Which DB?' }],
+        answers: { db: 'SQLite' },
+      },
+    }
+    const humanUserHtml = renderToStaticMarkup(
+      <StaticTranscriptView container={{} as HTMLElement} running={false} msgs={[humanAnsweredMsg]} />,
+    )
+    expect(humanUserHtml).not.toContain('data-answered-by-bot')
+    expect(humanUserHtml).not.toContain('代为回答')
+
+    // 2. AskUserQuestionCard & renderResolvedAskUserCardHtml render right-aligned attribution only when answeredBy is present.
+    const liveResolvedHtml = renderToStaticMarkup(
+      <AskUserQuestionCard
+        req={{
+          requestId: 'req-ask-bot',
+          toolInput: { questions: [{ id: 'region', question: '部署区域？', options: [] }] },
+        }}
+        resolved={{
+          mode: 'submitted',
+          answers: { region: '杭州' },
+          answeredBy: { kind: 'bot', botId: 'bot-dev', botName: '开发 Bot' },
+        }}
+        sessionId="worker-1"
+      />,
+    )
+    expect(liveResolvedHtml).toContain('data-answered-by-bot="bot-dev"')
+    expect(liveResolvedHtml).toContain('由「开发 Bot」代为回答')
+
+    const historyResolved = renderResolvedAskUserCardHtml({
+      input: { questions: [{ id: 'region', question: '部署区域？' }] },
+      __result: {
+        text: JSON.stringify({
+          status: 'answered',
+          answers: { region: '杭州' },
+          answeredBy: { kind: 'bot', botId: 'bot-dev', botName: '开发 Bot' },
+        }),
+      },
+    })
+    expect(historyResolved?.innerHtml).toContain('data-answered-by-bot="bot-dev"')
+    expect(historyResolved?.innerHtml).toContain('由「开发 Bot」代为回答')
+
+    const historyHumanResolved = renderResolvedAskUserCardHtml({
+      input: { questions: [{ id: 'region', question: '部署区域？' }] },
+      __result: {
+        text: JSON.stringify({
+          status: 'answered',
+          answers: { region: '杭州' },
+        }),
+      },
+    })
+    expect(historyHumanResolved?.innerHtml ?? '').not.toContain('data-answered-by-bot')
+
+    // 3. PlanningQuestionHistory renders attribution in <summary> when status === 'answered' and answeredBy is present.
+    const planningHtml = renderToStaticMarkup(
+      <PlanningQuestionHistory
+        request={{
+          requestId: 'req-plan-bot',
+          toolCallId: 'call-1',
+          questions: [{ id: 'window', header: 'Window', question: '发布窗口？', options: [{ label: '今晚 22:00', description: '低峰期' }, { label: '周一', description: '工作日' }] }],
+          status: 'answered',
+          answers: { window: { answers: ['今晚 22:00'] } },
+          answeredBy: { kind: 'bot', botId: 'bot-dev', botName: '开发 Bot' },
+        }}
+      />,
+    )
+    expect(planningHtml).toContain('data-answered-by-bot="bot-dev"')
+    expect(planningHtml).toContain('Answered by &quot;开发 Bot&quot;')
+
+    // 4. BotRightPanel extractLiveSingleWorkerAsk accepts async-question and respondToLiveWorkerAskPrompt routes to window.klaus.question.answer.
+    const asyncPrompt: any = {
+      kind: 'ask',
+      sessionId: 'worker-async-1',
+      startedAt: 120,
+      req: {
+        requestId: 'req-async-panel-1',
+        turnId: 'turn-async-1',
+        responseChannel: 'async-question',
+        toolName: 'ask_user_async',
+        toolInput: {
+          questions: [
+            {
+              id: 'cache_backend',
+              question: '选择缓存后端',
+              multiSelect: false,
+              options: [
+                { label: 'Redis (Recommended)', description: '共享集群' },
+                { label: 'In-memory', description: '单进程' },
+              ],
+            },
+          ],
+        },
+      },
+    }
+    const extracted = extractLiveSingleWorkerAsk([asyncPrompt])
+    expect(extracted).not.toBeNull()
+    expect(extracted?.questionText).toBe('选择缓存后端')
+    expect(extracted?.options.map(o => o.displayLabel)).toEqual(['Redis', 'In-memory'])
+    expect(extracted?.options[0]?.recommended).toBe(true)
+
+    await respondToLiveWorkerAskPrompt('worker-async-1', asyncPrompt, ['Redis (Recommended)'], '')
+    expect(questionAnswerCalls.length).toBe(1)
+    expect(questionAnswerCalls[0]?.sessionId).toBe('worker-async-1')
+    expect(questionAnswerCalls[0]?.requestId).toBe('req-async-panel-1')
+    expect(questionAnswerCalls[0]?.turnId).toBe('turn-async-1')
+    expect(questionAnswerCalls[0]?.answers).toEqual({ cache_backend: 'Redis (Recommended)' })
+    expect(untrackCalls).toEqual(['req-async-panel-1'])
   })
 })

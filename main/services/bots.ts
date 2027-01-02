@@ -347,6 +347,7 @@ export function withBotToolsGate(
   return definitions
     .filter(spec => {
       const name = String(object(spec)?.name ?? '');
+      if (name === 'answer_thread_question') return applyCoordinatorOverrides;
       if (!BOT_TOOL_NAMES.has(name)) return true;
       if (!enabled) return false;
       if (name === 'bot_suggest_next_step') return isLookAroundSession;
@@ -3952,12 +3953,14 @@ export class BotsService {
       steered?: boolean;
       requestedAt?: number;
       messageId?: string;
+      remainingPendingRequestIds?: readonly string[];
     },
   ): boolean {
     const bot = this.get(botId);
     if (!bot || !info.threadId || !info.callerSessionId) return false;
     const ref = parseWorkerSessionKey(info.threadId, info.hostId);
     if (!ref.threadId || !ref.sessionKey) return false;
+    this.ensureExistingWorkerLedgersHydrated();
     const resolvedHostName = (typeof info.hostName === 'string' && info.hostName.trim())
       ? info.hostName.trim()
       : (ref.isRemote ? this.deps.remoteWorkers?.knownHostName?.(ref.hostId) ?? null : null);
@@ -3967,10 +3970,24 @@ export class BotsService {
     // A steer belongs to the turn that accepted it. Do not disturb an already
     // armed turn (it would wipe partial stream output and activity), and ignore
     // a late steer acknowledgement sent before the tracked turn terminated.
-    // A steer sent after termination — or once a new unreported turn is already
-    // active — confirms a fresh running turn and must re-arm wakeup tracking.
+    // However, when the Worker is currently in `needs_input` or still carries
+    // `pendingRequestIds`, settle any answered request IDs and flip `workers.json`
+    // and linked `items.json` back to `working` immediately instead of skipping.
     if (info.steered && owner?.botId === bot.id && !info.unattended && owner.originSessionId === info.callerSessionId) {
-      if (owner.awaitingBotWakeup) return true;
+      if (owner.awaitingBotWakeup) {
+        if (owner.status === 'needs_input' || owner.pendingRequestIds.length > 0) {
+          const change = this.workerLifecycle.resolvePendingWorkerRequests(ref.threadId, {
+            hostId: ref.hostId,
+            ...(info.remainingPendingRequestIds !== undefined
+              ? { remainingRequestIds: info.remainingPendingRequestIds }
+              : {}),
+          });
+          if (change) {
+            this.handleWorkerStatusChange(change);
+          }
+        }
+        return true;
+      }
       const isTerminal = owner.status === 'done' || owner.status === 'failed' || owner.status === 'stopped';
       if (isTerminal) {
         const sentAfterTerminal = typeof info.requestedAt === 'number'
@@ -4022,6 +4039,84 @@ export class BotsService {
       this.notifyChanged();
     }
     return true;
+  }
+
+  recordWorkerQuestionAnswered(
+    botId: string,
+    info: {
+      callerSessionId: string;
+      threadId: string;
+      hostId?: string | null;
+      hostName?: string | null;
+      requestId: string;
+      remainingRequestIds?: readonly string[];
+    },
+  ): boolean {
+    const bot = this.get(botId);
+    if (!bot || !info.threadId || !info.callerSessionId) return false;
+    const ref = parseWorkerSessionKey(info.threadId, info.hostId);
+    if (!ref.threadId || !ref.sessionKey) return false;
+    this.ensureExistingWorkerLedgersHydrated();
+    const owner = this.workerLifecycle.ownerForWorker(ref.sessionKey);
+    if (!owner || owner.botId !== bot.id) return false;
+    const change = this.workerLifecycle.resolvePendingWorkerRequests(ref.threadId, {
+      hostId: ref.hostId,
+      requestId: info.requestId,
+      ...(info.remainingRequestIds !== undefined
+        ? { remainingRequestIds: info.remainingRequestIds }
+        : {}),
+    });
+    if (change) {
+      this.handleWorkerStatusChange(change);
+    } else if (!owner.awaitingBotWakeup) {
+      this.noteWorkerContinued(ref.threadId, {
+        hostId: ref.hostId,
+        forceRearmWakeup: true,
+      });
+    }
+    if (ref.isRemote) {
+      this.syncRemoteWorkerWatches();
+      this.schedulePostDispatchRemoteReconcile(ref.hostId);
+    }
+    return true;
+  }
+
+  pendingRestrictedRequestsForThread(rendererId?: string): Array<{
+    requestId: string;
+    sessionId?: string;
+    category: 'host_confirm' | 'model_switch_approval';
+    detail: string;
+  }> {
+    this.ensureExistingWorkerLedgersHydrated();
+    const results: Array<{
+      requestId: string;
+      sessionId?: string;
+      category: 'host_confirm' | 'model_switch_approval';
+      detail: string;
+    }> = [];
+    const targetRef = rendererId ? parseWorkerSessionKey(rendererId) : null;
+    for (const bot of this.list().bots) {
+      for (const item of this.listItems(bot.id)) {
+        if (item.status !== 'needs_you' || item.needsYouReason !== 'decision') continue;
+        if (
+          targetRef
+          && item.linkedSessionIds.length > 0
+          && !item.linkedSessionIds.includes(targetRef.sessionKey)
+          && !item.linkedSessionIds.includes(targetRef.threadId)
+        ) {
+          continue;
+        }
+        const combined = `${item.title}\n${item.summary ?? ''}\n${item.question ?? ''}`;
+        const isModelSwitch = /\b(?:continue_thread|send_message_to_thread|cross-model|switch(?:ing)?\s+model|model\s+switch)\b|切换模型|换模型|跨模型/iu.test(combined);
+        results.push({
+          requestId: item.id,
+          ...(targetRef ? { sessionId: targetRef.threadId } : {}),
+          category: isModelSwitch ? 'model_switch_approval' : 'host_confirm',
+          detail: item.title,
+        });
+      }
+    }
+    return results;
   }
 
   recordWorkerContinued(

@@ -1386,6 +1386,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       bots?.noteWorkerContinued(id, { turnAliases });
     },
     pushChatEvents: list => chat.enqueue(list),
+    pendingMcpAuthorizations: id => mcpRuntime?.service.listPendingAuthorizations(id) ?? [],
+    pendingBotRestrictedRequests: id => bots?.pendingRestrictedRequestsForThread(id) ?? [],
     hostCapabilitiesRevision: () => mcpRevision,
     hostCapabilities: async (id, cwd, configValues, options) => {
       if (bots?.isTidyUpSession(id)) {
@@ -1627,6 +1629,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     onBotThreadDispatched: (botId, info) => bots?.recordDispatchedThread(botId, info),
     onBotThreadFollowUp: (botId, info) => bots?.recordWorkerFollowUp(botId, info) ?? false,
+    onBotThreadQuestionAnswered: (botId, info) => bots?.recordWorkerQuestionAnswered(botId, info) ?? false,
     onBotThreadContinued: (botId, info) => bots?.recordWorkerContinued(botId, info) ?? false,
     isChineseLocale: () => nativeMenuUsesChinese(kvGet('language', configRoot), edition.defaultLanguage, app.getLocale()),
     authorizeBotUnattendedFollowUp: (botId, callerId, targetId) =>

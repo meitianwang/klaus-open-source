@@ -9,7 +9,7 @@ import { tt } from '../app/i18n'
 import { escapeHtml } from '../app/ui-shared'
 import { chatStreamStore, getSessionStream, ingestLiveApproval, ingestAsyncQuestion, ingestAsyncQuestionResolution, markToolAwaitingApproval, reopenAsyncQuestionsForSession, resolveLiveApproval, updateAsyncQuestionUi } from './stream-store'
 import { bindApprovalPromptsBridge, notifyApprovalPromptsChanged, subscribeSessionApprovalPrompts, type SessionPendingPromptItem } from './approval-prompts-bridge'
-import { retireAsyncQuestion, type AsyncQuestionRequest } from './transcript/async-question-state'
+import { canAnswerAsyncQuestion, retireAsyncQuestion, type AsyncQuestionRequest } from './transcript/async-question-state'
 import { createApprovalRecovery } from './approval-recovery'
 import { getFriendsFeatureEnabled } from '../pages/friends/feature-enabled'
 import { sharedFriendUnread } from './sidebar/friend-unread'
@@ -33,6 +33,7 @@ const klausApi = () => (window as unknown as { klaus: KlausApprovalApi }).klaus
 export interface ApprovalRequest {
   requestId: string
   sessionId?: string
+  turnId?: string
   toolName?: string
   // 发起这次审批的工具调用 id（引擎的 ApprovalRequest.id），用来把卡和它挡住的那
   // 一行工具对上。
@@ -40,7 +41,7 @@ export interface ApprovalRequest {
   toolInput?: { planFilePath?: unknown; questions?: unknown[] } & Record<string, unknown>
   prompt?: string
   metadata?: Record<string, unknown>
-  responseChannel?: 'elicit'
+  responseChannel?: 'elicit' | 'async-question'
   agentType?: string
   snapshotTimestamp?: string
 }
@@ -117,6 +118,18 @@ export function listPendingPromptsForSessions(sessionIds: readonly string[]): Se
           startedAt: pendingApprovalStartedAt.get(unit.req.requestId) || Date.now(),
         })
       }
+    }
+    for (const interaction of Object.values(stream.asyncQuestions.requests)) {
+      const req = interaction?.request
+      if (!req?.requestId || seen.has(req.requestId)) continue
+      if (!canAnswerAsyncQuestion(interaction, stream.running, stream.activeTurnId)) continue
+      seen.add(req.requestId)
+      items.push({
+        kind: 'ask',
+        req: req as unknown as ApprovalRequest,
+        sessionId: sid,
+        startedAt: pendingApprovalStartedAt.get(req.requestId) || Date.now(),
+      })
     }
   }
   return items
@@ -506,6 +519,11 @@ export function initApprovals(injected: ApprovalsDeps): void {
     listForSessions: listPendingPromptsForSessions,
     subscribeExternal: listener => chatStreamStore.subscribe(listener),
     resolveLiveApproval: (sessionId, requestId, resolution) => resolveLiveApproval(sessionId, requestId, resolution),
+    resolveAsyncQuestion: resolution => ingestAsyncQuestionResolution(resolution),
+    readAsyncQuestionTurnId: (sessionId, requestId) => {
+      const stream = getSessionStream(sessionId)
+      return stream.asyncQuestions.requests[requestId]?.request.turnId ?? stream.activeTurnId ?? null
+    },
   })
   // 双轨垫片：React 审批卡（src/chat/transcript/approval-cards.tsx）经 window
   // 复用这些审批基础设施；审批/spec 域迁入组件树时随之收编。

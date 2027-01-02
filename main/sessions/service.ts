@@ -1,5 +1,16 @@
 import { delegatedInlineMediaDescriptor } from '../services/attachments';
-import { canonicalQuestionMap } from '../../contracts/user-questions'
+import {
+  canonicalQuestionMap,
+  questionAnswerKey,
+  questionAnsweredBy,
+  type CoordinatorPendingQuestion,
+  type CoordinatorPendingQuestionItem,
+  type CoordinatorQuestionAnswerOutcome,
+  type CoordinatorRestrictedPrompt,
+  type CoordinatorThreadPromptSnapshot,
+  type QuestionAnsweredBy,
+  type RestrictedCoordinatorPromptCategory,
+} from '../../contracts/user-questions';
 // Session lifecycle: resolve, start, list, turn, interrupt.
 //
 // Ported from the Rust shell's session paths: `resolve_live_session` (`main.rs:1963-2060`),
@@ -61,7 +72,7 @@ import { basename, isAbsolute, join } from 'node:path';
 import type { SpawnOptions } from '../engine/spawn';
 import { inheritedEnv } from '../engine/spawn';
 import type { HostState, PendingReverse, SessionProviderIdentity } from '../services/host-state';
-import { cancelResponse, cancelledEvent } from '../services/host-state';
+import { cancelResponse, cancelledEvent, resolvedEvent } from '../services/host-state';
 import { buildSessionInitAsync, desktopMediaDirective, inlineVisualizationDirective, inlineVisualizationsEnabled, languageDirective, localScratchDir, remoteWorkspaceDirective, SCREEN_COMPANION_BASE_PROMPT, subagentTitleDirective, sessionDir, hostCapabilityDirectives, type SessionInitOptions } from '../services/session-init';
 import { ensureSessionVisualizationsDir } from '../services/visualizations';
 import { resolveModelTierTargets, type SessionProviderDeps } from '../services/session-provider';
@@ -543,6 +554,15 @@ export interface SessionServiceDeps {
   resolveBotHomeSession?: (sessionId: string, cwd?: string | null) => { botId: string } | null;
   /** Returns true for Bot coordinator/internal sessions locked to default work/plan/goal modes. */
   isBotCoordinatorSession?: (sessionId: string) => boolean;
+  /** Read pending MCP OAuth authorization requests so coordinator question delivery refuses them deterministically. */
+  pendingMcpAuthorizations?: (rendererId?: string) => Array<{ requestId: string; sessionId?: string; serverName: string }>;
+  /** Read pending Bot-owned confirm-gated or cross-model switch approvals that require human confirmation. */
+  pendingBotRestrictedRequests?: (rendererId?: string) => Array<{
+    requestId: string;
+    sessionId?: string;
+    category: 'host_confirm' | 'model_switch_approval';
+    detail: string;
+  }>;
   onReplyCompleted?: (rendererId: string, completedAt: number, promoted: boolean) => void;
   providers?: Omit<SessionProviderDeps, 'request' | 'configRoot'>;
   onDeleted?: (rendererId: string, options?: { preserveFriendScope: boolean }) => void | Promise<void>;
@@ -2621,6 +2641,545 @@ export class SessionService {
     }
     this.deps.onInput?.(rendererId);
     return questionWire(reply as unknown as AsyncQuestionAnswerReply);
+  }
+
+  /**
+   * Inspect pending prompts in a target conversation for a Resident Bot coordinator,
+   * separating answerable user questions (`ask_user_async`, `ask_user`, `request_user_input`)
+   * from restricted approvals/authorizations that always require direct human confirmation.
+   */
+  async inspectCoordinatorThreadPrompts(
+    rendererId: string,
+    assertCurrent?: () => void,
+    options?: { bestEffort?: boolean },
+  ): Promise<CoordinatorThreadPromptSnapshot> {
+    assertCurrent?.();
+    if (options?.bestEffort) {
+      if (
+        !rendererId
+        || rendererId.startsWith('__')
+        || this.deps.isPrivateThread?.(rendererId)
+        || this.deleted.has(rendererId)
+        || this.isSessionClosing(rendererId)
+      ) {
+        return { questions: [], restricted: [] };
+      }
+    } else {
+      this.assertPublicThread(rendererId);
+      if (this.deleted.has(rendererId)) throw new IpcHandlerError('SESSION_NOT_FOUND', 'The conversation was deleted');
+      if (this.isSessionClosing(rendererId)) throw new IpcHandlerError('QUESTION_EXPIRED', 'The question session is closing');
+    }
+
+    const questions: CoordinatorPendingQuestion[] = [];
+    const restricted: CoordinatorRestrictedPrompt[] = [];
+    const seenQuestions = new Set<string>();
+    const seenRestricted = new Set<string>();
+
+    const addRestricted = (requestId: string, category: RestrictedCoordinatorPromptCategory, detail: string): void => {
+      if (!requestId || seenRestricted.has(requestId)) return;
+      seenRestricted.add(requestId);
+      restricted.push({ requestId, category, detail });
+    };
+
+    const normalizeReverseQuestions = (rawQuestions: unknown): CoordinatorPendingQuestionItem[] | null => {
+      if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return null;
+      const items: CoordinatorPendingQuestionItem[] = [];
+      for (const raw of rawQuestions) {
+        const q = object(raw);
+        const prompt = typeof q?.question === 'string' ? q.question.trim() : '';
+        if (!prompt) return null;
+        const id = typeof q?.id === 'string' && q.id.trim() ? q.id.trim() : prompt;
+        const opts: Array<{ label: string; description?: string }> = [];
+        if (Array.isArray(q?.options)) {
+          for (const optRaw of q.options) {
+            const opt = object(optRaw);
+            const label = typeof opt?.label === 'string' ? opt.label.trim() : '';
+            if (!label) continue;
+            const description = typeof opt?.description === 'string' && opt.description.trim() ? opt.description.trim() : undefined;
+            opts.push({ label, ...(description ? { description } : {}) });
+          }
+        }
+        items.push({
+          id,
+          question: prompt,
+          ...(typeof q?.header === 'string' && q.header.trim() ? { header: q.header.trim() } : {}),
+          ...(q?.multiSelect === true ? { multiSelect: true } : {}),
+          options: opts,
+        });
+      }
+      return items.length > 0 ? items : null;
+    };
+
+    for (const entry of this.deps.state.pendingForSession(rendererId)) {
+      if (!entry.request.outstanding) continue;
+      const card = object(entry.card) ?? {};
+      const toolInput = object(card.toolInput);
+      const meta = object(toolInput?.metadata);
+      if (
+        entry.elicitationKind === 'mcp-form'
+        || entry.elicitationKind === 'mcp-url'
+        || entry.requestId.includes(':mcp:')
+        || card.responseChannel === 'mcp-elicitation'
+      ) {
+        addRestricted(
+          entry.requestId,
+          'mcp_elicitation',
+          typeof card.message === 'string' && card.message.trim() ? card.message.trim() : 'MCP server elicitation',
+        );
+        continue;
+      }
+      if (entry.isApproval) {
+        const parsed = entry.toolName === 'AskUserQuestion' ? normalizeReverseQuestions(toolInput?.questions) : null;
+        if (parsed) {
+          seenQuestions.add(entry.requestId);
+          questions.push({
+            requestId: entry.requestId,
+            ...(typeof card.toolCallId === 'string' && card.toolCallId ? { toolCallId: card.toolCallId } : {}),
+            channel: 'ask_user',
+            questions: parsed,
+          });
+        } else {
+          const isHostConfirm =
+            entry.toolName === 'klaus_action'
+            || entry.toolName === 'app_state_action'
+            || toolInput?.confirm === true;
+          addRestricted(
+            entry.requestId,
+            isHostConfirm ? 'host_confirm' : 'tool_permission',
+            entry.toolName || (typeof card.toolName === 'string' ? card.toolName : 'tool approval'),
+          );
+        }
+        continue;
+      }
+      const toolName = entry.toolName || (typeof card.toolName === 'string' ? card.toolName : '');
+      const parsed =
+        toolName === 'ask_user'
+        && card.responseChannel === 'elicit'
+        && meta?.kind !== 'orchestrator_fallback'
+          ? normalizeReverseQuestions(toolInput?.questions)
+          : null;
+      if (parsed) {
+        seenQuestions.add(entry.requestId);
+        questions.push({
+          requestId: entry.requestId,
+          ...(typeof card.toolCallId === 'string' && card.toolCallId ? { toolCallId: card.toolCallId } : {}),
+          channel: 'ask_user',
+          questions: parsed,
+        });
+      } else {
+        addRestricted(
+          entry.requestId,
+          'system_elicitation',
+          toolName || (typeof meta?.kind === 'string' ? meta.kind : 'system confirmation'),
+        );
+      }
+    }
+
+    for (const row of this.deps.pendingMcpAuthorizations?.(rendererId) ?? []) {
+      addRestricted(row.requestId, 'mcp_authorization', row.serverName || 'MCP OAuth authorization');
+    }
+    for (const row of this.deps.pendingBotRestrictedRequests?.(rendererId) ?? []) {
+      addRestricted(row.requestId, row.category, row.detail);
+    }
+
+    const owner = this.attached;
+    const engineId = this.deps.state.liveSession(rendererId);
+    if (owner && engineId && !this.isSessionClosing(rendererId)) {
+      const swallowableQueryError = (err: unknown): boolean => {
+        if (options?.bestEffort || isUnknownLiveSessionError(err)) return true;
+        const msg = err instanceof Error ? err.message : typeof (err as Record<string, unknown> | null)?.message === 'string'
+          ? String((err as Record<string, unknown>).message)
+          : '';
+        return /no (canned )?reply|unexpected (rpc|method|request)|unhandled (rpc|method)|unknown method/iu.test(msg);
+      };
+
+      try {
+        const reply = await this.questionFacade(
+          owner,
+          'session/getPendingQuestions',
+          { sessionId: engineId },
+          READ_TIMEOUT_MS,
+          { priority: 'background', source: 'thread', conversationId: rendererId },
+        );
+        assertCurrent?.();
+        for (const req of pendingQuestionRequests(reply, rendererId)) {
+          if (seenQuestions.has(req.requestId)) continue;
+          seenQuestions.add(req.requestId);
+          questions.push({
+            requestId: req.requestId,
+            turnId: req.turnId,
+            toolCallId: req.toolCallId,
+            channel: 'ask_user_async',
+            questions: req.toolInput.questions.map(q => ({
+              id: questionAnswerKey(q),
+              question: q.question,
+              ...(q.header ? { header: q.header } : {}),
+              ...(q.multiSelect ? { multiSelect: true } : {}),
+              options: q.options.map(opt => ({
+                label: opt.label,
+                ...(opt.description ? { description: opt.description } : {}),
+              })),
+            })),
+          });
+        }
+      } catch (err) {
+        if (!swallowableQueryError(err)) throw err;
+      }
+
+      try {
+        const reply = object(await this.questionFacade(
+          owner,
+          'session/plans',
+          { sessionId: engineId },
+          READ_TIMEOUT_MS,
+          { priority: 'background', source: 'thread', conversationId: rendererId },
+        ));
+        assertCurrent?.();
+        for (const req of planningInputRequests(reply?.planning, rendererId)) {
+          if (req.status !== 'pending' || seenQuestions.has(req.requestId)) continue;
+          seenQuestions.add(req.requestId);
+          questions.push({
+            requestId: req.requestId,
+            turnId: req.turnId,
+            toolCallId: req.toolCallId,
+            channel: 'request_user_input',
+            questions: req.questions.map(q => ({
+              id: q.id,
+              question: q.question,
+              header: q.header,
+              options: q.options.map(opt => ({ label: opt.label, description: opt.description })),
+            })),
+          });
+        }
+      } catch (err) {
+        if (!swallowableQueryError(err)) throw err;
+      }
+    }
+
+    return { questions, restricted };
+  }
+
+  /**
+   * Controlled coordinator-only question resolution. Settles `ask_user_async`,
+   * blocking `ask_user`, and `request_user_input`, while hard-refusing tool
+   * permission approvals, confirm-gated host actions, cross-model switch approvals,
+   * MCP server elicitations, and MCP OAuth authorizations.
+   */
+  async answerCoordinatorQuestion(
+    rendererId: string,
+    request: {
+      requestId?: string;
+      answers?: Record<string, string | string[]>;
+      answer?: string;
+      answeredBy: QuestionAnsweredBy;
+    },
+    assertCurrent?: () => void,
+  ): Promise<CoordinatorQuestionAnswerOutcome> {
+    assertCurrent?.();
+    const answeredBy = questionAnsweredBy(request.answeredBy);
+    if (!answeredBy) {
+      throw new IpcHandlerError('BAD_REQUEST', 'answer_thread_question requires host-verified Bot coordinator attribution.');
+    }
+
+    const explicitId = typeof request.requestId === 'string' && request.requestId.trim()
+      ? request.requestId.trim()
+      : undefined;
+
+    const throwRestrictedRefusal = (item: CoordinatorRestrictedPrompt): never => {
+      switch (item.category) {
+        case 'tool_permission':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is a tool permission approval, not a user question. Tool permissions require direct human confirmation.`,
+          );
+        case 'host_confirm':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is a confirm-gated host action requiring live human confirmation.`,
+          );
+        case 'model_switch_approval':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is a cross-model switch approval requiring explicit human confirmation.`,
+          );
+        case 'mcp_elicitation':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is an MCP server elicitation requiring direct human input.`,
+          );
+        case 'mcp_authorization':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is an MCP OAuth authorization requiring direct human sign-in.`,
+          );
+        case 'system_elicitation':
+          throw new IpcHandlerError(
+            'FORBIDDEN',
+            `Safety boundary blocked: request "${item.requestId}" (${item.detail}) is a system confirmation prompt requiring direct human confirmation.`,
+          );
+      }
+    };
+
+    if (explicitId) {
+      const globalMcpAuth = (this.deps.pendingMcpAuthorizations?.() ?? []).find(row => row.requestId === explicitId);
+      if (globalMcpAuth) {
+        throwRestrictedRefusal({
+          requestId: globalMcpAuth.requestId,
+          category: 'mcp_authorization',
+          detail: globalMcpAuth.serverName || 'MCP OAuth authorization',
+        });
+      }
+      const globalBotRestricted = (this.deps.pendingBotRestrictedRequests?.() ?? []).find(row => row.requestId === explicitId);
+      if (globalBotRestricted) {
+        throwRestrictedRefusal({
+          requestId: globalBotRestricted.requestId,
+          category: globalBotRestricted.category,
+          detail: globalBotRestricted.detail,
+        });
+      }
+      const foreignReverse = this.deps.state.peekPending(explicitId);
+      if (foreignReverse && foreignReverse.sessionId !== rendererId) {
+        throw new IpcHandlerError('FORBIDDEN', `Request "${explicitId}" does not belong to conversation "${rendererId}".`);
+      }
+    }
+
+    const snapshot = await this.inspectCoordinatorThreadPrompts(rendererId, assertCurrent);
+    if (explicitId) {
+      const hitRestricted = snapshot.restricted.find(item => item.requestId === explicitId);
+      if (hitRestricted) throwRestrictedRefusal(hitRestricted);
+    } else if (snapshot.questions.length === 0 && snapshot.restricted.length > 0) {
+      throwRestrictedRefusal(snapshot.restricted[0]!);
+    }
+
+    let target: CoordinatorPendingQuestion | undefined;
+    if (explicitId) {
+      target = snapshot.questions.find(item => item.requestId === explicitId);
+      if (!target) {
+        throw new IpcHandlerError(
+          'QUESTION_EXPIRED',
+          `No pending user question with requestId "${explicitId}" was found in conversation "${rendererId}".`,
+        );
+      }
+    } else {
+      if (snapshot.questions.length === 0) {
+        throw new IpcHandlerError('QUESTION_EXPIRED', `Conversation "${rendererId}" has no pending user question to answer.`);
+      }
+      if (snapshot.questions.length > 1) {
+        throw new IpcHandlerError(
+          'BAD_REQUEST',
+          `Conversation "${rendererId}" has ${snapshot.questions.length} pending user questions (${snapshot.questions.map(q => q.requestId).join(', ')}); pass an explicit requestId.`,
+        );
+      }
+      target = snapshot.questions[0]!;
+    }
+
+    const hasAnswersObject = request.answers !== undefined && request.answers !== null;
+    const shorthand = typeof request.answer === 'string' ? request.answer.trim() : '';
+    if (!hasAnswersObject && !shorthand) {
+      throw new IpcHandlerError('BAD_REQUEST', 'Provide either `answers` (keyed by question id) or `answer` (single-question shorthand).');
+    }
+
+    const normalizedListMap: Record<string, string[]> = {};
+    const normalizedEcho: Record<string, string | string[]> = {};
+
+    const matchQuestion = (rawKey: string): CoordinatorPendingQuestionItem | undefined => {
+      const trimmed = rawKey.trim();
+      const direct = target!.questions.filter(q => q.id === trimmed || q.question === trimmed);
+      if (direct.length === 1) return direct[0];
+      const byHeader = target!.questions.filter(q => q.header && q.header === trimmed);
+      if (byHeader.length === 1) return byHeader[0];
+      if (/^\d+$/u.test(trimmed)) {
+        const idx = Number(trimmed);
+        if (idx >= 0 && idx < target!.questions.length) return target!.questions[idx];
+      }
+      return undefined;
+    };
+
+    if (hasAnswersObject) {
+      const entries = Object.entries(request.answers!);
+      if (entries.length === 0) {
+        throw new IpcHandlerError('BAD_REQUEST', '`answers` must contain at least one question answer.');
+      }
+      for (const [rawKey, rawVal] of entries) {
+        const matched = matchQuestion(rawKey);
+        if (!matched) {
+          const validIds = target.questions.map(q => q.id).join(', ');
+          throw new IpcHandlerError('BAD_REQUEST', `Unknown question key "${rawKey}". Expected one of: ${validIds}.`);
+        }
+        if (Object.hasOwn(normalizedListMap, matched.id)) {
+          throw new IpcHandlerError('BAD_REQUEST', `Duplicate answer provided for question "${matched.id}".`);
+        }
+        if (typeof rawVal === 'string') {
+          const clean = rawVal.trim();
+          if (!clean) throw new IpcHandlerError('BAD_REQUEST', `Answer for question "${matched.id}" must be non-empty.`);
+          normalizedListMap[matched.id] = [clean];
+          normalizedEcho[matched.id] = clean;
+        } else if (Array.isArray(rawVal) && rawVal.length > 0 && rawVal.every(item => typeof item === 'string' && item.trim().length > 0)) {
+          const cleanList = rawVal.map(item => item.trim());
+          normalizedListMap[matched.id] = cleanList;
+          normalizedEcho[matched.id] = cleanList;
+        } else {
+          throw new IpcHandlerError('BAD_REQUEST', `Answer for question "${matched.id}" must be a non-empty string or array of strings.`);
+        }
+      }
+    } else {
+      if (target.questions.length !== 1) {
+        throw new IpcHandlerError(
+          'BAD_REQUEST',
+          `Request "${target.requestId}" contains ${target.questions.length} questions (${target.questions.map(q => q.id).join(', ')}); pass structured \`answers\` instead of shorthand \`answer\`.`,
+        );
+      }
+      const sole = target.questions[0]!;
+      normalizedListMap[sole.id] = [shorthand];
+      normalizedEcho[sole.id] = shorthand;
+    }
+
+    const stringAnswersMap: Record<string, string> = Object.fromEntries(
+      Object.entries(normalizedListMap).map(([id, values]) => [id, values.join(', ')]),
+    );
+
+    const remainingQuestionRequestIds = snapshot.questions
+      .filter(q => q.requestId !== target!.requestId)
+      .map(q => q.requestId);
+
+    if (target.channel === 'ask_user_async') {
+      const owner = this.attached, engineId = this.deps.state.liveSession(rendererId);
+      if (!owner || !engineId) throw new IpcHandlerError('QUESTION_EXPIRED', 'The question session is no longer live');
+      this.assertQuestionOwner(rendererId, engineId, owner, assertCurrent);
+      const clientResponseId = randomUUID();
+      const reply = object(await this.questionFacade(
+        owner,
+        'session/answerQuestion',
+        {
+          sessionId: engineId,
+          requestId: target.requestId,
+          turnId: target.turnId!,
+          clientResponseId,
+          answers: stringAnswersMap,
+          answeredBy: answeredBy as unknown as Json,
+        },
+        TURN_TIMEOUT_MS,
+      ));
+      this.assertQuestionOwner(rendererId, engineId, owner, assertCurrent);
+      if (
+        reply?.accepted !== true
+        || reply.requestId !== target.requestId
+        || reply.turnId !== target.turnId
+        || reply.clientResponseId !== clientResponseId
+        || typeof reply.userMessageId !== 'string'
+        || !reply.userMessageId
+        || !['pending', 'answered', 'expired', 'cancelled'].includes(String(reply.state))
+      ) {
+        throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine did not confirm this question answer');
+      }
+      return {
+        ok: true,
+        threadId: rendererId,
+        requestId: target.requestId,
+        channel: target.channel,
+        turnId: target.turnId,
+        userMessageId: reply.userMessageId,
+        state: String(reply.state),
+        answers: normalizedEcho,
+        answeredBy,
+        remainingQuestionRequestIds,
+      };
+    }
+
+    if (target.channel === 'request_user_input') {
+      const owner = this.attached, engineId = this.deps.state.liveSession(rendererId);
+      if (!owner || !engineId) throw new IpcHandlerError('QUESTION_EXPIRED', 'The planning question is no longer live');
+      this.assertQuestionOwner(rendererId, engineId, owner, assertCurrent);
+      const planningMap: Record<string, { answers: string[] }> = Object.fromEntries(
+        Object.entries(normalizedListMap).map(([id, values]) => [id, { answers: values }]),
+      );
+      const reply = object(await this.questionFacade(
+        owner,
+        'session/answerUserInput',
+        {
+          sessionId: engineId,
+          requestId: target.requestId,
+          turnId: target.turnId!,
+          toolCallId: target.toolCallId!,
+          answers: planningInputWire(planningMap),
+          status: 'answered',
+          answeredBy: answeredBy as unknown as Json,
+        },
+        TURN_TIMEOUT_MS,
+      ));
+      this.assertQuestionOwner(rendererId, engineId, owner, assertCurrent);
+      if (reply?.accepted !== true) {
+        throw new IpcHandlerError('INVALID_ENGINE_RESPONSE', 'The engine did not confirm the planning answer');
+      }
+      return {
+        ok: true,
+        threadId: rendererId,
+        requestId: target.requestId,
+        channel: target.channel,
+        turnId: target.turnId,
+        state: 'answered',
+        answers: normalizedEcho,
+        answeredBy,
+        remainingQuestionRequestIds,
+      };
+    }
+
+    const entry = this.deps.state.peekPending(target.requestId);
+    if (!entry || entry.sessionId !== rendererId || !entry.request.outstanding) {
+      throw new IpcHandlerError('QUESTION_EXPIRED', 'The question is no longer pending');
+    }
+    this.deps.state.takePending(target.requestId);
+    try {
+      assertCurrent?.();
+      if (entry.isApproval) {
+        if (entry.toolName !== 'AskUserQuestion') {
+          throw new IpcHandlerError('FORBIDDEN', 'Tool permission approvals require direct human confirmation.');
+        }
+        const toolInput = object(object(entry.card)?.toolInput) ?? {};
+        const updatedInput: Record<string, Json> = {
+          ...toolInput,
+          answers: stringAnswersMap,
+          answeredBy: answeredBy as unknown as Json,
+        };
+        await entry.request.respond({ decision: 'allow', updatedInput });
+        this.deps.pushChatEvents([
+          resolvedEvent(true, target.requestId, rendererId, {
+            decision: 'allow',
+            ...(target.toolCallId ? { toolCallId: target.toolCallId } : {}),
+            updatedInput,
+            answeredBy: answeredBy as unknown as Json,
+          }),
+        ]);
+      } else {
+        await entry.request.respond({
+          kind: 'answers',
+          answers: stringAnswersMap,
+          answeredBy: answeredBy as unknown as Json,
+        });
+        this.deps.pushChatEvents([
+          resolvedEvent(false, target.requestId, rendererId, {
+            response: { kind: 'answers', answers: stringAnswersMap },
+            answeredBy: answeredBy as unknown as Json,
+          }),
+        ]);
+      }
+    } catch (error) {
+      if (entry.request.outstanding) {
+        await entry.request.respondError(-32000, 'Question response could not be applied').catch(() => {});
+      }
+      this.deps.pushChatEvents([cancelledEvent(entry.isApproval, target.requestId, rendererId)]);
+      throw error;
+    }
+    return {
+      ok: true,
+      threadId: rendererId,
+      requestId: target.requestId,
+      channel: target.channel,
+      state: 'answered',
+      answers: normalizedEcho,
+      answeredBy,
+      remainingQuestionRequestIds,
+    };
   }
   notice(rendererId: string, content: string, options?: { code?: string; noticeId?: string; turnId?: string }): void {
     this.deps.pushChatEvents([{

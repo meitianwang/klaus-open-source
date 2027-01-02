@@ -3770,7 +3770,8 @@ export class MobileBridgeService {
         if (id && this.syncAwaitingSession(id)) this.scheduleState(run, owner, true);
         const frame = { type, sessionId: id, requestId,
           ...(kind === 'permission' ? { decision: event.decision ?? null,
-            ...(event.updatedInput === undefined ? {} : { updatedInput: event.updatedInput }) } : { response: event.response ?? null }) };
+            ...(event.updatedInput === undefined ? {} : { updatedInput: event.updatedInput }) } : { response: event.response ?? null }),
+          ...(event.answeredBy === undefined ? {} : { answeredBy: event.answeredBy }) };
         this.broadcast(run, frame, id ?? undefined, () => true, true);
         if (id) this.taskStreams.publish(id, frame);
       }

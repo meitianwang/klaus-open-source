@@ -178,6 +178,7 @@ const BOT_COORDINATOR_SEND_MESSAGE_DESCRIPTION =
   'Forward a follow-up instruction, clarification, answer, extra requirement, or steering note to a Worker conversation this Bot dispatched (or to another conversation the user explicitly asked to message). '
   + 'You are authorized to forward owner follow-ups on the same task (in-flight or recently completed) directly to your dispatched Worker without asking for separate confirmation first; if the user starts a separate, unrelated task — even in the same repository — dispatch a new isolated Worker with create_thread instead. Ask first only before discarding substantial in-progress work. '
   + 'Do NOT use send_message_to_thread merely to switch a paused Worker\'s model or retry after a failure when there are no new instructions or attachments — use continue_thread instead so no synthetic user message bubble is inserted into the Worker chat. '
+  + 'When a Worker is waiting on a structured user question card (`ask_user_async`, `ask_user`, or `request_user_input`), call `answer_thread_question` (with `threadId` and `requestId`) instead of `send_message_to_thread` so the pending question card is properly closed and settled. '
   + 'When a managed Worker pauses on quota_exhausted, a long rate-limit reset, model_unlisted/model entitlement refusal, or source login expiry, inspect read-only availability first via account.usage {source:"all"}, relevant *Auth.status, and session.mainModelOptions/model.tierOptions (without changing the global active source or opening login tabs). '
   + 'If another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via continue_thread (omitting model). '
   + 'HARD RULE for switching to a DIFFERENT model: if the current model has no available account with quota and continuing requires switching to a different model, NEVER switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand. Instead, report the blocker together with the available signed-in models and remaining quota from your read-only check, mark the work item needs_you (with structured options when offering 2–4 concrete model choices), and ask the user which model to switch to. Only after the user specifies a target model (or per a prior explicit fallback rule), call continue_thread with model:"<source>:<modelId>" (target conversation only; never alters the global new-chat default) to resume from its checkpoint without inserting a user bubble. '
@@ -582,6 +583,7 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
   sessionId: string;
   requestId: string;
   detail: string;
+  wakeupDetail?: string;
   options?: BotItemOption[];
   multiSelect?: boolean;
 } | null {
@@ -602,6 +604,7 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
 
   let detail = '';
   let extractedQuestions: Json[] = [];
+  let isAnswerableQuestion = false;
   if (
     channel === 'planning-input:requested'
     || channel === 'planning-input:request'
@@ -609,6 +612,10 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
     || channel === 'question:request'
     || channel === 'elicit:request'
   ) {
+    const responseChannel = string(value?.responseChannel).trim();
+    const toolName = string(value?.toolName).trim();
+    const metaKind = string(object(object(value?.toolInput)?.metadata)?.kind).trim();
+    const isMcpElicit = responseChannel === 'mcp-elicitation' || requestId.includes(':mcp:');
     extractedQuestions = Array.isArray(value?.questions)
       ? value.questions
       : Array.isArray(object(value?.toolInput)?.questions)
@@ -618,19 +625,27 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
       .map(q => string(object(q)?.question).trim())
       .filter(Boolean)
       .join(' / ');
+    if (
+      extractedQuestions.length > 0
+      && !isMcpElicit
+      && (channel !== 'elicit:request' || (toolName === 'ask_user' && metaKind !== 'orchestrator_fallback'))
+    ) {
+      isAnswerableQuestion = true;
+    }
   }
   if (!detail && channel === 'permission:request') {
     const input = object(value?.toolInput);
+    const toolName = string(value?.toolName).trim();
     const questions = Array.isArray(input?.questions) ? input.questions : [];
-    if (questions.length > 0) {
+    if (questions.length > 0 && toolName === 'AskUserQuestion') {
       extractedQuestions = questions;
+      isAnswerableQuestion = true;
       detail = questions
         .map(q => string(object(q)?.question).trim())
         .filter(Boolean)
         .join(' / ');
     } else {
       const msg = string(value?.message).trim();
-      const toolName = string(value?.toolName).trim();
       const cmd = string(input?.command).trim();
       detail = msg || (cmd ? `${toolName || 'bash'}: ${cmd}` : toolName);
     }
@@ -655,10 +670,50 @@ export function extractInteractionPromptDetail(channel: string, raw: Json, isChi
       }
     }
   }
+  const shortDetail = truncateCleanly(detail, 360);
+  let wakeupDetail: string;
+  if (isAnswerableQuestion && extractedQuestions.length > 0) {
+    const lines: string[] = [
+      `threadId: ${sessionId}`,
+      `requestId: ${requestId}`,
+    ];
+    for (let index = 0; index < extractedQuestions.length; index += 1) {
+      const q = object(extractedQuestions[index]);
+      const qPrompt = string(q?.question).trim();
+      if (!qPrompt) continue;
+      const qId = string(q?.id).trim() || qPrompt;
+      const multiTag = q?.multiSelect === true ? (isChinese ? '（可多选）' : ' (multi-select)') : '';
+      lines.push(`${index + 1}. [id: ${qId}]${multiTag} ${qPrompt}`);
+      const qOpts = Array.isArray(q?.options) ? q.options : [];
+      for (const rawOpt of qOpts) {
+        const opt = object(rawOpt);
+        const label = string(opt?.label).trim();
+        if (!label) continue;
+        const desc = string(opt?.description).trim();
+        lines.push(desc ? `   - ${label}: ${desc}` : `   - ${label}`);
+      }
+    }
+    lines.push(
+      isChinese
+        ? '处理指引：若该问题在已确认的用户意图与任务范围内可直接作答，请调用 `answer_thread_question`（传入 `threadId`、`requestId` 及 `answers`/`answer`）核销此询问卡；切勿仅用 `send_message_to_thread` 普通插话。若需用户亲自拍板，请调用 `bot_manage_item` 设为 `needs_you`。'
+        : 'Coordinator action: if you can answer within the user\'s confirmed intent and task scope, call `answer_thread_question` (passing `threadId`, `requestId`, and `answers`/`answer`) to close this question card — do NOT send a plain message alone. If a human decision is needed, surface a `needs_you` card via `bot_manage_item`.',
+    );
+    wakeupDetail = lines.join('\n');
+  } else {
+    wakeupDetail = [
+      `threadId: ${sessionId}`,
+      `requestId: ${requestId}`,
+      shortDetail,
+      isChinese
+        ? '注意：该请求属于工具权限或外部确认，不能用 `answer_thread_question` 代答，请通过 `bot_manage_item`（`needs_you`）提示用户亲自确认。'
+        : 'Note: this request is a tool permission or external confirmation prompt that cannot be answered via `answer_thread_question`; notify the user via `bot_manage_item` (`needs_you`).',
+    ].join('\n');
+  }
   return {
     sessionId,
     requestId,
-    detail: truncateCleanly(detail, 360),
+    detail: shortDetail,
+    wakeupDetail,
     ...(options ? { options } : {}),
     ...(multiSelect ? { multiSelect } : {}),
   };
@@ -1854,6 +1909,59 @@ export class BotWorkerLifecycleStore {
     return lines.join('\n');
   }
 
+  resolvePendingWorkerRequests(
+    threadId: string,
+    options?: {
+      hostId?: string | null;
+      requestId?: string | null;
+      remainingRequestIds?: readonly string[];
+    },
+  ): WorkerStatusChangeSignal | null {
+    const key = parseWorkerSessionKey(threadId, options?.hostId).sessionKey;
+    const worker = this.workerByThreadId.get(key);
+    if (!worker) return null;
+    if (worker.remoteOffline) {
+      worker.remoteOffline = false;
+      worker.remoteOfflineSince = null;
+    }
+    const explicitId = typeof options?.requestId === 'string' ? options.requestId.trim() : '';
+    if (options?.remainingRequestIds !== undefined) {
+      const remainingSet = new Set(
+        options.remainingRequestIds.map(id => id.trim()).filter(Boolean),
+      );
+      if (explicitId) remainingSet.delete(explicitId);
+      const beforeCount = worker.pendingRequestIds.length;
+      worker.pendingRequestIds = worker.pendingRequestIds.filter(id => remainingSet.has(id));
+      const clearedAll = worker.pendingRequestIds.length === 0;
+      const wasNeedsInput = worker.status === 'needs_input';
+      if (clearedAll) {
+        const held = this.heldWakeupsByBot.get(worker.botId);
+        if (held && held.some(item => heldWakeupKeyOf(item) === key && item.kind === 'needs_input')) {
+          this.heldWakeupsByBot.set(
+            worker.botId,
+            held.filter(item => !(heldWakeupKeyOf(item) === key && item.kind === 'needs_input')),
+          );
+        }
+        if (wasNeedsInput) {
+          worker.status = 'working';
+          worker.pendingQuestion = null;
+          worker.awaitingBotWakeup = true;
+        }
+      }
+      if (beforeCount !== worker.pendingRequestIds.length || (clearedAll && wasNeedsInput)) {
+        worker.updatedAt = this.now();
+        this.persist(worker.botId);
+        return {
+          reason: 'request_resolved',
+          worker: { ...worker },
+          clearedAllPendingRequests: clearedAll,
+        };
+      }
+      return null;
+    }
+    return this.clearPendingWorkerRequest(worker, explicitId);
+  }
+
   private clearPendingWorkerRequest(worker: TrackedBotWorker, requestId: string): WorkerStatusChangeSignal | null {
     const beforeCount = worker.pendingRequestIds.length;
     if (requestId) {
@@ -2344,7 +2452,7 @@ export class BotWorkerLifecycleStore {
         wakeupMessage: formatWorkerWakeupMessage({
           kind: 'needs_input',
           title: worker.title,
-          detail: parsed.detail,
+          detail: parsed.wakeupDetail ?? parsed.detail,
           isChinese,
           hostId: worker.hostId,
           hostName: worker.hostName,

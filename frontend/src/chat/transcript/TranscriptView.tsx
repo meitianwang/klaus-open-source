@@ -3523,8 +3523,11 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   // of the external sender column; externally delivered rows already show the
   // other party on the left and keep that single column.
   const isChannel = channelSourceFromLocalRender(msg.localRender) !== null
+  const answeredByBotName = typeof msg.questionAnswer?.answeredBy?.botName === 'string'
+    ? msg.questionAnswer.answeredBy.botName.trim()
+    : ''
   const ownerColumn = isFriend ? '' : renderOwnerSenderAvatarHtml()
-  const editable = userBubbleEditable((isFriend || isChannel) ? false : canEdit, running, archived, readOnly)
+  const editable = userBubbleEditable((isFriend || isChannel || Boolean(answeredByBotName)) ? false : canEdit, running, archived, readOnly)
   const editUuid = typeof msg.uuid === 'string' && isEngineMessageUuid(msg.uuid) ? msg.uuid : ''
   const editHandle = { uuid: editUuid, turnId: turnId || '' }
   const inlineEdit = useInlineUserEdit(sessionId || '', editHandle)
@@ -3556,6 +3559,7 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
   const automationLabel = automationMessageLabel(msg.localRender, t('chat_user_source_automation'))
   const channelLabel = channelMessageLabel(msg.localRender, t('chat_user_source_channel'))
   const needsYouLabel = botNeedsYouReplyLabel(msg.localRender, t('chat_user_source_needs_you'))
+  const answeredByBotLabel = answeredByBotName ? t('question_answered_by_bot').replace('{name}', answeredByBotName) : ''
   const sourceTagHtml = msg.localRender?.delegationKind === 'initial-input'
     ? renderDelegationLabelHtml(msg.text, msg.localRender)
     : automationLabel
@@ -3564,6 +3568,8 @@ export function UserMessageRow({ msg, composerAuthored, archived, running, readO
     ? `<div class="${styles['automation-source-row']}" data-channel-source="${escapeHtml(String(msg.localRender?.channelId || ''))}">${rawIconHtml('sb-nav-channels')}<span>${escapeHtml(channelLabel)}</span></div>`
     : needsYouLabel
     ? `<div class="${styles['automation-source-row']}" data-needs-you-source="${escapeHtml(String(msg.localRender?.itemId || ''))}">${rawIconHtml('chat-user-reply')}<span>${escapeHtml(needsYouLabel)}</span></div>`
+    : answeredByBotLabel
+    ? `<div class="${styles['automation-source-row']}" data-answered-by-bot="${escapeHtml(String(msg.questionAnswer?.answeredBy?.botId || ''))}">${rawIconHtml('chat-user-reply')}<span>${escapeHtml(answeredByBotLabel)}</span></div>`
     : ''
   const html = senderColumn + `<div class="${styles['user-row-main']}">` + sourceTagHtml + rowHtml + '</div>' + ownerColumn
   const contentHtml = sourceTagHtml + (built?.html || '')

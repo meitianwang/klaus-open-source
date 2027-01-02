@@ -7,6 +7,9 @@
 .history > summary:focus-visible { outline: 2px solid var(--fg-secondary); outline-offset: 3px; border-radius: 4px; }
 .history[open] > summary > :nth-child(3) svg { transform: rotate(180deg); }
 .historyOutcome { margin-left: 4px; }
+.history:has(.answeredBy) > summary { width: 100%; }
+.answeredBy { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-caption); color: var(--fg-tertiary); user-select: none; }
+.answeredBy svg { width: 12px; height: 12px; flex-shrink: 0; }
 .historyAnswers { margin: 12px 0 0; display: grid; gap: 14px; }
 .historyAnswers dt { color: var(--fg-secondary); }
 .historyAnswers dd { margin: 4px 0 0; color: var(--fg-tertiary); white-space: pre-wrap; overflow-wrap: anywhere; }

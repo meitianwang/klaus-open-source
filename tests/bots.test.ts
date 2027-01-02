@@ -66,7 +66,9 @@ import {
   resolveBotGroupInitialAudience,
   type BotGroupPushEvent,
 } from '../shared/bots';
-import type { DelegationDeliveryRequest } from '../main/sessions/service';
+import { EventEmitter } from 'node:events';
+import { HostState } from '../main/services/host-state';
+import { SessionService, type DelegationDeliveryRequest, type EngineClientLike } from '../main/sessions/service';
 
 function withTempEnv(run: (configRoot: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'klaus-bots-service-'));
@@ -8474,6 +8476,499 @@ test('bot_manage_item schema and needs_you Resolution rule stay aligned for clos
     }
   });
 });
+
+test('answer_thread_question routes async/blocking/planning questions with attribution, blocks 6 forbidden prompt classes, warns on plain send, and flips awaitingBotWakeup needs_input workers back to working', async () => {
+  await withTempEnv(async configRoot => {
+    class MockEngineClient extends EventEmitter implements EngineClientLike {
+      readonly calls: Array<{ method: string; params: Json }> = [];
+      pendingQuestions: Json[] = [];
+      planningQuestions: Json[] = [];
+      isClosed(): boolean { return false; }
+      async requestWithTimeout(method: string, params: Json, _timeoutMs?: number): Promise<unknown> {
+        this.calls.push({ method, params });
+        if (method === 'engine/readThread') {
+          const p = params as Record<string, Json>;
+          return {
+            thread: { id: p.threadId ?? 'worker-1', status: { type: 'idle' } },
+            page: { order: 'newest_first', limit: typeof p.limit === 'number' ? p.limit : 1, hasMore: false, nextCursor: null },
+            turns: [],
+          };
+        }
+        if (method === 'session/getPendingQuestions') {
+          return { questions: this.pendingQuestions };
+        }
+        if (method === 'session/plans') {
+          return { planning: { questions: this.planningQuestions } };
+        }
+        if (method === 'session/answerQuestion') {
+          const p = params as Record<string, Json>;
+          return {
+            accepted: true,
+            requestId: p.requestId,
+            turnId: p.turnId,
+            clientResponseId: p.clientResponseId,
+            userMessageId: 'u-ans-1',
+            state: 'answered',
+          };
+        }
+        if (method === 'session/answerUserInput') {
+          return { accepted: true };
+        }
+        if (method === 'session/list') {
+          return {
+            sessions: [
+              { id: 'worker-1', title: 'Worker 1', workdir: join(configRoot, 'repo'), updatedAt: Date.now() },
+            ],
+          };
+        }
+        return {};
+      }
+    }
+
+    const state = new HostState();
+    const client = new MockEngineClient();
+    const pushedEvents: Json[] = [];
+    const reversePayloads: Array<{ requestId: string; payload: Json }> = [];
+    let pendingMcpAuths: Array<{ requestId: string; serverName: string }> = [];
+    let pendingBotRestricted: Array<{ requestId: string; category: 'model_switch_approval'; detail: string }> = [];
+    let sessionSeq = 0;
+
+    const sessions = new SessionService({
+      state,
+      configRoot,
+      manager: {
+        attach: async () => ({ client, generation: 1 }),
+        shutdownAll: async () => {},
+      },
+      spawnOptions: () => ({ command: '/unused', args: [], env: [] }),
+      pushChatEvents: events => pushedEvents.push(...events),
+      pendingMcpAuthorizations: () => pendingMcpAuths,
+      pendingBotRestrictedRequests: () => pendingBotRestricted,
+    });
+    state.rememberSession('worker-1', 'engine-worker-1', {});
+    // Attach the mock engine client once so SessionService.attached is populated.
+    await sessions.request('session/list', {});
+
+    let botsRef!: BotsService;
+    const tools = new ThreadToolsService({
+      sessions: {
+        request: (method, params, timeout) => sessions.request(method, params, timeout),
+        listSessions: () => sessions.listSessions(),
+        listArchivedSessions: async () => [],
+        deliverDelegation: async (_targetId, _req: DelegationDeliveryRequest) => ({
+          ok: true as const,
+          route: 'steer' as const,
+          archived: false,
+          overridesApplied: false,
+        }),
+        inspectCoordinatorThreadPrompts: (rendererId, assertCurrent, options) =>
+          sessions.inspectCoordinatorThreadPrompts(rendererId, assertCurrent, options),
+        answerCoordinatorQuestion: (rendererId, input, assertCurrent) =>
+          sessions.answerCoordinatorQuestion(rendererId, input, assertCurrent),
+        newSession: async () => ({ id: `home-ans-${++sessionSeq}` }),
+        forkSession: async () => ({ id: `fork-${++sessionSeq}` }),
+        rename: async () => null,
+        setPinned: async () => ({ ok: true }),
+        setArchived: async () => ({ ok: true }),
+        directory: async () => join(configRoot, 'repo'),
+      },
+      isPrivateThread: () => false,
+      botAttribution: callerId => botsRef?.attributionForCaller(callerId) ?? null,
+      onBotThreadDispatched: (botId, info) => botsRef?.recordDispatchedThread(botId, info),
+      onBotThreadFollowUp: (botId, info) => botsRef?.recordWorkerFollowUp(botId, info) ?? false,
+      onBotThreadQuestionAnswered: (botId, info) => botsRef?.recordWorkerQuestionAnswered(botId, info) ?? false,
+    });
+
+    const wakeupDeliveries: Array<{ targetId: string; request: DelegationDeliveryRequest }> = [];
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        async newSession() {
+          return { id: `home-ans-${++sessionSeq}` };
+        },
+        async rename() { return null; },
+        async deliverDelegation(targetId, request) {
+          wakeupDeliveries.push({ targetId, request });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+    });
+    botsRef = bots;
+
+    const parkQuestionOrPrompt = (spec: {
+      requestId: string;
+      isApproval: boolean;
+      toolName: string;
+      elicitationKind?: 'mcp-form' | 'mcp-url';
+      card: Record<string, Json>;
+    }): void => {
+      let outstanding = true;
+      state.parkReverse({
+        requestId: spec.requestId,
+        sessionId: 'worker-1',
+        isApproval: spec.isApproval,
+        toolName: spec.toolName,
+        ...(spec.elicitationKind ? { elicitationKind: spec.elicitationKind } : {}),
+        card: spec.card,
+        request: {
+          get outstanding() { return outstanding; },
+          respond: async (payload: Json) => {
+            outstanding = false;
+            reversePayloads.push({ requestId: spec.requestId, payload });
+          },
+          respondError: async () => {
+            outstanding = false;
+          },
+        },
+      });
+    };
+
+    try {
+      assert.ok(THREAD_TOOL_SPECS.some(spec => spec.name === 'answer_thread_question'));
+      const { bot } = await bots.create({ name: '开发 Bot', autonomy: 'auto' });
+      const { sessionId: homeId } = await bots.ensureHomeSession(bot.id);
+
+      const coordCtx = {
+        sessionId: homeId,
+        unattended: false,
+        signal: new AbortController().signal,
+        assertCurrent: () => {},
+      };
+      const parseTool = (raw: Json) => {
+        const res = raw as { success: boolean; contentItems: Array<{ text?: string }> };
+        const rawText = res.contentItems[0]?.text ?? '{}';
+        let body: Record<string, any>;
+        try {
+          body = JSON.parse(rawText) as Record<string, any>;
+        } catch {
+          body = { error: rawText };
+        }
+        return { success: res.success, body, rawText };
+      };
+
+      // Register worker-1 + linked item, then enter needs_input (which sets awaitingBotWakeup = true).
+      const boardItem = bots.upsertItem({
+        botId: bot.id,
+        title: 'Database migration plan',
+        status: 'working',
+        linkedSessionIds: ['worker-1'],
+      }).item;
+      bots.recordDispatchedThread(bot.id, {
+        threadId: 'worker-1',
+        title: 'Worker 1',
+        workdir: join(configRoot, 'repo'),
+        prompt: 'Plan database migration',
+      });
+      bots.observePushChannel('question:requested', {
+        sessionId: 'worker-1',
+        requestId: 'q-async-1',
+        turnId: 'turn-q1',
+        toolCallId: 'call-q1',
+        toolName: 'ask_user_async',
+        toolInput: {
+          questions: [
+            {
+              id: 'db_engine',
+              question: 'Which database engine should we target?',
+              options: [{ label: 'PostgreSQL 16' }, { label: 'SQLite' }],
+            },
+          ],
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+
+      // Verify needs_input wakeup message carries requestId, question id/text, options, and answer_thread_question instruction.
+      assert.equal(wakeupDeliveries.length, 1);
+      assert.match(wakeupDeliveries[0]!.request.text, /q-async-1/);
+      assert.match(wakeupDeliveries[0]!.request.text, /db_engine/);
+      assert.match(wakeupDeliveries[0]!.request.text, /PostgreSQL 16/);
+      assert.match(wakeupDeliveries[0]!.request.text, /answer_thread_question/);
+
+      // Confirm worker is in needs_input with awaitingBotWakeup=true AND board item is needs_you.
+      const ownerBefore = bots.workerLifecycle.ownerForWorker('worker-1');
+      assert.equal(ownerBefore?.status, 'needs_input');
+      assert.equal(ownerBefore?.awaitingBotWakeup, true);
+      assert.deepEqual(ownerBefore?.pendingRequestIds, ['q-async-1']);
+      assert.equal(bots.listItems(bot.id).find(i => i.id === boardItem.id)?.status, 'needs_you');
+
+      // 1. Seed async question in engine pending list; read_thread exposes pendingQuestions and send_message_to_thread warns + flips awaitingBotWakeup needs_input back to working.
+      client.pendingQuestions = [
+        {
+          requestId: 'q-async-1',
+          turnId: 'turn-q1',
+          toolCallId: 'call-q1',
+          state: 'pending',
+          answers: {},
+          request: {
+            questions: [
+              {
+                id: 'db_engine',
+                question: 'Which database engine should we target?',
+                options: [{ label: 'PostgreSQL 16' }, { label: 'SQLite' }],
+              },
+            ],
+          },
+        },
+      ];
+
+      const readRes = parseTool(await tools.execute('read_thread', { threadId: 'worker-1' }, coordCtx));
+      assert.equal(readRes.success, true);
+      assert.equal(readRes.body.pendingQuestions?.length, 1);
+      assert.equal(readRes.body.pendingQuestions[0]?.requestId, 'q-async-1');
+      assert.equal(readRes.body.pendingQuestions[0]?.channel, 'ask_user_async');
+
+      const plainSend = parseTool(await tools.execute('send_message_to_thread', {
+        threadId: 'worker-1',
+        prompt: 'Checking status first',
+      }, coordCtx));
+      assert.equal(plainSend.success, true);
+      assert.equal(plainSend.body.questionRequestId, 'q-async-1');
+      assert.deepEqual(plainSend.body.pendingQuestionRequestIds, ['q-async-1']);
+      assert.match(String(plainSend.body.warning ?? ''), /answer_thread_question/);
+      // Because plain send did NOT settle q-async-1, the Worker remains in needs_input.
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.status, 'needs_input');
+      assert.deepEqual(bots.workerLifecycle.ownerForWorker('worker-1')?.pendingRequestIds, ['q-async-1']);
+
+      // Once q-async-1 is settled, recordWorkerFollowUp with steered=true and awaitingBotWakeup=true
+      // must NOT early-return — it immediately clears pendingRequestIds and flips workers.json + items.json to working.
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.awaitingBotWakeup, true);
+      bots.recordWorkerFollowUp(bot.id, {
+        callerSessionId: homeId,
+        threadId: 'worker-1',
+        prompt: 'Continue after question settled',
+        steered: true,
+        remainingPendingRequestIds: [],
+      });
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.status, 'working');
+      assert.deepEqual(bots.workerLifecycle.ownerForWorker('worker-1')?.pendingRequestIds, []);
+      assert.equal(bots.listItems(bot.id).find(i => i.id === boardItem.id)?.status, 'working');
+
+      // Re-enter needs_input with awaitingBotWakeup=true to verify answer_thread_question state flip directly.
+      bots.observePushChannel('question:requested', {
+        sessionId: 'worker-1',
+        requestId: 'q-async-2',
+        turnId: 'turn-q1',
+        toolCallId: 'call-q2',
+        toolName: 'ask_user_async',
+        toolInput: {
+          questions: [
+            {
+              id: 'db_engine',
+              question: 'Which database engine should we target?',
+              options: [{ label: 'PostgreSQL 16' }, { label: 'SQLite' }],
+            },
+          ],
+        },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.status, 'needs_input');
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.awaitingBotWakeup, true);
+      client.pendingQuestions = [
+        {
+          requestId: 'q-async-2',
+          turnId: 'turn-q1',
+          toolCallId: 'call-q2',
+          state: 'pending',
+          answers: {},
+          request: {
+            questions: [
+              {
+                id: 'db_engine',
+                question: 'Which database engine should we target?',
+                options: [{ label: 'PostgreSQL 16' }, { label: 'SQLite' }],
+              },
+            ],
+          },
+        },
+      ];
+
+      // 2. Route A: ask_user_async (omitting requestId auto-matches single pending question, forwards answeredBy, and flips worker + item back to working).
+      const asyncAns = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        answer: 'PostgreSQL 16',
+      }, coordCtx));
+      assert.equal(asyncAns.success, true);
+      assert.equal(asyncAns.body.channel, 'ask_user_async');
+      assert.equal(asyncAns.body.requestId, 'q-async-2');
+      assert.deepEqual(asyncAns.body.answeredBy, { kind: 'bot', botId: bot.id, botName: '开发 Bot' });
+      const rpcAsync = client.calls.find(c => c.method === 'session/answerQuestion');
+      assert.ok(rpcAsync);
+      assert.equal((rpcAsync.params as Record<string, Json>).sessionId, 'engine-worker-1');
+      assert.equal((rpcAsync.params as Record<string, Json>).requestId, 'q-async-2');
+      assert.deepEqual((rpcAsync.params as Record<string, Json>).answers, { db_engine: 'PostgreSQL 16' });
+      assert.deepEqual((rpcAsync.params as Record<string, Json>).answeredBy, { kind: 'bot', botId: bot.id, botName: '开发 Bot' });
+
+      assert.equal(bots.workerLifecycle.ownerForWorker('worker-1')?.status, 'working');
+      assert.deepEqual(bots.workerLifecycle.ownerForWorker('worker-1')?.pendingRequestIds, []);
+      assert.equal(bots.listItems(bot.id).find(i => i.id === boardItem.id)?.status, 'working');
+      client.pendingQuestions = [];
+
+      // 3. Route B: blocking ask_user (parked reverse elicitation -> resolved internally + elicit_resolved with answeredBy).
+      parkQuestionOrPrompt({
+        requestId: 'req-blocking-1',
+        isApproval: false,
+        toolName: 'ask_user',
+        card: {
+          toolName: 'ask_user',
+          responseChannel: 'elicit',
+          toolInput: {
+            questions: [
+              { id: 'region', question: 'Target region?' },
+            ],
+          },
+        },
+      });
+      const blockingAns = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        answers: { region: 'cn-hangzhou' },
+      }, coordCtx));
+      assert.equal(blockingAns.success, true);
+      assert.equal(blockingAns.body.channel, 'ask_user');
+      assert.equal(blockingAns.body.requestId, 'req-blocking-1');
+      assert.equal(state.peekPending('req-blocking-1'), undefined);
+      assert.deepEqual(reversePayloads.at(-1), {
+        requestId: 'req-blocking-1',
+        payload: {
+          kind: 'answers',
+          answers: { region: 'cn-hangzhou' },
+          answeredBy: { kind: 'bot', botId: bot.id, botName: '开发 Bot' },
+        },
+      });
+      assert.ok(pushedEvents.some(ev =>
+        typeof ev === 'object' && ev !== null
+        && (ev as Record<string, Json>).type === 'elicit_resolved'
+        && (ev as Record<string, Json>).requestId === 'req-blocking-1'
+        && JSON.stringify((ev as Record<string, Json>).answeredBy) === JSON.stringify({ kind: 'bot', botId: bot.id, botName: '开发 Bot' }),
+      ));
+
+      // 4. Route C: request_user_input (session/plans -> session/answerUserInput with answeredBy).
+      client.planningQuestions = [
+        {
+          requestId: 'req-plan-1',
+          turnId: 'turn-p1',
+          toolCallId: 'call-p1',
+          status: 'pending',
+          request: {
+            metadata: { kind: 'request_user_input', turnId: 'turn-p1', toolCallId: 'call-p1' },
+            questions: [
+              {
+                id: 'rollout',
+                header: 'Rollout',
+                question: 'Choose rollout window',
+                options: [
+                  { label: 'Tonight 22:00', description: 'Off-peak window' },
+                  { label: 'Monday 10:00', description: 'Business hours' },
+                ],
+              },
+            ],
+          },
+        },
+      ];
+      const planAns = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-plan-1',
+        answer: 'Tonight 22:00',
+      }, coordCtx));
+      assert.equal(planAns.success, true);
+      assert.equal(planAns.body.channel, 'request_user_input');
+      const rpcPlan = client.calls.find(c => c.method === 'session/answerUserInput');
+      assert.ok(rpcPlan);
+      assert.deepEqual((rpcPlan.params as Record<string, Json>).answeredBy, { kind: 'bot', botId: bot.id, botName: '开发 Bot' });
+      client.planningQuestions = [];
+
+      // 5. Security boundary hard refusals (6 mandatory classes):
+      // 5a. Tool permission approval (non-AskUserQuestion)
+      parkQuestionOrPrompt({
+        requestId: 'req-perm-bash',
+        isApproval: true,
+        toolName: 'Bash',
+        card: { toolName: 'Bash', toolInput: { command: 'rm -rf build' } },
+      });
+      const denyToolPerm = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-perm-bash',
+        answer: 'allow',
+      }, coordCtx));
+      assert.equal(denyToolPerm.success, false);
+      assert.match(denyToolPerm.rawText, /tool_permission|permission/i);
+      assert.notEqual(state.peekPending('req-perm-bash'), undefined);
+      state.takePending('req-perm-bash');
+
+      // 5b. Host confirm:true high-risk action confirmation
+      parkQuestionOrPrompt({
+        requestId: 'req-host-confirm',
+        isApproval: true,
+        toolName: 'klaus_action',
+        card: { toolName: 'klaus_action', toolInput: { key: 'git', action: 'push', confirm: true } },
+      });
+      const denyHostConfirm = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-host-confirm',
+        answer: 'yes',
+      }, coordCtx));
+      assert.equal(denyHostConfirm.success, false);
+      assert.match(denyHostConfirm.rawText, /host_confirm|confirm/i);
+      state.takePending('req-host-confirm');
+
+      // 5c. Cross-model switch approval (authorizeBotModelOverride / model_switch_approval)
+      pendingBotRestricted = [{ requestId: 'req-model-switch', category: 'model_switch_approval', detail: 'authorizeBotModelOverride to opus' }];
+      const denyModelSwitch = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-model-switch',
+        answer: 'approve',
+      }, coordCtx));
+      assert.equal(denyModelSwitch.success, false);
+      assert.match(denyModelSwitch.rawText, /model_switch_approval|model/i);
+      pendingBotRestricted = [];
+
+      // 5d. MCP elicitation
+      parkQuestionOrPrompt({
+        requestId: 'req-mcp-elicit',
+        isApproval: false,
+        toolName: 'mcp__corp__sso',
+        elicitationKind: 'mcp-form',
+        card: { responseChannel: 'mcp-elicitation', message: 'Corp SSO login' },
+      });
+      const denyMcpElicit = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-mcp-elicit',
+        answer: 'secret',
+      }, coordCtx));
+      assert.equal(denyMcpElicit.success, false);
+      assert.match(denyMcpElicit.rawText, /mcp_elicitation|MCP/i);
+      state.takePending('req-mcp-elicit');
+
+      // 5e. MCP OAuth authorization
+      pendingMcpAuths = [{ requestId: 'req-mcp-auth', serverName: 'github-enterprise' }];
+      const denyMcpAuth = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        requestId: 'req-mcp-auth',
+        answer: 'authorize',
+      }, coordCtx));
+      assert.equal(denyMcpAuth.success, false);
+      assert.match(denyMcpAuth.rawText, /mcp_authorization|MCP/i);
+      pendingMcpAuths = [];
+
+      // 5f. Unattended scheduled patrol run AND non-coordinator caller
+      const denyUnattended = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        answer: 'auto',
+      }, { ...coordCtx, unattended: true }));
+      assert.equal(denyUnattended.success, false);
+      assert.match(denyUnattended.rawText, /unattended|scheduled/i);
+
+      const denyOrdinaryCaller = parseTool(await tools.execute('answer_thread_question', {
+        threadId: 'worker-1',
+        answer: 'auto',
+      }, { ...coordCtx, sessionId: 'ordinary-chat-1' }));
+      assert.equal(denyOrdinaryCaller.success, false);
+      assert.match(denyOrdinaryCaller.rawText, /Resident Bot coordinator|coordinator/i);
+    } finally {
+      await bots.close();
+    }
+  });
+});
+
 
 
 

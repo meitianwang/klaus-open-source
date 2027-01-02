@@ -199,6 +199,15 @@ export class McpRuntimeService {
       return [...this.authorizations.values()].filter(row => same(row.context, context) && !row.settling).map(row => ({ name: row.name, authorizationUrl: row.authorizationUrl, state: 'needs-auth' }));
     });
   }
+  listPendingAuthorizations(rendererId?: string): Array<{ requestId: string; sessionId?: string; serverName: string }> {
+    const out: Array<{ requestId: string; sessionId?: string; serverName: string }> = [];
+    for (const row of this.authorizations.values()) {
+      if (row.settling) continue;
+      if (rendererId !== undefined && row.context.rendererId !== rendererId) continue;
+      out.push({ requestId: row.requestId, ...(row.context.rendererId ? { sessionId: row.context.rendererId } : {}), serverName: row.name });
+    }
+    return out;
+  }
   receiveAuthorization(request: JsonObject, context: McpRuntimeContext): Promise<void> {
     return this.track(async () => {
       this.bound(context); const requestId = string(request.requestId);

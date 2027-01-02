@@ -1,5 +1,5 @@
-import { questionAnswerKey } from '../../../../contracts/user-questions'
-export { questionAnswerKey } from '../../../../contracts/user-questions'
+import { questionAnswerKey, questionAnsweredBy, type QuestionAnsweredBy } from '../../../../contracts/user-questions'
+export { questionAnswerKey, questionAnsweredBy, type QuestionAnsweredBy } from '../../../../contracts/user-questions'
 
 export interface UserQuestion {
   id?: string
@@ -192,9 +192,16 @@ export function resolvedQuestionPresentation(
 }
 
 /** Read the structured tool result, retaining commas and newlines verbatim. */
-export function questionResolution(block: any): { mode: 'submitted' | 'skipped'; answers: Record<string, string> } | null {
+export function questionResolution(block: any): { mode: 'submitted' | 'skipped'; answers: Record<string, string>; answeredBy?: QuestionAnsweredBy } | null {
   const old = block?.input?.__resolution
-  if (old) return { mode: old.status === 'answered' ? 'submitted' : 'skipped', answers: old.answers || {} }
+  if (old) {
+    const answeredBy = questionAnsweredBy(old.answeredBy)
+    return {
+      mode: old.status === 'answered' ? 'submitted' : 'skipped',
+      answers: old.answers || {},
+      ...(answeredBy ? { answeredBy } : {}),
+    }
+  }
   const result = block?.__result
   if (!result) return null
   const content = result.content
@@ -204,7 +211,12 @@ export function questionResolution(block: any): { mode: 'submitted' | 'skipped';
     const value = JSON.parse(text)
     if (value.answers && typeof value.answers === 'object' && !Array.isArray(value.answers)) {
       const answers = Object.fromEntries(Object.entries(value.answers).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-      return { mode: Object.keys(answers).length ? 'submitted' : 'skipped', answers }
+      const answeredBy = questionAnsweredBy(value.answeredBy)
+      return {
+        mode: Object.keys(answers).length ? 'submitted' : 'skipped',
+        answers,
+        ...(answeredBy ? { answeredBy } : {}),
+      }
     }
   } catch { /* Declined and interrupted tool results have no answers. */ }
   return { mode: 'skipped', answers: {} }

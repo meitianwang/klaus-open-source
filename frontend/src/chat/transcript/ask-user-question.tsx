@@ -5,7 +5,7 @@ import { ButtonSpinner } from '../../components/AsyncAction'
 import { Icon } from '../../components/Icon'
 import { useT } from '../../i18n'
 import { chatStreamStore, resolveLiveApproval, saveQuestionDraft, updateAsyncQuestionUi, useChatStream } from '../stream-store'
-import { chooseQuestionOption, displayQuestionAnswer, engineQuestionCopy, engineQuestionKind, firstUnansweredQuestion, initialQuestionDraft, questionAnswers, questionAttachments, questionBatchReady, questionOptionLabel, recommendedQuestionDraft, resolvedQuestionPresentation, type QuestionAttachment, type QuestionDraft, type UserQuestion } from './question-state'
+import { chooseQuestionOption, displayQuestionAnswer, engineQuestionCopy, engineQuestionKind, firstUnansweredQuestion, initialQuestionDraft, questionAnswers, questionAttachments, questionBatchReady, questionOptionLabel, recommendedQuestionDraft, resolvedQuestionPresentation, type QuestionAnsweredBy, type QuestionAttachment, type QuestionDraft, type UserQuestion } from './question-state'
 import { removeDraftReply, canAnswerAsyncQuestion, closeAsyncQuestionPanel, declineAsyncQuestion, editAsyncQuestion, navigateAsyncQuestion, questionCountdown, resetAsyncQuestionDeadline } from './async-question-state'
 import { submitDraftReply, submitAsyncQuestionPanel, declineAsyncQuestionRequest } from './async-question-controller'
 import { questionShortcutIntent } from './spec-questionnaire'
@@ -32,7 +32,7 @@ export interface QuestionCardAdapter {
 
 export function AskUserQuestionCard({ req, resolved, sessionId, composer, source, adapter }: {
   req: any
-  resolved: null | { mode: 'submitted' | 'skipped'; answers: Record<string, string> }
+  resolved: null | { mode: 'submitted' | 'skipped'; answers: Record<string, string>; answeredBy?: QuestionAnsweredBy }
   sessionId: string
   composer?: HTMLElement | null
   source?: HTMLElement
@@ -413,6 +413,9 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
 
   if (resolved) {
     const summary = resolvedQuestionPresentation(questions, resolved)
+    const botName = resolved.mode === 'submitted' && typeof resolved.answeredBy?.botName === 'string'
+      ? resolved.answeredBy.botName.trim()
+      : ''
     return <div className={styles['question-summary']}>
       <div className={styles['question-chip']}>
         <Icon name="chat-bubble" />
@@ -430,6 +433,10 @@ export function AskUserQuestionCard({ req, resolved, sessionId, composer, source
           {displayQuestionAnswer(engineCopy, questions[row.index - 1], row.answer) || t('question_skipped')}
         </div>
       </div>)}
+      {botName && <div className={styles['question-answered-by']} data-answered-by-bot={resolved.answeredBy?.botId}>
+        <Icon name="chat-user-reply" />
+        <span>{t('question_answered_by_bot').replace('{name}', botName)}</span>
+      </div>}
     </div>
   }
   if (!surfaceVisible || !q || !answer || asynchronous && !active) return null

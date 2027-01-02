@@ -928,12 +928,12 @@ h.test('deferred dynamic tool namespaces pack low-frequency families, preserve c
   assertDeepEqual(
     namespaces.map(ns => ({ name: ns.name, count: Array.isArray(ns.tools) ? ns.tools.length : 0, allDeferred: Array.isArray(ns.tools) && ns.tools.every(t => object(t)?.deferLoading === true) })),
     [
-      { name: 'threads', count: 23, allDeferred: true },
+      { name: 'threads', count: 24, allDeferred: true },
       { name: 'media', count: 4, allDeferred: true },
       { name: 'cron', count: 3, allDeferred: true },
       { name: 'visuals', count: 3, allDeferred: true },
     ],
-    'all 23 tools across the 4 families are grouped into deferred namespaces',
+    'all 34 tools across the 4 families are grouped into deferred namespaces',
   );
 
   // Bot Coordinator override keeps `threads` flat & direct while deferring the other 3 families.

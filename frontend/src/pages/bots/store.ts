@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from 'react'
 import { questionAnswerKey } from '../../../../contracts/user-questions'
-import { resolvePendingApprovalPrompt, type SessionPendingPromptItem } from '../../chat/approval-prompts-bridge'
+import {
+  readPendingAsyncQuestionTurnId,
+  resolvePendingApprovalPrompt,
+  resolvePendingAsyncQuestionPrompt,
+  type SessionPendingPromptItem,
+} from '../../chat/approval-prompts-bridge'
 import { isTurnInProgressRefusal } from '../../chat/send-refusal'
 import { userFacingHostErrorText } from '../../chat/friendly-errors'
 import { t as tGlobal } from '../../i18n'
@@ -1516,6 +1521,44 @@ export async function respondToLiveWorkerAskPrompt(
     [questionAnswerKey({ id: firstQuestion.id, question: firstQuestion.question })]: answerValue,
   }
   const req = prompt.req
+  if (req.responseChannel === 'async-question') {
+    const turnId = (typeof req.turnId === 'string' && req.turnId.trim())
+      || readPendingAsyncQuestionTurnId(sessionId, req.requestId)
+      || ''
+    if (!turnId) {
+      throw new Error(tGlobal('bots_home_options_submit_failed'))
+    }
+    const clientResponseId = crypto.randomUUID()
+    const asyncResult = await win()?.klaus?.question?.answer?.(
+      sessionId,
+      req.requestId,
+      turnId,
+      clientResponseId,
+      answers,
+    )
+    if (!asyncResult || asyncResult.accepted !== true) {
+      const errMsg = typeof asyncResult?.error === 'string' && asyncResult.error.trim()
+        ? `${tGlobal('bots_home_options_submit_failed')}${formatBotUserFacingError(asyncResult.error)}`
+        : tGlobal('bots_home_options_submit_failed')
+      throw new Error(errMsg)
+    }
+    const resolvedState = asyncResult.state === 'pending'
+      || asyncResult.state === 'answered'
+      || asyncResult.state === 'expired'
+      || asyncResult.state === 'cancelled'
+      ? asyncResult.state
+      : 'answered'
+    resolvePendingAsyncQuestionPrompt({
+      sessionId,
+      requestId: req.requestId,
+      turnId,
+      state: resolvedState,
+      answers,
+    })
+    win()?.untrackApprovalRequest?.(req.requestId)
+    resolvePendingApprovalPrompt(sessionId, req.requestId, { mode: 'submitted', answers })
+    return { answered: true }
+  }
   const result = req.responseChannel === 'elicit'
     ? await win()?.klaus?.elicit?.respond?.(req.requestId, { kind: 'answers', answers })
     : await win()?.klaus?.permission?.respond?.(req.requestId, 'allow', undefined, {

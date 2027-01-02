@@ -1,5 +1,5 @@
 import { parseDeviceIdentity } from '../../bridge/remote-identity'
-import { canonicalQuestionMap } from '../../../contracts/user-questions'
+import { canonicalQuestionMap, questionAnsweredBy, type QuestionAnsweredBy } from '../../../contracts/user-questions'
 import { extractToolResultDelegations, isBotWorkerWakeupEnvelope, isBotWorkerWakeupMessage, type DelegationEnvelope } from '../../../contracts/thread-delegation'
 import { forgetApprovalReviewSession, replaceApprovalReviewHistory, type DeniedApprovalReview } from './approval-review-state'
 import type { SessionRuntimeSnapshot } from '../../../contracts/session-runtime'
@@ -104,7 +104,7 @@ type LiveUnitValue =
   // plan 模式，选直接执行=照常干。征询而非权限审批，故不受权限模式吞并。
   | { type: 'live-execution-mode'; key: string; req: any; startedAt: number; resolved: null | { decision: string } }
   | { type: 'live-elicit'; key: string; req: any; resolved: null | 'submitted' | 'declined' | 'cancelled' }
-  | { type: 'live-ask'; key: string; req: any; draft?: QuestionDraft; resolved: null | { mode: 'submitted' | 'skipped'; answers: Record<string, string> } }
+  | { type: 'live-ask'; key: string; req: any; draft?: QuestionDraft; resolved: null | { mode: 'submitted' | 'skipped'; answers: Record<string, string>; answeredBy?: QuestionAnsweredBy } }
   // A cross-conversation steer drained into the RUNNING turn. The engine appends
   // the envelope to the turn's last tool result, which happens after that call's
   // terminal event, so the live tool card can never carry it; the host's applied
@@ -2047,10 +2047,15 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
     // 对齐旧版 finalizeQuestionCard(card, 'skipped')，其余按 cancelled 收。
     case 'permission_resolved': {
       const decision = event.decision === 'allow' ? 'allow' : 'deny'
+      const answeredBy = questionAnsweredBy(event.answeredBy)
       resolveLiveApproval(sessionId, event.requestId, (unit: LiveUnit) => {
         if (unit.type === 'live-ask') {
           const answers = decision === 'allow' ? normalizeQuestionAnswers(unit, event.updatedInput?.answers) : {}
-          return { mode: decision === 'allow' && Object.keys(answers).length ? 'submitted' : 'skipped', answers }
+          return {
+            mode: decision === 'allow' && Object.keys(answers).length ? 'submitted' : 'skipped',
+            answers,
+            ...(answeredBy ? { answeredBy } : {}),
+          }
         }
         if (unit.type === 'live-plan-review' || unit.type === 'live-execution-mode') return { decision }
         return { decision, allowSession: event.allowSession === true, savedRules: event.savedRules === true }
@@ -2060,10 +2065,15 @@ export function ingestChatEvent(event: any, context: { userInterrupted?: boolean
     case 'elicit_resolved': {
       const response = event.response && typeof event.response === 'object' ? event.response : null
       const declined = response?.kind === 'decline'
+      const answeredBy = questionAnsweredBy(event.answeredBy)
       resolveLiveApproval(sessionId, event.requestId, (unit: LiveUnit) => {
         if (unit.type === 'live-ask') {
           const answers = !declined && response?.kind === 'answers' ? normalizeQuestionAnswers(unit, response.answers) : {}
-          return { mode: !declined && Object.keys(answers).length ? 'submitted' : 'skipped', answers }
+          return {
+            mode: !declined && Object.keys(answers).length ? 'submitted' : 'skipped',
+            answers,
+            ...(answeredBy ? { answeredBy } : {}),
+          }
         }
         if (unit.type === 'live-execution-mode') return { decision: declined ? 'deny' : 'allow' }
         return declined ? 'declined' : 'submitted'
@@ -3033,7 +3043,7 @@ export function ingestAsyncQuestion(request: AsyncQuestionRequest, recovered = f
   })
 }
 
-export function ingestAsyncQuestionResolution(resolution: { sessionId: string; requestId: string; turnId: string; state: 'pending' | 'answered' | 'expired' | 'cancelled'; answers: Record<string, string> }): void {
+export function ingestAsyncQuestionResolution(resolution: { sessionId: string; requestId: string; turnId: string; state: 'pending' | 'answered' | 'expired' | 'cancelled'; answers: Record<string, string>; answeredBy?: QuestionAnsweredBy }): void {
   updateAsyncQuestionUi(resolution.sessionId, ui => {
     if (!ui.requests[resolution.requestId]) {
       const next = resolution.state === 'expired' || resolution.state === 'cancelled' ? expireAsyncQuestions(ui, resolution.turnId) : ui
@@ -3056,9 +3066,14 @@ export function ingestAsyncQuestionResolution(resolution: { sessionId: string; r
   // path (card submit, deadline expiry, cancel, host recovery) converges here,
   // so settle the live unit here too.
   if (resolution.state === 'pending') return
+  const answeredBy = questionAnsweredBy(resolution.answeredBy)
   resolveLiveApproval(resolution.sessionId, resolution.requestId, (unit: LiveUnit) =>
     unit.type === 'live-ask'
-      ? { mode: resolution.state === 'answered' && Object.keys(resolution.answers).length ? 'submitted' : 'skipped', answers: resolution.answers }
+      ? {
+          mode: resolution.state === 'answered' && Object.keys(resolution.answers).length ? 'submitted' : 'skipped',
+          answers: resolution.answers,
+          ...(answeredBy ? { answeredBy } : {}),
+        }
       : resolution.state === 'answered' ? 'submitted' : 'cancelled')
 }
 

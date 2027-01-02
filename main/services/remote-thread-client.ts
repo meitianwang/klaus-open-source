@@ -8,7 +8,7 @@ import { isSamePhysicalMachinePeer, localMachineIdentities, mobileDeviceId, read
 import { resolveTrustedRelayOrigin } from './relay-endpoint';
 import { responseText } from './mobile/transport';
 
-export type RemoteThreadOperation = 'list_threads' | 'list_archived_threads' | 'read_thread' | 'send_message_to_thread' | 'continue_thread' | 'list_projects' | 'create_thread';
+export type RemoteThreadOperation = 'list_threads' | 'list_archived_threads' | 'read_thread' | 'send_message_to_thread' | 'continue_thread' | 'answer_thread_question' | 'list_projects' | 'create_thread';
 export interface RemoteUploadedAttachment { path: string; name: string; mimeType: string; size: number }
 export interface RemoteThreadHost {
   id: string; name: string; status: string; features: JsonObject;
@@ -28,7 +28,7 @@ interface RequestContext { account: MobileAccount; signal: AbortSignal; check():
 interface DiscoveredHost extends RemoteThreadHost { relayId: string | null }
 /** Every operation one computer may ask another to run. The destination's bridge
  *  routes exactly this list, so a new operation is added here once for both ends. */
-export const REMOTE_THREAD_OPERATIONS: readonly RemoteThreadOperation[] = ['list_threads', 'list_archived_threads', 'read_thread', 'send_message_to_thread', 'continue_thread', 'list_projects', 'create_thread'];
+export const REMOTE_THREAD_OPERATIONS: readonly RemoteThreadOperation[] = ['list_threads', 'list_archived_threads', 'read_thread', 'send_message_to_thread', 'continue_thread', 'answer_thread_question', 'list_projects', 'create_thread'];
 const OPERATIONS = REMOTE_THREAD_OPERATIONS;
 const DEVICE_LIMIT = 64, DISCOVERY_BYTES = 512 * 1024, RESPONSE_BYTES = 1024 * 1024, REQUEST_BYTES = 256 * 1024;
 const record = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);

@@ -1,4 +1,5 @@
 import type { PlanningInputRequest, PlanningQuestion } from '../../contracts/planning-goals';
+import { questionAnsweredBy } from '../../contracts/user-questions';
 import type { Json } from '../ipc/contract';
 import { object } from '../ipc/arguments';
 import { IpcHandlerError } from '../ipc/registry';
@@ -27,8 +28,9 @@ export function planningInputRequest(value: unknown, sessionId: string): Plannin
   if (!['pending', 'answered', 'skipped', 'cancelled', 'expired'].includes(String(status))) return undefined;
   const answers = row.answers === undefined ? {} : planningAnswers(row.answers);
   if (row.answers !== undefined && !answers || answers && Object.keys(answers).some(id => !ids.has(id))) return undefined;
+  const answeredBy = questionAnsweredBy(row.answeredBy);
   return { sessionId, requestId: row.requestId, turnId, toolCallId,
-    questions: request.questions as unknown as PlanningQuestion[], optional: metadata.isBlocking === false, status: status as PlanningInputRequest['status'], ...(answers ? { answers } : {}) };
+    questions: request.questions as unknown as PlanningQuestion[], optional: metadata.isBlocking === false, status: status as PlanningInputRequest['status'], ...(answers ? { answers } : {}), ...(answeredBy ? { answeredBy } : {}) };
 }
 export function planningInputRequests(planning: unknown, sessionId: string): PlanningInputRequest[] {
   const records = object(planning)?.questions;

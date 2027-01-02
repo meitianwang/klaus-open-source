@@ -1,3 +1,5 @@
+import type { QuestionAnsweredBy } from './user-questions';
+
 /** Authoritative workflow snapshots shared by the desktop host and renderer. */
 export type CollaborationMode = 'default' | 'plan';
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'usage_limited' | 'budget_limited' | 'complete';
@@ -69,7 +71,7 @@ export interface PlanningSnapshot {
   mode: CollaborationMode;
   revision: number;
   plans: ProposedPlan[];
-  questions?: { requestId: string; turnId: string; toolCallId: string; status: PlanningInputStatus; request: { questions: PlanningQuestion[]; metadata: { kind: 'request_user_input'; isBlocking: boolean; turnId: string; toolCallId: string } }; answers?: Record<string, { answers: string[] }> }[];
+  questions?: { requestId: string; turnId: string; toolCallId: string; status: PlanningInputStatus; request: { questions: PlanningQuestion[]; metadata: { kind: 'request_user_input'; isBlocking: boolean; turnId: string; toolCallId: string } }; answers?: Record<string, { answers: string[] }>; answeredBy?: QuestionAnsweredBy }[];
   progress?: ProgressPlan;
   implementation?: { clientRequestId: string; planId: string; revision: number; input: string;
     implementationId: string; kind?: 'implementation' | 'feedback'; admission: 'pending' | 'started' | 'failed' | 'cancelled' };
@@ -100,6 +102,7 @@ export interface PlanningInputRequest {
   status: PlanningInputStatus;
   optional: boolean;
   answers?: Record<string, { answers: string[] }>;
+  answeredBy?: QuestionAnsweredBy;
 }
 export interface PlanningInputResponse {
   requestId: string;

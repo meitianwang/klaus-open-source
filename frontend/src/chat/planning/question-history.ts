@@ -1,3 +1,4 @@
+import { questionAnsweredBy, type QuestionAnsweredBy } from '../../../../contracts/user-questions'
 import { unwrapIndirectToolCall } from '../transcript/activity-semantic'
 import type { PlanningQuestion, PlanningQuestionAnswers, PlanningQuestionRequest, PlanningQuestionStatus } from './questions-state'
 
@@ -7,13 +8,14 @@ export interface PlanningQuestionHistoryRecord {
   questions: PlanningQuestion[]
   status: PlanningQuestionStatus
   answers?: PlanningQuestionAnswers['answers']
+  answeredBy?: QuestionAnsweredBy
 }
 
 /** Decode the saved tool result without inventing a live elicitation identity. */
 export function planningQuestionHistory(block: { id: string; name?: string; requestId?: string; input?: unknown; __result?: unknown }): PlanningQuestionHistoryRecord {
   const unwrappedInput = (block.name ? unwrapIndirectToolCall(block.name, block.input).args : block.input) as { questions?: PlanningQuestion[] } | undefined
-  const result = block.__result as { content?: unknown; text?: string; answers?: unknown; status?: unknown } | string | undefined
-  let value: { answers?: unknown; status?: unknown } | undefined
+  const result = block.__result as { content?: unknown; text?: string; answers?: unknown; status?: unknown; answeredBy?: unknown } | string | undefined
+  let value: { answers?: unknown; status?: unknown; answeredBy?: unknown } | undefined
   if (result && typeof result === 'object' && (result.answers !== undefined
     || ['answered', 'skipped', 'cancelled', 'expired'].includes(String(result.status)))) value = result
   else {
@@ -33,7 +35,8 @@ export function planningQuestionHistory(block: { id: string; name?: string; requ
   const status = ['answered', 'skipped', 'cancelled', 'expired'].includes(String(value?.status))
     ? value!.status as PlanningQuestionStatus
     : answers ? Object.values(answers).some(answer => answer.answers.length) ? 'answered' : 'skipped' : 'pending'
-  return { toolCallId: block.id, requestId: block.requestId, questions, status, answers }
+  const answeredBy = questionAnsweredBy(value?.answeredBy)
+  return { toolCallId: block.id, requestId: block.requestId, questions, status, answers, ...(answeredBy ? { answeredBy } : {}) }
 }
 
 /** Saved history owns the original chronological position of this tool call. */

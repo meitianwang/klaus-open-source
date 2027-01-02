@@ -1286,12 +1286,11 @@ function notifyBotPanelActionError(error: unknown): void {
   notifyBotActionErrorOnce(error)
 }
 
-function extractLiveSingleWorkerAsk(
+export function extractLiveSingleWorkerAsk(
   prompts: readonly SessionPendingPromptItem[],
 ): { prompt: SessionPendingPromptItem; questionText: string; options: NeedsYouDecisionOption[]; multiSelect: boolean } | null {
   for (const prompt of prompts) {
     if (prompt.kind !== 'ask') continue
-    if ((prompt.req.responseChannel as string | undefined) === 'async-question') continue
     const rawQuestions = Array.isArray(prompt.req.toolInput?.questions) ? prompt.req.toolInput.questions : []
     if (rawQuestions.length !== 1) continue
     const q = rawQuestions[0] as { question?: unknown; options?: unknown[]; multiSelect?: unknown } | undefined

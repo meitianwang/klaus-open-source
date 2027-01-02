@@ -1,5 +1,5 @@
 import type { AsyncQuestionRequest, AsyncQuestionResolution, AsyncUserQuestion, QuestionAnswerMetadata } from '../../contracts/async-questions';
-import { questionAnswerKey, uniqueQuestionKeys } from '../../contracts/user-questions';
+import { questionAnswerKey, questionAnsweredBy, uniqueQuestionKeys } from '../../contracts/user-questions';
 import { object } from '../ipc/arguments';
 import type { Json } from '../ipc/contract';
 import { IpcHandlerError } from '../ipc/registry';
@@ -48,11 +48,13 @@ export function asyncQuestionResolution(value: unknown, sessionId: string): Asyn
   const record = object(value), answers = stringAnswers(record?.answers ?? {});
   if (!record || !answers || !identity(record.requestId) || !identity(record.turnId)
     || !['pending', 'answered', 'expired', 'cancelled'].includes(String(record.state))) return undefined;
+  const answeredBy = questionAnsweredBy(record.answeredBy);
   return {
     sessionId, requestId: record.requestId, turnId: record.turnId,
     state: record.state as AsyncQuestionResolution['state'], answers,
     ...(identity(record.userMessageId) ? { userMessageId: record.userMessageId } : {}),
     ...(identity(record.clientResponseId) ? { clientResponseId: record.clientResponseId } : {}),
+    ...(answeredBy ? { answeredBy } : {}),
   };
 }
 
@@ -61,8 +63,10 @@ export function questionAnswerMetadata(value: unknown): QuestionAnswerMetadata |
   const record = object(value), answers = stringAnswers(record?.answers), questions = questionDefinitions(record?.questions);
   if (!record || !answers || !questions || !['requestId', 'turnId', 'toolCallId', 'clientResponseId'].every(key => identity(record[key]))
     || Object.keys(answers).some(question => !questions.some(row => questionAnswerKey(row) === question))) return undefined;
+  const answeredBy = questionAnsweredBy(record.answeredBy);
   return { requestId: record.requestId as string, turnId: record.turnId as string, toolCallId: record.toolCallId as string,
-    clientResponseId: record.clientResponseId as string, questions, answers };
+    clientResponseId: record.clientResponseId as string, questions, answers,
+    ...(answeredBy ? { answeredBy } : {}) };
 }
 
 export function pendingQuestionRequests(value: unknown, sessionId: string): AsyncQuestionRequest[] {

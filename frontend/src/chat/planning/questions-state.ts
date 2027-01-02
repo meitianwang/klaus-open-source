@@ -1,3 +1,5 @@
+import type { QuestionAnsweredBy } from '../../../../contracts/user-questions'
+
 export interface PlanningQuestionIdentity {
   sessionId: string
   turnId: string
@@ -23,6 +25,7 @@ export interface PlanningQuestionRequest extends PlanningQuestionIdentity {
   questions: PlanningQuestion[]
   status: PlanningQuestionStatus
   answers?: PlanningQuestionAnswers['answers']
+  answeredBy?: QuestionAnsweredBy
   optional?: boolean
   revision?: number
 }
