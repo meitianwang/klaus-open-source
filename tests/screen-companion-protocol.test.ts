@@ -1,4 +1,4 @@
-import { CompanionGuideLayers } from '../main/app/companion-guide-layers';
+import { CompanionGuideLayers, shouldSuppressCompanionNativeReplyText } from '../main/app/companion-guide-layers';
 import { screenPeerEvent, reconnectDelayMs } from '../main/app/screen-peer';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   canonicalHeldModifierName,
+  DEFAULT_INK_STROKE_WIDTH_PT,
+  DRAWING_LABEL_TEXT_STYLES,
   HELD_MODIFIER_WIRE_NAMES,
   ScreenCommands,
   SYMBOLIC_HOTKEY_NAMES,
@@ -659,14 +661,16 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
     peer({ type: 'input.accepted', submission_id: 'spoken-next' });
     sendInk(7, 'text1', ['30,90'], 'next');
     await sleep(25);
-    assertEqual(guides[4]?.replaceText, true, 'accepted speech is a text boundary');
+    assertEqual(guides[4]?.replaceText, true, 'accepted speech immediately clears prior text layers');
+    assertEqual((guides[4]?.items as unknown[] | undefined)?.length ?? 0, 0, 'accepted speech clear payload drops text without waiting for text1');
+    assertEqual(guides[5]?.replaceText, true, 'first text platter of the new turn keeps text replacement boundary');
     for (const code of ['unrecognized', 'rate_limit_exceeded']) {
       peer({ type: 'error', error: { code, message: 'private-test-content' } });
     }
     peer({ type: 'error', error: { type: 'service_unavailable_error', code: 'model_busy' } });
     sendInk(8, 'pen3', ['30,90', '200,90']);
     await sleep(40);
-    assertEqual(guides.length, 6, 'recoverable errors leave another drawing command usable');
+    assertEqual(guides.length, 7, 'recoverable errors neither wipe active text nor lock another drawing command');
     assert(!JSON.stringify(traces).includes('private-test-content'), 'no private error body');
     assertEqual(channels, 1, 'deferred busy response does not close the peer');
     const firstChannel = deliver;
@@ -699,7 +703,7 @@ h.test('ScreenRtc honors server cacheExpiresAtMs reservation TTL, warm activatio
     previous({ type: 'peer', payload: batch });
     peer(batch);
     await sleep(30);
-    assertEqual(guides.length, 7, 'only the replacement can perform the pending operation');
+    assertEqual(guides.length, 8, 'only the replacement can perform the pending operation');
     peer({ type: 'session.closed', reason: 'expired' });
     assertEqual(rtc.active, false, 'never replay a started desktop action');
     await rtc.command('companion-s1', { action: 'start' });
@@ -1068,7 +1072,7 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
   assertEqual(guidePayloads[0]?.replaceText, true, 'first platter replaces only older text');
   assertEqual(guidePayloads[1]?.replaceText, undefined, 'sibling platter in same turn coexists without replace');
 
-  // User speaks a follow-up question -> Turn 2 platter replaces Turn 1 platters atomically
+  // User speaks a follow-up question -> accepted input immediately clears Turn 1 text platters, then Turn 2 platter lands
   commands.acceptSpokenInput('spoken-2');
   commands.handle({
     type: 'computer.commands',
@@ -1078,8 +1082,10 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
     ],
   });
   await sleep(40);
-  assertEqual(guidePayloads.length, 3, 'Turn 2 guide action emitted');
-  assertEqual(guidePayloads[2]?.replaceText, true, 'Turn 2 platter atomically replaces Turn 1 text after accepted input');
+  assertEqual(guidePayloads.length, 4, 'accepted input clear + Turn 2 guide action emitted');
+  assertEqual(guidePayloads[2]?.replaceText, true, 'accepted input immediately clears Turn 1 text');
+  assertEqual((guidePayloads[2]?.items as unknown[] | undefined)?.length ?? 0, 0, 'immediate text clear payload carries empty items');
+  assertEqual(guidePayloads[3]?.replaceText, true, 'Turn 2 platter atomically replaces Turn 1 text after accepted input');
 
   // Both batches arrive before the first native receipt. The next response
   // replaces text once, even when only the update carries the submission id.
@@ -1090,7 +1096,7 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
     })) });
   }
   await sleep(40);
-  assertEqual(guidePayloads.slice(3).map(p => Boolean(p.replaceText)).join(','), 'true,false,true,false',
+  assertEqual(guidePayloads.slice(4).map(p => Boolean(p.replaceText)).join(','), 'true,false,true,false',
     'queued receipts do not consume the next text boundary or erase a sibling');
 
   // An input boundary is not an explicit board clear.
@@ -1577,6 +1583,294 @@ h.test('ScreenRtc injects bounded rolling task summary on reconnect and panel re
     'reopened reservation carries ink-reply summary from previous turn',
   );
   rtc.stop();
+});
+
+
+h.test('Immediate cross-turn text clearing, unified 11-level label platter styles, answerPanel suppression, default 2pt pen width, and annotation dismissal/window notices', async () => {
+  assertEqual(DEFAULT_INK_STROKE_WIDTH_PT, 2, 'default pen stroke width is 2.0 pt');
+  assertEqual(DRAWING_LABEL_TEXT_STYLES.length, 11, '11 canonical typography levels are supported');
+  assertEqual(
+    shouldSuppressCompanionNativeReplyText({ text: 'Floating reply', isCompanionSession: true, companionActive: false }),
+    true,
+    'Screen Companion session suppresses top-right dark answerPanel',
+  );
+  assertEqual(
+    shouldSuppressCompanionNativeReplyText({ text: 'Floating reply', isCompanionSession: false, companionActive: true }),
+    true,
+    'Active Screen Companion mode suppresses top-right dark answerPanel',
+  );
+  assertEqual(
+    shouldSuppressCompanionNativeReplyText({ text: 'Quick input reply', isCompanionSession: false, companionActive: false }),
+    false,
+    'Standalone quick-input voice keeps native reply panel',
+  );
+
+  const overlayCalls: Array<Record<string, unknown>> = [];
+  const layers = new CompanionGuideLayers(
+    {
+      guide: async payload => {
+        overlayCalls.push(payload);
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        return { ok: true, visible: payload.visible === true && items.length > 0 };
+      },
+    },
+    () => {},
+  );
+  const receipts: Array<Record<string, unknown>> = [];
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      if (action.kind !== 'guide') return true;
+      const items = Array.isArray(action.payload.items) ? (action.payload.items as Array<Record<string, unknown>>) : [];
+      const mapped = items.map(it => ({
+        ...it,
+        kind: it.shape === 'ink_platter' || it.shape === 'label' ? 'ink_platter' : String(it.shape ?? 'stroke'),
+      }));
+      await layers.apply('sess-fade', action.payload as Record<string, unknown>, mapped, (x, y) => ({ x: Number(x), y: Number(y) }), new AbortController().signal);
+      return true;
+    },
+    send: payload => receipts.push(payload),
+    hangup: () => {},
+  });
+
+  // Turn 1: draw a permanent pen stroke (default 2.0 pt) + a computer.label across all 11 typography levels
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'pen_default', op: 'ready', command: { type: 'computer.ink', tool: 'pen', points: ['120,140', '280,140'] } },
+      ...DRAWING_LABEL_TEXT_STYLES.map((styleName, idx) => ({
+        command_id: `lbl_${styleName}`,
+        op: 'ready',
+        command: {
+          type: 'computer.label',
+          at: [320, 120 + idx * 36],
+          text: `Level ${styleName}`,
+          style: { text_style: styleName, emphasized: idx % 2 === 0 },
+        },
+      })),
+    ],
+  });
+  await sleep(60);
+
+  const lastTurn1Overlay = overlayCalls[overlayCalls.length - 1]!;
+  const turn1Items = lastTurn1Overlay.items as Array<Record<string, unknown>>;
+  assertEqual(turn1Items.length, 12, '1 pen stroke + 11 unified label platters coexist within Turn 1');
+  const penLayer = turn1Items.find(it => it.id === 'pen_default')!;
+  assertEqual(penLayer.width, 2, 'pen stroke defaults to 2.0 pt width');
+  for (const styleName of DRAWING_LABEL_TEXT_STYLES) {
+    const lbl = turn1Items.find(it => it.id === `lbl_${styleName}`)!;
+    assertEqual(lbl.shape, 'ink_platter', `computer.label (${styleName}) converges to ink_platter`);
+    assertEqual(lbl.textStyle, styleName, `computer.label preserves ${styleName} textStyle`);
+    assertEqual(lbl.fontSizePx, undefined, `computer.label (${styleName}) resolves native macOS textStyle without hardcoded px override`);
+  }
+
+  // Open-mic input.accepted arrives for Turn 2, and Turn 2 performs NO text1/label at all -> Turn 1 labels clear IMMEDIATELY while pen stroke survives!
+  const beforeAcceptCount = overlayCalls.length;
+  commands.acceptSpokenInput('turn-2-no-text');
+  await sleep(40);
+  assertEqual(overlayCalls.length, beforeAcceptCount + 1, 'input.accepted immediately dispatches guide text clear without waiting for text1');
+  const afterAcceptItems = overlayCalls[overlayCalls.length - 1]!.items as Array<Record<string, unknown>>;
+  assertEqual(afterAcceptItems.length, 1, 'all 11 Turn 1 label platters are cleared immediately while permanent pen stroke survives');
+  assertEqual(afterAcceptItems[0]?.id, 'pen_default', 'permanent 2pt pen stroke remains after cross-turn text clear');
+
+  // Barge-in interruption also clears committed text platters immediately
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 2,
+    updates: [
+      { command_id: 'lbl_barge', op: 'ready', command: { type: 'computer.label', at: [400, 260], text: 'Temporary hint', style: 'headline' } },
+    ],
+  });
+  await sleep(40);
+  assertEqual((overlayCalls[overlayCalls.length - 1]!.items as unknown[]).length, 2, 'pen + headline label present before barge-in');
+  commands.interruptPendingForNewInput();
+  await sleep(40);
+  const afterBargeItems = overlayCalls[overlayCalls.length - 1]!.items as Array<Record<string, unknown>>;
+  assertEqual(afterBargeItems.length, 1, 'interruptBargeIn immediately clears committed label platter while keeping pen stroke');
+
+  // Plain left-click dismiss attaches "\nDismissed annotation." to the next command receipt output
+  receipts.length = 0;
+  commands.noteAnnotationDismissed('pen_default');
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 3,
+    updates: [
+      { command_id: 'move_after_dismiss', op: 'ready', command: { type: 'computer.move', at: [200, 200] } },
+    ],
+  });
+  await sleep(30);
+  const dismissResult = (receipts[0]?.results as Array<Record<string, unknown>>)?.[0];
+  assertEqual(dismissResult?.status, 'succeeded', 'command after dismiss succeeds');
+  assertEqual(dismissResult?.output, '\nDismissed annotation.', 'receipt carries exact dismissed annotation notice');
+
+  // Window move/resize/close invalidation attaches "Annotation changed. Check a fresh picture before clicking."
+  receipts.length = 0;
+  commands.noteAnnotationWindowChanged('pen_default');
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 4,
+    updates: [
+      { command_id: 'move_after_win_change', op: 'ready', command: { type: 'computer.move', at: [240, 240] } },
+    ],
+  });
+  await sleep(30);
+  const winChangeResult = (receipts[0]?.results as Array<Record<string, unknown>>)?.[0];
+  assertEqual(
+    winChangeResult?.output,
+    'Annotation changed. Check a fresh picture before clicking.',
+    'receipt carries exact window-change invalidation notice',
+  );
+  commands.close();
+});
+
+h.test('Native overlay enforces 16pt interactive glass, 12x6 and 16x8 platter padding, 12pt island gap, 20x20 hover close button, plain left-click dismiss, and 24pt window invalidation', async () => {
+  if (process.platform !== 'darwin' || !existsSync(HELPER_PATH)) return;
+
+  const events: Array<Record<string, unknown>> = [];
+  const client = new NativeComputerUse({
+    command: { executable: HELPER_PATH, args: [] },
+    platform: 'darwin',
+    onOverlayAction: ev => events.push(ev as unknown as Record<string, unknown>),
+  });
+  const call = (method: string, args: Record<string, unknown>, s: number) =>
+    client.request(req(method, args, s), AbortSignal.timeout(8_000)) as Promise<Record<string, unknown>>;
+  let seq = 1;
+  try {
+    await client.initialize();
+    // 1. Show island capsule and verify >= 12pt clearance + 16pt interactive glass + 12x6 single-line / 16x8 multi-line padding
+    const islandRes = await call('overlayCompanionIsland', {
+      visible: true,
+      form: 'collapsed',
+      language: 'zh',
+      theme: 'dark',
+      animate: false,
+    }, seq++);
+    assertEqual(islandRes.ok, true, 'island shown for clearance check');
+
+    const guideRes = await call('overlayGuide', {
+      visible: true,
+      animate: false,
+      testWindowSnapshot: [
+        { windowId: 4101, x: 100, y: 100, width: 900, height: 700 },
+      ],
+      items: [
+        {
+          id: 'single_line_platter',
+          kind: 'ink_platter',
+          x: 340,
+          y: 260,
+          label: '点击这里继续',
+          textStyle: 'headline',
+          emphasized: true,
+          backgroundMode: 'system',
+        },
+        {
+          id: 'multi_line_platter',
+          kind: 'ink_platter',
+          x: 340,
+          y: 380,
+          label: '第一行引导说明：请先核对右上角分支名称，确认无误后再点击合并按钮完成提交。',
+          textStyle: 'body',
+          backgroundMode: 'system',
+        },
+        {
+          id: 'pure_ink_box',
+          kind: 'box',
+          x: 620,
+          y: 250,
+          width: 140,
+          height: 64,
+          color: '#0A84FF',
+        },
+      ],
+    }, seq++);
+    assertEqual(guideRes.ok, true, 'overlayGuide rendered platters and pure ink cluster');
+
+    const inspect1 = await call('overlayGuide', { inspectLivePlatters: true }, seq++);
+    assertEqual(inspect1.windowTrackingActive, true, '64ms window tracking timer is active while annotations are visible');
+    assertEqual(inspect1.inkCount, 1, 'pure graphic ink cluster is registered for hover/click/window tracking');
+    const frames = inspect1.platterFrames as Array<Record<string, unknown>>;
+    const singleFrame = frames.find(f => f.id === 'single_line_platter')!;
+    const multiFrame = frames.find(f => f.id === 'multi_line_platter')!;
+    assertEqual(singleFrame.cornerRadius, 16, 'platter corner radius is 16.0 pt');
+    assertEqual(singleFrame.hPad, 12, 'single-line horizontal padding is 12 pt');
+    assertEqual(singleFrame.vPad, 6, 'single-line vertical padding is 6 pt');
+    assertEqual(multiFrame.hPad, 16, 'multi-line horizontal padding is 16 pt');
+    assertEqual(multiFrame.vPad, 8, 'multi-line vertical padding is 8 pt');
+    if (singleFrame.usesGlassEffect === true) {
+      assertEqual(singleFrame.effectInteractive, true, 'NSGlassEffectView enables effectIsInteractive');
+    }
+
+    // 2. Hover over single-line platter AND pure graphic ink cluster -> 20x20 glass close button appears with 1.0s exit delay
+    const hoverPlatter = await call('overlayGuide', {
+      testHoverAt: {
+        x: Number(singleFrame.cardX) + 16,
+        y: Number(singleFrame.cardY) + 12,
+      },
+      animate: true,
+    }, seq++);
+    assertEqual((hoverPlatter.hoveredCloseIds as string[]).includes('single_line_platter'), true, 'hovering platter reveals close button');
+    assertEqual(hoverPlatter.closeButtonWidth, 20, 'close button width is 20 pt');
+    assertEqual(hoverPlatter.closeButtonHeight, 20, 'close button height is 20 pt');
+
+    const hoverInk = await call('overlayGuide', {
+      testHoverAt: { x: 660, y: 270 },
+      animate: true,
+    }, seq++);
+    assertEqual((hoverInk.hoveredCloseIds as string[]).includes('pure_ink_box'), true, 'hovering pure ink cluster reveals 20x20 close button');
+    // Because of the 1.0s exit delay, single_line_platter close button remains visible right after moving pointer away!
+    assertEqual((hoverInk.hoveredCloseIds as string[]).includes('single_line_platter'), true, 'platter close button stays visible during 1.0s pointer-exit delay');
+
+    // 3. Plain left-click inside single_line_platter immediately dismisses it and emits dismissPlatter event
+    events.length = 0;
+    const clickRes = await call('overlayGuide', {
+      testPlainLeftClickAt: {
+        x: Number(singleFrame.cardX) + 18,
+        y: Number(singleFrame.cardY) + 12,
+      },
+      animate: false,
+    }, seq++);
+    assertEqual(JSON.stringify(clickRes.dismissedIds), JSON.stringify(['single_line_platter']), 'plain left-click dismisses hit platter');
+    await sleep(25);
+    assert(
+      events.some(e => e.surface === 'guide' && e.action === 'dismissPlatter' && e.requestId === 'single_line_platter'),
+      'plain left-click emits dismissPlatter overlayAction to host',
+    );
+
+    // 4. Window move < 24.0 pt (18 pt) keeps remaining platter + ink box visible; move >= 24.0 pt (28 pt) invalidates & fades both!
+    const pollSmallMove = await call('overlayGuide', {
+      testWindowSnapshot: [
+        { windowId: 4101, x: 118, y: 110, width: 900, height: 700 },
+      ],
+      testPollWindowTracking: true,
+      animate: false,
+    }, seq++);
+    assertEqual((pollSmallMove.invalidatedIds as string[]).length, 0, 'window movement < 24pt does not prematurely dismiss annotations');
+    assertEqual(pollSmallMove.platterCount, 1, 'multi_line_platter remains visible after 18pt drift');
+    assertEqual(pollSmallMove.inkCount, 1, 'pure_ink_box remains visible after 18pt drift');
+
+    events.length = 0;
+    const pollLargeMove = await call('overlayGuide', {
+      testWindowSnapshot: [
+        { windowId: 4101, x: 132, y: 100, width: 900, height: 700 },
+      ],
+      testPollWindowTracking: true,
+      animate: false,
+    }, seq++);
+    const invalidated = (pollLargeMove.invalidatedIds as string[]).sort();
+    assertEqual(JSON.stringify(invalidated), JSON.stringify(['multi_line_platter', 'pure_ink_box']), 'window move >= 24pt invalidates attached platter and ink cluster');
+    assertEqual(pollLargeMove.visible, false, 'guide overlay hides once all invalidated annotations fade out');
+    await sleep(25);
+    assert(
+      events.some(e => e.surface === 'guide' && e.action === 'annotationWindowChanged'),
+      'window invalidation emits annotationWindowChanged overlayAction to host',
+    );
+  } finally {
+    await call('overlayGuide', { visible: false, clear: true, testWindowSnapshot: [] }, seq++).catch(() => {});
+    await call('overlayCompanionIsland', { visible: false }, seq++).catch(() => {});
+    await client.close();
+  }
 });
 
 void h.finish(join(__dirname, 'screen-companion-protocol-results.json'), 'screen-companion-protocol').then(code => {

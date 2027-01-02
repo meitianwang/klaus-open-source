@@ -11,11 +11,31 @@ function merge(items: Layer[], additions: Layer[]): void {
   }
 }
 
+function isTextLayer(item: Layer): boolean {
+  return item.kind === 'ink_platter'
+    || item.kind === 'label'
+    || item.shape === 'ink_platter'
+    || item.shape === 'label';
+}
+
+/**
+ * While a Screen Companion session is active, floating screen text uses anchored
+ * liquid-glass platters only; the top-right dark answer bubble stays disabled.
+ */
+export function shouldSuppressCompanionNativeReplyText(params: {
+  text: string;
+  isCompanionSession?: boolean;
+  companionActive?: boolean;
+}): boolean {
+  if (!params.text.trim()) return false;
+  return Boolean(params.isCompanionSession || params.companionActive);
+}
+
 // 0x10037356c / 0x100b29914: a speculative update never mutates the committed board.
 function composite(layers: Layer[], drafts: Map<string, Draft>): Layer[] {
   if (!drafts.size) return layers;
   const items = [...drafts.values()].some(draft => draft.replaceText)
-    ? layers.filter(item => item.kind !== 'ink_platter') : [...layers];
+    ? layers.filter(item => !isTextLayer(item)) : [...layers];
   for (const draft of drafts.values()) merge(items, draft.items);
   return items;
 }
@@ -36,7 +56,11 @@ export class CompanionGuideLayers {
   dismiss(id: string): void {
     for (const drafts of this.drafts.values()) drafts.delete(id);
     for (const [sid, list] of this.layers) {
-      if (list.some(item => item.id === id)) this.layers.set(sid, list.filter(item => item.id !== id));
+      if (list.some(item => item.id === id)) {
+        const next = list.filter(item => item.id !== id);
+        if (next.length) this.layers.set(sid, next);
+        else this.layers.delete(sid);
+      }
     }
   }
 
@@ -95,7 +119,14 @@ export class CompanionGuideLayers {
         next = [];
         op = payload.clear ? 'clear' : 'replace';
       } else if (payload.replaceText === true) {
-        next = next.filter(item => item.kind !== 'ink_platter');
+        next = next.filter(item => !isTextLayer(item));
+        if (!incoming.length) {
+          for (const [draftId, draft] of drafts) {
+            const kept = draft.items.filter(item => !isTextLayer(item));
+            if (kept.length) drafts.set(draftId, { ...draft, items: kept });
+            else drafts.delete(draftId);
+          }
+        }
         op = 'replace_text';
       } else if (Array.isArray(payload.erasePoints) && payload.erasePoints.length) {
         // 0x100b29d58 / 0x100aec2fc: subtract a continuous path, not whole intersecting objects.

@@ -903,7 +903,8 @@ h.test('Batch D2 hardening memos: retarget filter signature rollback on failure 
   assert(appRuntimeSrc.includes('mainWindows.has(id)'), 'D2-FIX-01: companionRealtime.owns accepts main window webContents when native panel is active');
   assert(appRuntimeSrc.includes('dodgePoint: point =>'), 'D2-FIX-05: nativePanel adapter wires dodgePoint');
   assert(appRuntimeSrc.includes('syncNativeCompanionIsland:'), 'D2-FIX-07: single-source syncNativeCompanionIsland wired to QuickInputRuntime');
-  assert(appRuntimeSrc.includes('companionAssistantReplyBuffer'), 'D2-FIX-07: normal agent text replies flow to quickInputRef.setNativeReplyText');
+  assert(appRuntimeSrc.includes('companionAssistantReplyBuffer') && appRuntimeSrc.includes('shouldSuppressCompanionNativeReplyText'),
+    'D2-FIX-07: Screen Companion sessions suppress the top-right dark answerPanel while tracking reply buffer');
 
   const notesSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'companion-notes-window.ts'), 'utf8');
   const hudSrc = readFileSync(join(__dirname, '..', '..', 'main', 'app', 'computer-use-diagnostics-hud.ts'), 'utf8');

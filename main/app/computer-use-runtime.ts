@@ -454,11 +454,11 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
           const label = typeof item.label === 'string' ? item.label : '';
           const opacity = typeof item.opacity === 'number' ? item.opacity : undefined;
           const width = typeof item.width === 'number' ? item.width : undefined;
-          if (shape === 'ink_platter' && label) {
+          if ((shape === 'ink_platter' || shape === 'label') && label) {
             const rawX = Number(item.x ?? 0);
             const rawY = Number(item.y ?? 0);
             const pt = mapPt(rawX, rawY);
-            let fontSize = 20;
+            let fontSize: number | undefined;
             if (typeof item.fontSizePx === 'number' && Number.isFinite(item.fontSizePx) && item.fontSizePx > 0) {
               const rawFontPx = item.fontSizePx;
               const edgeX = mapPt(rawX + rawFontPx, rawY);
@@ -469,16 +469,26 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
                 ? Math.min(mappedX, mappedY)
                 : (mappedY >= 1 ? mappedY : rawFontPx);
               fontSize = Math.max(9, Math.min(64, Math.round(mappedFont * 10) / 10));
+            } else if (typeof item.fontSize === 'number' && Number.isFinite(item.fontSize) && item.fontSize > 0) {
+              fontSize = Math.max(9, Math.min(64, Math.round(item.fontSize * 10) / 10));
             }
+            const textStyle = typeof item.textStyle === 'string' && item.textStyle.length > 0
+              ? item.textStyle
+              : (shape === 'label' && fontSize === undefined ? 'body' : undefined);
+            const textColor = typeof item.textColor === 'string' ? item.textColor : color;
+            const backgroundMode = typeof item.backgroundMode === 'string' ? item.backgroundMode : 'system';
             nextItems.push({
               ...(itemId ? { id: itemId } : {}),
               kind: 'ink_platter',
               x: pt.x,
               y: pt.y,
               label,
-              fontSize,
-              ...(typeof item.textColor === 'string' ? { textColor: item.textColor } : {}),
-              ...(typeof item.backgroundMode === 'string' ? { backgroundMode: item.backgroundMode } : {}),
+              ...(fontSize !== undefined ? { fontSize } : {}),
+              ...(textStyle ? { textStyle } : {}),
+              ...(typeof item.emphasized === 'boolean' ? { emphasized: item.emphasized } : {}),
+              ...(typeof item.fontFamily === 'string' && item.fontFamily.length > 0 ? { fontFamily: item.fontFamily } : {}),
+              ...(textColor ? { textColor } : {}),
+              backgroundMode,
               ...(typeof item.backgroundColor === 'string' ? { backgroundColor: item.backgroundColor } : {}),
             });
           } else if (shape === 'ring' || shape === 'circle') {
@@ -534,20 +544,6 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
                 ...(label ? { label, labelX: last.x, labelY: last.y } : {}),
               });
             }
-          } else if (shape === 'label' && label) {
-            const pt = mapPt(item.x, item.y);
-            nextItems.push({
-              ...(itemId ? { id: itemId } : {}),
-              kind: 'ring',
-              x: pt.x,
-              y: pt.y,
-              radius: 4,
-              opacity: 0.85,
-              ...(color ? { color } : {}),
-              label,
-              labelX: pt.x,
-              labelY: pt.y,
-            });
           }
         }
         await guideLayers.apply(sessionId, p, nextItems, mapPt, signal);
@@ -2257,8 +2253,16 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     void task.catch(error => deps.log('computer-use-lifecycle', String(error))).finally(() => background.delete(task));
   }
   nativeOverlay.onAction(ev => {
-    if (ev.surface === 'guide' && ev.action === 'dismissPlatter' && typeof ev.requestId === 'string' && ev.requestId.length > 0) {
-      guideLayers.dismiss(ev.requestId);
+    if (
+      ev.surface === 'guide'
+      && (ev.action === 'dismissPlatter' || ev.action === 'dismissAnnotation' || ev.action === 'annotationWindowChanged')
+      && typeof ev.requestId === 'string'
+      && ev.requestId.length > 0
+    ) {
+      for (const rawId of ev.requestId.split(',')) {
+        const cleanId = rawId.trim();
+        if (cleanId) guideLayers.dismiss(cleanId);
+      }
       return;
     }
     if (ev.surface === 'receiptCard' && (ev.action === 'dismiss' || ev.action === 'autoDismiss')) {
@@ -2419,6 +2423,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       return deltaFrameStream.isActive() ? deltaFrameStream.resume(true).then(() => {}).catch(() => {}) : Promise.resolve();
     },
     retargetCompanionDeltaStream(target: { displayId?: number; windowId?: number }): Promise<void> {
+      guideLayers.reset(activeCompanionSessionId ?? overlayOwner);
       return deltaFrameStream.isActive() ? deltaFrameStream.retarget(target).then(() => {}).catch(() => {}) : Promise.resolve();
     },
     stopCompanionDeltaStream(): Promise<void> {

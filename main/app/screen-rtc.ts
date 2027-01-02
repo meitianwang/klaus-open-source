@@ -598,6 +598,14 @@ class ScreenCall {
     this.update();
   }
 
+  noteAnnotationDismissed(id?: string): void {
+    this.commands.noteAnnotationDismissed(id);
+  }
+
+  noteAnnotationWindowChanged(id?: string): void {
+    this.commands.noteAnnotationWindowChanged(id);
+  }
+
   close(): void {
     this.abort.abort();
     this.withdrawClaim?.();
@@ -940,5 +948,13 @@ export class ScreenRtc {
     if (wasActive) this.deps.telemetry({ phase: failed ? 'error' : 'inactive', muted: true, activity: 'idle' });
     const session = call?.id ?? recovery?.id;
     if (session) this.deps.onCallEnded?.(session, failed, wasActive);
+  }
+
+  noteAnnotationDismissed(id?: string): void {
+    this.call?.noteAnnotationDismissed(id);
+  }
+
+  noteAnnotationWindowChanged(id?: string): void {
+    this.call?.noteAnnotationWindowChanged(id);
   }
 }

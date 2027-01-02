@@ -400,19 +400,57 @@ const INK_GESTURES = new Set([
   'stroke', 'single', 'hold', 'lift', 'up', 'move', 'down', 'lower', 'on', 'off', 'copy', 'cut', 'paste',
 ]);
 
-const DRAWING_TEXT_STYLE_PX: Record<string, number> = {
-  large_title: 34,
-  title1: 28,
-  title2: 22,
-  title3: 20,
-  headline: 17,
-  body: 17,
-  callout: 16,
-  subheadline: 15,
-  footnote: 13,
-  caption1: 12,
-  caption2: 11,
+export const DEFAULT_INK_STROKE_WIDTH_PT = 2;
+
+export const DRAWING_LABEL_TEXT_STYLES = [
+  'largeTitle',
+  'title1',
+  'title2',
+  'title3',
+  'headline',
+  'body',
+  'callout',
+  'subheadline',
+  'footnote',
+  'caption1',
+  'caption2',
+] as const;
+
+export type DrawingLabelTextStyle = (typeof DRAWING_LABEL_TEXT_STYLES)[number];
+
+const DRAWING_LABEL_TEXT_STYLE_ALIASES: Record<string, DrawingLabelTextStyle> = {
+  largetitle: 'largeTitle',
+  large_title: 'largeTitle',
+  'large-title': 'largeTitle',
+  title1: 'title1',
+  title_1: 'title1',
+  'title-1': 'title1',
+  title2: 'title2',
+  title_2: 'title2',
+  'title-2': 'title2',
+  title3: 'title3',
+  title_3: 'title3',
+  'title-3': 'title3',
+  headline: 'headline',
+  body: 'body',
+  callout: 'callout',
+  subheadline: 'subheadline',
+  sub_headline: 'subheadline',
+  'sub-headline': 'subheadline',
+  footnote: 'footnote',
+  caption1: 'caption1',
+  caption_1: 'caption1',
+  'caption-1': 'caption1',
+  caption2: 'caption2',
+  caption_2: 'caption2',
+  'caption-2': 'caption2',
 };
+
+export function normalizeDrawingLabelTextStyle(raw: unknown): DrawingLabelTextStyle | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const key = raw.trim().toLowerCase();
+  return key ? DRAWING_LABEL_TEXT_STYLE_ALIASES[key] : undefined;
+}
 
 function normalizeInkColor(raw: unknown): { ok: true; hex?: string; system?: boolean; clear?: boolean } | { ok: false } {
   if (raw === undefined || raw === null || raw === '') return { ok: true };
@@ -446,6 +484,9 @@ function extractDrawingStyle(command: Row): {
   width?: number;
   opacity?: number;
   fontSizePx?: number;
+  textStyle?: DrawingLabelTextStyle;
+  emphasized?: boolean;
+  fontFamily?: string;
 } {
   const style = object(command.style);
   const rawId = command.drawing_id ?? command.id;
@@ -458,11 +499,17 @@ function extractDrawingStyle(command: Row): {
   const normFill = normalizeInkColor(rawFill);
   const width = finiteNumber(command.stroke_width ?? command.strokeWidth ?? command.width_px ?? command.width ?? style?.width);
   const opacity = finiteNumber(command.opacity ?? style?.opacity);
-  const textStyleRaw = typeof (style?.text_style ?? style?.textStyle ?? command.text_style ?? command.textStyle) === 'string'
-    ? String(style?.text_style ?? style?.textStyle ?? command.text_style ?? command.textStyle).trim().toLowerCase()
-    : undefined;
-  const fontSizePx = finiteNumber(command.font_size ?? command.fontSize ?? style?.font_size ?? style?.fontSize)
-    ?? (textStyleRaw ? DRAWING_TEXT_STYLE_PX[textStyleRaw] : undefined);
+  const textStyleCandidate = typeof command.style === 'string'
+    ? command.style
+    : (style?.text_style ?? style?.textStyle ?? style?.style ?? command.text_style ?? command.textStyle);
+  const textStyle = normalizeDrawingLabelTextStyle(textStyleCandidate);
+  const emphasizedRaw = command.emphasized ?? style?.emphasized;
+  const emphasized = typeof emphasizedRaw === 'boolean' ? emphasizedRaw : undefined;
+  const fontRaw = command.font ?? command.font_family ?? command.fontFamily ?? style?.font ?? style?.font_family ?? style?.fontFamily;
+  const fontFamily = typeof fontRaw === 'string' && fontRaw.trim() ? fontRaw.trim().slice(0, 128) : undefined;
+  const fontSizePx = finiteNumber(
+    command.size ?? command.font_size ?? command.fontSize ?? style?.size ?? style?.font_size ?? style?.fontSize,
+  );
   return {
     ...(id ? { id } : {}),
     ...(normPrimary.ok && normPrimary.hex ? { color: normPrimary.hex } : (typeof rawPrimary === 'string' ? { color: rawPrimary } : {})),
@@ -470,7 +517,10 @@ function extractDrawingStyle(command: Row): {
     ...(normFill.ok && normFill.hex ? { fillColor: normFill.hex } : (typeof rawFill === 'string' ? { fillColor: rawFill } : {})),
     ...(width !== undefined ? { width } : {}),
     ...(opacity !== undefined ? { opacity } : {}),
-    ...(fontSizePx !== undefined ? { fontSizePx } : {}),
+    ...(fontSizePx !== undefined && fontSizePx > 0 ? { fontSizePx } : {}),
+    ...(textStyle ? { textStyle } : {}),
+    ...(emphasized !== undefined ? { emphasized } : {}),
+    ...(fontFamily ? { fontFamily } : {}),
   };
 }
 
@@ -622,6 +672,8 @@ export class ScreenCommands {
   private readonly inkRenderedItems = new Map<string, Row>();
   private replaceNextText = true;
   private spokenSubmission?: string;
+  private pendingAnnotationDismissed = false;
+  private pendingAnnotationWindowChanged = false;
   private readonly previewLayers = new Set<string>();
   private cursorAngleDegrees = 0;
   private liveInkPoints: Array<{ x: number; y: number }> = [];
@@ -645,7 +697,7 @@ export class ScreenCommands {
   constructor(private readonly sink: CommandSink) {}
 
   beginInput(boundary?: InputBoundary): void {
-    this.interruptPendingForNewInput();
+    this.interruptPendingForNewInput({ clearCommittedText: boundary !== undefined });
     this.spokenSubmission = undefined;
     this.boundary = boundary;
     this.cursor = undefined;
@@ -689,21 +741,80 @@ export class ScreenCommands {
     this.inkSelectionBounds = undefined;
     this.liveInkPoints = [];
     this.previewLayers.clear();
+    this.pendingAnnotationDismissed = false;
+    this.pendingAnnotationWindowChanged = false;
   }
 
   private commitTextBoundary(): void {
     if (!this.replaceNextText) return;
     for (const [id, item] of this.inkRenderedItems) {
-      if (item.shape === 'ink_platter') this.inkRenderedItems.delete(id);
+      if (item.shape === 'ink_platter' || item.shape === 'label') this.inkRenderedItems.delete(id);
     }
     this.replaceNextText = false;
+  }
+
+  private hasCommittedTextLayers(): boolean {
+    for (const item of this.inkRenderedItems.values()) {
+      if (item.shape === 'ink_platter' || item.shape === 'label') return true;
+    }
+    return false;
+  }
+
+  private async clearCommittedTextLayers(): Promise<void> {
+    if (this.stopped || !this.hasCommittedTextLayers()) return;
+    for (const [id, item] of this.inkRenderedItems) {
+      if (item.shape === 'ink_platter' || item.shape === 'label') {
+        this.inkRenderedItems.delete(id);
+      }
+    }
+    await this.sink.execute(
+      { kind: 'guide', payload: { replaceText: true, items: [] }, requiresConfirmation: false, rawLine: 'guide' },
+      new AbortController().signal,
+    ).catch(() => false);
+  }
+
+  noteAnnotationDismissed(id?: string): void {
+    if (this.stopped) return;
+    if (typeof id === 'string' && id.length > 0) {
+      for (const rawId of id.split(',')) {
+        const cleanId = rawId.trim();
+        if (cleanId) this.inkRenderedItems.delete(cleanId);
+      }
+    }
+    this.pendingAnnotationDismissed = true;
+  }
+
+  noteAnnotationWindowChanged(id?: string): void {
+    if (this.stopped) return;
+    if (typeof id === 'string' && id.length > 0) {
+      for (const rawId of id.split(',')) {
+        const cleanId = rawId.trim();
+        if (cleanId) this.inkRenderedItems.delete(cleanId);
+      }
+    }
+    this.pendingAnnotationWindowChanged = true;
+  }
+
+  private consumePendingAnnotationNoticeOutput(): Row | undefined {
+    const windowChanged = this.pendingAnnotationWindowChanged;
+    const dismissed = this.pendingAnnotationDismissed;
+    if (!windowChanged && !dismissed) return undefined;
+    this.pendingAnnotationWindowChanged = false;
+    this.pendingAnnotationDismissed = false;
+    if (windowChanged && dismissed) {
+      return 'Annotation changed. Check a fresh picture before clicking.\nDismissed annotation.' as unknown as Row;
+    }
+    if (windowChanged) {
+      return 'Annotation changed. Check a fresh picture before clicking.' as unknown as Row;
+    }
+    return '\nDismissed annotation.' as unknown as Row;
   }
 
   /**
    * Aborts any in-flight pending commands and releases held synthetic inputs
    * during user barge-in / steering without tearing down the live WebRTC call.
    */
-  interruptPendingForNewInput(): void {
+  interruptPendingForNewInput(options?: { clearCommittedText?: boolean }): void {
     this.pauseInk();
     this.replaceNextText = true;
     for (const controller of this.pending.values()) controller.abort();
@@ -713,6 +824,11 @@ export class ScreenCommands {
     this.confirmation?.abort();
     this.confirmation = undefined;
     this.reviewBlocked = false;
+    if ((options?.clearCommittedText ?? true) && !this.stopped && this.hasCommittedTextLayers()) {
+      this.tail = this.tail.then(async () => {
+        await this.clearCommittedTextLayers();
+      });
+    }
     if (!this.stopped && (this.heldKeys.size > 0 || this.heldButtons.size > 0)) {
       this.clearAllHeldState();
       this.tail = this.tail.then(async () => {
@@ -734,12 +850,18 @@ export class ScreenCommands {
   }
 
   // A submission, not a meter sample or a gap between batches, owns text.
-  acceptSpokenInput(submissionId?: string): void {
+  acceptSpokenInput(submissionId?: string, options?: { immediateClear?: boolean }): void {
     if (submissionId && submissionId === this.spokenSubmission) return;
     this.spokenSubmission = submissionId;
+    const immediateClear = options?.immediateClear ?? true;
     // 0x10037356c / 0x100b29914: order the boundary with the paint queue.
     // A previous reply can still be waiting for the native commit receipt.
-    this.tail = this.tail.then(() => { this.replaceNextText = true; });
+    this.tail = this.tail.then(async () => {
+      this.replaceNextText = true;
+      if (immediateClear) {
+        await this.clearCommittedTextLayers();
+      }
+    });
     this.resetReviewGateOnUserSpeech();
   }
 
@@ -901,7 +1023,20 @@ export class ScreenCommands {
       }
       if (!this.partial.has(id) && this.partial.size + this.pending.size >= 128) return this.sink.hangup();
       const submission = update.submission_id ?? event.submission_id;
-      if (!this.boundary && typeof submission === 'string') this.acceptSpokenInput(submission);
+      if (!this.boundary && typeof submission === 'string') {
+        const batchCarriesText = Array.isArray(event.updates) && event.updates.some((entry: unknown) => {
+          const entryObj = object(entry);
+          const cmd = object(entryObj?.command) ?? object(entryObj?.preview);
+          const t = normalizeScreenCommandType(cmd?.type ?? entryObj?.command_type);
+          if (t === 'computer.label') return true;
+          if (t === 'computer.ink') {
+            const toolRaw = typeof cmd?.tool === 'string' ? cmd.tool.trim().toLowerCase() : '';
+            return toolRaw === 'text1' || toolRaw === 'text';
+          }
+          return false;
+        });
+        this.acceptSpokenInput(submission, { immediateClear: !batchCarriesText });
+      }
       if (kind !== 'computer.clear' && kind !== 'computer.annotations.clear') this.boundary?.onProgress();
 
       if (update.op === 'begin' || update.op === 'delta') {
@@ -934,6 +1069,8 @@ export class ScreenCommands {
         if (draft.type === 'computer.label' && typeof draft.text === 'string' && !('at' in draft)) {
           this.preview = id;
           this.sink.label(draft.text, false);
+        } else if (draft.type === 'computer.label' && 'at' in draft && !this.boundary?.labelsOnly) {
+          this.dispatchStreamingLabelPreview(id, draft);
         } else if (draft.type === 'computer.ink' && !this.boundary?.labelsOnly) {
           this.dispatchStreamingInkPreview(id, draft);
         }
@@ -996,7 +1133,12 @@ export class ScreenCommands {
         }
         this.preview = undefined;
         this.sink.label(mergedReady.text, true);
-        this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
+        const labelNotice = this.consumePendingAnnotationNoticeOutput();
+        this.receipt(id, 'succeeded', {
+          ...(labelNotice ? { output: labelNotice } : {}),
+          batchSeq,
+          commandType: readyType,
+        });
         this.emitTrace({
           batchSeq,
           commandId: id,
@@ -1122,7 +1264,12 @@ export class ScreenCommands {
             rawLine: 'inspect',
           };
           await this.sink.execute(inspectAction, controller.signal).catch(() => true);
-          this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
+          const inspectNotice = this.consumePendingAnnotationNoticeOutput();
+          this.receipt(id, 'succeeded', {
+            ...(inspectNotice ? { output: inspectNotice } : {}),
+            batchSeq,
+            commandType: readyType,
+          });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1245,9 +1392,10 @@ export class ScreenCommands {
           this.sink.send({ type: 'computer.label.updated', event_id: labelEventId, command_id: id });
         }
         if (!this.stopped) {
+          const noticeOutput = (!wasConfirm && !translated.output) ? this.consumePendingAnnotationNoticeOutput() : undefined;
           this.receipt(id, 'succeeded', {
             review: wasConfirm,
-            ...(translated.output ? { output: translated.output } : {}),
+            ...(translated.output ? { output: translated.output } : (noticeOutput ? { output: noticeOutput } : {})),
             batchSeq,
             commandType: readyType,
           });
@@ -1273,13 +1421,39 @@ export class ScreenCommands {
     if (!slot) {
       slot = {
         color: PEN_DEFAULT_COLORS[tool],
-        size: tool === 'bg' ? 20 : (tool === 'text1' ? undefined : 4),
+        size: tool === 'bg' ? 20 : (tool === 'text1' ? undefined : DEFAULT_INK_STROKE_WIDTH_PT),
         down: false,
         strokePoints: [],
       };
       this.inkTools.set(tool, slot);
     }
     return slot;
+  }
+
+  private dispatchStreamingLabelPreview(id: string, draft: Row): void {
+    const at = point(draft.at) ?? point(draft);
+    const text = typeof draft.text === 'string' ? draft.text : '';
+    if (!at || !text.trim()) return;
+    const ds = extractDrawingStyle(draft);
+    const labelId = ds.id ?? id;
+    const previewItem: Row = {
+      id: labelId,
+      shape: 'ink_platter',
+      x: at.x,
+      y: at.y,
+      label: text.slice(0, 4000),
+      ...(ds.fontSizePx ? { fontSizePx: ds.fontSizePx } : {}),
+      ...(ds.textStyle ? { textStyle: ds.textStyle } : (ds.fontSizePx ? {} : { textStyle: 'body' })),
+      ...(ds.emphasized !== undefined ? { emphasized: ds.emphasized } : {}),
+      ...(ds.fontFamily ? { fontFamily: ds.fontFamily } : {}),
+      ...(ds.color ? { color: ds.color, textColor: ds.color } : {}),
+      backgroundMode: 'system',
+    };
+    this.previewInkIds.add(id);
+    this.tail = this.tail.then(async () => {
+      if (this.stopped || !this.previewInkIds.has(id)) return;
+      await this.presentPreview(id, previewItem);
+    });
   }
 
   private dispatchStreamingInkPreview(id: string, draft: Row): void {
@@ -1327,7 +1501,7 @@ export class ScreenCommands {
         ? [...slot.strokePoints, ...ptsRes.points]
         : ptsRes.points;
       const strokeId = slot.down && slot.strokeId ? slot.strokeId : id;
-      const width = size && size > 0 ? size : (rawTool === 'bg' ? 20 : 4);
+      const width = size && size > 0 ? size : (rawTool === 'bg' ? 20 : DEFAULT_INK_STROKE_WIDTH_PT);
       const opacity = rawTool === 'bg' ? 0.34 : undefined;
       const previewItem: Row = combined.length === 1
         ? {
@@ -1734,7 +1908,7 @@ export class ScreenCommands {
       return { ok: false, status: 'failed', code: 'invalid_command', reason: ptsRes.reason };
     }
     const effectiveColor = explicitHex ?? slot.color ?? PEN_DEFAULT_COLORS[rawTool] ?? '#007aff';
-    const effectiveWidth = nextSize ?? slot.size ?? (rawTool === 'bg' ? 20 : 4);
+    const effectiveWidth = nextSize ?? slot.size ?? (rawTool === 'bg' ? 20 : DEFAULT_INK_STROKE_WIDTH_PT);
     const effectiveOpacity = rawTool === 'bg' ? 0.34 : undefined;
 
     if (gesture === 'move') {
@@ -2248,26 +2422,41 @@ export class ScreenCommands {
       }
 
       case 'computer.label': {
-        const at = point(command.at);
+        const at = point(command.at) ?? point(command);
         const text = typeof command.text === 'string' ? command.text : '';
-        if (!at || !text.trim() || text.length > 1000) {
+        if (!at || !text.trim() || text.length > 4000) {
           return { ok: false, status: 'failed', code: 'invalid_command', reason: !at ? 'missing_label_at' : 'invalid_label_text' };
         }
         const ds = extractDrawingStyle(command);
+        const labelId = ds.id ?? commandId ?? randomUUID();
+        const resolvedTextStyle = ds.textStyle ?? (ds.fontSizePx ? undefined : 'body');
+        const labelItem: Row = {
+          id: labelId,
+          shape: 'ink_platter',
+          x: at.x,
+          y: at.y,
+          label: text.slice(0, 4000),
+          ...(ds.fontSizePx ? { fontSizePx: ds.fontSizePx } : {}),
+          ...(resolvedTextStyle ? { textStyle: resolvedTextStyle } : {}),
+          ...(ds.emphasized !== undefined ? { emphasized: ds.emphasized } : {}),
+          ...(ds.fontFamily ? { fontFamily: ds.fontFamily } : {}),
+          ...(ds.color ? { color: ds.color, textColor: ds.color } : {}),
+          backgroundMode: 'system',
+        };
         return {
           ok: true,
           actions: [
             mk('guide', {
-              ...(ds.id ? { id: ds.id } : {}),
-              shape: ds.fontSizePx ? 'ink_platter' : 'label',
-              x: at.x,
-              y: at.y,
-              label: text.slice(0, 300),
-              ...(ds.color ? { color: ds.color, textColor: ds.color } : {}),
-              ...(ds.fontSizePx ? { fontSizePx: ds.fontSizePx, backgroundMode: 'system' } : {}),
+              items: [labelItem],
+              ...(this.replaceNextText ? { replaceText: true } : {}),
+              ...(this.previewLayers.has(commandId ?? '') ? { finishPreview: commandId } : {}),
             }),
           ],
           textBytes: Buffer.byteLength(text, 'utf8'),
+          onCommit: () => {
+            this.commitTextBoundary();
+            this.inkRenderedItems.set(labelId, labelItem);
+          },
         };
       }
 
@@ -2429,7 +2618,7 @@ export class ScreenCommands {
           const sColor = typeof (strokeObj?.color ?? strokeObj?.strokeColor ?? strokeObj?.stroke_color) === 'string'
             ? String(strokeObj?.color ?? strokeObj?.strokeColor ?? strokeObj?.stroke_color)
             : baseColor;
-          const sWidth = finiteNumber(strokeObj?.width ?? strokeObj?.stroke_width) ?? baseWidth;
+          const sWidth = finiteNumber(strokeObj?.width ?? strokeObj?.stroke_width) ?? baseWidth ?? DEFAULT_INK_STROKE_WIDTH_PT;
           const sOpacity = finiteNumber(strokeObj?.opacity) ?? baseOpacity;
           if (pts.length === 1) {
             const firstPt = pts[0]!;
@@ -2437,9 +2626,9 @@ export class ScreenCommands {
               shape: 'ring',
               x: firstPt.x,
               y: firstPt.y,
-              radius: Math.max(3, sWidth ?? 4),
+              radius: Math.max(3, sWidth),
               ...(sColor ? { color: sColor } : {}),
-              ...(sWidth !== undefined ? { width: sWidth } : {}),
+              width: sWidth,
               ...(sOpacity !== undefined ? { opacity: sOpacity } : {}),
             });
             return;
@@ -2448,7 +2637,7 @@ export class ScreenCommands {
             shape: command.arrow === true || strokeObj?.arrow === true ? 'arrow' : 'stroke',
             points: pts,
             ...(sColor ? { color: sColor } : {}),
-            ...(sWidth !== undefined ? { width: sWidth } : {}),
+            width: sWidth,
             ...(sOpacity !== undefined ? { opacity: sOpacity } : {}),
             ...(typeof command.label === 'string' ? { label: command.label.slice(0, 200) } : {}),
           });

@@ -6,6 +6,7 @@ import {
   isCompanionVoiceReplyEnabled,
   toggleCompanionVoiceReplyFromOverlay,
 } from './companion-voice-sync';
+import { shouldSuppressCompanionNativeReplyText } from './companion-guide-layers';
 import { createPowerSaveRuntime } from './power-save-runtime';
 import { createDisplayMetricsCoordinator } from './display-metrics';
 import { execFile } from 'node:child_process';
@@ -638,6 +639,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const companionDslStreams = new Map<string, { turnKey: string; stream: CompanionTurnDslStream }>();
   const drainingCompanionResponses = new Map<string, string>();
+  const applyCompanionReplyText = (text: string, sid?: string): void => {
+    const isCompanionSession = Boolean(
+      sid && (sessions?.isScreenCompanion(sid) || computerUse?.isCompanionSession(sid)),
+    );
+    const companionActive = isCompanionSession
+      || Boolean(screenRtc?.active)
+      || computerUse?.controlState().mode === 'control-companion';
+    if (shouldSuppressCompanionNativeReplyText({ text, isCompanionSession, companionActive })) {
+      quickInputRef?.setNativeReplyText('');
+      return;
+    }
+    quickInputRef?.setNativeReplyText(text);
+  };
   const cancelCompanionResponse = (sid: string): void => {
     const response = companionDslStreams.get(sid);
     const key = response?.turnKey ?? drainingCompanionResponses.get(sid);
@@ -659,7 +673,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           ? prev
           : `${prev}${delta}`.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
         companionAssistantReplyBuffer.set(sid, next);
-        quickInputRef?.setNativeReplyText(next);
+        applyCompanionReplyText(next, sid);
       },
       onDslLine: line => {
         computerUse?.handleRealtimeDslEvent(sid, {
@@ -708,10 +722,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (text) {
           const bounded = text.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
           companionAssistantReplyBuffer.set(sid, bounded);
-          quickInputRef.setNativeReplyText(bounded);
+          applyCompanionReplyText(bounded, sid);
         }
       } else if (value?.type === 'api_error' && typeof value.message === 'string' && value.message.trim()) {
-        quickInputRef.setNativeReplyText(value.message.trim());
+        applyCompanionReplyText(value.message.trim(), sid);
         if (value.terminal === true) {
           const activeStream = companionDslStreams.get(sid);
           if (activeStream) {
@@ -739,8 +753,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
               if (drainingCompanionResponses.get(sid) !== key) return;
               drainingCompanionResponses.delete(sid);
               if (metrics.records.some(r => r.status === 'error' || r.status === 'denied')) {
-                quickInputRef?.setNativeReplyText((setting('language') || app.getLocale()).startsWith('zh')
-                  ? '操作未完成，请检查当前窗口或确认请求。' : 'Action not completed. Check the active window or confirmation request.');
+                applyCompanionReplyText((setting('language') || app.getLocale()).startsWith('zh')
+                  ? '操作未完成，请检查当前窗口或确认请求。' : 'Action not completed. Check the active window or confirmation request.', sid);
               }
               computerUse?.observe([event]);
             });
@@ -755,7 +769,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         companionAssistantReplyBuffer.delete(sid);
         if (finalText) {
           companionScreenMemory.recordAssistantReply(sid, finalText);
-          quickInputRef.setNativeReplyText(finalText);
+          applyCompanionReplyText(finalText, sid);
         }
       }
     }
@@ -4416,9 +4430,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     backgroundReserveTimer.unref?.();
   };
   early.add(() => clearTimeout(backgroundReserveTimer));
-  const showScreenError = () => quickInputRef?.setNativeReplyText((setting('language') || app.getLocale()).startsWith('zh')
+  const showScreenError = () => applyCompanionReplyText((setting('language') || app.getLocale()).startsWith('zh')
     ? '屏幕协作连接失败，请检查订阅登录、网络和屏幕录制权限后重试。'
-    : 'Screen connection failed. Check sign-in, network and screen recording access, then retry.');
+    : 'Screen connection failed. Check sign-in, network and screen recording access, then retry.', lastCompanionSessionId);
   const sendCompanionVoiceCommand = (command: {
     action: 'prewarm' | 'start' | 'stop' | 'toggleMute' | 'setMuted' | 'pttStart' | 'pttEnd' | 'doubleTap' | 'interrupt';
     muted?: boolean;
@@ -4772,7 +4786,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const sid = computerUse?.controlState().sessionId ?? lastCompanionSessionId;
         if (sid) {
           void computerUse?.fastCommand({ text: 'undo', sessionId: sid }).then(res => {
-            if (res?.feedback) quickInput.setNativeReplyText(res.feedback);
+            if (res?.feedback) applyCompanionReplyText(res.feedback, sid);
           }).catch(() => {});
         }
       } else if (ev.action === 'dismissReply') {
@@ -5600,8 +5614,6 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       ...(activity ? { activity } : {}),
       ...(typeof payload?.audioLevel === 'number' && Number.isFinite(payload.audioLevel) ? { audioLevel: payload.audioLevel } : {}),
       ...(bars ? { bars } : {}),
-      ...(typeof payload?.transcript === 'string' && payload.transcript.trim() ? { transcript: payload.transcript.trim() } : {}),
-      ...(typeof payload?.error === 'string' && payload.error.trim() ? { error: payload.error.trim() } : {}),
     });
     if (activity === 'listening' && (typeof payload?.audioLevel === 'number' && payload.audioLevel > 0.15)) {
       const sid = computerUse?.controlState().sessionId ?? lastCompanionSessionId;
@@ -5731,7 +5743,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
         const replyText = (event.text ?? '').trim();
         if (replyText) {
-          quickInput.setNativeReplyText(replyText);
+          applyCompanionReplyText(replyText, event.sessionId);
         }
         if (companionVoicePhase === 'speaking') {
           companionVoicePhase = 'listening';
@@ -6009,7 +6021,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       voice: voice.service,
       visible: () => quickInput.isNativePanelVisible(),
       telemetry: state => {
-        quickInput.setNativeVoiceTelemetry(state);
+        const { transcript: _transcript, error: _error, ...voiceOnlyState } = state;
+        quickInput.setNativeVoiceTelemetry(voiceOnlyState);
         if (state.activity === 'listening' && (state.audioLevel ?? 0) > .15 && lastCompanionSessionId) {
           computerUse?.recordVoiceSoftYield(lastCompanionSessionId);
         }
@@ -6105,13 +6118,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           const zh = (setting('language') || app.getLocale()).startsWith('zh');
           const access = systemPreferences.getMediaAccessStatus('microphone');
           if (access === 'denied' || access === 'restricted') {
-            quickInput.setNativeReplyText(zh
+            applyCompanionReplyText(zh
               ? '请在系统设置 → 隐私与安全性 → 麦克风中允许访问。你也可以直接打字。'
-              : 'Allow microphone access in System Settings → Privacy & Security → Microphone, or type here.');
+              : 'Allow microphone access in System Settings → Privacy & Security → Microphone, or type here.', lastCompanionSessionId);
           } else {
-            quickInput.setNativeReplyText(zh
+            applyCompanionReplyText(zh
               ? '麦克风暂时不可用。可以打字，或稍后点麦克风重试。'
-              : 'Microphone unavailable. Type here or click the microphone to retry.');
+              : 'Microphone unavailable. Type here or click the microphone to retry.', lastCompanionSessionId);
           }
         },
         review: id => new VoiceReview(join(resourceRoot(), 'speech', process.platform + '-' + process.arch, 'klaus-speech-helper'),
@@ -6123,7 +6136,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
               companionScreenMemory.recordUserInput(id, text);
             }
           }),
-        label: text => quickInput.setNativeReplyText(text),
+        label: text => applyCompanionReplyText(text, lastCompanionSessionId),
         onAssistantReply: (sid, text) => companionScreenMemory.recordAssistantReply(sid, text),
         contextRevision: sid => companionScreenMemory.getRevision(
           sid,
@@ -6131,7 +6144,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           control.policy.get().customRules,
         ),
         telemetry: value => {
-          quickInput.setNativeVoiceTelemetry(value);
+          const { transcript: _transcript, error: _error, ...voiceOnlyValue } = value;
+          quickInput.setNativeVoiceTelemetry(voiceOnlyValue);
           if (value.phase === 'error') showScreenError();
         },
         trace: (name, data) => log.write('screen-transport', JSON.stringify({ atMs: Date.now(), name, ...data })),
@@ -6139,9 +6153,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         // 0x1004e54cc / 0x1004e55a4: make the wait and cancellation path visible.
         onReconnectWait: (seconds, attempt) => {
           const zh = (setting('language') || app.getLocale()).startsWith('zh');
-          quickInput.setNativeReplyText(!seconds ? '' : zh
+          applyCompanionReplyText(!seconds ? '' : zh
             ? `${seconds} 秒后第 ${attempt} 次重连，按 Esc 取消。`
-            : `Reconnecting in ${seconds}s (attempt ${attempt}). Escape cancels.`);
+            : `Reconnecting in ${seconds}s (attempt ${attempt}). Escape cancels.`, lastCompanionSessionId);
         },
         onInputIssue: kind => {
           const zh = (setting('language') || app.getLocale()).startsWith('zh');
@@ -6151,7 +6165,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             limit: zh ? '请求已达上限，请稍后重试。' : 'Request limit reached. Try again later.',
             conflict: zh ? '任务状态已变化，请重新发送。' : 'Task state changed. Send your request again.',
           };
-          quickInput.setNativeReplyText(notices[kind]);
+          applyCompanionReplyText(notices[kind], lastCompanionSessionId);
         },
         onCallEnded: (sid, failed, wasActive) => {
           if (!wasActive) return;
@@ -6163,6 +6177,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (visible) quickInput.refreshCompanionState();
         },
       });
+      const offGuideOverlayNotice = control.nativeOverlay.onAction(ev => {
+        if (ev.surface !== 'guide') return;
+        if (ev.action === 'dismissPlatter' || ev.action === 'dismissAnnotation') {
+          screenRtc?.noteAnnotationDismissed(ev.requestId);
+        } else if (ev.action === 'annotationWindowChanged') {
+          screenRtc?.noteAnnotationWindowChanged(ev.requestId);
+        }
+      });
+      early.add(offGuideOverlayNotice);
       early.add(() => screenRtc?.stop());
     }
     if (computerUse) {
