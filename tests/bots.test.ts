@@ -9137,6 +9137,102 @@ test('rate-limited worker recovery on stream/continue, multi-session waiting umb
     assert.equal(hydrated?.awaitingBotWakeup, false);
     await reloaded.close();
   });
+
+  test('bubble-free worker retry upsert re-arms Bot wakeup without appending a synthetic user note', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'klaus-bots-bubble-free-retry-'));
+    let nowMs = 1_700_000_000_000;
+    const wakeups: Array<{ sessionId: string; text: string }> = [];
+    const liveSessions = new Set<string>();
+    const bots = new BotsService({
+      configRoot: dir,
+      now: () => nowMs,
+      localSessionsCacheTtlMs: 0,
+      sessions: {
+        async newSession() {
+          const id = 'bot-home-retry';
+          liveSessions.add(id);
+          return { id };
+        },
+        async rename() { return null; },
+        async deliverDelegation(targetId, req) {
+          wakeups.push({ sessionId: targetId, text: req.text });
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+        async listSessions() {
+          return [...liveSessions].map(id => ({ id, title: id }));
+        },
+        isSessionWorking() { return false; },
+      },
+    });
+
+    try {
+      const { bot } = await bots.create({ name: 'Retry Coordinator', role: 'Coordinator' });
+      const homeId = (await bots.ensureHomeSession(bot.id)).sessionId;
+      liveSessions.add(homeId);
+
+      const workerId = 'worker-proxy-off-1';
+      liveSessions.add(workerId);
+      bots.recordDispatchedThread(bot.id, {
+        callerSessionId: homeId,
+        threadId: workerId,
+        title: 'Build frontend assets',
+        prompt: 'Run asset build',
+      });
+
+      // Simulate user previously touching the Worker chat directly, then Worker failing while proxy was off.
+      bots.noteDirectUserTurnStarted(workerId);
+      bots.observeChatEvents([
+        { type: 'error', sessionId: workerId, turnId: 'turn-direct-1', message: 'connect ECONNREFUSED 127.0.0.1:7890' },
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+
+      const failedItem = bots.upsertItem({
+        botId: bot.id,
+        title: 'Build frontend assets',
+        summary: 'connect ECONNREFUSED 127.0.0.1:7890',
+        status: 'needs_you',
+        needsYouReason: 'worker_failed',
+        question: 'connect ECONNREFUSED 127.0.0.1:7890',
+        linkedSessionIds: [workerId],
+      }).item;
+      assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, false);
+
+      // Simulate clicking Retry on the Bot card: `chat:continue` fires `noteWorkerContinued`, then `upsertItem` passes `replyTargetSessionId` with no `note`.
+      nowMs += 2_000;
+      bots.noteWorkerContinued(workerId, { turnAliases: ['turn-cont-1'] });
+      const resumed = bots.upsertItem({
+        botId: bot.id,
+        id: failedItem.id,
+        status: 'working',
+        question: null,
+        options: null,
+        multiSelect: null,
+        needsYouReason: null,
+        snoozedUntil: null,
+        replyTargetSessionId: workerId,
+      }).item;
+
+      assert.equal(resumed.status, 'working');
+      assert.equal(resumed.notes.length, 0);
+      assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.status, 'working');
+      assert.equal(bots.workerLifecycle.ownerForWorker(workerId)?.awaitingBotWakeup, true);
+      assert.equal(bots.isBotManagedWorkerTurn(workerId, 'turn-cont-1'), true);
+
+      // When the continued turn completes, the Coordinator Bot receives the wakeup once.
+      nowMs += 3_000;
+      const wakeCountBefore = wakeups.length;
+      bots.observeChatEvents([
+        { type: 'message_complete', sessionId: workerId, turnId: 'turn-cont-1', message: { id: 'm-ok', role: 'assistant', content: 'Assets built cleanly.' } },
+        { type: 'done', sessionId: workerId, turnId: 'turn-cont-1', finalMessageId: 'm-ok' },
+      ]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(wakeups.length, wakeCountBefore + 1);
+      assert.equal(wakeups.at(-1)?.sessionId, homeId);
+    } finally {
+      await bots.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 

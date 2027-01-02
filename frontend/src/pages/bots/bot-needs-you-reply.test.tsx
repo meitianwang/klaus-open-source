@@ -10,6 +10,7 @@ const upsertCalls: BotItemUpsertInput[] = []
 const chatSendCalls: Array<{ sessionId: string; text: string }> = []
 const chatQueueAddCalls: Array<{ sessionId: string; id: string; item: any }> = []
 const chatFollowUpCalls: Array<{ sessionId: string; text: string }> = []
+const chatContinueCalls: string[] = []
 const cronRunNowCalls: string[] = []
 const permissionRespondCalls: Array<{ requestId: string; decision: string; message?: string; updatedInput?: unknown }> = []
 const elicitRespondCalls: Array<{ requestId: string; response: unknown }> = []
@@ -17,6 +18,7 @@ const questionAnswerCalls: Array<{ sessionId: string; requestId: string; turnId:
 const untrackCalls: string[] = []
 let ensureHomeCalls = 0
 let nextSendBehavior: 'ok' | 'turn_in_progress' | 'network_error' | 'session_not_found_once' = 'ok'
+let nextContinueBehavior: 'ok' | 'rejected' | 'network_error' | 'session_not_found_once' = 'ok'
 let nextCronRunNowResult: { ok: boolean; sessionId?: string; error?: string } = { ok: true, sessionId: 'cron-retry-session-1' }
 let mockActivity: BotActivitySnapshot | null = null
 
@@ -132,6 +134,29 @@ beforeAll(() => {
           chatFollowUpCalls.push({ sessionId, text })
           return { ok: true, messageId: 'fu-1' }
         },
+        continueTurn: async (sessionId: string) => {
+          eventLog.push(`continue:${sessionId}`)
+          chatContinueCalls.push(sessionId)
+          if (nextContinueBehavior === 'rejected') {
+            return { ok: false, error: 'Proxy connection refused' }
+          }
+          if (nextContinueBehavior === 'session_not_found_once') {
+            nextContinueBehavior = 'ok'
+            const err = new Error(`Session ${sessionId} not found`)
+            ;(err as any).data = {
+              ok: false,
+              error: {
+                code: 'SESSION_NOT_FOUND',
+                message: `Session ${sessionId} not found`,
+              },
+            }
+            throw err
+          }
+          if (nextContinueBehavior === 'network_error') {
+            throw new Error('Engine disconnected')
+          }
+          return { ok: true }
+        },
       },
     },
   }
@@ -148,12 +173,14 @@ beforeEach(() => {
   chatSendCalls.length = 0
   chatQueueAddCalls.length = 0
   chatFollowUpCalls.length = 0
+  chatContinueCalls.length = 0
   cronRunNowCalls.length = 0
   permissionRespondCalls.length = 0
   elicitRespondCalls.length = 0
   untrackCalls.length = 0
   ensureHomeCalls = 0
   nextSendBehavior = 'ok'
+  nextContinueBehavior = 'ok'
   nextCronRunNowResult = { ok: true, sessionId: 'cron-retry-session-1' }
 })
 
@@ -539,7 +566,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         text: '[Re: prod-node-1 每日健康巡检] 只检查 Nginx 和证书，跳过 Redis',
       })
 
-      // 6. Empty-input click on a failed Worker resumes the Worker directly and re-arms Bot wakeup tracking.
+      // 6. Empty-input click on a failed Worker resumes the Worker via bubble-free checkpoint continuation (`chat:continue`) and re-arms Bot wakeup tracking.
       const workerRetryOutcome = await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
         workerFailItem,
@@ -547,15 +574,49 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
       )
       expect(workerRetryOutcome).toEqual({ targetSessionId: 'worker-fail-1', sentToWorker: true })
-      expect(chatSendCalls[1]).toEqual({
-        sessionId: 'worker-fail-1',
-        text: '请重试并继续完成刚才中断的任务。',
-      })
+      expect(chatContinueCalls).toEqual(['worker-fail-1'])
+      expect(chatSendCalls).toHaveLength(1)
       expect(upsertCalls[1]?.replyTargetSessionId).toBe('worker-fail-1')
       expect(upsertCalls[1]?.status).toBe('working')
+      expect(upsertCalls[1]?.note).toBeUndefined()
+
+      // 6b. Failed Worker continuation surfaces the error without clearing needs_you or sending a user bubble.
+      nextContinueBehavior = 'rejected'
+      let workerRetryErr: unknown = null
+      try {
+        await replyToBotNeedsYouItem(
+          { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+          workerFailItem,
+          '',
+          null,
+        )
+      } catch (err) {
+        workerRetryErr = err
+      }
+      nextContinueBehavior = 'ok'
+      expect(workerRetryErr instanceof Error ? workerRetryErr.message : String(workerRetryErr)).toContain('Proxy connection refused')
+      expect(chatContinueCalls).toEqual(['worker-fail-1', 'worker-fail-1'])
+      expect(chatSendCalls).toHaveLength(1)
+      expect(upsertCalls).toHaveLength(2)
+
+      // 6c. Typing custom instructions on a failed Worker routes the user's message to the Bot home chat.
+      const workerCustomOutcome = await replyToBotNeedsYouItem(
+        { id: 'bot-ops', homeSessionId: 'ops-home-1' },
+        workerFailItem,
+        '先跳过外部拉取，直接用本地缓存跑',
+        null,
+      )
+      expect(workerCustomOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
+      expect(chatContinueCalls).toHaveLength(2)
+      expect(chatSendCalls[1]).toEqual({
+        sessionId: 'ops-home-1',
+        text: '[Re: 修复 Nginx 证书脚本] 先跳过外部拉取，直接用本地缓存跑',
+      })
+      expect(upsertCalls[2]?.status).toBe('working')
+      expect(upsertCalls[2]?.note).toBe('先跳过外部拉取，直接用本地缓存跑')
 
       // 7. If the failed Worker session was deleted (`SESSION_NOT_FOUND`), empty-input retry falls back to Bot home chat.
-      nextSendBehavior = 'session_not_found_once'
+      nextContinueBehavior = 'session_not_found_once'
       const fallbackOutcome = await replyToBotNeedsYouItem(
         { id: 'bot-ops', homeSessionId: 'ops-home-1' },
         workerFailItem,
@@ -563,15 +624,12 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
       )
       expect(fallbackOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
+      expect(chatContinueCalls).toEqual(['worker-fail-1', 'worker-fail-1', 'worker-fail-1'])
       expect(chatSendCalls[2]).toEqual({
-        sessionId: 'worker-fail-1',
-        text: '请重试并继续完成刚才中断的任务。',
-      })
-      expect(chatSendCalls[3]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 修复 Nginx 证书脚本] 请重试并继续完成刚才中断的任务。',
       })
-      expect(upsertCalls[2]?.replyTargetSessionId).toBeNull()
+      expect(upsertCalls[3]?.replyTargetSessionId).toBeNull()
 
       // 8. Empty-input click on a coordinator decision item sends a clear confirmation prompt and clears options.
       const confirmOutcome = await replyToBotNeedsYouItem(
@@ -581,14 +639,14 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
       )
       expect(confirmOutcome).toEqual({ targetSessionId: 'ops-home-1', sentToWorker: false })
-      expect(chatSendCalls[4]).toEqual({
+      expect(chatSendCalls[3]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 切换备用节点] 已确认，请按当前方案继续推进。',
       })
-      expect(upsertCalls[3]?.note).toBe('已确认，请按当前方案继续推进。')
-      expect(upsertCalls[3]?.status).toBe('done')
-      expect(upsertCalls[3]?.options).toBeNull()
-      expect(upsertCalls[3]?.multiSelect).toBeNull()
+      expect(upsertCalls[4]?.note).toBe('已确认，请按当前方案继续推进。')
+      expect(upsertCalls[4]?.status).toBe('done')
+      expect(upsertCalls[4]?.options).toBeNull()
+      expect(upsertCalls[4]?.multiSelect).toBeNull()
 
       // 9. Multi-option submission supports: single option, multiple options + extra suggestion, and custom suggestion only.
       const optionItem: BotItem = {
@@ -618,13 +676,13 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
         ['10% 灰度 30 分钟'],
       )
-      expect(chatSendCalls[5]).toEqual({
+      expect(chatSendCalls[4]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟',
       })
-      expect(upsertCalls[4]?.status).toBe('done')
-      expect(upsertCalls[4]?.options).toBeNull()
-      expect(upsertCalls[4]?.multiSelect).toBeNull()
+      expect(upsertCalls[5]?.status).toBe('done')
+      expect(upsertCalls[5]?.options).toBeNull()
+      expect(upsertCalls[5]?.multiSelect).toBeNull()
 
       // Single-select ignores any leftover custom text when a preset option is selected (no supplementary-note suffix).
       await replyToBotNeedsYouItem(
@@ -634,7 +692,7 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
         ['直接全量发布'],
       )
-      expect(chatSendCalls[6]).toEqual({
+      expect(chatSendCalls[5]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 已选择：直接全量发布',
       })
@@ -647,11 +705,11 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
         ['10% 灰度 30 分钟', '直接全量发布'],
       )
-      expect(chatSendCalls[7]).toEqual({
+      expect(chatSendCalls[6]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 已选择：10% 灰度 30 分钟、直接全量发布、顺便开启告警静默 10 分钟',
       })
-      expect(chatSendCalls[7]?.text).not.toContain('补充建议')
+      expect(chatSendCalls[6]?.text).not.toContain('补充建议')
 
       // Custom answer without selecting any preset option sends the user's answer directly.
       await replyToBotNeedsYouItem(
@@ -661,12 +719,12 @@ describe('Bot right-panel Needs You inline reply routing', () => {
         null,
         [],
       )
-      expect(chatSendCalls[8]).toEqual({
+      expect(chatSendCalls[7]).toEqual({
         sessionId: 'ops-home-1',
         text: '[Re: 灰度发布方案] 改成先发测试环境再说',
       })
-      expect(chatSendCalls[8]?.text).not.toContain('已选择')
-      expect(chatSendCalls[8]?.text).not.toContain('补充建议')
+      expect(chatSendCalls[7]?.text).not.toContain('已选择')
+      expect(chatSendCalls[7]?.text).not.toContain('补充建议')
     } finally {
       ;(globalThis as any).window.klaus.bots.activity = previousActivityFn
     }

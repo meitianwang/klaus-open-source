@@ -1455,6 +1455,8 @@ export class BotsService {
         id: linked.id,
         status: 'working',
         question: null,
+        options: null,
+        multiSelect: null,
         needsYouReason: null,
         snoozedUntil: null,
       });
@@ -3717,8 +3719,14 @@ export class BotsService {
       nextList.splice(oldestClosed, 1);
     }
     this.saveItems(bot.id, nextList);
-    if (
+    const replyTargetSessionId = typeof payload.replyTargetSessionId === 'string' && payload.replyTargetSessionId.trim()
+      ? payload.replyTargetSessionId.trim()
+      : '';
+    const userInitiatedNeedsYouResolution =
       payload.noteRole === 'user'
+      || (Boolean(replyTargetSessionId) && payload.noteRole !== 'system' && payload.noteRole !== 'bot');
+    if (
+      userInitiatedNeedsYouResolution
       && existing?.status === 'needs_you'
       && nextStatus !== 'canceled'
     ) {
@@ -3785,30 +3793,49 @@ export class BotsService {
       }
     }
 
-    const replyTargetSessionId = typeof payload.replyTargetSessionId === 'string' && payload.replyTargetSessionId.trim()
-      ? payload.replyTargetSessionId.trim()
-      : '';
     if (
       replyTargetSessionId
-      && payload.noteRole === 'user'
+      && payload.noteRole !== 'system'
+      && payload.noteRole !== 'bot'
       && nextStatus === 'working'
       && !this.isInternalThread(replyTargetSessionId)
     ) {
       const targetRef = parseWorkerSessionKey(replyTargetSessionId);
-      const tracked = this.workerLifecycle.recordFollowUp({
-        botId: bot.id,
-        callerSessionId: bot.homeSessionId || targetRef.sessionKey,
-        threadId: targetRef.threadId,
-        hostId: targetRef.hostId,
-        hostName: targetRef.isRemote ? this.deps.remoteWorkers?.knownHostName?.(targetRef.hostId) ?? null : null,
-        fallbackTitle: updatedItem.title,
-        preserveOrigin: true,
-      });
-      if (tracked) {
-        this.workerOwnerBySession.set(targetRef.sessionKey, { botId: bot.id, title: tracked.title });
+      const hasExplicitNote = typeof payload.note === 'string' && payload.note.trim().length > 0;
+      const existingOwner = this.workerLifecycle.ownerForWorker(targetRef.sessionKey);
+      if (!hasExplicitNote && existingOwner?.botId === bot.id) {
+        if (existingOwner.status !== 'working' || !existingOwner.awaitingBotWakeup) {
+          this.workerLifecycle.noteWorkerContinued(targetRef.threadId, {
+            hostId: targetRef.hostId,
+            forceRearmWakeup: true,
+          });
+        }
         if (targetRef.isRemote) {
           this.syncRemoteWorkerWatches();
           this.schedulePostDispatchRemoteReconcile(targetRef.hostId);
+        }
+      } else {
+        const tracked = this.workerLifecycle.recordFollowUp({
+          botId: bot.id,
+          callerSessionId: bot.homeSessionId || targetRef.sessionKey,
+          threadId: targetRef.threadId,
+          hostId: targetRef.hostId,
+          hostName: targetRef.isRemote ? this.deps.remoteWorkers?.knownHostName?.(targetRef.hostId) ?? null : null,
+          fallbackTitle: updatedItem.title,
+          preserveOrigin: true,
+        });
+        if (tracked) {
+          this.workerOwnerBySession.set(targetRef.sessionKey, { botId: bot.id, title: tracked.title });
+          if (!hasExplicitNote) {
+            this.workerLifecycle.noteWorkerContinued(targetRef.threadId, {
+              hostId: targetRef.hostId,
+              forceRearmWakeup: true,
+            });
+          }
+          if (targetRef.isRemote) {
+            this.syncRemoteWorkerWatches();
+            this.schedulePostDispatchRemoteReconcile(targetRef.hostId);
+          }
         }
       }
     }

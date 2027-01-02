@@ -1235,6 +1235,9 @@ export class BotWorkerLifecycleStore {
     if (existingStream?.turnId && !worker.reportedTurnKeys.includes(existingStream.turnId)) {
       activeAliases.add(existingStream.turnId);
     }
+    if (activeAliases.size > 0) {
+      this.recentStartedTurnAliasesByThread.set(key, [...activeAliases].slice(-8));
+    }
 
     if (rearmedWakeup) {
       for (const alias of activeAliases) {

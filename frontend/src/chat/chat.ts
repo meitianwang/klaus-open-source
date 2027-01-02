@@ -20137,6 +20137,40 @@ function requestTurnContinue(sessionId: string) {
 }
 ;(window as any).klausRequestTurnContinue = requestTurnContinue
 
+async function continueSessionTurnFromExternalSurface(
+  sessionId: string,
+  options?: { showErrorToast?: boolean },
+): Promise<void> {
+  if (!sessionId || continuingSessions.has(sessionId)) return
+  continuingSessions.add(sessionId)
+  if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
+  updateSendBtn()
+  try {
+    const result: any = await klausApi.chat.continueTurn(sessionId)
+    if (result && result.ok === false) {
+      continuingSessions.delete(sessionId)
+      if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
+      updateSendBtn()
+      const msg = result.error ? String(result.error) : tt('chat_error_generic')
+      if (options?.showErrorToast !== false) {
+        window.showToast?.(msg, { duration: 5000 })
+      }
+      throw new Error(msg)
+    }
+  } catch (error) {
+    continuingSessions.delete(sessionId)
+    if (typeof syncGoalContinueSession === 'function') syncGoalContinueSession(sessionId)
+    updateSendBtn()
+    if (options?.showErrorToast !== false) {
+      const rawDetail = error instanceof Error && error.message.trim() ? error.message.trim() : ''
+      const detail = rawDetail ? (providerErrorText(rawDetail, undefined, tt) || rawDetail) : ''
+      window.showToast?.(detail ? `${tt('continue_failed_prefix')}${detail}` : tt('chat_error_generic'), { duration: 5000 })
+    }
+    throw error
+  }
+}
+;(window as any).klausContinueSessionTurn = continueSessionTurnFromExternalSurface
+
 btnSend.addEventListener('click', () => {
   if (busy) {
     // A press on the running-submit face is a submit, never a stop: the composer

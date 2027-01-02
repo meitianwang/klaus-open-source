@@ -2739,14 +2739,26 @@ export async function replyToBotNeedsYouItem(
     }
   }
 
-  // One-click retry on a failed Worker session resumes that Worker directly and
-  // re-arms Bot wakeup tracking via `replyTargetSessionId`. If the Worker
-  // session was deleted, fall back cleanly to the Bot's home chat.
+  // One-click retry on a failed Worker session reuses the bubble-free checkpoint
+  // continuation pipeline (`chat:continue`) instead of inserting a synthetic
+  // user message bubble, and re-arms Bot wakeup tracking via `replyTargetSessionId`.
+  // If the Worker session was deleted, fall back cleanly to the Bot's home chat.
   if (!formattedUserChoice && quickAction.kind === 'retry_worker') {
-    const retryPrompt = tGlobal('bots_home_default_retry_prompt')
-    if (win()?.klaus?.chat?.send || canEnqueueSessionFollowUp()) {
+    const externalContinue = win()?.klausContinueSessionTurn
+    const directContinue = win()?.klaus?.chat?.continueTurn
+    if (typeof externalContinue === 'function' || typeof directContinue === 'function') {
       try {
-        const { queued } = await deliverNeedsYouMessageToSession(quickAction.targetSessionId, retryPrompt)
+        if (typeof externalContinue === 'function') {
+          await externalContinue(quickAction.targetSessionId, { showErrorToast: false })
+        } else {
+          const res = await directContinue(quickAction.targetSessionId)
+          if (res && res.ok === false) {
+            const errMsg = typeof res.error === 'string' && res.error.trim()
+              ? formatBotUserFacingError(res.error, tGlobal('bots_home_retry_failed'))
+              : tGlobal('bots_home_retry_failed')
+            throw new Error(errMsg)
+          }
+        }
         await upsertBotItem({
           botId: bot.id,
           id: item.id,
@@ -2756,14 +2768,11 @@ export async function replyToBotNeedsYouItem(
           multiSelect: null,
           needsYouReason: null,
           snoozedUntil: null,
-          note: retryPrompt,
-          noteRole: 'user',
           replyTargetSessionId: quickAction.targetSessionId,
         }, { silentErrorToast: true })
         return {
           targetSessionId: quickAction.targetSessionId,
           sentToWorker: true,
-          ...(queued ? { queued: true } : {}),
         }
       } catch (error) {
         if (!isSessionNotFoundError(error)) {
