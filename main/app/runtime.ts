@@ -175,7 +175,10 @@ import { registerFriendsHandlers } from '../ipc/handlers/friends';
 import { BOT_MANAGE_ITEM_TOOL_SPEC, BotsService, SEND_MESSAGE_TO_BOT_TOOL_SPEC, withBotToolsGate } from '../services/bots';
 import { BOT_SUGGEST_NEXT_STEP_TOOL_SPEC } from '../services/bot-look-around';
 import { BOT_FOLLOWUP_CHECK_TOOL_SPEC, BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC } from '../services/bots/followup-checks';
-import { BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC } from '../services/bots/proactive-watch';
+import {
+  BOT_MUTE_PROACTIVE_WATCH_TOOL_SPEC,
+  BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC,
+} from '../services/bots/proactive-watch';
 import { registerBotsHandlers } from '../ipc/handlers/bots';
 import { registerSessionHandlers } from '../ipc/handlers/sessions';
 import { registerSessionQueryHandlers } from '../ipc/handlers/session-queries';
@@ -1629,6 +1632,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     context.assertCurrent();
     if (!bots) throw new Error('Bots service is unavailable.');
     return bots.executeReportProactiveWatchTool(args, context.sessionId, () => context.assertCurrent());
+  });
+  dynamicTools.register(BOT_MUTE_PROACTIVE_WATCH_TOOL_SPEC, async (args, engineId, signal) => {
+    const context = hostToolContext(engineId, signal);
+    context.assertCurrent();
+    if (!bots) throw new Error('Bots service is unavailable.');
+    return bots.executeMuteProactiveWatchTool(args, context.sessionId, () => context.assertCurrent(), {
+      unattended: context.unattended,
+    });
   });
   let remoteThreads: RemoteThreadClient | undefined;
   let deviceStatusCache: { at: number; status: Record<string, string> } | null = null;

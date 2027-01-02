@@ -99,6 +99,7 @@ import {
   BotFollowupCheckService,
 } from './bots/followup-checks';
 import {
+  BOT_MUTE_PROACTIVE_WATCH_TOOL_SPEC,
   BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC,
   BotProactiveWatchService,
   type ProactiveWatchProbeFn,
@@ -327,6 +328,7 @@ export const BOT_TOOL_SPECS: readonly JsonObject[] = [
   BOT_FOLLOWUP_CHECK_TOOL_SPEC,
   BOT_REPORT_FOLLOWUP_CHECK_TOOL_SPEC,
   BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC,
+  BOT_MUTE_PROACTIVE_WATCH_TOOL_SPEC,
 ];
 
 export const BOT_TOOL_NAMES: ReadonlySet<string> = new Set(
@@ -354,7 +356,7 @@ export function withBotToolsGate(
       if (name === 'bot_report_followup_check') return isFollowupCheckSession;
       if (name === 'bot_report_proactive_watch') return isProactiveWatchSession;
       if (isLookAroundSession || isFollowupCheckSession || isProactiveWatchSession) return false;
-      if ((name === 'bot_manage_item' || name === 'bot_followup_check') && !isCoordinatorBot) return false;
+      if ((name === 'bot_manage_item' || name === 'bot_followup_check' || name === 'bot_mute_proactive_watch') && !isCoordinatorBot) return false;
       if (name === 'send_message_to_bot' && !hasPeerBots) return false;
       return true;
     })
@@ -4322,6 +4324,7 @@ export class BotsService {
         `- **Automatic Worker wakeups and quota recovery**: When a managed Worker pauses on \`quota_exhausted\`, a long rate-limit reset, \`model_unlisted\`/model entitlement refusal, or an expired source login, inspect read-only availability first via \`account.usage\` with \`{ source: "all" }\`, relevant \`*Auth.status\`, and \`session.mainModelOptions\`/\`model.tierOptions\` (never change the global active source or open login tabs). **Same model, different account**: if another eligible account under the same source still has remaining quota for the SAME model, you may switch to that available account and resume the Worker from its checkpoint via \`continue_thread\` (omitting \`model\`, so no synthetic user bubble is inserted), keeping its work item \`working\` and briefly noting the account switch. **Different model (strict user approval required)**: if the current model has no available account with quota and continuing requires switching to a DIFFERENT model, **NEVER** switch the Worker to another model on your own unless the user explicitly specified allowed fallback model(s) beforehand; instead, report the blocker alongside the available signed-in models and remaining quota from your read-only check, mark the work item \`needs_you\` (with structured \`options\` when presenting 2–4 concrete model choices), and ask the user which model to switch to. Only after the user chooses a target model (or per a prior explicit user fallback rule), call \`continue_thread\` with \`model: "<source>:<modelId>"\` (changes only that Worker and never alters the global new-chat default) to resume directly from its checkpoint without adding a fake user bubble. Likewise, when retrying a failed or stopped Worker after user confirmation without new instructions, call \`continue_thread\` instead of \`send_message_to_thread\`. For other completion or blocker wakeups, summarize the result or required user action clearly and concisely; include \`::created-thread{threadId="<source-thread-id>"}\` when the user needs to open that Worker, and **do NOT** thank or acknowledge a completed Worker via \`send_message_to_thread\`.`,
         '- **Board & topic hygiene**: Use `bot_manage_item` for multi-step tracking or genuine blockers (`status: "needs_you"` with `question`; when the user needs to choose among 2–4 concrete approaches, pass structured `options` with optional `description`, `recommended`, and `multiSelect` instead of only writing choices in prose). Close answered decision cards with `status: "done"` or `"canceled"`, even when dispatching work. Panel answers already close decision cards. Only the automatic execution card tracks dispatched work. If dispatch fails, report the failure and keep any unresolved question open. Call `bot_manage_item({ action: "forget_work" })` when the user drops the current task and switches to an unrelated topic without opening a new Worker yet; dispatched Workers automatically create and update their linked board items, and live updates arrive as turn `<system-reminder>` notes.',
         '- **Quiet bounded follow-up checks**: When waiting on an external condition outside local Worker chats (such as an external CI/build pipeline, release notarization, pull-request checks, deployment rollout, or external reply), schedule a bounded quiet check with `bot_followup_check({ action: "schedule", title, checkPrompt, delayMinutes, maxChecks, ttlMinutes })` rather than creating a recurring scheduled task. Always specify an explicit deadline (`ttlMinutes` or `expiresAt`, up to 72h) and bounded `maxChecks`; be honest that checks run locally while this computer and app are awake (missed deadlines expire safely on wake).',
+        '- **Proactive Watch 30-day mute**: When the user asks to stop receiving a category or source domain of Proactive Watch updates (or asks to restore a previously muted item), call `bot_mute_proactive_watch` (`kind: "topic" | "domain"`, `value`, optional `label`; pass `unmute: true` or `action: "unmute"` to restore, or `action: "list"` to inspect active 30-day mutes and current watch topics). Never call `bot_mute_proactive_watch` unprompted during an unattended Proactive Watch report turn.',
       ].join('\n'),
       bot.soulMarkdown.trim() ? `<bot-instructions>\n${bot.soulMarkdown.trim()}\n</bot-instructions>` : '',
       memoryBlock,
@@ -6724,16 +6727,67 @@ export class BotsService {
     const payload = object(raw) ?? {};
     const botId = typeof payload.botId === 'string' ? payload.botId.trim() : (typeof payload.id === 'string' ? payload.id.trim() : '');
     if (!botId || !this.get(botId)) throw new IpcHandlerError('NOT_FOUND', 'Bot not found');
-    const kind = payload.kind === 'domain' ? 'domain' : 'topic';
+    if (payload.kind !== 'topic' && payload.kind !== 'domain') {
+      throw new IpcHandlerError('BAD_REQUEST', 'kind must be "topic" or "domain"');
+    }
     const value = typeof payload.value === 'string' ? payload.value.trim() : '';
+    if (!value) {
+      throw new IpcHandlerError('BAD_REQUEST', 'value is required');
+    }
     const label = typeof payload.label === 'string' ? payload.label.trim() : undefined;
     const unmute = payload.unmute === true;
-    return this.proactiveWatch.muteForBot(botId, { kind, value, label, unmute });
+    const result = this.proactiveWatch.muteForBot(botId, { kind: payload.kind, value, label, unmute });
+    if (!result.ok) {
+      throw new IpcHandlerError('BAD_REQUEST', 'Invalid Proactive Watch mute target');
+    }
+    return result;
   }
 
   executeReportProactiveWatchTool(rawArgs: Json, callerSessionId: string, check: () => void): Json {
     check();
-    return this.proactiveWatch.handleReportTool(callerSessionId, object(rawArgs) ?? {});
+    const result = this.proactiveWatch.handleReportTool(callerSessionId, object(rawArgs) ?? {});
+    return toolText(JSON.stringify(result), result.ok === true);
+  }
+
+  executeMuteProactiveWatchTool(
+    rawArgs: Json,
+    callerSessionId: string,
+    check: () => void,
+    options?: { unattended?: boolean },
+  ): Json {
+    check();
+    if (this.proactiveWatch.isWatchSession(callerSessionId)) {
+      return toolText(
+        JSON.stringify({
+          ok: false,
+          code: 'PROACTIVE_WATCH_READ_ONLY_SANDBOX',
+          error: 'bot_mute_proactive_watch is forbidden inside read-only Proactive Watch scan sessions.',
+        }),
+        false,
+      );
+    }
+    const bot = this.coordinatorBotForSession(callerSessionId);
+    if (!bot) {
+      return toolText(
+        JSON.stringify({
+          ok: false,
+          code: 'PROACTIVE_WATCH_MUTE_FORBIDDEN',
+          error: 'bot_mute_proactive_watch is only available inside a Resident Bot coordinator conversation.',
+        }),
+        false,
+      );
+    }
+    const unattended =
+      Boolean(options?.unattended)
+      || this.proactiveWatch.isUnattendedWakeupSession(callerSessionId)
+      || this.followupChecks.isUnattendedWakeupSession(callerSessionId);
+    const result = this.proactiveWatch.handleMuteTool({
+      botId: bot.id,
+      callerSessionId,
+      rawArgs: object(rawArgs) ?? {},
+      unattended,
+    });
+    return toolText(JSON.stringify(result), result.ok === true);
   }
 
   cancelFollowupCheck(raw: Json): Promise<BotFollowupCheckCancelResult> {

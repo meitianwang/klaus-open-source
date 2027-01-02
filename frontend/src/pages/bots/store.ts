@@ -966,8 +966,12 @@ export async function cancelBotFollowupCheck(
 }
 
 function applyProactiveWatchForBot(botId: string, snapshot: BotProactiveWatchSnapshot | undefined): void {
+  if (!snapshot) return
   const existing = state.activityByBotId[botId]
-  if (!existing || !snapshot) return
+  if (!existing) {
+    void refreshBotActivity(botId)
+    return
+  }
   state = {
     ...state,
     activityByBotId: {

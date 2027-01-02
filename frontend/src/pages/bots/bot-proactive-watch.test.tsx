@@ -7,7 +7,13 @@ import {
 } from '../../i18n/bot-proactive-watch-messages'
 import { DEFAULT_BOT_PROACTIVE_WATCH, type BotProactiveWatchSnapshot } from '../../../../shared/bots'
 import { BotProactiveWatchSection } from './BotProactiveWatchSection'
-import { isInternalBotMemberOrLookSession } from './store'
+import {
+  applyBotsSnapshot,
+  getBotsState,
+  isInternalBotMemberOrLookSession,
+  muteBotProactiveWatch,
+  refreshBotActivity,
+} from './store'
 
 let hadWindow = false
 let prevWindow: unknown
@@ -199,4 +205,146 @@ test('isInternalBotMemberOrLookSession hides proactive-watch ephemeral sessions'
   expect(
     isInternalBotMemberOrLookSession('pw-2', { hostMetadata: { botRole: 'proactive-watch' } }),
   ).toBe(true)
+})
+
+test('bots:changed snapshot refresh syncs newly muted entries into More settings and Restore unmutes cleanly', async () => {
+  const botSummary = {
+    id: 'bot-mute-sync',
+    name: 'Sync Bot',
+    description: '',
+    tone: 'blue' as const,
+    glyph: 'bot' as const,
+    avatarDataUrl: null,
+    homeSessionId: 'home-mute-sync',
+    paused: false,
+    autonomy: 'ask' as const,
+    notificationPolicy: 'urgent_only' as const,
+    skills: [],
+    systemConnectors: [],
+    boundChannels: [],
+    lookAround: { on: false, every: '4h' as const, weekdaysOnly: false, focus: '' },
+    tidyUp: { on: false, every: 'daily' as const },
+    proactiveWatch: {
+      ...DEFAULT_BOT_PROACTIVE_WATCH,
+      on: true,
+    },
+    standingRules: { rules: [], customRules: [] },
+    workerModel: null,
+    workerThinkingLevel: null,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+  }
+
+  let liveMutes = [
+    {
+      kind: 'topic' as const,
+      value: 'topic-release-feedback',
+      label: 'Klaus 版本发布反馈与故障线索',
+      mutedAt: 1_700_000_000_000,
+      expiresAt: 1_702_592_000_000,
+    },
+    {
+      kind: 'domain' as const,
+      value: 'noisy.example.org',
+      mutedAt: 1_700_000_000_000,
+      expiresAt: 1_702_592_000_000,
+    },
+  ]
+  const muteCalls: Array<Record<string, unknown>> = []
+
+  const winObj = (globalThis as any).window
+  const prevKlaus = winObj.klaus
+  try {
+    winObj.klaus = {
+      bots: {
+        activity: async ({ id }: { id: string }) => ({
+          botId: id,
+          items: [],
+          schedules: [],
+          systemConnectors: [],
+          trackedWorkers: [],
+          upNext: {
+            state: { running: false, lastLookedAt: null, seenAt: 0, lastManualOutcome: null },
+            items: [],
+          },
+          tidyUp: {
+            running: false,
+            lastTidiedAt: null,
+            lastStatus: null,
+            lastSummary: null,
+          },
+          followupChecks: {
+            pending: [],
+            recent: [],
+            limits: { maxPendingPerBot: 3, maxPendingGlobal: 10, maxTtlHours: 72, maxChecksCap: 12 },
+          },
+          proactiveWatch: {
+            ...sampleSnapshot(),
+            activeMutes: [...liveMutes],
+          },
+        }),
+        muteProactiveWatch: async (args: {
+          botId: string
+          kind: 'topic' | 'domain'
+          value: string
+          label?: string
+          unmute?: boolean
+        }) => {
+          muteCalls.push(args)
+          if (args.unmute) {
+            liveMutes = liveMutes.filter(m => !(m.kind === args.kind && m.value === args.value))
+          }
+          return {
+            ok: true,
+            botId: args.botId,
+            proactiveWatch: {
+              ...sampleSnapshot(),
+              activeMutes: [...liveMutes],
+            },
+          }
+        },
+      },
+    }
+
+    applyBotsSnapshot({ seededDefault: true, bots: [botSummary as any], order: [botSummary.id] })
+    await refreshBotActivity(botSummary.id)
+
+    const syncedWatch = getBotsState().activityByBotId[botSummary.id]?.proactiveWatch
+    expect(syncedWatch?.activeMutes.length).toBe(2)
+
+    const htmlBefore = renderToStaticMarkup(
+      <BotProactiveWatchSection
+        bot={{ id: botSummary.id, paused: false, proactiveWatch: botSummary.proactiveWatch }}
+        snapshot={syncedWatch}
+        connectors={[]}
+        onPatchConfig={() => {}}
+        initialMoreOpen={true}
+        initialExtrasOpen={true}
+      />,
+    )
+    expect(htmlBefore).toContain('Klaus 版本发布反馈与故障线索')
+    expect(htmlBefore).toContain('noisy.example.org')
+    expect(htmlBefore).toContain('恢复')
+
+    const afterRestore = await muteBotProactiveWatch({
+      botId: botSummary.id,
+      kind: 'topic',
+      value: 'topic-release-feedback',
+      unmute: true,
+    })
+    expect(muteCalls).toEqual([
+      {
+        botId: botSummary.id,
+        kind: 'topic',
+        value: 'topic-release-feedback',
+        unmute: true,
+      },
+    ])
+    expect(afterRestore?.activeMutes.map(m => m.value)).toEqual(['noisy.example.org'])
+    expect(
+      getBotsState().activityByBotId[botSummary.id]?.proactiveWatch?.activeMutes.map(m => m.value),
+    ).toEqual(['noisy.example.org'])
+  } finally {
+    winObj.klaus = prevKlaus
+  }
 })

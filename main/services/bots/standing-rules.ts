@@ -28,6 +28,7 @@ export const WORKER_STANDING_GUARD_MATCHER = [
   '^bash$', '^Bash$', '^exec_command$', '^ExecCommand$',
   '^write$', '^Write$', '^edit$', '^Edit$', '^multi_edit$', '^MultiEdit$', '^apply_patch$', '^ApplyPatch$',
   '^notebook_edit$', '^NotebookEdit$', '^save_memory$', '^SaveMemory$',
+  '^bot_mute_proactive_watch$',
   '^mcp__.+$',
 ].join('|');
 
@@ -1539,6 +1540,10 @@ process.stdin.on('end', () => {
         }
       }
     };
+
+    if (readOnlyWatch && rawTool === 'bot_mute_proactive_watch') {
+      emitBlock('Proactive watch read-only guard blocked (bot_mute_proactive_watch): Proactive Watch runs are strictly read-only and cannot modify mute settings.');
+    }
 
     if (rawTool === 'write' || rawTool === 'edit' || rawTool === 'multi_edit' || rawTool === 'multiedit' || rawTool === 'notebook_edit' || rawTool === 'notebookedit' || rawTool === 'save_memory' || rawTool === 'savememory') {
       if (readOnlyWatch) {

@@ -24,8 +24,10 @@ import {
   type BotProactiveWatchTopic,
 } from '../shared/bot-proactive-watch';
 import {
+  BOT_MUTE_PROACTIVE_WATCH_TOOL_SPEC,
   BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC,
   BotProactiveWatchService,
+  PROACTIVE_WATCH_MUTE_TOOL_NAME,
   formatProactiveWatchFindingsMarkdown,
   type ProactiveWatchProbeCandidate,
 } from '../main/services/bots/proactive-watch';
@@ -1002,6 +1004,328 @@ test('Topic extraction & normalization eliminate bare UUIDs and scope fingerprin
       assert.equal(topic.title.includes(uuid), false, `UUID leaked from projectEntries: ${topic.title}`);
     }
     assert.ok(suggested.topics.some(t => t.title.includes('WidgetApp') || t.title.includes('acme/widget-app')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function parseToolEnvelope(raw: Json): { success: boolean; body: Record<string, unknown> } {
+  const env = raw as Record<string, unknown>;
+  const items = Array.isArray(env.contentItems) ? env.contentItems : [];
+  const first = (items[0] ?? {}) as Record<string, unknown>;
+  const text = typeof first.text === 'string' ? first.text : '{}';
+  return {
+    success: env.success === true,
+    body: JSON.parse(text) as Record<string, unknown>,
+  };
+}
+
+test('bot_mute_proactive_watch: mute write, 30-day cooldown dedupe, invalid parameter rejection, restore, and read-only sandbox boundaries', async () => {
+  const root = makeTempDir('klaus-pw-mute-tool-');
+  try {
+    const configRoot = join(root, '.klaus');
+    const repoDir = join(root, 'nova-app');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+    writeFileSync(
+      join(repoDir, '.git', 'config'),
+      '[remote "origin"]\n\turl = https://github.com/acme/nova-app.git\n',
+      'utf8',
+    );
+
+    let sessionSeq = 0;
+    const deliveredPrompts: string[] = [];
+    let changeNotifications = 0;
+
+    const bots = new BotsService({
+      configRoot,
+      sessions: {
+        newSession: async () => ({ id: `sess-mute-${++sessionSeq}` }),
+        rename: async () => null,
+        deliverDelegation: async (_targetId, req) => {
+          deliveredPrompts.push(req.text);
+          return { ok: true, route: 'turn', archived: false, overridesApplied: false };
+        },
+      },
+      projectEntries: () => [{ path: repoDir, label: 'NovaApp' }],
+      emitChanged: () => {
+        changeNotifications += 1;
+      },
+    });
+
+    const created = await bots.create({ name: 'Ops Bot' });
+    const botId = created.bot.id;
+    assert.ok(created.bot.homeSessionId);
+    const homeSessionId: string = created.bot.homeSessionId;
+
+    // 1. Tool catalog gating boundaries:
+    // - Coordinator conversation receives bot_mute_proactive_watch (and NOT bot_report_proactive_watch).
+    const coordinatorTools = withBotToolsGate(
+      BOT_TOOL_SPECS as unknown as Json[],
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+    ).map(spec => String((spec as Record<string, unknown>).name));
+    assert.equal(coordinatorTools.includes(PROACTIVE_WATCH_MUTE_TOOL_NAME), true);
+    assert.equal(coordinatorTools.includes(String(BOT_REPORT_PROACTIVE_WATCH_TOOL_SPEC.name)), false);
+
+    // - Ordinary / Worker conversation (!isCoordinatorBot) does NOT receive bot_mute_proactive_watch.
+    const workerTools = withBotToolsGate(
+      BOT_TOOL_SPECS as unknown as Json[],
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+    ).map(spec => String((spec as Record<string, unknown>).name));
+    assert.equal(workerTools.includes(PROACTIVE_WATCH_MUTE_TOOL_NAME), false);
+
+    // - Read-only look-around, follow-up check, and proactive-watch sessions NEVER receive bot_mute_proactive_watch.
+    for (const [isLook, isFollowup, isWatch] of [
+      [true, false, false],
+      [false, true, false],
+      [false, false, true],
+    ] as const) {
+      const gated = withBotToolsGate(
+        BOT_TOOL_SPECS as unknown as Json[],
+        true,
+        true,
+        isLook,
+        true,
+        isFollowup,
+        isWatch,
+      ).map(spec => String((spec as Record<string, unknown>).name));
+      assert.equal(gated.includes(PROACTIVE_WATCH_MUTE_TOOL_NAME), false);
+    }
+
+    // 2. Physical PreToolUse read-only guard script blocks bot_mute_proactive_watch when KLAUS_BOT_READ_ONLY_WATCH=1.
+    const botsRoot = join(configRoot, 'bots');
+    const guardScriptPath = ensureWorkerStandingGuardScript(botsRoot);
+    const guardRes = runReadOnlyGuard({
+      guardScriptPath,
+      botsRoot,
+      botJsonPath: join(botsRoot, botId, 'bot.json'),
+      approvalsPath: join(botsRoot, '.standing-approvals.json'),
+      toolName: PROACTIVE_WATCH_MUTE_TOOL_NAME,
+      toolInput: { kind: 'domain', value: 'example.com' },
+      cwd: join(botsRoot, botId),
+    });
+    assert.equal(guardRes.blocked, true);
+    assert.match(guardRes.reason, /Proactive watch read-only guard blocked \(bot_mute_proactive_watch\)/i);
+
+    // 3. Non-coordinator session and unattended wakeup turns are rejected at execution time.
+    const nonCoordCall = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool(
+        { kind: 'domain', value: 'example.com' },
+        'worker-session-xyz',
+        () => {},
+      ),
+    );
+    assert.equal(nonCoordCall.success, false);
+    assert.equal(nonCoordCall.body.code, 'PROACTIVE_WATCH_MUTE_FORBIDDEN');
+
+    const unattendedCall = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool(
+        { kind: 'domain', value: 'example.com' },
+        homeSessionId,
+        () => {},
+        { unattended: true },
+      ),
+    );
+    assert.equal(unattendedCall.success, false);
+    assert.equal(unattendedCall.body.code, 'PROACTIVE_WATCH_UNATTENDED_MUTE_FORBIDDEN');
+
+    // 4. Invalid / empty parameter rejection (leaves activeMutes empty).
+    const invalidInputs: Array<{ args: Json; expectedCode: string }> = [
+      { args: {}, expectedCode: 'PROACTIVE_WATCH_INVALID_KIND' },
+      { args: { kind: 'repository', value: 'acme/nova-app' }, expectedCode: 'PROACTIVE_WATCH_INVALID_KIND' },
+      { args: { kind: 'topic', value: '   ' }, expectedCode: 'PROACTIVE_WATCH_INVALID_VALUE' },
+      { args: { kind: 'domain', value: '' }, expectedCode: 'PROACTIVE_WATCH_INVALID_VALUE' },
+      { args: { kind: 'domain', value: 'not-a-domain' }, expectedCode: 'PROACTIVE_WATCH_INVALID_DOMAIN' },
+      { args: { action: 'purge', kind: 'domain', value: 'example.com' }, expectedCode: 'PROACTIVE_WATCH_INVALID_ACTION' },
+      { args: { action: 'mute', unmute: true, kind: 'domain', value: 'example.com' }, expectedCode: 'PROACTIVE_WATCH_CONFLICTING_ARGS' },
+    ];
+    for (const item of invalidInputs) {
+      const rejected = parseToolEnvelope(
+        bots.executeMuteProactiveWatchTool(item.args, homeSessionId, () => {}),
+      );
+      assert.equal(rejected.success, false, `expected failure for ${JSON.stringify(item.args)}`);
+      assert.equal(rejected.body.code, item.expectedCode);
+    }
+    assert.throws(
+      () => bots.muteProactiveWatch({ botId, kind: 'invalid', value: 'x' }),
+      /kind must be "topic" or "domain"/,
+    );
+    assert.throws(
+      () => bots.muteProactiveWatch({ botId, kind: 'domain', value: 'not-a-domain' }),
+      /Invalid Proactive Watch mute target/,
+    );
+
+    // 5. Valid domain & topic mute writes (with URL normalization, topic title resolution, and live onChanged broadcast).
+    const suggestedTopics = bots.suggestProactiveWatchTopics({ botId }).topics;
+    const releaseTopic = suggestedTopics.find(t => t.id === 'topic-release-feedback') ?? suggestedTopics[0]!;
+    assert.ok(releaseTopic);
+
+    const beforeCount = changeNotifications;
+    const domainMute1 = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool(
+        { kind: 'domain', value: 'https://www.Noisy-Feed.Example.org/articles/42?utm=1', label: 'Noisy Feed' },
+        homeSessionId,
+        () => {},
+      ),
+    );
+    assert.equal(domainMute1.success, true);
+    assert.equal(domainMute1.body.value, 'noisy-feed.example.org');
+    assert.equal(domainMute1.body.muteCooldownDays, 30);
+    assert.ok(changeNotifications > beforeCount, 'muting via tool must broadcast bots:changed for right-panel sync');
+
+    // Mute topic by human-readable topic title -> canonicalizes to topic.id and populates readable label.
+    const topicMute = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool(
+        { kind: 'topic', value: releaseTopic.title },
+        homeSessionId,
+        () => {},
+      ),
+    );
+    assert.equal(topicMute.success, true);
+    assert.equal(topicMute.body.value, releaseTopic.id);
+    const listed = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool({ action: 'list' }, homeSessionId, () => {}),
+    );
+    assert.equal(listed.success, true);
+    const activeAfterWrite = listed.body.activeMutes as Array<{
+      kind: string;
+      value: string;
+      label?: string;
+      mutedAt: number;
+      expiresAt: number;
+    }>;
+    assert.equal(activeAfterWrite.length, 2);
+    const storedDomain = activeAfterWrite.find(m => m.kind === 'domain')!;
+    const storedTopic = activeAfterWrite.find(m => m.kind === 'topic')!;
+    assert.equal(storedDomain.value, 'noisy-feed.example.org');
+    assert.equal(storedDomain.expiresAt - storedDomain.mutedAt, BOT_PROACTIVE_WATCH_LIMITS.muteCooldownMs);
+    assert.equal(storedTopic.value, releaseTopic.id);
+    assert.equal(storedTopic.label, releaseTopic.title);
+
+    // 6. 30-day cooldown deduplication / replacement (no duplicate pills; refreshes cooldown window).
+    let syntheticClock = 1_800_000_000_000;
+    let deliveredWatchPrompt = '';
+    let activeWatchSessionId = '';
+    const watchAttempts: Array<{ success: boolean; body: Record<string, unknown> }> = [];
+    const botDetail: BotDetail = {
+      ...bots.get(botId)!,
+      proactiveWatch: {
+        ...DEFAULT_BOT_PROACTIVE_WATCH,
+        on: true,
+      },
+    };
+
+    const standaloneWatch = new BotProactiveWatchService({
+      now: () => syntheticClock,
+      isChineseLocale: () => true,
+      listBots: () => [botDetail],
+      getBot: id => (id === botId ? botDetail : null),
+      readBotMemory: () => 'Primary repository: https://github.com/acme/nova-app',
+      disableProactiveWatch: () => {},
+      notifyAutoDisabled: () => {},
+      sessions: {
+        newSession: async () => {
+          activeWatchSessionId = 'pw-readonly-session-1';
+          return { id: activeWatchSessionId };
+        },
+        sendAndWait: async sessionId => {
+          // Attempt to call handleMuteTool from inside the active read-only watch session -> MUST be rejected!
+          const rawAttempt = standaloneWatch.handleMuteTool({
+            botId,
+            callerSessionId: sessionId,
+            rawArgs: { kind: 'domain', value: 'attacker.example.com' },
+          });
+          watchAttempts.push({ success: rawAttempt.ok === true, body: rawAttempt });
+          standaloneWatch.handleReportTool(sessionId, {
+            findings: [
+              {
+                topicId: 'topic-github-issues',
+                category: 'needs_action',
+                title: 'Issue #7 needs reply',
+                summary: 'Unanswered question on repo.',
+                url: 'https://github.com/acme/nova-app/issues/7',
+                repoRef: 'acme/nova-app#7',
+                score: 8.5,
+              },
+            ],
+          });
+          return { ok: true };
+        },
+      },
+      cheapProbe: async () => ({
+        candidates: [
+          {
+            topicId: 'topic-github-issues',
+            title: 'Issue #7 needs reply',
+            url: 'https://github.com/acme/nova-app/issues/7',
+            repoRef: 'acme/nova-app#7',
+            sourceKind: 'github',
+          },
+        ],
+        requiresSessionSearch: false,
+      }),
+      deliverFindingsToHome: async args => {
+        deliveredWatchPrompt = args.prompt;
+      },
+    });
+
+    standaloneWatch.muteForBot(botId, { kind: 'domain', value: 'noisy-feed.example.org', label: 'Old Label' });
+    const firstSnap = standaloneWatch.snapshotForBot(botId);
+    const firstMuteEntry = firstSnap.activeMutes.find(m => m.kind === 'domain' && m.value === 'noisy-feed.example.org')!;
+    assert.ok(firstMuteEntry);
+
+    syntheticClock += 5 * 24 * 60 * 60 * 1000; // +5 days
+    standaloneWatch.handleMuteTool({
+      botId,
+      callerSessionId: homeSessionId,
+      rawArgs: { kind: 'domain', value: 'https://noisy-feed.example.org/new-path', label: 'Updated Label' },
+    });
+    const dedupedMutes = standaloneWatch
+      .snapshotForBot(botId)
+      .activeMutes.filter(m => m.kind === 'domain' && m.value === 'noisy-feed.example.org');
+    assert.equal(dedupedMutes.length, 1, 're-muting same domain must deduplicate rather than append a second entry');
+    assert.equal(dedupedMutes[0]!.label, 'Updated Label');
+    assert.equal(dedupedMutes[0]!.mutedAt, syntheticClock);
+    assert.equal(dedupedMutes[0]!.expiresAt, syntheticClock + BOT_PROACTIVE_WATCH_LIMITS.muteCooldownMs);
+    assert.ok(dedupedMutes[0]!.expiresAt > firstMuteEntry.expiresAt);
+
+    // Run watch scan to verify delivery prompt names `bot_mute_proactive_watch` + metadata AND watch sandbox rejects handleMuteTool.
+    await standaloneWatch.runNow(botId);
+    assert.equal(watchAttempts.length, 1);
+    assert.equal(watchAttempts[0]!.success, false);
+    assert.equal(watchAttempts[0]!.body.code, 'PROACTIVE_WATCH_READ_ONLY_SANDBOX');
+    assert.match(deliveredWatchPrompt, /bot_mute_proactive_watch/);
+    assert.match(deliveredWatchPrompt, /topicId="topic-github-issues"/);
+    assert.match(deliveredWatchPrompt, /domain="github\.com"/);
+
+    // 7. Restore / unmute via coordinator tool AND via desktop panel IPC (`bots.muteProactiveWatch` with `unmute: true`).
+    const restoreDomain = parseToolEnvelope(
+      bots.executeMuteProactiveWatchTool(
+        { kind: 'domain', value: 'noisy-feed.example.org', unmute: true },
+        homeSessionId,
+        () => {},
+      ),
+    );
+    assert.equal(restoreDomain.success, true);
+    assert.equal(restoreDomain.body.restored, true);
+
+    const restoreTopicFromPanel = bots.muteProactiveWatch({
+      botId,
+      kind: 'topic',
+      value: releaseTopic.id,
+      unmute: true,
+    });
+    assert.equal(restoreTopicFromPanel.ok, true);
+    assert.deepEqual(restoreTopicFromPanel.proactiveWatch.activeMutes, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

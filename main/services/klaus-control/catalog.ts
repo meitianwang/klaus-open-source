@@ -4240,7 +4240,7 @@ export const CONTROL_EXCLUSIONS: Record<string, string> = {
   "bots:proactive-watch-suggest-topics": "owner UI topic candidate extraction from Bot memory and active projects before confirming Proactive Watch",
   "bots:proactive-watch-run-now": "owner UI trigger for an on-demand read-only Proactive Watch scan",
   "bots:proactive-watch-stop": "owner UI stop action for an in-flight Proactive Watch scan",
-  "bots:proactive-watch-mute": "owner UI 30-day cooldown mute or unmute control for a Proactive Watch topic or domain",
+  "bots:proactive-watch-mute": "owner UI 30-day cooldown mute or unmute control for a Proactive Watch topic or domain; coordinator Bots use bot_mute_proactive_watch",
   "bots:group-list": "owner Bot group directory transport for the main window",
   "bots:group-room": "renderer room history transport for a multi-Bot group room",
   "bots:group-create": "assembling a multi-Bot group room is the owner's decision",
