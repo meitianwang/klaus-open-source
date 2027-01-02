@@ -222,6 +222,11 @@ import {
 } from '../../contracts/window-restore';
 import { DesktopPetRuntime } from './desktop-pet';
 import { ScreenRtc } from './screen-rtc';
+import {
+  createEngineGeminiLiveTransport,
+  hasLocalVertexAdcOrOAuth,
+  ScreenGeminiLive,
+} from './screen-gemini-live';
 import type { ScreenRealtimeSession } from './screen-realtime-session';
 import type { CompanionVoiceSpeakerTarget } from './companion-voice-sync';
 import { VoiceReview } from './screen-voice-review';
@@ -571,6 +576,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let companionRealtime: DesktopPetRealtime | undefined;
   let nativeVoice: NativeCompanionVoice | undefined;
   let screenRtc: ScreenRtc | undefined;
+  let screenGeminiLive: ScreenGeminiLive | undefined;
   const screenRealtimeSessions = new Map<ScreenRealtimeTier0Protocol, ScreenRealtimeSession>();
   const anyScreenRealtimeActive = (): boolean => {
     for (const session of screenRealtimeSessions.values()) {
@@ -1239,7 +1245,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           bots?.noteEngineTurnStarted(rendererId, aliases);
         }
       }
-      notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); companionRealtime?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
+      notifications?.observeEngine(event); petActivity?.observeEngine(event); petRealtime?.observeEngine(event); chatRealtime?.observeEngine(event); companionRealtime?.observeEngine(event); screenGeminiLive?.observeEngine(event); cronRuntime?.observeEngine(event); teamCollaboration?.observeEngine(event); dream?.observeEngine(event); memorySnapshots?.receive(event); dynamicTools?.receive(event, generation); threadWaitSignals.engineChanged(event);
     },
   });
   sessions = new SessionService({
@@ -4496,6 +4502,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         ...(typeof row.workspaceId === 'string' ? { workspaceId: row.workspaceId } : {}),
         ...(typeof row.projectId === 'string' ? { projectId: row.projectId } : {}),
         ...(typeof row.location === 'string' ? { location: row.location } : {}),
+        ...(() => {
+          const hasVertexAdc = hasLocalVertexAdcOrOAuth(row);
+          return {
+            ...(typeof row.hasCredential === 'boolean'
+              ? { hasCredential: row.hasCredential || hasVertexAdc }
+              : {}),
+            hasVertexOAuthOrAdc: hasVertexAdc,
+          };
+        })(),
       };
     });
     return resolveScreenRealtimeTier0Route({
@@ -6306,6 +6321,175 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         },
       });
       screenRealtimeSessions.set(screenRtc.protocol, screenRtc);
+      screenGeminiLive = new ScreenGeminiLive({
+        openChannel: control.openVoiceChannel,
+        current: () =>
+          !closing
+          && quickInput.isNativePanelVisible()
+          && activeScreenRealtimeSession({ requireUsingNativePanel: true }) === screenGeminiLive
+          && control.policy.get().companionEnabled,
+        resolveRoute: () => resolveCurrentScreenTier0Route({ requireUsingNativePanel: false }),
+        buildScreenContext: sessionId => {
+          const primaryDisplay = screen.getPrimaryDisplay();
+          const customContext = companionScreenMemory.buildCustomContext(sessionId, {
+            taskNotes: control.taskNotesList(sessionId),
+            customInstructions: control.policy.get().customRules,
+            foreground: control.peekForegroundContext(),
+          });
+          return buildCompanionScreenSessionContext({
+            screenPointsWidth: primaryDisplay?.size?.width ?? 1440,
+            screenPointsHeight: primaryDisplay?.size?.height ?? 900,
+            scaleFactor: primaryDisplay?.scaleFactor ?? 2,
+            maxPictureWidth: 1024,
+            maxInspectWidth: 2048,
+            ...(customContext ? { customContext } : {}),
+          });
+        },
+        reasoningEffort: () =>
+          companionReasoningEffortForSpeed(control.policy.get().companionModelSpeed),
+        transport: createEngineGeminiLiveTransport({
+          followHistory: sessionId => sessions.followHistory(sessionId),
+          resolveEngineSessionId: sessionId => state.liveSession(sessionId),
+          isCompanionSession: sessionId => control.isCompanionSession(sessionId),
+          client: () => sessions.client(),
+        }),
+        subscribeFrames: control.subscribeScreenFrames,
+        refreshVideo: control.refreshScreenVideo,
+        execute: async (sessionId, action, signal) => {
+          const responseId = randomUUID();
+          const cancel = () =>
+            control.streamingDslExecutor.cancelResponse(responseId, 'cancelled');
+          signal.throwIfAborted();
+          signal.addEventListener('abort', cancel, { once: true });
+          try {
+            if (
+              !control.handleRealtimeDslEvent(sessionId, {
+                type: 'companion.dsl.action',
+                responseId,
+                actionId: responseId,
+                seq: 1,
+                action,
+              })
+            ) {
+              return false;
+            }
+            const result = await control.streamingDslExecutor.waitForResponse(responseId);
+            const rec = result.records[0];
+            if (!signal.aborted && rec?.status === 'executed') {
+              companionScreenMemory.recordAction(
+                sessionId,
+                action,
+                control.peekForegroundContext(),
+              );
+              return { ok: true };
+            }
+            const status =
+              signal.aborted || rec?.status === 'cancelled'
+                ? ('cancelled' as const)
+                : rec?.status === 'denied'
+                  ? ('denied' as const)
+                  : ('failed' as const);
+            const rawErr = rec?.error ?? rec?.status ?? 'not_executed';
+            const secretText =
+              typeof action.payload?.text === 'string' && action.payload.text.length > 0
+                ? action.payload.text
+                : undefined;
+            const reason = (secretText ? rawErr.split(secretText).join('[redacted]') : rawErr)
+              .replace(/[\r\n\t]+/g, ' ')
+              .slice(0, 160);
+            return { ok: false, status, reason };
+          } finally {
+            signal.removeEventListener('abort', cancel);
+            control.handleRealtimeDslEvent(sessionId, {
+              type: 'companion.dsl.completed',
+              responseId,
+            });
+          }
+        },
+        microphone: async () => {
+          if (
+            voice.service.busy()
+            || petRealtime?.reserved()
+            || chatRealtime?.reserved()
+            || chatVoiceRequestId !== undefined
+          ) {
+            return false;
+          }
+          return (
+            (await voice.service.microphone(NATIVE_VOICE_OWNER, { operationId: randomUUID() }))
+              .ok === true
+          );
+        },
+        microphoneUnavailable: () => {
+          const zh = (setting('language') || app.getLocale()).startsWith('zh');
+          const access = systemPreferences.getMediaAccessStatus('microphone');
+          if (access === 'denied' || access === 'restricted') {
+            applyCompanionReplyText(
+              zh
+                ? '请在系统设置 → 隐私与安全性 → 麦克风中允许访问。你也可以直接打字。'
+                : 'Allow microphone access in System Settings → Privacy & Security → Microphone, or type here.',
+              lastCompanionSessionId,
+            );
+          } else {
+            applyCompanionReplyText(
+              zh
+                ? '麦克风暂时不可用。可以打字，或稍后点麦克风重试。'
+                : 'Microphone unavailable. Type here or click the microphone to retry.',
+              lastCompanionSessionId,
+            );
+          }
+        },
+        review: id =>
+          new VoiceReview(
+            join(
+              resourceRoot(),
+              'speech',
+              process.platform + '-' + process.arch,
+              'klaus-speech-helper',
+            ),
+            (setting('language') || app.getLocale()).startsWith('zh') ? 'zh-CN' : 'en-US',
+            () => control.hasVoiceReview(id),
+            item => control.beginVoiceInput(id, item),
+            (item, text) => {
+              const consumedByConfirm = control.finishVoiceInput(id, text, item);
+              if (!consumedByConfirm && text.trim()) {
+                companionScreenMemory.recordUserInput(id, text);
+              }
+            },
+          ),
+        label: text => applyCompanionReplyText(text, lastCompanionSessionId),
+        onAssistantReply: (sid, text) => companionScreenMemory.recordAssistantReply(sid, text),
+        contextRevision: sid =>
+          companionScreenMemory.getRevision(
+            sid,
+            control.taskNotesList(sid),
+            control.policy.get().customRules,
+          ),
+        telemetry: value => {
+          const { transcript: _transcript, error: _error, ...voiceOnlyValue } = value;
+          quickInput.setNativeVoiceTelemetry(voiceOnlyValue);
+          if (value.phase === 'error') showScreenError();
+        },
+        trace: (name, data) =>
+          log.write('screen-transport', JSON.stringify({ atMs: Date.now(), name, ...data })),
+        onInterrupted: sid => control.endRealtimeControl(sid),
+        onCallEnded: (sid, failed, wasActive) => {
+          if (!wasActive) return;
+          control.endRealtimeControl(sid);
+          const visible = quickInput.isNativePanelVisible();
+          log.write(
+            'screen-transport',
+            JSON.stringify({
+              name: 'gemini-call-ended',
+              failed,
+              visible,
+              controlling: control.controlState(sid).mode === 'control-companion',
+            }),
+          );
+          if (visible) quickInput.refreshCompanionState();
+        },
+      });
+      screenRealtimeSessions.set(screenGeminiLive.protocol, screenGeminiLive);
       const offGuideOverlayNotice = control.nativeOverlay.onAction(ev => {
         if (ev.surface !== 'guide') return;
         if (ev.action === 'dismissPlatter' || ev.action === 'dismissAnnotation') {
