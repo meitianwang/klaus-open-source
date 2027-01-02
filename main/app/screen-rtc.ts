@@ -1,32 +1,34 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { VoicePeer, type VoiceChannel, type VoiceCommand } from './native-companion-voice';
-import type { NativeCompanionVoiceTelemetry } from './quick-input';
-import { ScreenCommands, type InputBoundary, type ScreenCommandExecuteResult } from './screen-commands';
-import type { CompactDslActionDescriptor } from '../services/computer-use/streaming-dsl-executor';
+import { VoicePeer, type VoiceChannel } from './native-companion-voice';
+import { ScreenCommands, type InputBoundary } from './screen-commands';
 import { screenPeerEvent, reconnectDelayMs } from './screen-peer';
+import {
+  DEFAULT_SCREEN_RTC_SAY_BASE_WPM,
+  ScreenMicrophoneActivityTracker,
+  isScreenContextRevisionStale,
+  normalizeCompanionVoiceSpeed,
+  sayRateWpmForVoiceSpeed,
+  schedulePostActionFrameRefresh,
+  type ScreenRealtimeCommonDependencies,
+  type ScreenRealtimeSession,
+  type ScreenRealtimeVoiceCommand,
+} from './screen-realtime-session';
 import { VoiceReview } from './screen-voice-review';
+
+export {
+  DEFAULT_SCREEN_RTC_SAY_BASE_WPM,
+  normalizeCompanionVoiceSpeed,
+  sayRateWpmForVoiceSpeed,
+};
 
 type Row = Record<string, unknown>;
 const NTP_EPOCH_MS = 2_208_988_800_000;
 const FIRST_COMMAND_MS = 7000;
-const VOICE_FRAME_INTERVAL_MS = 750;
-const VOICE_FRAME_TAIL_MS = 2200;
 const DEFAULT_RESERVE_TTL_MS = 55_000;
 const MAX_RESERVE_TTL_MS = 300_000;
 const RESERVE_SAFETY_MARGIN_MS = 4_000;
-export const DEFAULT_SCREEN_RTC_SAY_BASE_WPM = 180;
-
-export function normalizeCompanionVoiceSpeed(speed?: number): number {
-  return typeof speed === 'number' && Number.isFinite(speed)
-    ? Math.max(0.8, Math.min(1.5, Math.round(speed * 20) / 20))
-    : 1.0;
-}
-
-export function sayRateWpmForVoiceSpeed(speed?: number): number {
-  return Math.round(DEFAULT_SCREEN_RTC_SAY_BASE_WPM * normalizeCompanionVoiceSpeed(speed));
-}
 
 export type NegotiateScreenOfferResult = string | {
   sdp: string;
@@ -45,27 +47,12 @@ interface Submission {
   signal: AbortSignal;
 }
 
-interface Dependencies {
+export interface ScreenRtcDependencies extends ScreenRealtimeCommonDependencies {
   openChannel(receive: (row: Row) => void, failed: (error: Error) => void): VoiceChannel | undefined;
   negotiate(session: string, offer: string, reserve: boolean, signal: AbortSignal): Promise<NegotiateScreenOfferResult>;
   subscribe(session: string, send: (ticket: string) => Promise<boolean>): () => void;
-  refreshVideo?(session: string): Promise<void>;
-  execute(session: string, action: CompactDslActionDescriptor, signal: AbortSignal): Promise<ScreenCommandExecuteResult>;
-  microphone(): Promise<boolean>;
-  microphoneUnavailable?(): void;
-  review(session: string): VoiceReview;
-  label(text: string): void;
-  telemetry(value: NativeCompanionVoiceTelemetry): void;
-  current(): boolean;
-  trace(name: string, values?: Record<string, string | number | boolean>): void;
-  onInterrupted?(session: string): void;
-  onReconnectWait?(seconds: number, attempt: number): void;
-  onInputIssue?(kind: 'reject' | 'limit' | 'conflict' | 'denied'): void;
-  onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
-  spawnSay?: typeof spawn;
-  onAssistantReply?(session: string, text: string): void;
-  contextRevision?(session: string): number;
 }
+type Dependencies = ScreenRtcDependencies;
 
 function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
   if (typeof cacheExpiresAtMs === 'number' && Number.isFinite(cacheExpiresAtMs)) {
@@ -102,12 +89,7 @@ class ScreenCall {
   private lastLabel?: string;
   private quietTimer?: NodeJS.Timeout;
   private refreshTimer?: NodeJS.Timeout;
-  private lastFrameAt = 0;
-  private voiceRefreshAfter = 0;
-  private awaitingVoiceFrame = false;
-  private voicedUntil = 0;
-  private meterAt = 0;
-  private readonly bars = Array<number>(12).fill(0);
+  private readonly micActivity: ScreenMicrophoneActivityTracker;
   private created = false;
   private pendingError?: string;
   private pendingRequest?: Submission;
@@ -162,17 +144,14 @@ class ScreenCall {
       hangup: () => this.terminate(false),
       execute: async (action, signal) => {
         const outcome = await deps.execute(id, action, signal);
-        if (action.kind !== 'guide' && action.kind !== 'canvas' && this.deps.refreshVideo && !this.abort.signal.aborted) {
-          void this.deps.refreshVideo(this.id).catch(() => {});
-          for (const delayMs of [220, 620]) {
-            const timer = setTimeout(() => {
-              if (!this.abort.signal.aborted && this.video && this.deps.current()) {
-                void this.deps.refreshVideo?.(this.id).catch(() => {});
-              }
-            }, delayMs);
-            timer.unref?.();
-          }
-        }
+        schedulePostActionFrameRefresh({
+          sessionId: this.id,
+          action,
+          signal: this.abort.signal,
+          refreshVideo: this.deps.refreshVideo,
+          isVideoActive: () => Boolean(this.video),
+          isCurrent: () => this.deps.current(),
+        });
         return outcome;
       },
       inspect: async () => {
@@ -198,6 +177,14 @@ class ScreenCall {
           ...(entry.textBytes !== undefined ? { textBytes: entry.textBytes } : {}),
         });
       },
+    });
+    this.micActivity = new ScreenMicrophoneActivityTracker({
+      review: this.review,
+      onSpeechStart: () => this.commands.resetReviewGateOnUserSpeech(),
+      telemetry: value => this.deps.telemetry(value),
+      ...(this.deps.refreshVideo ? { refreshVideo: () => this.deps.refreshVideo!(this.id) } : {}),
+      onRefreshFailed: () => this.deps.trace('voice-refresh-failed'),
+      onFallbackWatchVideo: () => this.watchVideo(),
     });
     this.peer = new VoicePeer({ openChannel: deps.openChannel }, row => this.receive(row), error => {
       deps.trace('peer-failed', { reason: this.pendingError ?? 'transport', messageBytes: Buffer.byteLength(error.message) });
@@ -345,40 +332,10 @@ class ScreenCall {
   }
 
   private receiveMicrophone(pcm: Buffer): void {
-    this.review.audio(pcm);
-    const now = performance.now();
-    let energy = 0;
-    for (let offset = 0; offset + 1 < pcm.length; offset += 2) {
-      const sample = pcm.readInt16LE(offset) / 32768;
-      energy += sample * sample;
-    }
-    const rms = Math.sqrt(energy / Math.max(1, pcm.length / 2));
-    if (rms >= 0.004) {
-      if (now >= this.voicedUntil) this.commands.resetReviewGateOnUserSpeech();
-      this.voicedUntil = now + VOICE_FRAME_TAIL_MS;
-    }
-    if (now >= this.meterAt && !this.submitted) {
-      this.meterAt = now + 100;
-      const audioLevel = Math.min(1, rms * 12);
-      this.bars.shift();
-      this.bars.push(audioLevel);
-      this.deps.telemetry({ phase: 'active', muted: false, activity: 'listening', bars: [...this.bars], audioLevel });
-    }
-    // An unchanged desktop can leave speech waiting for a current picture.
-    // Request a fresh, policy-checked capture during speech and its short tail.
-    if (!this.submitted && now < this.voicedUntil && now >= this.voiceRefreshAfter
-        && now - this.lastFrameAt >= 650 && this.deps.current()) {
-      this.voiceRefreshAfter = now + VOICE_FRAME_INTERVAL_MS;
-      // Restart only if a previous in-stream request failed to produce a
-      // usable frame, including on systems without single-sample capture.
-      if (this.deps.refreshVideo && !this.awaitingVoiceFrame) {
-        this.awaitingVoiceFrame = true;
-        void this.deps.refreshVideo(this.id).catch(() => this.deps.trace('voice-refresh-failed'));
-      } else {
-        this.awaitingVoiceFrame = false;
-        this.watchVideo();
-      }
-    }
+    this.micActivity.ingestPcm16(pcm, {
+      submitted: this.submitted,
+      current: this.deps.current(),
+    });
   }
 
   private receive(row: Row): void {
@@ -479,8 +436,7 @@ class ScreenCall {
       const result = await this.peer.request({ action: 'video', ticket }, 'frame');
       if (result.accepted !== true) return false;
       primed = true;
-      this.lastFrameAt = performance.now();
-      this.awaitingVoiceFrame = false;
+      this.micActivity.noteFrameDelivered(performance.now());
       onFrame?.();
       return true;
     });
@@ -494,7 +450,7 @@ class ScreenCall {
 
   endVideo(): void {
     this.priming = false;
-    this.awaitingVoiceFrame = false;
+    this.micActivity.clearPendingRefresh();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.video = undefined;
@@ -566,7 +522,7 @@ class ScreenCall {
     // burst. Request one new policy-checked picture, never replay cached pixels.
     this.refreshTimer = setTimeout(() => {
       if (boundary.pictureReady && !this.changingMicrophone && this.deps.current()
-          && performance.now() - this.lastFrameAt > 1100) {
+          && performance.now() - this.micActivity.lastFrameAtMs > 1100) {
         this.deps.trace('refresh');
         this.watchVideo();
       }
@@ -584,10 +540,8 @@ class ScreenCall {
   }
 
   enterVoice(): void {
-    this.voicedUntil = 0;
-    this.voiceRefreshAfter = 0;
+    this.micActivity.resetVoiceTurn();
     this.firstCommandLogged = false;
-    this.bars.fill(0);
     if (this.submitted) return;
     this.input = undefined;
     this.commands.beginInput();
@@ -623,7 +577,8 @@ class ScreenCall {
   }
 }
 
-export class ScreenRtc {
+export class ScreenRtc implements ScreenRealtimeSession {
+  readonly protocol = 'screen-rtc' as const;
   private call?: ScreenCall;
   private recovery?: {
     id: string;
@@ -666,7 +621,20 @@ export class ScreenRtc {
   }
 
   private isCallContextStale(call: ScreenCall): boolean {
-    return (this.deps.contextRevision?.(call.id) ?? 0) !== call.contextRevision;
+    return isScreenContextRevisionStale(call.id, call.contextRevision, this.deps.contextRevision);
+  }
+
+  updateContext(id?: string): void {
+    if (!this.call || this.call.abort.signal.aborted) return;
+    if (id && this.call.id !== id) return;
+    if (!this.call.activation && this.isCallContextStale(this.call)) {
+      this.deps.trace('reservation-context-invalidated');
+      this.stop();
+    }
+  }
+
+  disconnect(failed = false): void {
+    this.stop(failed);
   }
 
   setSpeaker(value: boolean): void {
@@ -866,7 +834,7 @@ export class ScreenRtc {
     this.call?.interruptBargeIn();
   }
 
-  async command(id: string, command: VoiceCommand & { primeFrame?: boolean }): Promise<void> {
+  async command(id: string, command: ScreenRealtimeVoiceCommand): Promise<void> {
     if (command.action === 'stop') return this.stopActive();
     if (command.action === 'interrupt') {
       this.interrupt();

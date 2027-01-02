@@ -219,12 +219,23 @@ import {
 } from '../../contracts/window-restore';
 import { DesktopPetRuntime } from './desktop-pet';
 import { ScreenRtc } from './screen-rtc';
+import type { ScreenRealtimeSession } from './screen-realtime-session';
+import type { CompanionVoiceSpeakerTarget } from './companion-voice-sync';
 import { VoiceReview } from './screen-voice-review';
 import { NativeCompanionVoice, NATIVE_VOICE_OWNER } from './native-companion-voice';
 import { DesktopPetRealtime, registerCompanionRealtimeHandlers, registerPetRealtimeHandlers, shouldPreemptDelegatedVoiceTurn, type ActiveDelegatedVoiceTurn } from '../pets/realtime';
 import { registerVoiceChatHandlers } from '../ipc/handlers/voice-chat';
 import { type PetRealtimeOptions } from '../../contracts/desktop-pet-voice';
-import { petVoiceTarget, petRealtimeSourceOptions, resolveSameSourceRealtimeProvider } from '../pets/realtime-source';
+import {
+  petVoiceTarget,
+  petRealtimeSourceOptions,
+  resolveSameSourceRealtimeProvider,
+  resolveScreenRealtimeTier0Route,
+  type ScreenRealtimeCustomProviderSnapshot,
+  type ScreenRealtimeGeminiSourceSnapshot,
+  type ScreenRealtimeTier0Protocol,
+  type ScreenRealtimeTier0Route,
+} from '../pets/realtime-source';
 import { PetVoiceOwners } from '../pets/voice-owners';
 import { DesktopPetActivity } from '../pets/activity';
 import { RUNNING_SUMMARY_TOOL_SPEC, runningSummaryAvailable, runningSummaryContextNote, runningSummaryResult, withRunningSummaryGate } from '../pets/tools';
@@ -557,17 +568,30 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let companionRealtime: DesktopPetRealtime | undefined;
   let nativeVoice: NativeCompanionVoice | undefined;
   let screenRtc: ScreenRtc | undefined;
+  const screenRealtimeSessions = new Map<ScreenRealtimeTier0Protocol, ScreenRealtimeSession>();
+  const anyScreenRealtimeActive = (): boolean => {
+    for (const session of screenRealtimeSessions.values()) {
+      if (session.active) return true;
+    }
+    return false;
+  };
+  const anyScreenRealtimeBusy = (): boolean => {
+    for (const session of screenRealtimeSessions.values()) {
+      if (session.busy) return true;
+    }
+    return false;
+  };
   let screenGeneration = 0;
   let lastCompanionHotkeyHandledAtMs = 0;
   // 0x100bdac64: shutdown invalidates the slot, ordinary stop does not.
   const stopScreenRtc = () => {
     ++screenGeneration;
-    screenRtc?.stop();
+    for (const session of screenRealtimeSessions.values()) session.stop();
     computerUse?.clearCompanionGuides();
   };
   const stopActiveScreenCall = () => {
     ++screenGeneration;
-    screenRtc?.stopActive();
+    for (const session of screenRealtimeSessions.values()) session.stopActive();
   };
   let voicePresentation: VoiceChatPresentationRuntime | undefined;
   let chatVoiceOwnerId: number | undefined;
@@ -580,6 +604,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const petMainConversations = new Map<number, string>();
   let petRealtimeProviderId: string | undefined;
   let invalidateCompanionRealtimeOptions = (): void => {};
+  let refreshCustomModelCacheRef: (() => void) | undefined;
   let notificationAuthorization: NotificationAuthorization | undefined;
   let cronRuntime: CronRuntime | undefined;
   let channelTurns: ChannelTurns | undefined;
@@ -644,7 +669,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       sid && (sessions?.isScreenCompanion(sid) || computerUse?.isCompanionSession(sid)),
     );
     const companionActive = isCompanionSession
-      || Boolean(screenRtc?.active)
+      || anyScreenRealtimeActive()
       || computerUse?.controlState().mode === 'control-companion';
     if (shouldSuppressCompanionNativeReplyText({ text, isCompanionSession, companionActive })) {
       quickInputRef?.setNativeReplyText('');
@@ -2971,7 +2996,8 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         const value = kvGet(key, configRoot);
         petRealtimeProviderId = !isFailure(value) && typeof value === 'string' && value ? value : undefined;
       }
-      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model') {
+      if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.') || key === 'modelProviders' || key === 'auth_mode' || key === 'composer.main_model' || key === 'bailian.workspace_id') {
+        if (key === 'modelProviders') refreshCustomModelCacheRef?.();
         stopScreenRtc();
         invalidateCompanionRealtimeOptions();
         await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability(), companionRealtime?.refreshAvailability()]);
@@ -3887,10 +3913,28 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const computerHelper = computerUseHelperPath(), recordingHelper = recordingHelperPath();
   let quickInputRef: QuickInputRuntime | undefined;
   let syncCompanionHotkey: (() => void) | undefined;
+  let activeScreenRealtimeSessionRef: (() => ScreenRealtimeSession | undefined) | undefined;
+  const screenRealtimeSpeakerTarget: CompanionVoiceSpeakerTarget = {
+    get speaker(): boolean {
+      return (activeScreenRealtimeSessionRef?.() ?? screenRtc)?.speaker ?? true;
+    },
+    setSpeaker(value: boolean): void {
+      for (const session of screenRealtimeSessions.values()) session.setSpeaker(value);
+    },
+    setVoiceSpeed(speed: number): void {
+      for (const session of screenRealtimeSessions.values()) session.setVoiceSpeed(speed);
+    },
+  };
   const syncCompanionWorkspaceOptions = (): void => {
     const cuSettings = computerUse?.policy.get();
     if (!cuSettings) return;
-    applyCompanionVoiceSettingsToTargets(cuSettings, { screenRtc, nativeVoice });
+    applyCompanionVoiceSettingsToTargets(cuSettings, {
+      screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+      nativeVoice,
+    });
+    for (const session of screenRealtimeSessions.values()) {
+      session.updateContext(lastCompanionSessionId);
+    }
     const instructions = buildCompanionRealtimeInstructions({
       textReplies: !cuSettings.companionVoiceReply,
       language: menuChinese() ? 'zh' : 'en',
@@ -3921,6 +3965,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (Array.isArray(rows)) cachedCustomModels = rows as unknown as CustomModelCapabilityRow[];
     }).catch(() => {});
   };
+  refreshCustomModelCacheRef = refreshCustomModelCache;
   refreshCustomModelCache();
   let syncCompanionRealtimeContext: ((pushedFg?: { appName: string; bundleId?: string; windowTitle?: string }, options?: { clockOnly?: boolean }) => void) | undefined;
   let syncTrayStateRef: (() => void) | undefined;
@@ -3934,10 +3979,15 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     isSelfCompanionFocused: () => quickInputRef?.snapshot().focused === true,
     isCompanionIslandVisible: () => quickInputRef?.snapshot().visible === true,
-    canConfirmByVoice: sessionId => screenRtc?.canConfirm(sessionId) === true || nativeVoice?.canConfirm(sessionId) === true,
+    canConfirmByVoice: sessionId => {
+      for (const session of screenRealtimeSessions.values()) {
+        if (session.canConfirm(sessionId)) return true;
+      }
+      return nativeVoice?.canConfirm(sessionId) === true;
+    },
     isCompanionVoiceBusy: () => {
       const phase = quickInputRef?.nativeVoiceSnapshot()?.phase;
-      return screenRtc?.busy === true || nativeVoice?.busy() === true || companionRealtime?.reserved() === true || phase === 'active' || phase === 'connecting' || phase === 'dictating';
+      return anyScreenRealtimeBusy() || nativeVoice?.busy() === true || companionRealtime?.reserved() === true || phase === 'active' || phase === 'connecting' || phase === 'dictating';
     },
     isNativeCompanionPanelActive: () => quickInputRef?.isUsingNativePanel() === true,
     isNativeCompanionComposerActive: () => quickInputRef?.isNativeComposerExpanded() === true,
@@ -4205,9 +4255,14 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     interruptSession: sessionId => sessions.interrupt(sessionId, undefined, 'user-stop'),
     onActionStarted: (sid, dsl) => companionLatencyTracker.actionStarted(sid, dsl),
     onCancelStreamingDsl: (_sessionId, reason) => {
-      if (screenRtc?.active) {
-        if (reason === 'preempt') screenRtc.interrupt();
-        else stopActiveScreenCall();
+      if (anyScreenRealtimeActive()) {
+        if (reason === 'preempt') {
+          for (const session of screenRealtimeSessions.values()) {
+            if (session.active) session.interrupt();
+          }
+        } else {
+          stopActiveScreenCall();
+        }
       }
       else return companionRealtime?.cancelCompanionDsl(reason);
     },
@@ -4395,8 +4450,61 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       }
     }
   };
-  const useScreenRtc = (): boolean => !!screenRtc && quickInputRef?.isUsingNativePanel() === true
-    && resolveSameSourceRealtimeProvider(petRealtimeProviderId, activeCompanionAuthSource()) === 'subscription:codex';
+  let cachedGeminiRealtimeSource: { fetchedAtMs: number; value: ScreenRealtimeGeminiSourceSnapshot } | undefined;
+  const readCachedGeminiRealtimeSource = (): ScreenRealtimeGeminiSourceSnapshot => {
+    const now = Date.now();
+    if (cachedGeminiRealtimeSource && now - cachedGeminiRealtimeSource.fetchedAtMs <= 2_000) {
+      return cachedGeminiRealtimeSource.value;
+    }
+    const stored = readStoredGeminiApiKey(configRoot);
+    const value: ScreenRealtimeGeminiSourceSnapshot = stored?.apiKey
+      ? { configured: true, ...(stored.apiBase ? { apiBase: stored.apiBase } : {}) }
+      : { configured: false };
+    cachedGeminiRealtimeSource = { fetchedAtMs: now, value };
+    return value;
+  };
+  const resolveCurrentScreenTier0Route = (options?: { requireUsingNativePanel?: boolean }): ScreenRealtimeTier0Route => {
+    const panelOk = options?.requireUsingNativePanel
+      ? quickInputRef?.isUsingNativePanel() === true
+      : quickInputRef?.isNativePanelAvailable() === true;
+    const resolved = resolveSessionAuth(lastCompanionSessionId ?? '__companion_realtime_probe__', configRoot);
+    const activeSource = resolved.kind === 'engineModel' ? resolved.source : undefined;
+    const activeSelection = resolved.kind === 'engineModel' ? resolved.selection : undefined;
+    const needsGeminiProbe =
+      activeSource === 'gemini'
+      || petRealtimeProviderId === 'subscription:gemini'
+      || petRealtimeProviderId === 'source:gemini';
+    const customProviders: ScreenRealtimeCustomProviderSnapshot[] = cachedCustomModels.map(item => {
+      const row = item as unknown as Record<string, unknown>;
+      return {
+        id: String(row.id ?? ''),
+        ...(typeof row.provider === 'string' ? { provider: row.provider } : {}),
+        ...(typeof row.model === 'string' ? { model: row.model } : {}),
+        ...(typeof row.baseUrl === 'string' ? { baseUrl: row.baseUrl } : {}),
+        isDefault: row.isDefault === true,
+        ...(typeof row.workspaceId === 'string' ? { workspaceId: row.workspaceId } : {}),
+        ...(typeof row.projectId === 'string' ? { projectId: row.projectId } : {}),
+        ...(typeof row.location === 'string' ? { location: row.location } : {}),
+      };
+    });
+    return resolveScreenRealtimeTier0Route({
+      configuredRealtimeProvider: petRealtimeProviderId,
+      activeAuthSource: activeSource,
+      activeModelSelection: activeSelection,
+      nativePanelAvailable: panelOk,
+      companionEnabled: computerUse?.policy.get().companionEnabled !== false,
+      ...(needsGeminiProbe ? { geminiSource: readCachedGeminiRealtimeSource() } : {}),
+      customProviders,
+      defaultBailianWorkspaceId: setting('bailian.workspace_id'),
+      enabledProtocols: [...screenRealtimeSessions.keys()],
+    });
+  };
+  const activeScreenRealtimeSession = (options?: { requireUsingNativePanel?: boolean }): ScreenRealtimeSession | undefined => {
+    const route = resolveCurrentScreenTier0Route(options);
+    return route.active && route.protocol ? screenRealtimeSessions.get(route.protocol) : undefined;
+  };
+  activeScreenRealtimeSessionRef = () => activeScreenRealtimeSession({ requireUsingNativePanel: true });
+  const useScreenRtc = (): boolean => Boolean(activeScreenRealtimeSession({ requireUsingNativePanel: true }));
   const companionReasoningEffortForSpeed = (speed?: 'fast' | 'balanced' | 'deliberate'): 'low' | 'medium' | 'xhigh' => {
     if (speed === 'deliberate') return 'xhigh';
     if (speed === 'balanced') return 'medium';
@@ -4405,26 +4513,25 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let backgroundReserveTimer: NodeJS.Timeout | undefined;
   const canBackgroundReserveScreenRtc = (): boolean => (
     !closing
-    && !!screenRtc
-    && quickInputRef?.isNativePanelAvailable() === true
-    && computerUse?.policy.get().companionEnabled !== false
-    && resolveSameSourceRealtimeProvider(petRealtimeProviderId, activeCompanionAuthSource()) === 'subscription:codex'
+    && Boolean(activeScreenRealtimeSession({ requireUsingNativePanel: false }))
   );
   const scheduleBackgroundScreenReservation = (delayMs = 350): void => {
     clearTimeout(backgroundReserveTimer);
     if (!canBackgroundReserveScreenRtc()) return;
     backgroundReserveTimer = setTimeout(() => {
       backgroundReserveTimer = undefined;
-      if (!canBackgroundReserveScreenRtc()) return;
-      if (quickInputRef?.isNativePanelVisible() && screenRtc?.busy) return;
-      if (lastCompanionSessionId && screenRtc?.hasValidReservation(lastCompanionSessionId)) return;
+      const targetSession = activeScreenRealtimeSession({ requireUsingNativePanel: false });
+      if (!canBackgroundReserveScreenRtc() || !targetSession) return;
+      if (quickInputRef?.isNativePanelVisible() && targetSession.busy) return;
+      if (lastCompanionSessionId && targetSession.hasValidReservation(lastCompanionSessionId)) return;
       prewarmCompanionSession();
       void ensureCompanionSession().then(async ({ sessionId }) => {
-        if (!canBackgroundReserveScreenRtc() || closing) return;
+        const currentTarget = activeScreenRealtimeSession({ requireUsingNativePanel: false });
+        if (!canBackgroundReserveScreenRtc() || !currentTarget || closing) return;
         await sessions.followHistory(sessionId).catch(() => {});
         if (!canBackgroundReserveScreenRtc() || closing) return;
-        if (!screenRtc?.hasValidReservation(sessionId)) {
-          screenRtc?.reserve(sessionId);
+        if (!currentTarget.hasValidReservation(sessionId)) {
+          currentTarget.reserve(sessionId);
         }
       }).catch(() => {});
     }, Math.max(0, delayMs));
@@ -4443,22 +4550,24 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     primeFrame?: boolean;
   }): boolean => {
     if (command.action === 'stop') stopActiveScreenCall();
-    if (useScreenRtc() && screenRtc) {
+    const targetScreenSession = activeScreenRealtimeSession({ requireUsingNativePanel: true });
+    if (targetScreenSession) {
       if (command.action === 'interrupt') {
-        screenRtc.interrupt();
+        targetScreenSession.interrupt();
         return true;
       }
       if (command.action === 'stop') {
         if (command.reserveAfterStop && lastCompanionSessionId && quickInput.isNativePanelVisible() && !closing) {
-          screenRtc.reserve(lastCompanionSessionId);
+          targetScreenSession.reserve(lastCompanionSessionId);
         }
         return true;
       }
       const generation = screenGeneration;
       void ensureCompanionSession().then(({ sessionId }) => {
-        if (generation !== screenGeneration || !useScreenRtc() || !quickInput.isNativePanelVisible()) return;
-        if (command.action === 'prewarm') screenRtc?.reserve(sessionId);
-        return screenRtc?.command(sessionId, command);
+        const liveTarget = activeScreenRealtimeSession({ requireUsingNativePanel: true });
+        if (generation !== screenGeneration || !liveTarget || !quickInput.isNativePanelVisible()) return;
+        if (command.action === 'prewarm') liveTarget.reserve(sessionId);
+        return liveTarget.command(sessionId, command);
       }).catch(() => { if (generation === screenGeneration) showScreenError(); });
       return true;
     }
@@ -4563,10 +4672,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const lang = (setting('language') || edition.defaultLanguage || app.getLocale()).toLowerCase().startsWith('zh') ? 'zh' : 'en';
       const { sessionId, created } = await ensureCompanionSession();
       signal.throwIfAborted();
-      if (useScreenRtc() && screenRtc) {
+      const liveScreenSession = activeScreenRealtimeSession({ requireUsingNativePanel: true });
+      if (liveScreenSession) {
         if (!quickInput.isNativePanelVisible()) throw new Error('Screen session closed');
         companionScreenMemory.recordUserInput(sessionId, value.text);
-        await screenRtc.submit(sessionId, value.text, signal, value.submissionId);
+        await liveScreenSession.submit(sessionId, value.text, signal, value.submissionId);
         return { sessionId };
       }
       companionScreenMemory.recordUserInput(sessionId, value.text);
@@ -4721,8 +4831,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     },
     isVoiceMuted: () => quickInputRef?.nativeVoiceSnapshot()?.muted === true,
     isSpeakerEnabled: () => computerUse
-      ? isCompanionVoiceReplyEnabled({ policy: computerUse.policy, screenRtc, nativeVoice, useScreenRtc })
-      : (useScreenRtc() ? screenRtc?.speaker === true : nativeVoice?.speakerEnabled === true),
+      ? isCompanionVoiceReplyEnabled({
+          policy: computerUse.policy,
+          screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+          nativeVoice,
+          useScreenRtc,
+        })
+      : (useScreenRtc() ? screenRealtimeSpeakerTarget.speaker : nativeVoice?.speakerEnabled === true),
     autoStartCall: shouldStartCompanionCall,
     nativePanel: computerUse?.nativeOverlay
       ? {
@@ -4747,7 +4862,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'close' || ev.action === 'doubleEscape' || ev.action === 'stopSession' || ev.action === 'hangup') {
         const action = ev.action;
         void quickInput.nativeSessionAction(action, ev.inputFocused === true, () => {
-          if (!screenRtc?.active && computerUse?.controlState().mode === 'control-companion') computerUse.stopTurn();
+          if (!anyScreenRealtimeActive() && computerUse?.controlState().mode === 'control-companion') computerUse.stopTurn();
           sendCompanionVoiceCommand({ action: 'stop', reserveAfterStop: action === 'hangup' });
           if (action === 'hangup') {
             computerUse?.releaseCompanionCapture();
@@ -4765,7 +4880,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'togglePlayback' && computerUse) {
         void toggleCompanionVoiceReplyFromOverlay({
           policy: computerUse.policy,
-          screenRtc,
+          screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
           nativeVoice,
           useScreenRtc,
           onImmediateUiRefresh: () => quickInput.refreshCompanionState(),
@@ -5509,6 +5624,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     | undefined;
   invalidateCompanionRealtimeOptions = () => {
     companionRealtimeOptionsCache = undefined;
+    cachedGeminiRealtimeSource = undefined;
   };
   const companionRealtimeOptions = async (): Promise<PetRealtimeOptions & { voice?: string; resolvedFromActiveSource?: boolean }> => {
     const explicit = petRealtimeProviderId;
@@ -6041,7 +6157,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const control = computerUse;
       screenRtc = new ScreenRtc({
         openChannel: control.openVoiceChannel,
-        current: () => !closing && quickInput.isNativePanelVisible() && useScreenRtc() && control.policy.get().companionEnabled,
+        current: () => !closing && quickInput.isNativePanelVisible() && activeScreenRealtimeSession({ requireUsingNativePanel: true }) === screenRtc && control.policy.get().companionEnabled,
         negotiate: async (sessionId, offerSdp, reserve, signal) => {
           await sessions.followHistory(sessionId);
           const engineId = state.liveSession(sessionId);
@@ -6178,19 +6294,25 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           if (visible) quickInput.refreshCompanionState();
         },
       });
+      screenRealtimeSessions.set(screenRtc.protocol, screenRtc);
       const offGuideOverlayNotice = control.nativeOverlay.onAction(ev => {
         if (ev.surface !== 'guide') return;
         if (ev.action === 'dismissPlatter' || ev.action === 'dismissAnnotation') {
-          screenRtc?.noteAnnotationDismissed(ev.requestId);
+          for (const session of screenRealtimeSessions.values()) session.noteAnnotationDismissed(ev.requestId);
         } else if (ev.action === 'annotationWindowChanged') {
-          screenRtc?.noteAnnotationWindowChanged(ev.requestId);
+          for (const session of screenRealtimeSessions.values()) session.noteAnnotationWindowChanged(ev.requestId);
         }
       });
       early.add(offGuideOverlayNotice);
-      early.add(() => screenRtc?.stop());
+      early.add(() => {
+        for (const session of screenRealtimeSessions.values()) session.stop();
+      });
     }
     if (computerUse) {
-      applyCompanionVoiceSettingsToTargets(computerUse.policy.get(), { screenRtc, nativeVoice });
+      applyCompanionVoiceSettingsToTargets(computerUse.policy.get(), {
+        screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+        nativeVoice,
+      });
     }
     early.add(() => nativeVoice?.stop());
   }

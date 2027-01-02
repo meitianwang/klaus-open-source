@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { petAppshot } from '../pets/appshot';
 import type { RealtimeVideoFrame } from '../pets/realtime';
+import type { ScreenVideoFramePacket } from './screen-realtime-session';
 import type { Json } from '../ipc/contract';
 import type { ChannelRegistry } from '../ipc/registry';
 import { registerComputerUseSettingsHandlers } from '../ipc/handlers/computer-use';
@@ -254,6 +255,7 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
   deltaFrameStreamRef = deltaFrameStream;
   let deltaStreamStartFlight: Promise<void> | undefined;
   let nativeVideoSession: string | undefined;
+  let screenFrameSession: string | undefined;
   const startCompanionDeltaStream = (sessionId: string): Promise<void> => {
     if (closing || process.platform !== 'darwin' || !backend.availability().available) {
       return Promise.resolve();
@@ -397,6 +399,71 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       unsubscribe();
       if (nativeVideoSession === sessionId) {
         nativeVideoSession = undefined;
+        void stopCompanionDeltaStream();
+      }
+    };
+  };
+  const canStreamScreenFrames = (sessionId: string) => !closing && screenFrameSession === sessionId
+    && !deps.computerUseRefusal?.(sessionId) && !yieldBarOwner && policy.get().companionEnabled
+    && policy.isCompanionSession(sessionId);
+  const subscribeScreenFrames = (sessionId: string, send: (frame: ScreenVideoFramePacket) => Promise<boolean>): (() => void) => {
+    const streamId = randomUUID();
+    let seq = 0;
+    let disposed = false;
+    let flushing = false;
+    let pending = false;
+    const allowed = () => !disposed && canStreamScreenFrames(sessionId);
+    const flush = async (): Promise<void> => {
+      if (flushing) { pending = true; return; }
+      flushing = true;
+      try {
+        const frame = deltaFrameStream.getFreshFrame(1500, true);
+        if (!frame?.imageBase64 || frame.mimeType !== 'image/jpeg' || frame.windowId
+          || frame.streamId !== 'companion:' + sessionId || !allowed()) return;
+        const display = screen?.getAllDisplays?.().find(item => item.id === frame.displayId);
+        if (!display || !await connector.captureForegroundContext(frame)) return;
+        if (!allowed()) return;
+        const latest = deltaFrameStream.getFreshFrame(1500, true);
+        const targetFrame = (
+          latest?.imageBase64
+          && latest.mimeType === 'image/jpeg'
+          && !latest.windowId
+          && latest.streamId === 'companion:' + sessionId
+          && latest.displayId === frame.displayId
+          && latest.foregroundPid === frame.foregroundPid
+        ) ? latest : (latest === frame ? frame : undefined);
+        if (!targetFrame?.imageBase64) return;
+        const accepted = await send({
+          streamId,
+          seq: ++seq,
+          width: targetFrame.width,
+          height: targetFrame.height,
+          capturedAtMs: Math.trunc(targetFrame.capturedAtMs),
+          mimeType: 'image/jpeg',
+          imageBase64: targetFrame.imageBase64,
+          keyframe: targetFrame.isKeyframe,
+          displayBounds: display.bounds,
+        });
+        if (accepted && allowed()) connector.primeCompanionFrame(sessionId, targetFrame, display.bounds);
+      } catch {
+        if (!disposed) deps.log('delta-frame-stream', 'Screen JPEG frame delivery failed');
+      } finally {
+        flushing = false;
+        if (pending && !disposed) { pending = false; void flush(); }
+      }
+    };
+    screenFrameSession = sessionId;
+    const unsubscribe = deltaFrameStream.subscribe(() => { void flush(); });
+    void stopCompanionDeltaStream().then(async () => {
+      if (!allowed()) return;
+      await startCompanionDeltaStream(sessionId);
+      if (allowed()) await flush();
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unsubscribe();
+      if (screenFrameSession === sessionId) {
+        screenFrameSession = undefined;
         void stopCompanionDeltaStream();
       }
     };
@@ -2413,8 +2480,9 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     deltaFrameStream,
     subscribeCompanionVideo,
     subscribeScreenVideo,
+    subscribeScreenFrames,
     async refreshScreenVideo(sessionId: string): Promise<void> {
-      if (!canStreamScreen(sessionId) || !deltaFrameStream.isActive() || deltaFrameStream.isPaused()) return;
+      if ((!canStreamScreen(sessionId) && !canStreamScreenFrames(sessionId)) || !deltaFrameStream.isActive() || deltaFrameStream.isPaused()) return;
       await deltaFrameStream.update({ forceKeyframe: true });
     },
     ensureCompanionDeltaStream(sessionId: string): Promise<void> {
