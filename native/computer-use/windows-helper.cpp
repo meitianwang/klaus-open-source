@@ -1662,8 +1662,8 @@ static JsonObject DesktopState(const JsonObject& args) {
         if (inCrop && encoded.HasKey(L"width") && encoded.HasKey(L"height")) {
             const double encW = encoded.GetNamedNumber(L"width");
             const double encH = encoded.GetNamedNumber(L"height");
-            ptr.Insert(L"pixelX", N(std::llround(static_cast<double>(relX - appliedCrop.left) / static_cast<double>(cropW) * encW)));
-            ptr.Insert(L"pixelY", N(std::llround(static_cast<double>(relY - appliedCrop.top) / static_cast<double>(cropH) * encH)));
+            ptr.Insert(L"pixelX", N(static_cast<double>(std::llround(static_cast<double>(relX - appliedCrop.left) / static_cast<double>(cropW) * encW))));
+            ptr.Insert(L"pixelY", N(static_cast<double>(std::llround(static_cast<double>(relY - appliedCrop.top) / static_cast<double>(cropH) * encH))));
             ptr.Insert(L"composited", JsonValue::CreateBooleanValue(cursorComposited));
         } else {
             ptr.Insert(L"composited", JsonValue::CreateBooleanValue(false));
