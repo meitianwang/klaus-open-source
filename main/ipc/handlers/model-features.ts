@@ -100,20 +100,53 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   // cache keeps repeated reads off the engine round trips; writes validate
   // against fresh probes so a just-changed account is never misjudged.
   const PROBE_TTL_MS = 20_000
-  const probes = new Map<string, { at: number; promise: Promise<unknown> }>()
+  const probes = new Map<string, { at: number; promise: Promise<unknown>; settled?: boolean; value?: unknown }>()
+  const inFlight = new Map<string, Promise<unknown>>()
   const cachedProbe = <T>(key: string, read: () => Promise<T>): Promise<T> => {
     const hit = probes.get(key)
     if (hit && Date.now() - hit.at < PROBE_TTL_MS) return hit.promise as Promise<T>
-    const promise = read().catch((error: unknown) => { probes.delete(key); throw error })
-    probes.set(key, { at: Date.now(), promise })
+    const entry: { at: number; promise: Promise<unknown>; settled?: boolean; value?: unknown } = {
+      at: Date.now(),
+      promise: Promise.resolve(),
+    }
+    const promise = read().then(value => {
+      entry.settled = true
+      entry.value = value
+      return value
+    }, (error: unknown) => {
+      if (probes.get(key) === entry) probes.delete(key)
+      throw error
+    })
+    entry.promise = promise
+    probes.set(key, entry)
+    return promise
+  }
+  const peekProbe = <T>(key: string): T | undefined => {
+    const hit = probes.get(key)
+    if (!hit?.settled || Date.now() - hit.at >= PROBE_TTL_MS) return undefined
+    return hit.value as T
+  }
+  const coalesceInFlight = <T>(key: string, read: () => Promise<T>): Promise<T> => {
+    const active = inFlight.get(key)
+    if (active) return active as Promise<T>
+    const promise = read().finally(() => { if (inFlight.get(key) === promise) inFlight.delete(key) })
+    inFlight.set(key, promise)
     return promise
   }
   const cachedSignedIn = (source: string): Promise<boolean> => cachedProbe(`status:${source}`, () => signedIn(source))
   const cachedCapabilities = (source: string): Promise<ProviderCapabilities> => cachedProbe(`capabilities:${source}`, () => nativeCapabilities(source))
-  const catalog = (kind: MediaModelKind, fresh = false) => mediaModelCatalog(kind, features, fresh
+  const peekSignedIn = (source: string): boolean | undefined => peekProbe<boolean>(`status:${source}`)
+  const peekCapabilities = (source: string): ProviderCapabilities | undefined => peekProbe<ProviderCapabilities>(`capabilities:${source}`)
+  const coalescedModels = deps.models ? () => coalesceInFlight('models:list', () => deps.models!()) : undefined
+  const coalescedSourceStatus = deps.sourceStatus
+    ? (source: string) => coalesceInFlight(`sourceStatus:${source}`, () => deps.sourceStatus!(source))
+    : undefined
+  const catalog = (kind: MediaModelKind, fresh = false, localOnly = false) => mediaModelCatalog(kind, features, fresh
     ? { models: deps.models, sourceStatus: deps.sourceStatus, signedIn, capabilities: nativeCapabilities }
-    : { models: deps.models, sourceStatus: deps.sourceStatus, signedIn: cachedSignedIn, capabilities: cachedCapabilities })
-  const readSelection = async (kind: MediaModelKind): Promise<Json> => await catalog(kind) as unknown as Json;
+    : { models: coalescedModels, sourceStatus: coalescedSourceStatus, signedIn: cachedSignedIn, capabilities: cachedCapabilities, peekSignedIn, peekCapabilities },
+    localOnly ? { localOnly: true } : undefined)
+  const readSelection = async (kind: MediaModelKind, payload?: JsonObject): Promise<Json> =>
+    await catalog(kind, false, payload?.localOnly === true) as unknown as Json;
   const writeSelection = async (kind: MediaModelKind, payload: JsonObject): Promise<Json> => {
     const requested = string(payload.selection).trim();
     const choices = await catalog(kind, true);
@@ -164,13 +197,13 @@ export function registerModelFeatureHandlers(registry: ChannelRegistry, deps: {
   registry.register('settings:audio-gen:set', async ctx => {
     return writeMedia('audio', object(ctx.args[0]));
   }, 'settings');
-  registry.register('settings:image-selection:get', () => readSelection('image'), 'settings');
+  registry.register('settings:image-selection:get', ctx => readSelection('image', object(ctx.args[0])), 'settings');
   registry.register('settings:image-selection:set', ctx => writeSelection('image', object(ctx.args[0])), 'settings');
-  registry.register('settings:video-selection:get', () => readSelection('video'), 'settings');
+  registry.register('settings:video-selection:get', ctx => readSelection('video', object(ctx.args[0])), 'settings');
   registry.register('settings:video-selection:set', ctx => writeSelection('video', object(ctx.args[0])), 'settings');
-  registry.register('settings:audio-selection:get', () => readSelection('audio'), 'settings');
+  registry.register('settings:audio-selection:get', ctx => readSelection('audio', object(ctx.args[0])), 'settings');
   registry.register('settings:audio-selection:set', ctx => writeSelection('audio', object(ctx.args[0])), 'settings');
-  registry.register('settings:music-selection:get', () => readSelection('music'), 'settings');
+  registry.register('settings:music-selection:get', ctx => readSelection('music', object(ctx.args[0])), 'settings');
   registry.register('settings:music-selection:set', ctx => writeSelection('music', object(ctx.args[0])), 'settings');
   return features;
 }

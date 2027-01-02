@@ -528,6 +528,64 @@ export function registerFeatureSettingsTests(h: Harness, freshRoot: () => string
     registerCronSettingsHandlers(runtimeRegistry, { configRoot: root, onChanged: () => {}, runtime: { status: () => ({ running: [] }), runNow: id => ({ ok: false, error: 'missing task ' + id }) } });
     assertEqual(object(await invoke(runtimeRegistry, 'settings:cron:run:now', { id: 'absent' })).ok, false, 'runtime outcome propagated');
   });
+  h.test('fast local-only media catalog reads return saved image and speech picks without awaiting slow probes and coalesce concurrent Google checks', async () => {
+    const root = freshRoot(), registry = new ChannelRegistry();
+    const features = new ModelFeatureSettings(root);
+    features.setImageSelection({ selection: 'codex' });
+    features.setAudioSelection({ selection: 'minimax', model: 'speech-2.8-hd' });
+    let blockProbes = true;
+    let geminiReads = 0, capabilityReads = 0, sourceReads = 0;
+    registerModelFeatureHandlers(registry, {
+      configRoot: root,
+      features,
+      onSettingsChanged: () => {},
+      models: async () => [],
+      request: async method => {
+        if (method === 'workbuddy/capabilities') {
+          capabilityReads += 1;
+          if (blockProbes) return await new Promise(() => {});
+          return { audio: { available: true } };
+        }
+        return {};
+      },
+      sourceStatus: async source => {
+        sourceReads += 1;
+        if (source === 'gemini') {
+          geminiReads += 1;
+          if (blockProbes) return await new Promise(() => {});
+          await new Promise(resolve => setTimeout(resolve, 15));
+          return { loggedIn: true, apiBase: 'https://generativelanguage.googleapis.com' };
+        }
+        if (blockProbes) return await new Promise(() => {});
+        return { loggedIn: ['codex', 'minimax', 'workbuddy'].includes(source) };
+      },
+    });
+
+    const fastImage = object(await invoke(registry, 'settings:image-selection:get', { localOnly: true }));
+    const fastAudio = object(await invoke(registry, 'settings:audio-selection:get', { localOnly: true }));
+    assertEqual(sourceReads, 0, 'fast local-only catalog never awaits account status probes');
+    assertEqual(capabilityReads, 0, 'fast local-only catalog never awaits capability RPCs');
+    assertEqual(fastImage.selection, 'codex', 'saved image source returned immediately');
+    assertDeepEqual(fastImage.current, { source: 'codex', modelId: 'gpt-image-2.6-sunburst' }, 'saved image model returned immediately');
+    assertEqual(fastAudio.selection, 'minimax', 'saved speech source returned immediately');
+    assertDeepEqual(fastAudio.current, { source: 'minimax', modelId: 'speech-2.8-hd' }, 'saved speech model returned immediately');
+    assert((fastAudio.options as JsonObject[]).some(row => row.source === 'minimax' && row.modelId === 'speech-2.8-hd' && row.selectable === true), 'saved speech plan model is selectable on first paint');
+
+    blockProbes = false;
+    geminiReads = 0;
+    const [fullImage, fullAudio, fullMusic, fullVideo] = await Promise.all([
+      invoke(registry, 'settings:image-selection:get'),
+      invoke(registry, 'settings:audio-selection:get'),
+      invoke(registry, 'settings:music-selection:get'),
+      invoke(registry, 'settings:video-selection:get'),
+    ]);
+    assertEqual(geminiReads, 1, 'concurrent catalog reads across all four media cards coalesce standalone Gemini status checks');
+    assertEqual(object(object(fullImage).availability).codex, true, 'full background read populates Codex image readiness');
+    assertEqual(object(object(fullAudio).availability).minimax, true, 'full background read populates MiniMax speech readiness');
+    assertEqual(object(object(fullAudio).availability).workbuddy, true, 'full background read discovers WorkBuddy speech readiness');
+    assertEqual(object(object(fullMusic).availability).gemini, true, 'full background read populates Gemini music readiness');
+    assertEqual(object(object(fullVideo).availability).gemini, true, 'full background read populates Gemini video readiness');
+  });
   h.test('legacy keep-awake channels update the task preference and publish changes', async () => {
     const root = freshRoot(), registry = new ChannelRegistry(); let changed = 0;
     registerCronSettingsHandlers(registry, { configRoot: root, powerSettings: new PowerSaveSettings(root), onChanged: () => { changed++; } });

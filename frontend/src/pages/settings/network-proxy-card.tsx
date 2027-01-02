@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent 
 import {
   ALL_BUILTIN_MODEL_SOURCES,
   BUILTIN_PROXY_BYPASS_RULES,
+  DEFAULT_NETWORK_PROXY_CONFIG,
   DOMESTIC_MODEL_SOURCES,
   DUAL_SITE_MODEL_SOURCES,
   OVERSEAS_MODEL_SOURCES,
@@ -9,6 +10,7 @@ import {
   defaultUseProxyForSource,
   effectiveUseProxyForSource,
   normalizeBypassList,
+  normalizeNetworkProxyConfig,
   parsePastedProxyInput,
   type LocalProxyCandidate,
   type NetworkProxyConfig,
@@ -23,6 +25,7 @@ import { useT } from '../../i18n'
 import { SettingsPage } from './kv'
 import { modelSourceIconHtml, sourceLabel } from './model-shared'
 import { settingsErrorText } from './settings-error-text'
+import { onClearSettingsSnapshots, useSettingsSnapshot } from './settings-snapshot'
 import {
   currentUiLocale,
   evaluateNetworkProxyTest,
@@ -162,6 +165,126 @@ export function applyOptimisticProxyPatch(
   }
 }
 
+export interface NetworkProxyViewCache {
+  snapshot: NetworkProxySnapshot
+  customSummary: CustomModelSummary
+  hydratedFromHost: boolean
+}
+
+const NETWORK_PROXY_MIRROR_KEY = 'klaus_network_proxy_snapshot_v1'
+const EMPTY_CUSTOM_SUMMARY: CustomModelSummary = { total: 0, proxied: 0, direct: 0 }
+
+export function createDefaultNetworkProxySnapshot(): NetworkProxySnapshot {
+  const config = normalizeNetworkProxyConfig(DEFAULT_NETWORK_PROXY_CONFIG)
+  return {
+    ok: true,
+    config,
+    system: { detected: false, bypass: [], tunActive: false, tunInterfaces: [] },
+    protection: { failClosed: config.failClosed, armed: false, blocked: false },
+    connectedSources: {},
+    internationalSources: [],
+    systemPending: true,
+  }
+}
+
+function sanitizeNetworkProxySnapshot(value: unknown, fallbackSystemPending = false): NetworkProxySnapshot | null {
+  if (!value || typeof value !== 'object') return null
+  const raw = value as Partial<NetworkProxySnapshot>
+  if (!raw.config || typeof raw.config !== 'object') return null
+  const config = normalizeNetworkProxyConfig(raw.config)
+  const rawSystem = raw.system && typeof raw.system === 'object' ? raw.system : undefined
+  const system = {
+    detected: rawSystem?.detected === true,
+    ...(rawSystem?.pacEnabled === true ? { pacEnabled: true } : {}),
+    ...(typeof rawSystem?.unreachableProxyUrl === 'string' ? { unreachableProxyUrl: rawSystem.unreachableProxyUrl } : {}),
+    ...(rawSystem?.protocol === 'http' || rawSystem?.protocol === 'socks5' ? { protocol: rawSystem.protocol } : {}),
+    ...(typeof rawSystem?.host === 'string' ? { host: rawSystem.host } : {}),
+    ...(typeof rawSystem?.port === 'number' ? { port: rawSystem.port } : {}),
+    ...(typeof rawSystem?.proxyUrl === 'string' ? { proxyUrl: rawSystem.proxyUrl } : {}),
+    bypass: Array.isArray(rawSystem?.bypass) ? rawSystem.bypass.filter((entry): entry is string => typeof entry === 'string') : [],
+    tunActive: rawSystem?.tunActive === true,
+    tunInterfaces: Array.isArray(rawSystem?.tunInterfaces)
+      ? rawSystem.tunInterfaces.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+  }
+  const rawProtection = raw.protection && typeof raw.protection === 'object' ? raw.protection : undefined
+  const protection = {
+    failClosed: typeof rawProtection?.failClosed === 'boolean' ? rawProtection.failClosed : config.failClosed,
+    armed: rawProtection?.armed === true,
+    blocked: rawProtection?.blocked === true,
+    ...(rawProtection?.reason ? { reason: rawProtection.reason } : {}),
+    ...(typeof rawProtection?.unreachableProxyUrl === 'string'
+      ? { unreachableProxyUrl: rawProtection.unreachableProxyUrl }
+      : {}),
+  }
+  const connectedSources: Record<string, boolean> = {}
+  if (raw.connectedSources && typeof raw.connectedSources === 'object') {
+    for (const [key, flag] of Object.entries(raw.connectedSources)) {
+      if (typeof flag === 'boolean') connectedSources[key] = flag
+    }
+  }
+  const internationalSources = Array.isArray(raw.internationalSources)
+    ? raw.internationalSources.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  const systemPending = raw.systemPending === true || fallbackSystemPending
+  return {
+    ok: true,
+    config,
+    system,
+    protection,
+    connectedSources,
+    internationalSources,
+    ...(systemPending ? { systemPending: true } : {}),
+  }
+}
+
+function readInitialNetworkProxyViewCache(): NetworkProxyViewCache {
+  try {
+    const raw = window.localStorage?.getItem(NETWORK_PROXY_MIRROR_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { snapshot?: unknown; customSummary?: Partial<CustomModelSummary> }
+      const snapshot = sanitizeNetworkProxySnapshot(parsed?.snapshot)
+      if (snapshot) {
+        const cs = parsed?.customSummary
+        const customSummary: CustomModelSummary =
+          cs && typeof cs.total === 'number' && typeof cs.proxied === 'number' && typeof cs.direct === 'number'
+            ? { total: cs.total, proxied: cs.proxied, direct: cs.direct }
+            : EMPTY_CUSTOM_SUMMARY
+        return { snapshot, customSummary, hydratedFromHost: false }
+      }
+    }
+  } catch {
+    // Storage access errors are non-fatal; fall back to built-in defaults.
+  }
+  return {
+    snapshot: createDefaultNetworkProxySnapshot(),
+    customSummary: EMPTY_CUSTOM_SUMMARY,
+    hydratedFromHost: false,
+  }
+}
+
+function writePersistedNetworkProxyViewCache(snapshot: NetworkProxySnapshot, customSummary: CustomModelSummary): void {
+  const clean = sanitizeNetworkProxySnapshot(snapshot)
+  if (!clean) return
+  try {
+    window.localStorage?.setItem(
+      NETWORK_PROXY_MIRROR_KEY,
+      JSON.stringify({ snapshot: clean, customSummary }),
+    )
+  } catch {
+    // Storage quota or private context errors are non-fatal.
+  }
+}
+
+onClearSettingsSnapshots(prefix => {
+  if (!'network-proxy:view'.startsWith(prefix)) return
+  try {
+    window.localStorage?.removeItem(NETWORK_PROXY_MIRROR_KEY)
+  } catch {
+    // Ignore storage access failures in headless test environments.
+  }
+})
+
 export function NetworkProxySettingsTab() {
   const t = useT()
   return (
@@ -179,22 +302,27 @@ export function NetworkProxySection({
   standalone?: boolean
 } = {}) {
   const t = useT()
-  const [snapshot, setSnapshot] = useState<NetworkProxySnapshot | null>(null)
+  const [viewState, setViewState] = useSettingsSnapshot<NetworkProxyViewCache>(
+    'network-proxy:view',
+    readInitialNetworkProxyViewCache,
+  )
+  const snapshot = viewState.snapshot
+  const customSummary = viewState.customSummary
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
   const [actionError, setActionError] = useState('')
 
-  // Manual server draft fields
-  const [addressDraft, setAddressDraft] = useState('')
+  // Manual server draft fields initialized immediately from the cached or default config
+  const [addressDraft, setAddressDraft] = useState(() => formatAddressField(snapshot.config.host, snapshot.config.port))
   const [addressError, setAddressError] = useState('')
-  const [usernameDraft, setUsernameDraft] = useState('')
+  const [usernameDraft, setUsernameDraft] = useState(() => snapshot.config.username)
   const [passwordDraft, setPasswordDraft] = useState('')
   const [passwordTouched, setPasswordTouched] = useState(false)
-  const [bypassDraft, setBypassDraft] = useState('')
+  const [bypassDraft, setBypassDraft] = useState(() => snapshot.config.bypass.join('\n'))
 
   // Collapsible panels
-  const [authOpen, setAuthOpen] = useState(false)
-  const [bypassOpen, setBypassOpen] = useState(false)
+  const [authOpen, setAuthOpen] = useState(() => Boolean(snapshot.config.authEnabled || snapshot.config.hasPassword))
+  const [bypassOpen, setBypassOpen] = useState(() => snapshot.config.bypass.length > 0)
   const [sourcesExpanded, setSourcesExpanded] = useState(defaultSourcesExpanded)
   const [otherExpanded, setOtherExpanded] = useState(false)
 
@@ -205,9 +333,6 @@ export function NetworkProxySection({
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<NetworkProxyTestResult | null>(null)
 
-  // Custom models tally
-  const [customSummary, setCustomSummary] = useState<CustomModelSummary>({ total: 0, proxied: 0, direct: 0 })
-
   // Remember the last active non-direct mode within this session, and guard auto-scan so it runs once per transition
   const rememberedActiveModeRef = useRef<'system' | 'manual' | null>(null)
   const autoScanKeyRef = useRef<string>('')
@@ -215,8 +340,43 @@ export function NetworkProxySection({
   const mutationSeqRef = useRef(0)
   const pendingMutationsRef = useRef(0)
   const suppressExternalRefreshUntilRef = useRef(0)
+  const draftDirtyRef = useRef(false)
+  const viewStateRef = useRef(viewState)
+  viewStateRef.current = viewState
+  const mountedRef = useRef(true)
 
-  const syncDraftsFromConfig = useCallback((next: NetworkProxySnapshot) => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const updateSnapshot = useCallback(
+    (updater: NetworkProxySnapshot | ((prev: NetworkProxySnapshot) => NetworkProxySnapshot), markHydrated = false) => {
+      setViewState(prev => {
+        const nextSnapshot = typeof updater === 'function' ? updater(prev.snapshot) : updater
+        const hydratedFromHost = prev.hydratedFromHost || markHydrated
+        writePersistedNetworkProxyViewCache(nextSnapshot, prev.customSummary)
+        return { ...prev, snapshot: nextSnapshot, hydratedFromHost }
+      })
+    },
+    [setViewState],
+  )
+
+  const updateCustomSummary = useCallback(
+    (nextSummary: CustomModelSummary) => {
+      setViewState(prev => {
+        writePersistedNetworkProxyViewCache(prev.snapshot, nextSummary)
+        return { ...prev, customSummary: nextSummary }
+      })
+    },
+    [setViewState],
+  )
+
+  const syncDraftsFromConfig = useCallback((next: NetworkProxySnapshot, force = false) => {
+    if (!force && (draftDirtyRef.current || pendingMutationsRef.current > 0)) return
+    draftDirtyRef.current = false
     setAddressDraft(formatAddressField(next.config.host, next.config.port))
     setAddressError('')
     setUsernameDraft(next.config.username)
@@ -229,20 +389,73 @@ export function NetworkProxySection({
 
   const loadAll = useCallback(async () => {
     setLoadError('')
-    try {
-      const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
-      if (!api?.get) throw new Error(t('settings_section_load_failed'))
-      const [snap, models] = await Promise.all([
-        api.get() as Promise<NetworkProxySnapshot>,
-        (w().settingsApi?.models?.list?.() ?? w().klaus?.settings?.models?.list?.() ?? Promise.resolve([])).catch(() => []),
-      ])
-      setSnapshot(snap)
-      syncDraftsFromConfig(snap)
-      if (Array.isArray(models)) setCustomSummary(summarizeCustomModelsProxy(models))
-    } catch (reason: unknown) {
-      setLoadError(settingsErrorText('network-proxy-load', reason, 'settings_section_load_failed'))
+    const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
+    if (!api?.get) {
+      setLoadError(t('settings_section_load_failed'))
+      return
     }
-  }, [syncDraftsFromConfig, t])
+    const seqAtStart = mutationSeqRef.current
+    let fullSettled = false
+
+    const listFn = w().settingsApi?.models?.list ?? w().klaus?.settings?.models?.list
+    if (typeof listFn === 'function') {
+      void Promise.resolve(listFn())
+        .then((models: unknown) => {
+          if (mountedRef.current && Array.isArray(models)) {
+            updateCustomSummary(summarizeCustomModelsProxy(models))
+          }
+        })
+        .catch(() => {})
+    }
+
+    if (!viewStateRef.current.hydratedFromHost) {
+      void Promise.resolve(api.get({ localOnly: true }))
+        .then((fastRaw: unknown) => {
+          if (!mountedRef.current || fullSettled || seqAtStart !== mutationSeqRef.current) return
+          const fastSnap = sanitizeNetworkProxySnapshot(fastRaw)
+          if (!fastSnap) return
+          updateSnapshot(prev => {
+            // Preserve previously cached connection badges and system proxy hints while the
+            // unprobed fast snapshot only carries stored config and empty probe maps.
+            const keepPrevProbes = Boolean(fastSnap.systemPending && !prev.systemPending)
+            const hasPrevConnections = Object.keys(prev.connectedSources).length > 0
+            const hasFastConnections = Object.keys(fastSnap.connectedSources).length > 0
+            return {
+              ...fastSnap,
+              ...(keepPrevProbes
+                ? { system: prev.system, systemPending: undefined }
+                : {}),
+              ...(!hasFastConnections && hasPrevConnections
+                ? {
+                    connectedSources: prev.connectedSources,
+                    internationalSources: prev.internationalSources,
+                  }
+                : {}),
+            }
+          }, false)
+          syncDraftsFromConfig(fastSnap)
+        })
+        .catch(() => {
+          // The full snapshot request below owns retryable error reporting.
+        })
+    }
+
+    try {
+      const fullRaw = await api.get()
+      fullSettled = true
+      if (!mountedRef.current || seqAtStart !== mutationSeqRef.current) return
+      const fullSnap = sanitizeNetworkProxySnapshot(fullRaw)
+      if (!fullSnap) throw new Error(t('settings_section_load_failed'))
+      const resolvedSnap: NetworkProxySnapshot = { ...fullSnap, systemPending: undefined }
+      updateSnapshot(resolvedSnap, true)
+      syncDraftsFromConfig(resolvedSnap)
+    } catch (reason: unknown) {
+      fullSettled = true
+      if (mountedRef.current) {
+        setLoadError(settingsErrorText('network-proxy-load', reason, 'settings_section_load_failed'))
+      }
+    }
+  }, [syncDraftsFromConfig, t, updateCustomSummary, updateSnapshot])
 
   useEffect(() => {
     void loadAll()
@@ -254,7 +467,7 @@ export function NetworkProxySection({
       const listFn = w().settingsApi?.models?.list ?? w().klaus?.settings?.models?.list
       if (typeof listFn !== 'function') return
       void listFn().then((models: unknown) => {
-        if (active && Array.isArray(models)) setCustomSummary(summarizeCustomModelsProxy(models))
+        if (active && Array.isArray(models)) updateCustomSummary(summarizeCustomModelsProxy(models))
       }).catch(() => {})
     }
     const refreshProxy = (event?: Event) => {
@@ -267,10 +480,12 @@ export function NetworkProxySection({
       const getFn = w().klaus?.settings?.networkProxy?.get ?? w().settingsApi?.networkProxy?.get
       if (typeof getFn !== 'function') return
       const seqAtStart = mutationSeqRef.current
-      void getFn().then((snap: NetworkProxySnapshot) => {
-        if (!active || !snap?.config || seqAtStart !== mutationSeqRef.current) return
-        setSnapshot(snap)
-        if (isExternalProxyBroadcast) syncDraftsFromConfig(snap)
+      void getFn().then((rawSnap: NetworkProxySnapshot) => {
+        const snap = sanitizeNetworkProxySnapshot(rawSnap)
+        if (!active || !snap || seqAtStart !== mutationSeqRef.current) return
+        const resolvedSnap: NetworkProxySnapshot = { ...snap, systemPending: undefined }
+        updateSnapshot(resolvedSnap, true)
+        if (isExternalProxyBroadcast) syncDraftsFromConfig(resolvedSnap, true)
       }).catch(() => {})
     }
     window.addEventListener('klaus:models-changed', refreshModels)
@@ -282,7 +497,7 @@ export function NetworkProxySection({
       window.removeEventListener('klaus:auth-mode-changed', refreshProxy)
       window.removeEventListener('klaus:network-proxy-changed', refreshProxy)
     }
-  }, [syncDraftsFromConfig])
+  }, [syncDraftsFromConfig, updateCustomSummary, updateSnapshot])
 
   const applyPatch = useCallback(async (patch: NetworkProxyUpdatePatch): Promise<NetworkProxySnapshot | null> => {
     const api = w().klaus?.settings?.networkProxy ?? w().settingsApi?.networkProxy
@@ -290,23 +505,24 @@ export function NetworkProxySection({
     const seq = ++mutationSeqRef.current
     pendingMutationsRef.current += 1
     let previousSnapshot: NetworkProxySnapshot | null = null
-    setSnapshot(prev => {
+    updateSnapshot(prev => {
       previousSnapshot = prev
-      return prev ? applyOptimisticProxyPatch(prev, patch) : prev
+      return applyOptimisticProxyPatch(prev, patch)
     })
     setSaving(true)
     setActionError('')
     try {
-      const updated = (await api.set(patch)) as NetworkProxySnapshot
+      const updatedRaw = await api.set(patch)
+      const updated = sanitizeNetworkProxySnapshot(updatedRaw) ?? (updatedRaw as NetworkProxySnapshot)
       suppressExternalRefreshUntilRef.current = Date.now() + 250
-      if (seq === mutationSeqRef.current) {
-        setSnapshot(updated)
+      if (seq === mutationSeqRef.current && updated?.config) {
+        updateSnapshot({ ...updated, systemPending: undefined }, true)
       }
       window.dispatchEvent(new Event('klaus:network-proxy-changed'))
       return updated
     } catch (reason: unknown) {
       if (seq === mutationSeqRef.current && previousSnapshot) {
-        setSnapshot(previousSnapshot)
+        updateSnapshot(previousSnapshot)
       }
       const msg = settingsErrorText('network-proxy-save', reason, 'settings_failed')
       setActionError(msg)
@@ -316,7 +532,7 @@ export function NetworkProxySection({
       pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1)
       setSaving(pendingMutationsRef.current > 0)
     }
-  }, [])
+  }, [updateSnapshot])
 
   useEffect(() => {
     const mode = snapshot?.config.mode
@@ -342,7 +558,7 @@ export function NetworkProxySection({
   }, [])
 
   useEffect(() => {
-    if (!snapshot) return
+    if (snapshot.systemPending) return
     const { config: curCfg, system: curSys } = snapshot
     if (curCfg.mode === 'system' && !curSys.detected) {
       const key = `${curCfg.mode}:${curSys.detected ? '1' : '0'}`
@@ -356,41 +572,20 @@ export function NetworkProxySection({
   }, [snapshot, scanLocalPorts])
 
   const internationalSet = useMemo(
-    () => new Set<string>(snapshot?.internationalSources ?? []),
-    [snapshot?.internationalSources],
+    () => new Set<string>(snapshot.internationalSources ?? []),
+    [snapshot.internationalSources],
   )
   const connectedSet = useMemo(
     () =>
       new Set<string>(
-        Object.entries(snapshot?.connectedSources ?? {})
+        Object.entries(snapshot.connectedSources ?? {})
           .filter(([, ok]) => ok === true)
           .map(([source]) => source),
       ),
-    [snapshot?.connectedSources],
+    [snapshot.connectedSources],
   )
 
   const connectionTitle = standalone ? t('network_proxy_connection_section') : t('network_proxy_section_title')
-
-  if (!snapshot) {
-    if (loadError) {
-      return (
-        <div className="settings-section">
-          <div className="settings-section-title">{connectionTitle}</div>
-          <div className={proxyStyles.card} role="alert">
-            <div className={proxyStyles.row}>
-              <div className={proxyStyles['row-copy']}>
-                <div className={proxyStyles['row-desc']}>{loadError}</div>
-              </div>
-              <button type="button" className={proxyStyles['action-btn']} onClick={() => { void loadAll() }}>
-                {t('auth_status_retry')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )
-    }
-    return null
-  }
 
   const { config, system } = snapshot
   const hasPassword = config.hasPassword
@@ -408,11 +603,12 @@ export function NetworkProxySection({
     const trimmed = rawValue.trim()
     if (!trimmed) {
       setAddressError('')
-      await applyPatch({
+      const cleared = await applyPatch({
         ...(protocolOverride ? { protocol: protocolOverride } : {}),
         host: '127.0.0.1',
         port: null,
       })
+      if (cleared) draftDirtyRef.current = false
       return
     }
     const parsed = parsePastedProxyInput(trimmed)
@@ -440,7 +636,8 @@ export function NetworkProxySection({
         setPasswordTouched(false)
       }
     }
-    await applyPatch(patch)
+    const saved = await applyPatch(patch)
+    if (saved) draftDirtyRef.current = false
   }
 
   const handleAddressPaste = (event: ClipboardEvent<HTMLInputElement>) => {
@@ -501,12 +698,12 @@ export function NetworkProxySection({
     setActionError('')
     try {
       const reply = await api.detectSystem()
-      const fresh = await api.get?.()
-      if (fresh) setSnapshot(fresh)
+      const fresh = sanitizeNetworkProxySnapshot(await api.get?.())
+      if (fresh) updateSnapshot({ ...fresh, systemPending: undefined }, true)
       window.dispatchEvent(new Event('klaus:network-proxy-changed'))
       const nextSystem = reply?.system
       if (nextSystem && !fresh) {
-        setSnapshot(prev => (prev ? { ...prev, system: nextSystem } : prev))
+        updateSnapshot(prev => ({ ...prev, system: nextSystem, systemPending: undefined }), true)
         if (!nextSystem.detected) {
           await scanLocalPorts()
         }
@@ -569,6 +766,7 @@ export function NetworkProxySection({
     }
     const updated = await applyPatch(patch)
     if (updated) {
+      draftDirtyRef.current = false
       setPasswordDraft('')
       setPasswordTouched(false)
     }
@@ -577,6 +775,7 @@ export function NetworkProxySection({
   const handleClearPassword = async () => {
     const updated = await applyPatch({ authEnabled: false, username: '', clearPassword: true })
     if (updated) {
+      draftDirtyRef.current = false
       setUsernameDraft('')
       setPasswordDraft('')
       setPasswordTouched(false)
@@ -586,7 +785,8 @@ export function NetworkProxySection({
   const handleCommitBypass = async () => {
     const nextList = normalizeBypassList(bypassDraft)
     setBypassDraft(nextList.join('\n'))
-    await applyPatch({ bypass: nextList })
+    const updated = await applyPatch({ bypass: nextList })
+    if (updated) draftDirtyRef.current = false
   }
 
   const toggleSourceProxy = (source: string) => {
@@ -605,7 +805,9 @@ export function NetworkProxySection({
   }
 
   const isEnabled = config.mode !== 'direct'
+  const systemPending = Boolean(snapshot.systemPending && !system.detected && !system.tunActive)
   const showEmptySystemHint =
+    !systemPending &&
     config.mode === 'system' &&
     !system.detected &&
     !scanningLocal &&
@@ -614,6 +816,18 @@ export function NetworkProxySection({
 
   return (
     <div className={proxyStyles['section-stack']} id="klaus-network-proxy-root">
+      {loadError && (
+        <div className={proxyStyles.card} role="alert" data-proxy-load-error>
+          <div className={proxyStyles.row}>
+            <div className={proxyStyles['row-copy']}>
+              <div className={proxyStyles['row-desc']}>{loadError}</div>
+            </div>
+            <button type="button" className={proxyStyles['action-btn']} onClick={() => { void loadAll() }}>
+              {t('auth_status_retry')}
+            </button>
+          </div>
+        </div>
+      )}
       <div className="settings-section">
         <div className="settings-section-title">{connectionTitle}</div>
         <div className={proxyStyles.card}>
@@ -718,7 +932,36 @@ export function NetworkProxySection({
                 </div>
               )}
 
-              {config.mode === 'system' && !system.detected && !system.tunActive && !snapshot.protection?.blocked && (
+              {config.mode === 'system' && systemPending && !snapshot.protection?.blocked && (
+                <div className={proxyStyles['status-line']} data-proxy-system-detecting>
+                  <div className={proxyStyles['status-indicator']}>
+                    <span className={proxyStyles.dot} />
+                    <span>{t('network_proxy_detecting')}</span>
+                  </div>
+                  <div className={proxyStyles['row-actions']}>
+                    <button
+                      type="button"
+                      data-proxy-redetect-btn
+                      className={proxyStyles['ghost-btn']}
+                      aria-busy="true"
+                      disabled
+                    >
+                      <AsyncButtonContent busy busyLabel={t('network_proxy_detecting')}>
+                        {t('network_proxy_redetect')}
+                      </AsyncButtonContent>
+                    </button>
+                    <button
+                      type="button"
+                      data-proxy-use-custom
+                      className={proxyStyles['ghost-btn']}
+                      onClick={switchToManualAndFocus}
+                    >
+                      {t('network_proxy_custom_link')}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {config.mode === 'system' && !systemPending && !system.detected && !system.tunActive && !snapshot.protection?.blocked && (
                 <>
                   <div className={proxyStyles['status-line']} data-proxy-system-missing>
                     <div className={proxyStyles['status-indicator']}>
@@ -822,6 +1065,7 @@ export function NetworkProxySection({
                       placeholder="127.0.0.1:7890"
                       value={addressDraft}
                       onChange={e => {
+                        draftDirtyRef.current = true
                         setAddressDraft(e.target.value)
                         if (addressError) setAddressError('')
                       }}
@@ -991,7 +1235,10 @@ export function NetworkProxySection({
                           autoComplete="off"
                           className={proxyStyles['text-input']}
                           value={usernameDraft}
-                          onChange={e => setUsernameDraft(e.target.value)}
+                          onChange={e => {
+                            draftDirtyRef.current = true
+                            setUsernameDraft(e.target.value)
+                          }}
                           onBlur={() => {
                             if (usernameDraft.trim() !== config.username) {
                               void handleSaveAuth()
@@ -1013,6 +1260,7 @@ export function NetworkProxySection({
                           placeholder={hasPassword ? t('network_proxy_auth_password_saved') : t('network_proxy_auth_password_placeholder')}
                           value={passwordDraft}
                           onChange={e => {
+                            draftDirtyRef.current = true
                             setPasswordDraft(e.target.value)
                             setPasswordTouched(true)
                           }}
@@ -1053,7 +1301,10 @@ export function NetworkProxySection({
                       className={proxyStyles['bypass-textarea']}
                       placeholder="*.internal.example.com, 100.64.0.0/10"
                       value={bypassDraft}
-                      onChange={e => setBypassDraft(e.target.value)}
+                      onChange={e => {
+                        draftDirtyRef.current = true
+                        setBypassDraft(e.target.value)
+                      }}
                       onBlur={() => { void handleCommitBypass() }}
                     />
                   </div>

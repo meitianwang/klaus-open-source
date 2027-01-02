@@ -9,12 +9,15 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
   sourceStatus?: (source: string) => Promise<unknown>;
   signedIn(source: string): Promise<boolean>;
   capabilities(source: string): Promise<ProviderCapabilities>;
-}): Promise<EffectiveMediaModelCatalog & { availability: Record<string, boolean>; config?: unknown }> {
+  peekSignedIn?: (source: string) => boolean | undefined;
+  peekCapabilities?: (source: string) => ProviderCapabilities | undefined;
+}, options?: { localOnly?: boolean }): Promise<EffectiveMediaModelCatalog & { availability: Record<string, boolean>; config?: unknown }> {
+  const localOnly = options?.localOnly === true;
   const stored = object(kind === 'image' ? features.getImageSelection() : kind === 'video' ? features.getVideoSelection() : kind === 'audio' ? features.getAudioSelection() : features.getMusicSelection());
   const selection = string(stored.selection);
   const sources = kind === 'image' ? IMAGE_SELECTION_SOURCES : kind === 'video' ? VIDEO_SELECTION_SOURCES : kind === 'audio' ? AUDIO_SELECTION_SOURCES : MUSIC_SELECTION_SOURCES;
   const availability: Record<string, boolean> = {};
-  const options: EffectiveMediaModelOption[] = [];
+  const optionsList: EffectiveMediaModelOption[] = [];
   const currentBySource: Record<string, EffectiveMediaModelCatalog['current']> = {};
   const appendGoogle = async () => {
     let entries: unknown[] | undefined;
@@ -22,6 +25,20 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
     for (const source of GOOGLE_MEDIA_SOURCES) {
       const config = object(features.getMedia(kind, { source }));
       const modelId = configuredMediaModel(kind, source, config);
+      const models: readonly string[] = GOOGLE_MEDIA_MODELS[kind][source];
+      if (localOnly) {
+        const known = source === 'gemini' && (!config.credentialId || isGeminiSourceMediaCredential(source, config.credentialId))
+          ? deps.peekSignedIn?.('gemini')
+          : undefined;
+        const ready = known === true;
+        availability[source] = models.includes(modelId) && ready;
+        currentBySource[source] = { source, modelId };
+        for (const id of models) {
+          optionsList.push({ source, modelId: id, available: ready, ...(known !== undefined ? { connected: known } : {}), selectable: true });
+        }
+        if (!models.includes(modelId)) optionsList.push({ source, modelId, available: false, ...(known !== undefined ? { connected: false } : {}), selectable: false });
+        continue;
+      }
       const usesStandaloneGemini = source === 'gemini' && (!config.credentialId || isGeminiSourceMediaCredential(source, config.credentialId));
       if (usesStandaloneGemini) {
         if (!geminiState) {
@@ -44,14 +61,13 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
           && entries?.some(row => object(row).provider === source && object(row).id === config.credentialId
             && supportsGoogleMediaEndpoint(source, id, object(row).baseUrl)));
       };
-      const models: readonly string[] = GOOGLE_MEDIA_MODELS[kind][source];
       availability[source] = models.includes(modelId) && connected(modelId);
       currentBySource[source] = { source, modelId };
       for (const id of models) {
         const ready = connected(id);
-        options.push({ source, modelId: id, available: ready, connected: ready, selectable: true });
+        optionsList.push({ source, modelId: id, available: ready, connected: ready, selectable: true });
       }
-      if (!models.includes(modelId)) options.push({ source, modelId, available: false, connected: false, selectable: false });
+      if (!models.includes(modelId)) optionsList.push({ source, modelId, available: false, connected: false, selectable: false });
     }
   };
   let current = { source: selection, modelId: '' };
@@ -59,31 +75,37 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
     const registry = kind === 'image' ? SUBSCRIPTION_MEDIA_MODELS.image : kind === 'video' ? SUBSCRIPTION_MEDIA_MODELS.video : SUBSCRIPTION_MEDIA_MODELS.music;
     const registeredSources = Object.keys(registry);
     const rows = await Promise.all(['none', ...registeredSources].map(async source => {
-      const connected = source === 'none' || await deps.signedIn(source);
+      const known = source === 'none' ? true : localOnly ? deps.peekSignedIn?.(source) : await deps.signedIn(source);
       const models: readonly string[] = source === 'none' ? [''] : (registry as Record<string, readonly string[]>)[source]!;
       const saved = source === 'none' || !mediaPreferenceFields(kind, source) ? models[0]! : string(object(features.getMedia(kind, { source })).model) || models[0]!;
-      return { source, connected, models, saved };
+      return { source, known, models, saved };
     }));
-    for (const { source, connected, models, saved } of rows) {
-      availability[source] = connected;
+    for (const { source, known, models, saved } of rows) {
+      const ready = known === true;
+      availability[source] = ready;
       currentBySource[source] = { source, modelId: saved };
-      for (const modelId of models) options.push({ source, modelId, available: connected, selectable: true, connected });
-      if (!models.some(model => model === saved)) options.push({ source, modelId: saved, available: false, selectable: false, connected });
+      for (const modelId of models) {
+        optionsList.push({ source, modelId, available: ready, selectable: true, ...(known !== undefined ? { connected: known } : {}) });
+      }
+      if (!models.some(model => model === saved)) {
+        optionsList.push({ source, modelId: saved, available: false, selectable: false, ...(known !== undefined ? { connected: known } : {}) });
+      }
     }
     await appendGoogle();
     current = currentBySource[selection] ?? { source: selection, modelId: '' };
-    return { ok: true, selection, current, currentBySource, options, availability };
+    return { ok: true, selection, current, currentBySource, options: optionsList, availability };
   }
   // Each source probe is independent. Keep the source order for the returned
   // catalog, but do not make the page wait for one account/status request before
   // starting the next one.
   const rows = await Promise.all(sources.filter(source => !isGoogleMediaSource(source)).map(async source => {
     const config = object(features.getMedia(kind, { source }));
-    const connected = source === 'none' || await deps.signedIn(source);
+    const known = source === 'none' ? true : localOnly ? deps.peekSignedIn?.(source) : await deps.signedIn(source);
+    const connected = known === true;
     const native = source === 'workbuddy' || source === 'qwenwork' || source === 'antigravity' || source === 'trae';
-    let capabilities = providerCapabilities({});
+    let capabilities = native && localOnly ? (deps.peekCapabilities?.(source) ?? providerCapabilities({})) : providerCapabilities({});
     // Public local metadata keeps function-level choices stable before sign-in.
-    if (native && (source === 'qwenwork' || connected || source === selection)) {
+    if (!localOnly && native && (source === 'qwenwork' || connected || source === selection)) {
       try { capabilities = await deps.capabilities(source); } catch { /* Retain the saved identity when metadata cannot be read. */ }
     }
     const capability = capabilities[kind];
@@ -103,21 +125,24 @@ export async function mediaModelCatalog(kind: MediaModelKind, features: ModelFea
         // they stay selectable and save their model before the account
         // connects, while `available` still reports readiness.
         append(modelId, planModels.map(id => ({ id, label: id })), available);
-        for (const option of sourceOptions) if (option.source === source) { option.selectable = true; option.connected = connected; }
+        for (const option of sourceOptions) if (option.source === source) {
+          option.selectable = true;
+          if (known !== undefined) option.connected = known;
+        }
       }
-      else sourceOptions.push({ source, modelId, available, connected });
+      else sourceOptions.push({ source, modelId, available, ...(known !== undefined ? { connected: known } : {}) });
     }
     return { source, available, modelId, options: sourceOptions };
   }));
   for (const row of rows) {
     availability[row.source] = row.available;
     currentBySource[row.source] = { source: row.source, modelId: row.modelId };
-    options.push(...row.options);
+    optionsList.push(...row.options);
     if (row.source === selection) current = { source: row.source, modelId: row.modelId };
   }
   await appendGoogle();
   current = currentBySource[selection] ?? current;
-  if (!options.some(option => option.source === current.source && option.modelId === current.modelId)) options.push({ ...current, available: false });
+  if (!optionsList.some(option => option.source === current.source && option.modelId === current.modelId)) optionsList.push({ ...current, available: false });
   currentBySource[current.source] = current;
-  return { ok: true, selection, current, currentBySource, options, availability, ...(!isGoogleMediaSource(selection) && stored.config ? { config: stored.config as JsonObject } : {}) };
+  return { ok: true, selection, current, currentBySource, options: optionsList, availability, ...(!isGoogleMediaSource(selection) && stored.config ? { config: stored.config as JsonObject } : {}) };
 }

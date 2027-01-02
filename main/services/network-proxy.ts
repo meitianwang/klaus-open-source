@@ -164,7 +164,10 @@ export class NetworkProxyService {
   private cachedPassword: string | undefined;
   private cachedConfig: NetworkProxyConfig = normalizeNetworkProxyConfig(undefined);
   private cachedSystem: SystemProxyDetection = { detected: false, bypass: [], tunActive: false, tunInterfaces: [] };
+  private cachedConnectedSources: Record<string, boolean> = {};
   private cachedInternationalSources = new Set<string>();
+  private systemHydrated = false;
+  private inFlightSourceInspect?: Promise<{ connectedSources: Record<string, boolean>; internationalSources: string[] }>;
   private activeAppProxyCredentials: { host: string; port: number; username: string; password: string } | null = null;
   private appLoginBound = false;
   private readonly loginAttemptCounts = new Map<string, number>();
@@ -239,30 +242,39 @@ export class NetworkProxyService {
     connectedSources: Record<string, boolean>;
     internationalSources: string[];
   }> {
-    const connectedSources: Record<string, boolean> = {};
-    const international: string[] = [];
-    if (!this.deps.sourceStatus) {
-      for (const source of ALL_BUILTIN_MODEL_SOURCES) connectedSources[source] = false;
-      return { connectedSources, internationalSources: international };
-    }
-    const dualSiteSet = new Set<string>(DUAL_SITE_MODEL_SOURCES);
-    await Promise.all(
-      ALL_BUILTIN_MODEL_SOURCES.map(async source => {
-        try {
-          const status = object(await this.deps.sourceStatus!(source));
-          const signedIn = isSignedInStatus(status);
-          connectedSources[source] = signedIn;
-          if (signedIn && dualSiteSet.has(source) && isInternationalStatus(source, status)) {
-            international.push(source);
+    if (this.inFlightSourceInspect) return this.inFlightSourceInspect;
+    const run = (async () => {
+      const connectedSources: Record<string, boolean> = {};
+      const international: string[] = [];
+      if (!this.deps.sourceStatus) {
+        for (const source of ALL_BUILTIN_MODEL_SOURCES) connectedSources[source] = false;
+        this.cachedConnectedSources = { ...connectedSources };
+        return { connectedSources, internationalSources: international };
+      }
+      const dualSiteSet = new Set<string>(DUAL_SITE_MODEL_SOURCES);
+      await Promise.all(
+        ALL_BUILTIN_MODEL_SOURCES.map(async source => {
+          try {
+            const status = object(await this.deps.sourceStatus!(source));
+            const signedIn = isSignedInStatus(status);
+            connectedSources[source] = signedIn;
+            if (signedIn && dualSiteSet.has(source) && isInternationalStatus(source, status)) {
+              international.push(source);
+            }
+          } catch {
+            connectedSources[source] = false;
           }
-        } catch {
-          connectedSources[source] = false;
-        }
-      }),
-    );
-    international.sort();
-    this.cachedInternationalSources = new Set(international);
-    return { connectedSources, internationalSources: international };
+        }),
+      );
+      international.sort();
+      this.cachedConnectedSources = { ...connectedSources };
+      this.cachedInternationalSources = new Set(international);
+      return { connectedSources, internationalSources: international };
+    })().finally(() => {
+      if (this.inFlightSourceInspect === run) this.inFlightSourceInspect = undefined;
+    });
+    this.inFlightSourceInspect = run;
+    return run;
   }
 
   resolveEffectiveEndpoint(
@@ -391,6 +403,7 @@ export class NetworkProxyService {
       this.ignoredUnreachableProxyUrl = undefined;
     }
     this.cachedSystem = system;
+    this.systemHydrated = true;
   }
 
   private effectiveUnreachableSystemProxyUrl(): string | undefined {
@@ -728,7 +741,19 @@ export class NetworkProxyService {
     await this.pushEngineRuntime(config, system, sourceState.internationalSources, options);
   }
 
-  async getSnapshot(): Promise<NetworkProxySnapshot> {
+  async getSnapshot(options?: { localOnly?: boolean }): Promise<NetworkProxySnapshot> {
+    if (options?.localOnly === true) {
+      const { config } = await this.readConfigFromEngine();
+      return {
+        ok: true,
+        config,
+        system: this.cachedSystem,
+        protection: this.getProtectionStatus(),
+        connectedSources: { ...this.cachedConnectedSources },
+        internationalSources: [...this.cachedInternationalSources].sort(),
+        ...(this.systemHydrated ? {} : { systemPending: true }),
+      };
+    }
     const [system, { config }, sourceState] = await Promise.all([
       this.readSystemProxy(),
       this.readConfigFromEngine(),

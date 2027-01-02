@@ -1251,14 +1251,16 @@ expose('klaus', {
     // custom endpoint) runs generate_image for every chat. `availability`
     // says which choices are usable right now (signed in / configured).
     imageSelection: {
-      get: () => call('settings:image-selection:get'),
+      get: (options?: { localOnly?: boolean }) =>
+        options?.localOnly ? call('settings:image-selection:get', { localOnly: true }) : call('settings:image-selection:get'),
       set: (selection: string, model?: string) => call('settings:image-selection:set', { selection, ...(model === undefined ? {} : { model }) }),
     },
     // The global video backend, mirroring the image one: which video route runs
     // generate_video for every chat, independent of the conversation's language
     // source. `availability` says which choices are usable right now.
     videoSelection: {
-      get: () => call('settings:video-selection:get'),
+      get: (options?: { localOnly?: boolean }) =>
+        options?.localOnly ? call('settings:video-selection:get', { localOnly: true }) : call('settings:video-selection:get'),
       set: (selection: string, model?: string) => call('settings:video-selection:set', { selection, ...(model === undefined ? {} : { model }) }),
     },
     // Which model-subscription search sources are usable right now: the web
@@ -1270,7 +1272,8 @@ expose('klaus', {
       get: (): Promise<{ ok: boolean; availability: Record<string, boolean> }> => call('settings:web-fetch-sources:get'),
     },
     networkProxy: {
-      get: (): Promise<NetworkProxySnapshot> => call('settings:network-proxy:get', {}),
+      get: (options?: { localOnly?: boolean }): Promise<NetworkProxySnapshot> =>
+        call('settings:network-proxy:get', options?.localOnly ? { localOnly: true } : {}),
       set: (patch: NetworkProxyUpdatePatch): Promise<NetworkProxySnapshot> => call('settings:network-proxy:set', patch),
       detectSystem: (): Promise<{ ok: true; system: SystemProxyDetection }> => call('settings:network-proxy:detect-system', {}),
       scanLocal: (): Promise<{ ok: true; candidates: LocalProxyCandidate[] }> => call('settings:network-proxy:scan-local', {}),
@@ -1287,7 +1290,8 @@ expose('klaus', {
     // chat, independent of the conversation's language source. `availability`
     // says which choices are usable right now.
     audioSelection: {
-      get: () => call('settings:audio-selection:get'),
+      get: (options?: { localOnly?: boolean }) =>
+        options?.localOnly ? call('settings:audio-selection:get', { localOnly: true }) : call('settings:audio-selection:get'),
       set: (selection: string, model?: string) => call('settings:audio-selection:set', { selection, ...(model === undefined ? {} : { model }) }),
     },
     // The custom audio endpoint configuration: base URL, API key and model for the
@@ -1299,7 +1303,8 @@ expose('klaus', {
         call('settings:audio-gen:set', config),
     },
     musicSelection: {
-      get: () => call('settings:music-selection:get'),
+      get: (options?: { localOnly?: boolean }) =>
+        options?.localOnly ? call('settings:music-selection:get', { localOnly: true }) : call('settings:music-selection:get'),
       set: (selection: string, model?: string) => call('settings:music-selection:set', { selection, ...(model === undefined ? {} : { model }) }),
     },
     musicGen: {

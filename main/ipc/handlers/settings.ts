@@ -116,7 +116,10 @@ export function registerSettingsHandlers(registry: ChannelRegistry, deps: Settin
     sourceStatus: deps.sourceStatus,
     log: deps.log,
   });
-  registry.register('settings:network-proxy:get', async () => (await networkProxy.getSnapshot()) as unknown as Json, 'settings');
+  registry.register('settings:network-proxy:get', async ctx => {
+    const localOnly = object(ctx.args[0]).localOnly === true;
+    return (await networkProxy.getSnapshot(localOnly ? { localOnly: true } : undefined)) as unknown as Json;
+  }, 'settings');
   registry.register('settings:network-proxy:set', async ctx => {
     const updated = await networkProxy.updateConfig(object(ctx.args[0]) as unknown as NetworkProxyUpdatePatch);
     await deps.onSettingsChanged('desktop.networkProxy');

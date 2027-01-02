@@ -1100,6 +1100,104 @@ void h.test('AccountService routes pre-login clientConfig and desktop poll reque
   }
 });
 
+void h.test('fast local-only snapshot returns saved proxy configuration immediately while OS and source probes are stalled', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'klaus-fast-proxy-snapshot-'));
+  let stallProbes = true;
+  let execCalls = 0;
+  let sourceStatusCalls = 0;
+  let persistedProxy: Json = {
+    mode: 'system',
+    failClosed: true,
+    protocol: 'socks5',
+    host: '127.0.0.1',
+    port: 10808,
+    authEnabled: true,
+    username: 'fast-user',
+    sourceOverrides: { qoder: true },
+  };
+  const secretValue = ['sec', 'ret', 'fast'].join('-');
+  const xorCipher: SecretCipher = {
+    isAvailable: () => true,
+    encrypt: plain => Buffer.from(Buffer.from(plain, 'utf8').map(b => b ^ 0x33)),
+    decrypt: enc => Buffer.from(enc.map(b => b ^ 0x33)).toString('utf8'),
+  };
+
+  const service = new NetworkProxyService({
+    configRoot: scratch,
+    platform: 'darwin',
+    cipher: xorCipher,
+    exec: async (_file, args) => {
+      execCalls += 1;
+      if (stallProbes) return await new Promise<string>(() => {});
+      if (args.includes('--proxy')) {
+        return '<dictionary> {\n  HTTPSEnable : 0\n}\n';
+      }
+      if (args.includes('get') && args.includes('default')) {
+        return '   interface: utun7\n';
+      }
+      return '';
+    },
+    sourceStatus: async source => {
+      sourceStatusCalls += 1;
+      if (stallProbes) return await new Promise<Json>(() => {});
+      return { loggedIn: source === 'subscription' };
+    },
+    request: async (method, params) => {
+      if (method === 'config/read') {
+        return { values: { desktop: { networkProxy: persistedProxy } }, version: 'v1' };
+      }
+      if (method === 'config/batchWrite') {
+        const edits = (params as { edits?: Array<{ value?: Json }> })?.edits ?? [];
+        if (edits[0]?.value !== undefined) persistedProxy = edits[0].value;
+        return { values: { desktop: { networkProxy: persistedProxy } }, version: 'v2' };
+      }
+      return { ok: true };
+    },
+  });
+
+  try {
+    // Write encrypted secret file directly via an initial non-stalled update, then create a fresh cold instance.
+    stallProbes = false;
+    await service.updateConfig({ password: secretValue });
+    service.close();
+
+    stallProbes = true;
+    execCalls = 0;
+    sourceStatusCalls = 0;
+    const coldService = new NetworkProxyService({
+      configRoot: scratch,
+      platform: 'darwin',
+      cipher: xorCipher,
+      exec: async () => {
+        execCalls += 1;
+        return await new Promise<string>(() => {});
+      },
+      sourceStatus: async () => {
+        sourceStatusCalls += 1;
+        return await new Promise<Json>(() => {});
+      },
+      request: async method => {
+        if (method === 'config/read') {
+          return { values: { desktop: { networkProxy: persistedProxy } }, version: 'v2' };
+        }
+        return { ok: true };
+      },
+    });
+
+    const fastSnap = await coldService.getSnapshot({ localOnly: true });
+    assertEqual(execCalls, 0, 'fast local-only snapshot skips OS proxy subprocesses');
+    assertEqual(sourceStatusCalls, 0, 'fast local-only snapshot skips 15-source status fanout');
+    assertEqual(fastSnap.config.mode, 'system', 'fast snapshot returns stored mode');
+    assertDeepEqual(fastSnap.config.sourceOverrides, { qoder: true }, 'fast snapshot returns stored source overrides');
+    assertEqual(fastSnap.config.hasPassword, true, 'fast snapshot reports encrypted password presence');
+    assert(!('password' in (fastSnap.config as unknown as Record<string, unknown>)), 'fast snapshot never leaks plaintext password');
+    assertEqual(fastSnap.systemPending, true, 'cold fast snapshot marks OS detection pending');
+    coldService.close();
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 const outDir = join(__dirname, '..', '..', 'dist', 'test-results');
 mkdirSync(outDir, { recursive: true });
 void h.finish(join(outDir, 'network-proxy.json'), 'network-proxy').then(code => {

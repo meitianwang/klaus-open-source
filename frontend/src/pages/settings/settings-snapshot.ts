@@ -3,14 +3,18 @@ import { useCallback, useEffect, useRef, useSyncExternalStore, type Dispatch, ty
 interface Snapshot<T> { value: T; revision: number; generation: object }
 const snapshots = new Map<string, Snapshot<unknown>>()
 const listeners = new Map<string, Set<() => void>>()
+const clearHooks = new Set<(prefix: string) => void>()
 
-function readSnapshot<T>(key: string, initialValue: T): Snapshot<T> {
-  if (!snapshots.has(key)) snapshots.set(key, { value: initialValue, revision: 0, generation: {} })
+function readSnapshot<T>(key: string, initialValue: T | (() => T)): Snapshot<T> {
+  if (!snapshots.has(key)) {
+    const resolved = typeof initialValue === 'function' ? (initialValue as () => T)() : initialValue
+    snapshots.set(key, { value: resolved, revision: 0, generation: {} })
+  }
   return snapshots.get(key) as Snapshot<T>
 }
 
 /** Retain view data across tab mounts while subscriptions follow mounted views. */
-export function useSettingsSnapshot<T>(key: string, initialValue: T): [
+export function useSettingsSnapshot<T>(key: string, initialValue: T | (() => T)): [
   T, Dispatch<SetStateAction<T>>, () => (value: SetStateAction<T>) => boolean,
 ] {
   const subscribe = useCallback((listener: () => void) => {
@@ -58,8 +62,14 @@ export function useSettingsSnapshot<T>(key: string, initialValue: T): [
   return [snapshot.value, update, beginRead]
 }
 
+export function onClearSettingsSnapshots(hook: (prefix: string) => void): () => void {
+  clearHooks.add(hook)
+  return () => { clearHooks.delete(hook) }
+}
+
 /** Account boundaries invalidate cached identity data and restart active reads. */
 export function clearSettingsSnapshots(prefix: string): void {
+  for (const hook of [...clearHooks]) hook(prefix)
   for (const key of [...snapshots.keys()]) {
     if (!key.startsWith(prefix)) continue
     snapshots.delete(key)

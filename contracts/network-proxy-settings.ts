@@ -199,6 +199,8 @@ export interface NetworkProxySnapshot {
   system: SystemProxyDetection;
   connectedSources: Record<string, boolean>;
   internationalSources: string[];
+  /** Set on fast local-only reads before the first OS proxy/TUN check finishes. */
+  systemPending?: boolean;
 }
 
 export const DEFAULT_NETWORK_PROXY_CONFIG: NetworkProxyConfig = {
