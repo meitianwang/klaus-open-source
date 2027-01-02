@@ -27,6 +27,7 @@ const PRIMARY_RAIL_TOOLTIP_IDS = [
   'btn-cron',
   'btn-memory',
   'btn-friends',
+  'btn-rail-screen-companion',
   'sidebar-user-usage',
   'btn-rail-settings',
   'sidebar-user-settings',
@@ -95,6 +96,11 @@ describe('sidebar tooltip policy', () => {
     }
     expect(sideRailMarkup.match(/data-klaus-tooltips="on"/g)?.length).toBe(RAIL_TOOLTIP_IDS.length)
     expect(primaryRailMarkup.match(/data-klaus-tooltips="on"/g)?.length).toBe(PRIMARY_RAIL_TOOLTIP_IDS.length)
+    const primaryRailTopMarkup = section('<div class="primary-rail-top">', '<div class="primary-rail-bottom">')
+    expect(primaryRailTopMarkup.indexOf('id="btn-friends"')).toBeGreaterThan(0)
+    expect(primaryRailTopMarkup.indexOf('id="btn-rail-screen-companion"')).toBeGreaterThan(
+      primaryRailTopMarkup.indexOf('id="btn-friends"'),
+    )
     expect(sideRailMarkup.indexOf('id="monitor-panel-toggle"')).toBeLessThan(sideRailMarkup.indexOf('id="side-task-new"'))
     expect(INDEX_HTML).toContain('id="sidebar-toggle" data-i18n-aria-label="toggle_sidebar" aria-label="Toggle sidebar"')
     expect(INDEX_HTML).toContain('id="artifacts-panel-toggle" class="artifacts-toggle-btn" data-i18n-aria-label="artifacts_toggle" aria-label="Toggle artifacts panel"')

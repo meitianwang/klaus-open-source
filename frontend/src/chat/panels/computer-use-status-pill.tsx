@@ -112,8 +112,6 @@ export function mountComputerUseStatusPill(bridge?: ControlStatusBridge): () => 
     button.dataset.cuStatusPill = phase
     const label = describePhase(phase, snapshot?.appName)
     button.setAttribute('aria-label', label)
-    delete button.dataset.klausTip
-    button.removeAttribute('title')
     if (
       typeof window !== 'undefined'
       && typeof window.dispatchEvent === 'function'
@@ -168,7 +166,7 @@ export function mountComputerUseStatusPill(bridge?: ControlStatusBridge): () => 
     ;(ensureFloatingRoot(document) ?? document.body).appendChild(menu)
     positionFloatingElement(button, menu, {
       placement: 'right',
-      align: 'end',
+      align: 'start',
       offset: 8,
       margin: 8,
     })
