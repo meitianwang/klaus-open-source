@@ -338,7 +338,8 @@ void (async () => {
       // 934 adds the main renderer's screen-companion:voice-telemetry transport.
       // 938 adds the four owner Bot Proactive Watch transports (`bots:proactive-watch-suggest-topics`,
       // `bots:proactive-watch-run-now`, `bots:proactive-watch-stop`, and `bots:proactive-watch-mute`) in CONTROL_EXCLUSIONS.
-      assert.equal(channels.size, 938);
+      // 939 adds `settings:computer-use:list-voices` on the `computerUse` control surface (`listVoices`).
+      assert.equal(channels.size, 939);
       const companionChannels = [...channels].filter(channel => channel.startsWith('desktop-pet:'));
       assert.equal(companionChannels.length, 58);
       for (const channel of companionChannels) {
@@ -1049,6 +1050,7 @@ void (async () => {
         keepActiveOnHide: true,
         companionModelSpeed: 'fast',
         companionVoiceSpeed: 1.24,
+        companionVoiceName: ' Tingting ',
         realtimeVoice: ' marin ',
         companionCursorStyle: 'cua',
         companionFocusLock: true,
@@ -1069,6 +1071,7 @@ void (async () => {
         keepActiveOnHide: true,
         companionModelSpeed: 'fast',
         companionVoiceSpeed: 1.25,
+        companionVoiceName: 'Tingting',
         realtimeVoice: 'marin',
         companionCursorStyle: 'cua',
         companionFocusLock: true,
@@ -1089,6 +1092,8 @@ void (async () => {
         { companionModelSpeed: 'turbo' },
         { companionVoiceSpeed: 0.5 },
         { companionVoiceSpeed: 2.0 },
+        { companionVoiceName: '   ' },
+        { companionVoiceName: '-o /tmp/bad' },
         { realtimeVoice: '   ' },
         { companionCursorStyle: 'neon' },
         { softYieldPointerMs: 8000 },

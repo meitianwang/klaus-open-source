@@ -12,6 +12,9 @@ import { MANAGED_COMPUTER_USE_UNREADABLE, type ManagedPolicySnapshot } from './m
 import { COMPUTER_USE_TELEMETRY_EVENTS, type ComputerUseTelemetrySink } from './telemetry';
 import type { QuotaGuardPolicySnapshot } from './quota-guard';
 import { evaluatePrivacyProtection } from './privacy-guard';
+import { sanitizeCompanionVoiceName } from './local-voices';
+
+export { sanitizeCompanionVoiceName };
 
 const ENABLED = 'computer_use.enabled';
 const ALLOWED = 'computer_use.allowed_apps';
@@ -52,6 +55,7 @@ const COMPANION_DISPLAY_ID = 'computer_use.companion_display_id';
 const COMPANION_CAPTURE_QUALITY = 'computer_use.companion_capture_quality';
 const COMPANION_WAVEFORM_PRESET = 'computer_use.companion_waveform_preset';
 const COMPANION_VOICE_SPEED = 'computer_use.companion_voice_speed';
+const COMPANION_VOICE_NAME = 'computer_use.companion_voice_name';
 const COMPANION_NOTES_ALWAYS_ON_TOP = 'computer_use.companion_notes_always_on_top';
 const COMPANION_ONBOARDING_COMPLETED = 'computer_use.companion_onboarding_completed';
 const COMPANION_ALLOW_MODEL_SEE_UI = 'computer_use.companion_allow_model_see_ui';
@@ -163,6 +167,8 @@ export interface ComputerUseSettings {
   companionWaveformPreset: CompanionWaveformPresetSetting;
   /** Spoken response cadence multiplier (0.8..1.5, default 1.0). */
   companionVoiceSpeed: number;
+  /** Local system speech synthesis voice name (`""` follows system default). */
+  companionVoiceName: string;
   /** Pin the standalone Screen Companion notes window always on top (default true). */
   companionNotesAlwaysOnTop: boolean;
   /** Whether the 4-step interactive Screen Companion onboarding practice has been completed. */
@@ -638,6 +644,7 @@ export class ComputerUsePolicyService {
         const parsed = Number(read(db, COMPANION_VOICE_SPEED));
         return Number.isFinite(parsed) ? Math.max(0.8, Math.min(1.5, Math.round(parsed * 20) / 20)) : 1.0;
       })(),
+      companionVoiceName: sanitizeCompanionVoiceName(read(db, COMPANION_VOICE_NAME)),
       companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
       companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
       companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
@@ -771,6 +778,7 @@ export class ComputerUsePolicyService {
           const parsed = Number(read(db, COMPANION_VOICE_SPEED));
           return Number.isFinite(parsed) ? Math.max(0.8, Math.min(1.5, Math.round(parsed * 20) / 20)) : 1.0;
         })(),
+        companionVoiceName: sanitizeCompanionVoiceName(read(db, COMPANION_VOICE_NAME)),
         companionNotesAlwaysOnTop: readBoolFlag(db, COMPANION_NOTES_ALWAYS_ON_TOP, true),
         companionOnboardingCompleted: readBoolFlag(db, COMPANION_ONBOARDING_COMPLETED, false),
         companionAllowModelSeeUi: readBoolFlag(db, COMPANION_ALLOW_MODEL_SEE_UI, false),
@@ -1120,6 +1128,9 @@ export class ComputerUsePolicyService {
         }
         if (typeof value.companionVoiceSpeed === 'number' && Number.isFinite(value.companionVoiceSpeed)) {
           write(db, COMPANION_VOICE_SPEED, String(Math.max(0.8, Math.min(1.5, Math.round(value.companionVoiceSpeed * 20) / 20))));
+        }
+        if (typeof value.companionVoiceName === 'string') {
+          write(db, COMPANION_VOICE_NAME, sanitizeCompanionVoiceName(value.companionVoiceName));
         }
         if (typeof value.companionNotesAlwaysOnTop === 'boolean') write(db, COMPANION_NOTES_ALWAYS_ON_TOP, value.companionNotesAlwaysOnTop ? '1' : '0');
         if (typeof value.companionOnboardingCompleted === 'boolean') write(db, COMPANION_ONBOARDING_COMPLETED, value.companionOnboardingCompleted ? '1' : '0');

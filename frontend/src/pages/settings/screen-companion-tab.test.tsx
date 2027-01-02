@@ -766,4 +766,108 @@ describe('Minimal 6-item Screen Companion settings & streamlined Computer Use ta
     cuHost.remove()
     ;(domWindow as any).settingsVisible = false
   })
+
+  test('shows Read-aloud voice dropdown only when Voice replies is enabled, populates async local voices, commits optimistically, and rolls back on save failure', async () => {
+    const savedPatches: Array<Record<string, unknown>> = []
+    let failNext = false
+    const state: Record<string, unknown> = {
+      enabled: true,
+      managedDisabled: false,
+      companionEnabled: true,
+      companionVoiceReply: false,
+      companionVoiceName: '',
+      companionDefaultInput: 'voice',
+      companionAutoVoice: true,
+      keepActiveOnHide: true,
+    }
+    ;(domWindow as any).currentLang = 'zh'
+    ;(domWindow as any).klaus = { platform: 'darwin' }
+    ;(domWindow as any).settingsApi = {
+      computerUse: {
+        get: async () => ({ ...state }),
+        listVoices: async () => ({
+          supported: true,
+          voices: [
+            { name: 'Tingting', locale: 'zh_CN' },
+            { name: 'Eddy (中文（中国大陆）)', locale: 'zh_CN' },
+            { name: 'Samantha', locale: 'en_US' },
+          ],
+        }),
+        setWorkspaceOptions: async (patch: Record<string, unknown>) => {
+          savedPatches.push(patch)
+          if (failNext) {
+            failNext = false
+            throw new Error('Voice preference write failed')
+          }
+          Object.assign(state, patch)
+          return { ok: true, settings: { ...state } }
+        },
+        shortcutConflicts: async () => ({ states: [], borrowed: [] }),
+      },
+    }
+
+    const host = domWindow.document.createElement('div')
+    domWindow.document.body.appendChild(host)
+    const root = createRoot(host as unknown as Element)
+    flushSync(() => { root.render(<ScreenCompanionSettingsTab />) })
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    // Hidden while companionVoiceReply is false
+    expect(host.querySelector('[data-companion-voice-name-row]')).toBeNull()
+    expect(host.querySelector('#screen-companion-voice-name')).toBeNull()
+
+    // Turn on Voice replies -> Read-aloud voice row appears immediately with system default
+    const voiceReplySwitch = host.querySelector('#screen-companion-voice-reply') as unknown as HTMLButtonElement
+    flushSync(() => { voiceReplySwitch.click() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const voiceRow = host.querySelector('[data-companion-voice-name-row]')
+    expect(voiceRow).not.toBeNull()
+    expect(host.querySelector('#screen-companion-voice-name-title')?.textContent).toBe('朗读音色')
+    const trigger = host.querySelector('#screen-companion-voice-name') as unknown as HTMLButtonElement
+    expect(trigger).not.toBeNull()
+    expect(trigger.textContent).toContain('跟随系统默认')
+
+    // Keep zero tooltip/native-select invariants even when voice row is expanded
+    expect(host.querySelector('[title]')).toBeNull()
+    expect(host.querySelector('[data-klaus-tip]')).toBeNull()
+    expect(host.querySelector('select')).toBeNull()
+    expect(voiceRow?.querySelectorAll('p').length).toBe(1)
+
+    // Open dropdown and select Tingting
+    flushSync(() => { trigger.click() })
+    const options = Array.from(
+      domWindow.document.querySelectorAll('.kls-select-item'),
+    ) as unknown as HTMLButtonElement[]
+    expect(options.map(btn => btn.textContent)).toEqual([
+      '跟随系统默认',
+      'Tingting (zh-CN)',
+      'Eddy (中文（中国大陆）)',
+      'Samantha (en-US)',
+    ])
+    const tingtingOption = options.find(btn => btn.getAttribute('data-value') === 'Tingting')!
+    flushSync(() => { tingtingOption.click() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(savedPatches).toContainEqual({ companionVoiceName: 'Tingting' })
+    expect(trigger.textContent).toContain('Tingting (zh-CN)')
+
+    // Save failure rolls back optimistic voice selection to previous committed value
+    failNext = true
+    flushSync(() => { trigger.click() })
+    const samanthaOption = Array.from(
+      domWindow.document.querySelectorAll('.kls-select-item'),
+    ).find(btn => btn.getAttribute('data-value') === 'Samantha') as unknown as HTMLButtonElement
+    flushSync(() => { samanthaOption.click() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    expect(trigger.textContent).toContain('Tingting (zh-CN)')
+    expect(domWindow.document.getElementById('settings-toast-viewport')?.textContent ?? '').toContain(
+      'Voice preference write failed',
+    )
+
+    root.unmount()
+    host.remove()
+    domWindow.document.getElementById('settings-toast-viewport')?.remove()
+  })
 })

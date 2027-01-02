@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { DropdownSelect, type DropdownSelectItem } from '../../components/DropdownSelect'
 import { useT } from '../../i18n'
 import { showToast } from '../../app/ui-shared'
 import { acceleratorFromKeyboardEvent } from '../../app/keybindings/capture'
@@ -13,6 +14,7 @@ import {
   type CompanionDefaultInput,
   type CompanionPermissionKey,
   type ComputerUseWorkspaceOptionsPatch,
+  type LocalSpeechVoiceOption,
   type ShortcutConflictRow,
 } from '../../types/klaus-api'
 import { SettingsPage } from './kv'
@@ -31,9 +33,17 @@ interface MinimalCompanionSettings {
   companionEnabled: boolean
   managedDisabled: boolean
   companionVoiceReply: boolean
+  companionVoiceName: string
   companionDefaultInput: CompanionDefaultInput
   companionAutoVoice: boolean
   keepActiveOnHide: boolean
+}
+
+function formatLocalVoiceOptionLabel(voice: LocalSpeechVoiceOption): string {
+  const name = voice.name.trim()
+  const locale = voice.locale.trim().replace(/_/g, '-')
+  if (!locale || name.includes('(') || name.includes('（')) return name
+  return `${name} (${locale})`
 }
 
 function normalizeDefaultInput(value: unknown): CompanionDefaultInput {
@@ -60,6 +70,7 @@ function parseMinimalCompanionSettings(raw: unknown): MinimalCompanionSettings {
     companionEnabled: typeof value.companionEnabled === 'boolean' ? value.companionEnabled : fallbackCompanion,
     managedDisabled,
     companionVoiceReply: value.companionVoiceReply === true,
+    companionVoiceName: typeof value.companionVoiceName === 'string' ? value.companionVoiceName.trim() : '',
     companionDefaultInput: normalizeDefaultInput(value.companionDefaultInput),
     companionAutoVoice: typeof value.companionAutoVoice === 'boolean' ? value.companionAutoVoice : true,
     keepActiveOnHide: typeof value.keepActiveOnHide === 'boolean' ? value.keepActiveOnHide : true,
@@ -88,6 +99,8 @@ export function ScreenCompanionSettingsTab() {
   const [companionEnabled, setCompanionEnabled] = useState(true)
   const [managedDisabled, setManagedDisabled] = useState(false)
   const [companionVoiceReply, setCompanionVoiceReply] = useState(false)
+  const [companionVoiceName, setCompanionVoiceName] = useState('')
+  const [localVoices, setLocalVoices] = useState<LocalSpeechVoiceOption[]>([])
   const [companionDefaultInput, setCompanionDefaultInput] = useState<CompanionDefaultInput>('voice')
   const [companionAutoVoice, setCompanionAutoVoice] = useState(true)
   const [keepActiveOnHide, setKeepActiveOnHide] = useState(true)
@@ -106,6 +119,7 @@ export function ScreenCompanionSettingsTab() {
     companionEnabled: true,
     managedDisabled: false,
     companionVoiceReply: false,
+    companionVoiceName: '',
     companionDefaultInput: 'voice',
     companionAutoVoice: true,
     keepActiveOnHide: true,
@@ -116,6 +130,7 @@ export function ScreenCompanionSettingsTab() {
     if (patch.companionEnabled !== undefined) setCompanionEnabled(patch.companionEnabled)
     if (patch.managedDisabled !== undefined) setManagedDisabled(patch.managedDisabled)
     if (patch.companionVoiceReply !== undefined) setCompanionVoiceReply(patch.companionVoiceReply)
+    if (patch.companionVoiceName !== undefined) setCompanionVoiceName(patch.companionVoiceName)
     if (patch.companionDefaultInput !== undefined) setCompanionDefaultInput(patch.companionDefaultInput)
     if (patch.companionAutoVoice !== undefined) setCompanionAutoVoice(patch.companionAutoVoice)
     if (patch.keepActiveOnHide !== undefined) setKeepActiveOnHide(patch.keepActiveOnHide)
@@ -126,6 +141,7 @@ export function ScreenCompanionSettingsTab() {
     setCompanionEnabled(next.companionEnabled)
     setManagedDisabled(next.managedDisabled)
     setCompanionVoiceReply(next.companionVoiceReply)
+    setCompanionVoiceName(next.companionVoiceName)
     setCompanionDefaultInput(next.companionDefaultInput)
     setCompanionAutoVoice(next.companionAutoVoice)
     setKeepActiveOnHide(next.keepActiveOnHide)
@@ -181,6 +197,29 @@ export function ScreenCompanionSettingsTab() {
     }
   }, [])
 
+  const loadVoices = useCallback(async () => {
+    const client = getComputerUseSettingsApi()
+    if (!client || typeof client.listVoices !== 'function') return
+    try {
+      const res = await client.listVoices()
+      if (!alive.current) return
+      if (Array.isArray(res?.voices)) {
+        const cleaned = res.voices
+          .filter(
+            (item): item is LocalSpeechVoiceOption =>
+              Boolean(item && typeof item.name === 'string' && item.name.trim()),
+          )
+          .map(item => ({
+            name: item.name.trim(),
+            locale: typeof item.locale === 'string' ? item.locale.trim() : '',
+          }))
+        setLocalVoices(cleaned)
+      }
+    } catch {
+      /* best effort: keep system default option available */
+    }
+  }, [])
+
   const silentRefreshSettings = useCallback(async () => {
     if (!alive.current || pendingSavesRef.current > 0) return
     const client = getComputerUseSettingsApi()
@@ -209,12 +248,12 @@ export function ScreenCompanionSettingsTab() {
       if (alive.current && revision.current === start) {
         applySettings(next)
         setLoaded(true)
-        void Promise.all([checkSystemPermissions(), loadShortcuts()])
+        void Promise.all([checkSystemPermissions(), loadShortcuts(), loadVoices()])
       }
     } catch {
       if (alive.current) setError(true)
     }
-  }, [applySettings, checkSystemPermissions, loadShortcuts])
+  }, [applySettings, checkSystemPermissions, loadShortcuts, loadVoices])
 
   useEffect(() => {
     alive.current = true
@@ -432,6 +471,22 @@ export function ScreenCompanionSettingsTab() {
     .map(key => t(permissionLabelKey(key)))
     .join(isZh ? '、' : ', ')
 
+  const systemDefaultVoiceLabel = t('screen_companion_voice_name_system_default')
+  const voiceOptions = useMemo<DropdownSelectItem[]>(() => {
+    const items: DropdownSelectItem[] = [{ value: '', label: systemDefaultVoiceLabel }]
+    const seen = new Set<string>([''])
+    if (companionVoiceName && !localVoices.some(v => v.name === companionVoiceName)) {
+      items.push({ value: companionVoiceName, label: companionVoiceName })
+      seen.add(companionVoiceName)
+    }
+    for (const voice of localVoices) {
+      if (seen.has(voice.name)) continue
+      seen.add(voice.name)
+      items.push({ value: voice.name, label: formatLocalVoiceOptionLabel(voice) })
+    }
+    return items
+  }, [companionVoiceName, localVoices, systemDefaultVoiceLabel])
+
   return (
     <SettingsPage
       title={t('screen_companion_title')}
@@ -510,6 +565,29 @@ export function ScreenCompanionSettingsTab() {
             <span className={styles.switchThumb} aria-hidden="true" />
           </button>
         </div>
+
+        {companionVoiceReply && (
+          <div className={`${styles.row} ${styles.divider}`} data-companion-voice-name-row="true">
+            <p id="screen-companion-voice-name-title" className={styles.rowTitle}>
+              {t('screen_companion_voice_name_title')}
+            </p>
+            <div className={styles.rowActions}>
+              <DropdownSelect
+                id="screen-companion-voice-name-select"
+                triggerId="screen-companion-voice-name"
+                triggerStyle={{ minWidth: '188px' }}
+                align="end"
+                ariaLabelledBy="screen-companion-voice-name-title"
+                value={companionVoiceName}
+                items={voiceOptions}
+                disabled={!loaded || error}
+                onChange={nextVoice => {
+                  void commitWorkspacePatch({ companionVoiceName: nextVoice })
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         <div className={`${styles.row} ${styles.divider}`} data-top-level-control="auto-voice">
           <p id="screen-companion-auto-voice-title" className={styles.rowTitle}>

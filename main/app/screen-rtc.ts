@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { VoicePeer, type VoiceChannel } from './native-companion-voice';
 import { ScreenCommands, type InputBoundary } from './screen-commands';
 import { screenPeerEvent, reconnectDelayMs } from './screen-peer';
 import {
   DEFAULT_SCREEN_RTC_SAY_BASE_WPM,
+  LocalSaySpeechReader,
   ScreenMicrophoneActivityTracker,
+  buildSayArgs,
   isScreenContextRevisionStale,
   normalizeCompanionVoiceSpeed,
   sayRateWpmForVoiceSpeed,
@@ -19,6 +20,8 @@ import { VoiceReview } from './screen-voice-review';
 
 export {
   DEFAULT_SCREEN_RTC_SAY_BASE_WPM,
+  LocalSaySpeechReader,
+  buildSayArgs,
   normalizeCompanionVoiceSpeed,
   sayRateWpmForVoiceSpeed,
 };
@@ -587,13 +590,22 @@ export class ScreenRtc implements ScreenRealtimeSession {
     input?: ReturnType<ScreenCall['resumableInput']>;
     timer?: NodeJS.Timeout;
   };
-  private reader?: ChildProcess;
+  private readonly speechReader: LocalSaySpeechReader;
   private generation = 0;
   private wantsMicrophone = false;
   private submission = 0;
-  speaker = false;
-  voiceSpeed = 1.0;
-  constructor(private readonly deps: Dependencies) {}
+  constructor(private readonly deps: Dependencies) {
+    this.speechReader = new LocalSaySpeechReader({
+      spawnSay: deps.spawnSay,
+      isVoiceUnavailable: deps.isVoiceUnavailable,
+    });
+  }
+  get speaker(): boolean { return this.speechReader.speaker; }
+  set speaker(value: boolean) { this.speechReader.setSpeaker(value); }
+  get voiceSpeed(): number { return this.speechReader.voiceSpeed; }
+  set voiceSpeed(value: number) { this.speechReader.setVoiceSpeed(value); }
+  get voiceName(): string { return this.speechReader.voiceName; }
+  set voiceName(value: string) { this.speechReader.setVoiceName(value); }
   get busy(): boolean { return !!this.call || !!this.recovery; }
   get active(): boolean { return !!this.call?.activation || !!this.recovery; }
 
@@ -638,23 +650,20 @@ export class ScreenRtc implements ScreenRealtimeSession {
   }
 
   setSpeaker(value: boolean): void {
-    this.speaker = value;
-    if (!value) this.reader?.kill();
+    this.speechReader.setSpeaker(value);
   }
 
   setVoiceSpeed(speed: number): void {
-    this.voiceSpeed = normalizeCompanionVoiceSpeed(speed);
+    this.speechReader.setVoiceSpeed(speed);
+  }
+
+  setVoiceName(voiceName: string): void {
+    this.speechReader.setVoiceName(voiceName);
   }
 
   speakText(text: string): void {
-    if (!this.speaker || !text || this.call?.review.pending()) return;
-    this.reader?.kill();
-    const rateWpm = sayRateWpmForVoiceSpeed(this.voiceSpeed);
-    const spawnFn = this.deps.spawnSay ?? spawn;
-    const reader = this.reader = spawnFn('/usr/bin/say', ['-r', String(rateWpm)], { stdio: ['pipe', 'ignore', 'ignore'] });
-    reader.on('error', () => this.setSpeaker(false));
-    reader.stdin?.on('error', () => {});
-    reader.stdin?.end(text);
+    if (!text || this.call?.review.pending()) return;
+    this.speechReader.speak(text);
   }
 
   private create(id: string, reserve: boolean): ScreenCall {
@@ -682,7 +691,7 @@ export class ScreenRtc implements ScreenRealtimeSession {
     this.recovery = state;
     this.call = undefined;
     ++this.generation;
-    this.reader?.kill();
+    this.speechReader.stopReading();
     call.close();
     this.deps.onInterrupted?.(state.id);
     const schedule = () => {
@@ -814,7 +823,7 @@ export class ScreenRtc implements ScreenRealtimeSession {
 
   async submit(id: string, text: string, signal: AbortSignal, submissionId: string = randomUUID()): Promise<void> {
     signal.throwIfAborted();
-    this.reader?.kill();
+    this.speechReader.stopReading();
     if (Buffer.byteLength(text, 'utf8') > 8192) throw new Error('Screen input too long');
     if (this.recovery || (this.call?.submitted && !this.wantsMicrophone)) this.stop();
     const submission = ++this.submission;
@@ -830,7 +839,7 @@ export class ScreenRtc implements ScreenRealtimeSession {
   }
 
   interrupt(): void {
-    this.reader?.kill();
+    this.speechReader.stopReading();
     this.call?.interruptBargeIn();
   }
 
@@ -904,7 +913,7 @@ export class ScreenRtc implements ScreenRealtimeSession {
   stop(failed = false): void {
     ++this.generation;
     this.wantsMicrophone = false;
-    this.reader?.kill();
+    this.speechReader.stopReading();
     const call = this.call;
     this.call = undefined;
     const recovery = this.recovery;

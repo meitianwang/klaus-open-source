@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import {
+  CompanionFallbackSpeechCoordinator,
+  applyCompanionVoiceSettingsToTargets,
+} from '../main/app/companion-voice-sync';
 import { NativeCompanionVoice, NATIVE_VOICE_OWNER } from '../main/app/native-companion-voice';
+import { ScreenRtc } from '../main/app/screen-rtc';
 import { performance } from 'node:perf_hooks';
 import { DesktopPetRealtime, registerCompanionRealtimeHandlers } from '../main/pets/realtime';
 import { resolveSameSourceRealtimeProvider } from '../main/pets/realtime-source';
 import { shouldCaptureCompanionFirstFrame } from '../main/services/computer-use/connector';
+import {
+  listLocalSpeechVoices,
+  parseSayVoiceListOutput,
+  sanitizeCompanionVoiceName,
+} from '../main/services/computer-use/local-voices';
 import { ChannelRegistry } from '../main/ipc/registry';
 import type { Json } from '../main/ipc/contract';
 
@@ -679,7 +690,300 @@ async function run(): Promise<void> {
     assert.deepEqual(events, ['connecting', 'inactive']);
   }
   await native.close();
-  console.log('screen-companion-realtime: 13 passed, 0 failed, 0 info');
+
+  // 14. Async local speech voice enumeration, command/flag injection sanitization,
+  //     ScreenRtc -v forwarding, unavailable voice fallback, zero-reconnect live voice switch,
+  //     Tier 2 fallback speech reader, and Tier 1 NativeCompanionVoice live cloud voice reconnect.
+  assert.equal(sanitizeCompanionVoiceName(''), '');
+  assert.equal(sanitizeCompanionVoiceName('  default '), '');
+  assert.equal(sanitizeCompanionVoiceName(' Tingting '), 'Tingting');
+  assert.equal(sanitizeCompanionVoiceName('Eddy (中文（中国大陆）)'), 'Eddy (中文（中国大陆）)');
+  assert.equal(sanitizeCompanionVoiceName('-o /tmp/evil.aiff'), '');
+  assert.equal(sanitizeCompanionVoiceName('--input-file=/etc/passwd'), '');
+  assert.equal(sanitizeCompanionVoiceName('Tingting\n-o'), '');
+  assert.equal(sanitizeCompanionVoiceName('Tingting; id'), '');
+  assert.equal(sanitizeCompanionVoiceName('../Tingting'), '');
+
+  const nonMacVoices = await listLocalSpeechVoices({
+    platform: 'win32',
+    execSay: async () => {
+      throw new Error('should not execute say on non-macOS');
+    },
+  });
+  assert.deepEqual(nonMacVoices, { supported: false, voices: [] });
+
+  const sampleSayList = [
+    'Samantha            en_US    # Hello! My name is Samantha.',
+    'Kyoko               ja_JP    # こんにちは、私の名前はKyokoです。',
+    'Tingting            zh_CN    # 你好！我叫婷婷。',
+    'Eddy (中文（中国大陆）)     zh_CN    # 你好！我叫Eddy。',
+    '-malicious          en_US    # should be dropped',
+  ].join('\n');
+  const parsedSay = parseSayVoiceListOutput(sampleSayList);
+  assert.equal(parsedSay.allVoiceNames.has('Kyoko'), true);
+  assert.equal(parsedSay.allVoiceNames.has('-malicious'), false);
+  const macVoices = await listLocalSpeechVoices({
+    platform: 'darwin',
+    execSay: async (file, args) => {
+      assert.equal(file, '/usr/bin/say');
+      assert.deepEqual([...args], ['-v', '?']);
+      return sampleSayList;
+    },
+  });
+  assert.equal(macVoices.supported, true);
+  assert.deepEqual(macVoices.voices, [
+    { name: 'Eddy (中文（中国大陆）)', locale: 'zh_CN' },
+    { name: 'Tingting', locale: 'zh_CN' },
+    { name: 'Samantha', locale: 'en_US' },
+  ]);
+
+  // ScreenRtc: empty default -> no -v; non-empty -> -v <voice>; unavailable voice non-zero exit -> auto fallback without -v;
+  // changing voiceName kills active say process WITHOUT disconnecting or invalidating ScreenRtc reservation/connection.
+  const sayCalls: Array<{
+    command: string;
+    args: string[];
+    text: string;
+    killed: boolean;
+    proc: EventEmitter;
+  }> = [];
+  let failVoiceOnce = 'MissingVoicePack';
+  const mockSpawnSay = ((command: string, args: readonly string[]) => {
+    const proc = new EventEmitter() as any;
+    const record = { command, args: [...args], text: '', killed: false, proc };
+    sayCalls.push(record);
+    const stdin = new EventEmitter() as any;
+    stdin.end = (chunk?: string) => {
+      if (typeof chunk === 'string') record.text += chunk;
+      const vIdx = record.args.indexOf('-v');
+      if (vIdx >= 0 && record.args[vIdx + 1] === failVoiceOnce) {
+        setImmediate(() => proc.emit('exit', 1, null));
+      }
+    };
+    proc.stdin = stdin;
+    proc.kill = () => {
+      record.killed = true;
+      return true;
+    };
+    return proc;
+  }) as any;
+
+  let rtcNegotiateCount = 0;
+  let rtcChannelCloseCount = 0;
+  const screenRtc = new ScreenRtc({
+    openChannel: receive => ({
+      send: row => {
+        if (row.action === 'prepare') {
+          setImmediate(() => receive({ type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' }));
+        } else if (row.action === 'answer') {
+          setImmediate(() => receive({ type: 'connected' }));
+        } else if (row.action === 'activate') {
+          setImmediate(() => receive({ type: 'active' }));
+        }
+      },
+      close: () => {
+        rtcChannelCloseCount += 1;
+      },
+    }),
+    negotiate: async () => {
+      rtcNegotiateCount += 1;
+      return { sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n', cacheExpiresAtMs: Date.now() + 60_000 };
+    },
+    subscribe: () => () => {},
+    execute: (async () => ({ status: 'ok' })) as any,
+    microphone: async () => true,
+    review: (() => ({ pending: () => false, available: true, audio: () => {}, close: () => {} })) as any,
+    label: () => {},
+    telemetry: () => {},
+    current: () => true,
+    trace: () => {},
+    spawnSay: mockSpawnSay,
+    isVoiceUnavailable: () => false,
+  });
+
+  screenRtc.reserve('comp-rtc-1');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(rtcNegotiateCount, 1);
+  assert.equal(screenRtc.hasValidReservation('comp-rtc-1'), true);
+
+  applyCompanionVoiceSettingsToTargets(
+    { companionVoiceReply: true, companionVoiceSpeed: 1.0, companionVoiceName: '' },
+    { screenRtc },
+  );
+  screenRtc.speakText('系统默认音色');
+  assert.equal(sayCalls.length, 1);
+  assert.equal(sayCalls[0]!.command, '/usr/bin/say');
+  assert.deepEqual(sayCalls[0]!.args, ['-r', '180']);
+
+  // Live voice switch while ScreenRtc connection is reserved/warm: kills active `say`, keeps RTC connection alive!
+  applyCompanionVoiceSettingsToTargets(
+    { companionVoiceReply: true, companionVoiceSpeed: 1.25, companionVoiceName: 'Tingting' },
+    { screenRtc },
+  );
+  assert.equal(sayCalls[0]!.killed, true);
+  assert.equal(rtcChannelCloseCount, 0);
+  assert.equal(rtcNegotiateCount, 1);
+  assert.equal(screenRtc.hasValidReservation('comp-rtc-1'), true);
+
+  screenRtc.speakText('你好，我是婷婷');
+  assert.equal(sayCalls.length, 2);
+  assert.deepEqual(sayCalls[1]!.args, ['-v', 'Tingting', '-r', '225']);
+  assert.equal(sayCalls[1]!.text, '你好，我是婷婷');
+
+  // Unavailable voice automatically falls back to omitting -v without turning speaker off or dropping ScreenRtc
+  screenRtc.setVoiceName(failVoiceOnce);
+  assert.equal(sayCalls[1]!.killed, true);
+  screenRtc.speakText('自动回退默认音色');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sayCalls.length, 4);
+  assert.deepEqual(sayCalls[2]!.args, ['-v', 'MissingVoicePack', '-r', '225']);
+  assert.deepEqual(sayCalls[3]!.args, ['-r', '225']);
+  assert.equal(sayCalls[3]!.text, '自动回退默认音色');
+  assert.equal(screenRtc.speaker, true);
+  assert.equal(rtcChannelCloseCount, 0);
+  assert.equal(screenRtc.hasValidReservation('comp-rtc-1'), true);
+  screenRtc.stop();
+
+  // Tier 2 fallback text replies reuse the same LocalSaySpeechReader when companionVoiceReply === true
+  const tier2SayCalls: Array<{ args: string[]; text: string; killed: boolean }> = [];
+  let tier0Active = false;
+  let tier1Active = false;
+  const fallbackCoordinator = new CompanionFallbackSpeechCoordinator(
+    {
+      isScreenRealtimeActive: () => tier0Active,
+      isCloudRealtimeActive: () => tier1Active,
+    },
+    {
+      spawnSay: ((_cmd: string, args: readonly string[]) => {
+        const proc = new EventEmitter() as any;
+        const entry = { args: [...args], text: '', killed: false };
+        tier2SayCalls.push(entry);
+        const stdin = new EventEmitter() as any;
+        stdin.end = (chunk?: string) => {
+          if (typeof chunk === 'string') entry.text += chunk;
+        };
+        proc.stdin = stdin;
+        proc.kill = () => {
+          entry.killed = true;
+          return true;
+        };
+        return proc;
+      }) as any,
+      isVoiceUnavailable: () => false,
+    },
+  );
+  applyCompanionVoiceSettingsToTargets(
+    { companionVoiceReply: true, companionVoiceSpeed: 1.0, companionVoiceName: 'Samantha' },
+    { screenRtc: fallbackCoordinator.reader },
+  );
+  // Deduplicates message_complete followed by done for the same reply
+  fallbackCoordinator.onAssistantReply('comp-claude', 'Here is your summary.', false);
+  fallbackCoordinator.onAssistantReply('comp-claude', 'Here is your summary.', true);
+  assert.equal(tier2SayCalls.length, 1);
+  assert.deepEqual(tier2SayCalls[0]!.args, ['-v', 'Samantha', '-r', '180']);
+  assert.equal(tier2SayCalls[0]!.text, 'Here is your summary.');
+
+  // Starting a new turn kills active Tier 2 speech immediately
+  fallbackCoordinator.onTurnStarted('comp-claude');
+  assert.equal(tier2SayCalls[0]!.killed, true);
+
+  // Stays silent when Tier 0 or Tier 1 realtime audio is active
+  tier1Active = true;
+  fallbackCoordinator.onAssistantReply('comp-claude', 'Spoken by cloud realtime', true);
+  assert.equal(tier2SayCalls.length, 1);
+  tier1Active = false;
+
+  // Tier 1 (NativeCompanionVoice): changing cloud realtime_voice during an active call releases and reconnects immediately
+  let configuredCloudVoice = 'marin';
+  const negotiatedVoices: string[] = [];
+  let tier1PeerCreations = 0;
+  let tier1PeerCloses = 0;
+  const tier1Realtime = new DesktopPetRealtime({
+    owns: id => id === NATIVE_VOICE_OWNER,
+    visible: () => true,
+    availability: async () => ({
+      available: true,
+      sourceId: 'subscription:codex',
+      protocol: 'frameless',
+      transport: 'webrtc',
+      transcriptSource: 'engine',
+      voices: ['marin', 'cedar'],
+      defaultVoice: 'marin',
+      voice: configuredCloudVoice,
+    }),
+    prepare: async () => ({
+      sessionId: 'comp-tier1-session',
+      engineId: 'engine-comp-tier1',
+      authMode: 'codex',
+      protocol: 'frameless',
+      transcriptSource: 'engine',
+      voice: configuredCloudVoice,
+    }),
+    request: async (method, params) => {
+      if (method === 'session/realtimeStart') {
+        negotiatedVoices.push(String(params.voice ?? ''));
+        return {
+          callId: 'call-tier1-' + negotiatedVoices.length,
+          answerSdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n',
+          protocol: 'frameless',
+          transcriptSource: 'engine',
+        };
+      }
+      return { ok: true };
+    },
+    emit: () => {},
+  });
+  const tier1NativeVoice = new NativeCompanionVoice({
+    openChannel: receive => {
+      tier1PeerCreations += 1;
+      return {
+        send: row => {
+          if (row.action === 'prepare') setImmediate(() => receive({ type: 'offer', sdp: 'v=0\r\na=offer\r\n' }));
+          else if (row.action === 'answer') setImmediate(() => receive({ type: 'connected' }));
+          else if (row.action === 'activate') setImmediate(() => receive({ type: 'active' }));
+        },
+        close: () => {
+          tier1PeerCloses += 1;
+        },
+      };
+    },
+    realtime: tier1Realtime,
+    visible: () => true,
+    telemetry: () => {},
+    submit: async () => {},
+    review: () => false,
+    timings: () => {},
+    log: () => {},
+    voice: {
+      attachOwner: () => {},
+      microphone: async () => ({ ok: true }),
+      cancel: async () => ({ ok: true }),
+      config: async () => ({ sourceAvailable: true, streaming: false, source: 'test' }),
+      start: async () => ({ ok: true }),
+      audio: () => {},
+      stop: async () => ({ ok: true, text: '' }),
+      transcribe: async () => ({ ok: true, text: '' }),
+    } as any,
+  });
+
+  tier1NativeVoice.command({ action: 'setMuted', muted: false, sessionId: 'comp-tier1-session' });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(tier1NativeVoice.hasActiveRealtimeCall(), true);
+  assert.deepEqual(negotiatedVoices, ['marin']);
+  assert.equal(tier1PeerCreations, 1);
+
+  configuredCloudVoice = 'cedar';
+  await tier1Realtime.refreshAvailability();
+  const reconnected = await tier1NativeVoice.reconnectForVoicePreferenceChange('comp-tier1-session');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(reconnected, true);
+  assert.equal(tier1PeerCloses, 1);
+  assert.equal(tier1PeerCreations, 2);
+  assert.deepEqual(negotiatedVoices, ['marin', 'cedar']);
+  assert.equal(tier1NativeVoice.hasActiveRealtimeCall(), true);
+
+  await tier1NativeVoice.stop();
+  await tier1Realtime.close();
+  console.log('screen-companion-realtime: 14 passed, 0 failed, 0 info');
   process.exitCode = 0;
 }
 

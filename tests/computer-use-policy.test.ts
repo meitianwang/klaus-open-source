@@ -329,8 +329,9 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
   const f = fixture(), registry = new ChannelRegistry();
   let clearedSessions: Array<string | undefined> = [];
   registerComputerUseSettingsHandlers(registry, f.service, undefined, undefined, sessionId => { clearedSessions.push(sessionId); return 2; });
-  strict.equal(registry.size(), 38); const router = new IpcRouter({ registry, roles: RoleTable.load() });
+  strict.equal(registry.size(), 39); const router = new IpcRouter({ registry, roles: RoleTable.load() });
   strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:get', [])).ok, true);
+  strict.equal((await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:list-voices', [])).ok, true);
   const speedRes = await router.route({ role: 'main', senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:set-pointer-speed', [{ pointerSpeed: 'slow' }]);
   strict.equal(speedRes.ok, true);
   strict.equal(f.service.pointerSpeed(), 'slow');
@@ -348,6 +349,7 @@ h.test('saved approval settings channels are limited to the main renderer', asyn
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:remove-allowed-app', [{ app: 'Notes' }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:app-details', [{ app: 'Notes' }])).ok, false);
     strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:list-apps', [])).ok, false);
+    strict.equal((await router.route({ role, senderId: 10, senderFrameIsTop: true }, 'settings:computer-use:list-voices', [])).ok, false);
   }
   strict.equal(f.service.get().enabled, true);
   strict.equal(f.service.pointerSpeed(), 'slow');
@@ -673,6 +675,7 @@ h.test('companionVoiceReply defaults to false, persists across store reloads, bi
     current: () => true,
     trace: () => {},
     spawnSay: fakeSpawnSay,
+    isVoiceUnavailable: () => false,
   });
 
   const nativeVoice = new NativeCompanionVoice({
@@ -738,6 +741,25 @@ h.test('companionVoiceReply defaults to false, persists across store reloads, bi
   strict.deepEqual(saySpawns[1]!.args, ['-r', '180']);
   strict.equal(saySpawns[0]!.killed, true);
 
+  // companionVoiceName persists, sanitizes flag/command injection attempts to "", and forwards -v <voice> to /usr/bin/say.
+  const voiceNameRes = await f.service.setWorkspaceOptions({ companionVoiceName: ' Tingting ' });
+  strict.equal(voiceNameRes.settings.companionVoiceName, 'Tingting');
+  applyCompanionVoiceSettingsToTargets(voiceNameRes.settings, { screenRtc, nativeVoice });
+  strict.equal(screenRtc.voiceName, 'Tingting');
+  screenRtc.speakText('spoken with Tingting');
+  strict.equal(saySpawns.length, 3);
+  strict.deepEqual(saySpawns[2]!.args, ['-v', 'Tingting', '-r', '225']);
+
+  const injectedRes = await f.service.setWorkspaceOptions({ companionVoiceName: '-o /tmp/evil.aiff' });
+  strict.equal(injectedRes.settings.companionVoiceName, '');
+  applyCompanionVoiceSettingsToTargets(injectedRes.settings, { screenRtc, nativeVoice });
+  strict.equal(screenRtc.voiceName, '');
+  screenRtc.speakText('sanitized back to default');
+  strict.equal(saySpawns.length, 4);
+  strict.deepEqual(saySpawns[3]!.args, ['-r', '225']);
+
+  await f.service.setWorkspaceOptions({ companionVoiceName: 'Samantha' });
+
   // Floating capsule right-click menu ("Read replies aloud" / togglePlayback) flips both engines immediately and persists back to SQLite.
   let uiRefreshes = 0;
   let persistedCallbacks = 0;
@@ -775,6 +797,7 @@ h.test('companionVoiceReply defaults to false, persists across store reloads, bi
   });
   strict.equal(reopened.get().companionVoiceReply, true);
   strict.equal(reopened.get().companionVoiceSpeed, 1.25);
+  strict.equal(reopened.get().companionVoiceName, 'Samantha');
   await reopened.close();
 });
 

@@ -1,4 +1,5 @@
 import type { ComputerUsePolicyService } from '../../services/computer-use/policy';
+import { listLocalSpeechVoices, type ListLocalSpeechVoicesResult } from '../../services/computer-use/local-voices';
 import type { FastCommandResult } from '../../services/computer-use/fast-commands';
 import type {
   ComputerUseLedgerEntry,
@@ -54,6 +55,7 @@ export interface ComputerUseCompanionControlHandlers {
   borrowShortcut?(source: ShortcutBorrowSource): Promise<{ ok: boolean; error?: string }>;
   restoreShortcut?(source?: ShortcutBorrowSource): Promise<{ ok: boolean; restored: ShortcutBorrowSource[] }>;
   openCompanion?(): Promise<{ ok: boolean; error?: string }>;
+  listVoices?(): Promise<ListLocalSpeechVoicesResult>;
 }
 
 function optionalSessionId(payload: unknown): string | undefined {
@@ -95,6 +97,10 @@ export function registerComputerUseSettingsHandlers(
       if (!listApps) throw new Error('Application list is unavailable');
       const result = await listApps();
       return (result && typeof result === 'object' && !Array.isArray(result) ? result : { apps: [] }) as Json;
+    },
+    'settings:computer-use:list-voices': async () => {
+      const result = companion?.listVoices ? await companion.listVoices() : await listLocalSpeechVoices();
+      return result as unknown as Json;
     },
     'settings:computer-use:app-details': async context => {
       const payload = arg0(context.args);

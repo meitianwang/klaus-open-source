@@ -353,4 +353,31 @@ describe('RealtimeSettings copy and convergence', () => {
       retryable: false,
     })
   })
+
+  test('renders localized clarification distinguishing cloud live-call voice from Screen Companion local read-aloud voice', async () => {
+    for (const lang of ['zh', 'en'] as const) {
+      setupEnvironment({
+        lang,
+        kv: new Map<string, string>([['desktop_pet.realtime_provider', CODEX_REALTIME_SOURCE_ID]]),
+        realtimeOptions: async () => ({
+          available: true,
+          sourceId: CODEX_REALTIME_SOURCE_ID,
+          protocol: 'frameless',
+          transcriptSource: 'engine',
+          voices: ['marin', 'cedar'],
+          defaultVoice: 'marin',
+          model: 'gpt-live-1.1-codex',
+        }),
+      })
+
+      await act(async () => {
+        root!.render(<RealtimeSettings language={lang} />)
+      })
+      await flush(25)
+
+      const hint = container!.querySelector('[data-realtime-companion-voice-hint]')
+      expect(hint).not.toBeNull()
+      expect(hint?.textContent).toBe(petMessages(lang).realtimeScreenCompanionVoiceNote)
+    }
+  })
 })

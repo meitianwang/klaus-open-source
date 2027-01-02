@@ -2,6 +2,7 @@ import { requireInterruptConfirmation } from '../sessions/turn-interrupt';
 import { autoUpdater, BrowserWindow, clipboard, ClipboardItem, desktopCapturer, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, webContents, type App, type WebContents } from 'electron';
 import { VoiceChatPresentationRuntime } from './voice-chat-presentation';
 import {
+  CompanionFallbackSpeechCoordinator,
   applyCompanionVoiceSettingsToTargets,
   isCompanionVoiceReplyEnabled,
   toggleCompanionVoiceReplyFromOverlay,
@@ -597,11 +598,13 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   // 0x100bdac64: shutdown invalidates the slot, ordinary stop does not.
   const stopScreenRtc = () => {
     ++screenGeneration;
+    companionFallbackSpeech.stop();
     for (const session of screenRealtimeSessions.values()) session.stop();
     computerUse?.clearCompanionGuides();
   };
   const stopActiveScreenCall = () => {
     ++screenGeneration;
+    companionFallbackSpeech.stop();
     for (const session of screenRealtimeSessions.values()) session.stopActive();
   };
   let voicePresentation: VoiceChatPresentationRuntime | undefined;
@@ -615,6 +618,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   const petMainConversations = new Map<number, string>();
   let petRealtimeProviderId: string | undefined;
   let invalidateCompanionRealtimeOptions = (): void => {};
+  let reconnectActiveCompanionRealtimeForVoiceChange = async (): Promise<void> => {};
   let refreshCustomModelCacheRef: (() => void) | undefined;
   let notificationAuthorization: NotificationAuthorization | undefined;
   let cronRuntime: CronRuntime | undefined;
@@ -688,6 +692,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
     quickInputRef?.setNativeReplyText(text);
   };
+  const companionFallbackSpeech = new CompanionFallbackSpeechCoordinator({
+    isScreenRealtimeActive: () => anyScreenRealtimeActive(),
+    isCloudRealtimeActive: () => Boolean(companionRealtime?.reserved() || nativeVoice?.hasActiveRealtimeCall()),
+  });
   const cancelCompanionResponse = (sid: string): void => {
     const response = companionDslStreams.get(sid);
     const key = response?.turnKey ?? drainingCompanionResponses.get(sid);
@@ -696,6 +704,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     companionDslStreams.delete(sid);
     drainingCompanionResponses.delete(sid);
     companionAssistantReplyBuffer.delete(sid);
+    companionFallbackSpeech.onTurnInterrupted(sid);
   };
   const ensureCompanionDslStream = (sid: string, turnId?: string): { turnKey: string; stream: CompanionTurnDslStream } => {
     const existing = companionDslStreams.get(sid);
@@ -747,6 +756,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       const started = value?.type === 'turn_started' || (value?.type === 'session_runtime_status' && value.status === 'active');
       if (value?.type === 'user_message' || started) {
         if (!turnId || companionDslStreams.get(sid)?.turnKey !== turnId) cancelCompanionResponse(sid);
+        companionFallbackSpeech.onTurnStarted(sid);
         quickInputRef.setNativeReplyText('');
         if (started) {
           ensureCompanionDslStream(sid, turnId);
@@ -759,6 +769,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           const bounded = text.slice(0, COMPANION_REPLY_BUFFER_MAX_CHARS);
           companionAssistantReplyBuffer.set(sid, bounded);
           applyCompanionReplyText(bounded, sid);
+          companionFallbackSpeech.onAssistantReply(sid, bounded, false);
         }
       } else if (value?.type === 'api_error' && typeof value.message === 'string' && value.message.trim()) {
         applyCompanionReplyText(value.message.trim(), sid);
@@ -770,6 +781,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             computerUse?.preemptPendingActions(sid, activeStream.turnKey, { notifyEngine: false });
           }
           companionAssistantReplyBuffer.delete(sid);
+          companionFallbackSpeech.onTurnInterrupted(sid);
           companionLatencyTracker.finishTurn(sid, 'error');
         }
       } else if (value?.type === 'done' || value?.type === 'interrupted') {
@@ -806,6 +818,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         if (finalText) {
           companionScreenMemory.recordAssistantReply(sid, finalText);
           applyCompanionReplyText(finalText, sid);
+          if (value.type === 'done') {
+            companionFallbackSpeech.onAssistantReply(sid, finalText, true);
+          }
+        } else if (value.type === 'done') {
+          companionFallbackSpeech.onAssistantReply(sid, '', true);
         }
       }
     }
@@ -3020,6 +3037,9 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         stopScreenRtc();
         invalidateCompanionRealtimeOptions();
         await Promise.allSettled([petRealtime?.refreshAvailability(), chatRealtime?.refreshAvailability(), companionRealtime?.refreshAvailability()]);
+        if (key === 'desktop_pet.realtime_provider' || key.startsWith('desktop_pet.realtime_voice.')) {
+          await reconnectActiveCompanionRealtimeForVoiceChange();
+        }
       }
       if (key === 'klaus.providerTrace') await mobileDiagnostics.refresh();
       emit('app:preferences-changed', { key });
@@ -3935,20 +3955,35 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   let activeScreenRealtimeSessionRef: (() => ScreenRealtimeSession | undefined) | undefined;
   const screenRealtimeSpeakerTarget: CompanionVoiceSpeakerTarget = {
     get speaker(): boolean {
-      return (activeScreenRealtimeSessionRef?.() ?? screenRtc)?.speaker ?? true;
+      if (screenRealtimeSessions.size > 0) {
+        return (activeScreenRealtimeSessionRef?.() ?? screenRtc)?.speaker ?? companionFallbackSpeech.reader.speaker;
+      }
+      return companionFallbackSpeech.reader.speaker;
     },
     setSpeaker(value: boolean): void {
+      companionFallbackSpeech.reader.setSpeaker(value);
       for (const session of screenRealtimeSessions.values()) session.setSpeaker(value);
     },
     setVoiceSpeed(speed: number): void {
+      companionFallbackSpeech.reader.setVoiceSpeed(speed);
       for (const session of screenRealtimeSessions.values()) session.setVoiceSpeed(speed);
     },
+    setVoiceName(voiceName: string): void {
+      companionFallbackSpeech.reader.setVoiceName(voiceName);
+      for (const session of screenRealtimeSessions.values()) session.setVoiceName?.(voiceName);
+    },
+  };
+  reconnectActiveCompanionRealtimeForVoiceChange = async (): Promise<void> => {
+    if (anyScreenRealtimeActive()) return;
+    if (nativeVoice?.hasActiveRealtimeCall()) {
+      await nativeVoice.reconnectForVoicePreferenceChange(lastCompanionSessionId);
+    }
   };
   const syncCompanionWorkspaceOptions = (): void => {
     const cuSettings = computerUse?.policy.get();
     if (!cuSettings) return;
     applyCompanionVoiceSettingsToTargets(cuSettings, {
-      screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+      screenRtc: screenRealtimeSpeakerTarget,
       nativeVoice,
     });
     for (const session of screenRealtimeSessions.values()) {
@@ -4834,13 +4869,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
       if (!useScreenRtc()) computerUse?.clearCompanionGuides(lastCompanionSessionId);
       companionAssistantReplyBuffer.clear();
+      companionFallbackSpeech.stop();
     },
-    onNativeCommandStop: () => { sendCompanionVoiceCommand({ action: 'stop' }); },
+    onNativeCommandStop: () => {
+      companionFallbackSpeech.stop();
+      sendCompanionVoiceCommand({ action: 'stop' });
+    },
     onNativeHide: () => {
       computerUse?.releaseCompanionCapture();
       computerUse?.clearCompanionReceipt(lastCompanionSessionId);
       computerUse?.clearCompanionGuides();
       companionAssistantReplyBuffer.clear();
+      companionFallbackSpeech.stop();
       sendCompanionVoiceCommand({ action: 'stop' });
       void companionRealtime?.releaseActive().catch(error => log.write('companion-realtime-native-hide', String(error)));
       setCompanionMainBackgroundThrottling(true);
@@ -4862,7 +4902,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     isSpeakerEnabled: () => computerUse
       ? isCompanionVoiceReplyEnabled({
           policy: computerUse.policy,
-          screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+          screenRtc: screenRealtimeSpeakerTarget,
           nativeVoice,
           useScreenRtc,
         })
@@ -4909,7 +4949,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       } else if (ev.action === 'togglePlayback' && computerUse) {
         void toggleCompanionVoiceReplyFromOverlay({
           policy: computerUse.policy,
-          screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+          screenRtc: screenRealtimeSpeakerTarget,
           nativeVoice,
           useScreenRtc,
           onImmediateUiRefresh: () => quickInput.refreshCompanionState(),
@@ -6660,10 +6700,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
     }
     if (computerUse) {
       applyCompanionVoiceSettingsToTargets(computerUse.policy.get(), {
-        screenRtc: screenRealtimeSessions.size > 0 ? screenRealtimeSpeakerTarget : undefined,
+        screenRtc: screenRealtimeSpeakerTarget,
         nativeVoice,
       });
     }
+    early.add(() => companionFallbackSpeech.stop());
     early.add(() => nativeVoice?.stop());
   }
   registerCompanionRealtimeHandlers(registry, companionRealtime);
@@ -6791,6 +6832,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             chatRealtime?.refreshAvailability(),
             companionRealtime?.refreshAvailability(),
           ]);
+          await reconnectActiveCompanionRealtimeForVoiceChange();
           emit('app:preferences-changed', { key: voiceKey });
           appliedRealtimeVoice = isReset ? (rtOptions.defaultVoice ?? '') : realtimeVoice;
         }

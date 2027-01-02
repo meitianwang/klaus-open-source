@@ -1,9 +1,10 @@
-import type { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import type { CompanionVoiceSpeakerTarget } from './companion-voice-sync';
 import type { VoiceChannel, VoiceCommand } from './native-companion-voice';
 import type { NativeCompanionVoiceTelemetry } from './quick-input';
 import type { ScreenCommandExecuteResult } from './screen-commands';
 import type { VoiceReview } from './screen-voice-review';
+import { isKnownUnavailableLocalVoice, sanitizeCompanionVoiceName } from '../services/computer-use/local-voices';
 import type { CompactDslActionDescriptor } from '../services/computer-use/streaming-dsl-executor';
 
 export const SCREEN_REALTIME_PROTOCOLS = [
@@ -60,6 +61,7 @@ export interface ScreenRealtimeCommonDependencies {
   onInputIssue?(kind: 'reject' | 'limit' | 'conflict' | 'denied'): void;
   onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
   spawnSay?: typeof spawn;
+  isVoiceUnavailable?(voiceName: string): boolean;
   onAssistantReply?(session: string, text: string): void;
   contextRevision?(session: string): number;
 }
@@ -75,6 +77,7 @@ export interface ScreenRealtimeSession extends CompanionVoiceSpeakerTarget {
   readonly active: boolean;
   speaker: boolean;
   voiceSpeed: number;
+  voiceName?: string;
   reserve(sessionId: string): void;
   activate(sessionId: string): Promise<unknown>;
   submit(sessionId: string, text: string, signal: AbortSignal, submissionId?: string): Promise<void>;
@@ -88,6 +91,7 @@ export interface ScreenRealtimeSession extends CompanionVoiceSpeakerTarget {
   canConfirm(sessionId: string): boolean;
   setSpeaker(value: boolean): void;
   setVoiceSpeed(speed: number): void;
+  setVoiceName?(voiceName: string): void;
   noteAnnotationDismissed(id?: string): void;
   noteAnnotationWindowChanged(id?: string): void;
 }
@@ -108,6 +112,117 @@ export function normalizeCompanionVoiceSpeed(speed?: number): number {
 
 export function sayRateWpmForVoiceSpeed(speed?: number): number {
   return Math.round(DEFAULT_SCREEN_RTC_SAY_BASE_WPM * normalizeCompanionVoiceSpeed(speed));
+}
+
+export function buildSayArgs(rateWpm: number, voiceName?: string): string[] {
+  const safeVoice = sanitizeCompanionVoiceName(voiceName);
+  return safeVoice
+    ? ['-v', safeVoice, '-r', String(rateWpm)]
+    : ['-r', String(rateWpm)];
+}
+
+export interface LocalSaySpeechReaderOptions {
+  spawnSay?: typeof spawn;
+  isVoiceUnavailable?: (voiceName: string) => boolean;
+  onUnavailableBinary?: () => void;
+}
+
+/**
+ * Shared macOS `/usr/bin/say` speech synthesis player for Screen Companion
+ * live screen sessions (`ScreenRtc`) and Tier 2 text-turn fallback replies.
+ *
+ * Switching `voiceName` kills only the active `say` child process so live RTC
+ * sessions never disconnect or lose prewarmed reservations. If a configured
+ * `-v <voiceName>` is unavailable or exits non-zero, playback automatically
+ * falls back to system default (`['-r', String(rateWpm)]`).
+ */
+export class LocalSaySpeechReader implements CompanionVoiceSpeakerTarget {
+  speaker = false;
+  voiceSpeed = 1.0;
+  voiceName = '';
+  private reader?: ChildProcess;
+  private readonly killedReaders = new WeakSet<ChildProcess>();
+  private readonly failedVoiceNames = new Set<string>();
+
+  constructor(private readonly options: LocalSaySpeechReaderOptions = {}) {}
+
+  setSpeaker(value: boolean): void {
+    this.speaker = value;
+    if (!value) this.stopReading();
+  }
+
+  setVoiceSpeed(speed: number): void {
+    this.voiceSpeed = normalizeCompanionVoiceSpeed(speed);
+  }
+
+  setVoiceName(voiceName: string): void {
+    const next = sanitizeCompanionVoiceName(voiceName);
+    if (this.voiceName === next) return;
+    this.voiceName = next;
+    this.stopReading();
+  }
+
+  stopReading(): void {
+    const current = this.reader;
+    if (!current) return;
+    this.reader = undefined;
+    this.killedReaders.add(current);
+    current.kill();
+  }
+
+  speak(text: string): void {
+    if (!this.speaker || !text) return;
+    this.stopReading();
+    const rateWpm = sayRateWpmForVoiceSpeed(this.voiceSpeed);
+    const spawnFn = this.options.spawnSay ?? spawn;
+    const safeVoice = sanitizeCompanionVoiceName(this.voiceName);
+    const checkUnavailable = this.options.isVoiceUnavailable ?? isKnownUnavailableLocalVoice;
+    const selectedVoice = safeVoice && !this.failedVoiceNames.has(safeVoice) && !checkUnavailable(safeVoice)
+      ? safeVoice
+      : '';
+    this.spawnUtterance(spawnFn, text, rateWpm, selectedVoice);
+  }
+
+  private spawnUtterance(
+    spawnFn: typeof spawn,
+    text: string,
+    rateWpm: number,
+    voiceName: string,
+  ): void {
+    const args = buildSayArgs(rateWpm, voiceName);
+    const child = this.reader = spawnFn('/usr/bin/say', args, { stdio: ['pipe', 'ignore', 'ignore'] });
+    child.on('error', () => {
+      if (this.reader === child) this.reader = undefined;
+      this.setSpeaker(false);
+      this.options.onUnavailableBinary?.();
+    });
+    if (voiceName) {
+      let retried = false;
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (retried || this.killedReaders.has(child)) return;
+        if (code !== null && code !== 0 && !signal) {
+          retried = true;
+          this.failedVoiceNames.add(voiceName);
+          if (this.reader === child && this.speaker) {
+            this.reader = undefined;
+            this.spawnUtterance(spawnFn, text, rateWpm, '');
+          }
+        } else if (this.reader === child) {
+          this.reader = undefined;
+        }
+      };
+      child.once?.('exit', onExit);
+      child.once?.('close', onExit);
+    } else {
+      const clearIfCurrent = () => {
+        if (this.reader === child) this.reader = undefined;
+      };
+      child.once?.('exit', clearIfCurrent);
+      child.once?.('close', clearIfCurrent);
+    }
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(text);
+  }
 }
 
 export function isScreenContextRevisionStale(

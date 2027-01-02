@@ -17,6 +17,7 @@ import { PREFERENCES, normalizePreference, preferenceLine, takesEffect } from '.
 import { boundedText, isSecretField, redact, renderResult } from './klaus-control/redaction';
 import { describeMediaControl, isMediaControlRequest, isMediaSettingRow, mediaControlAbout, mediaControlKind, MEDIA_SETTINGS_FAILURE, projectMediaControlResult, withoutMediaSettingRows } from './klaus-control/media-privacy';
 import { HOST_VERIFIED_RESIDENT_BOT_HEADER, HOST_VERIFIED_SCHEDULED_BOT_HEADER } from '../../contracts/thread-delegation';
+import { isValidCompanionVoiceNamePatch, sanitizeCompanionVoiceName } from './computer-use/local-voices';
 
 export { CONTROL_EXCLUSIONS } from './klaus-control/catalog';
 export interface ControlCallContext {
@@ -38,6 +39,7 @@ export interface CompanionPreferencesPatch {
   keepActiveOnHide?: boolean;
   companionModelSpeed?: 'fast' | 'balanced' | 'deliberate';
   companionVoiceSpeed?: number;
+  companionVoiceName?: string;
   realtimeVoice?: string;
   companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects';
   companionFocusLock?: boolean;
@@ -490,6 +492,7 @@ const COMPANION_PREFERENCE_KEYS = new Set([
   'keepActiveOnHide',
   'companionModelSpeed',
   'companionVoiceSpeed',
+  'companionVoiceName',
   'realtimeVoice',
   'companionCursorStyle',
   'companionFocusLock',
@@ -536,6 +539,12 @@ export function parseCompanionPreferencesPayload(payload: JsonObject): Companion
       throw new Error('companionVoiceSpeed must be a number between 0.8 and 1.5.');
     }
     patch.companionVoiceSpeed = Math.round(payload.companionVoiceSpeed * 20) / 20;
+  }
+  if (payload.companionVoiceName !== undefined) {
+    if (!isValidCompanionVoiceNamePatch(payload.companionVoiceName)) {
+      throw new Error("companionVoiceName must be a valid local voice name, or '' / 'default' to follow the system default.");
+    }
+    patch.companionVoiceName = sanitizeCompanionVoiceName(payload.companionVoiceName);
   }
   if (payload.realtimeVoice !== undefined) {
     if (typeof payload.realtimeVoice !== 'string' || !payload.realtimeVoice.trim() || payload.realtimeVoice.length > 128) {

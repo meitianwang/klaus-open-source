@@ -1238,6 +1238,8 @@ export const coreEn: Record<string, string> = {
   screen_companion_enable_desc: 'Summon the floating companion bar and show read-only guide annotations on screen.',
   screen_companion_open_bar: 'Summon companion bar',
   screen_companion_voice_reply_title: 'Voice replies',
+  screen_companion_voice_name_title: 'Read-aloud voice',
+  screen_companion_voice_name_system_default: 'Follow system default',
   screen_companion_keep_active_title: 'Continue background tasks when hidden',
   screen_companion_permissions_missing: 'Missing system permissions: {items}',
   screen_companion_permissions_grant: 'Grant access',

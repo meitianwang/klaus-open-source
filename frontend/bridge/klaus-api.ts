@@ -1530,6 +1530,8 @@ expose('klaus', {
         call('settings:computer-use:remove-allowed-app', { app }),
       listApps: () =>
         call('settings:computer-use:list-apps'),
+      listVoices: () =>
+        call('settings:computer-use:list-voices'),
       appDetails: (app: string) =>
         call('settings:computer-use:app-details', { app }),
       // Record & Replay: the floating panel (recorder.html) drives these

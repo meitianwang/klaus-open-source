@@ -341,6 +341,7 @@ export function RealtimeSettings({ language, optionsTimeoutMs = REALTIME_OPTIONS
       </p>}
       {subscription && <p className={styles['settings-section-hint']}>{m.realtimeSubscriptionDescription}</p>}
       {!selected && <p className={styles['settings-section-hint']}>{m.realtimeCurrentSourceHint}</p>}
+      <p className={styles['settings-section-hint']} data-realtime-companion-voice-hint>{m.realtimeScreenCompanionVoiceNote}</p>
     </>}
   </section>;
 }

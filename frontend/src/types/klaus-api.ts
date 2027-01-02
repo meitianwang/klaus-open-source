@@ -19,6 +19,7 @@ export interface ComputerUseWorkspaceOptionsPatch {
   keepActiveOnHide?: boolean
   companionModelSpeed?: CompanionModelSpeed
   companionVoiceSpeed?: number
+  companionVoiceName?: string
   companionSoundCue?: boolean
   companionTtsSummary?: boolean
   companionFocusLock?: boolean
@@ -55,6 +56,7 @@ export interface ComputerUseSettingsSnapshot {
   keepActiveOnHide?: boolean
   companionModelSpeed?: CompanionModelSpeed
   companionVoiceSpeed?: number
+  companionVoiceName?: string
   companionFocusLock?: boolean
   companionCursorStyle?: CompanionCursorStyle
   softYieldPointerMs?: number
@@ -83,6 +85,16 @@ export interface ShortcutConflictRow {
   conflict?: ShortcutConflictDetail
 }
 
+export interface LocalSpeechVoiceOption {
+  name: string
+  locale: string
+}
+
+export interface ListLocalSpeechVoicesResult {
+  supported?: boolean
+  voices?: LocalSpeechVoiceOption[]
+}
+
 export interface KlausComputerUseSettingsApi {
   get(): Promise<{ ok?: boolean; settings?: ComputerUseSettingsSnapshot; error?: string }>
   setWorkspaceOptions(payload: ComputerUseWorkspaceOptionsPatch): Promise<{
@@ -90,6 +102,7 @@ export interface KlausComputerUseSettingsApi {
     settings?: ComputerUseSettingsSnapshot
     error?: string
   }>
+  listVoices?(): Promise<ListLocalSpeechVoicesResult>
   openCompanion?(): Promise<{ ok?: boolean; error?: string }>
   shortcutConflicts?(): Promise<ShortcutConflictRow[] | { states?: ShortcutConflictRow[]; borrowed?: string[] }>
   applySafeShortcut?(slot: CompanionShortcutSlot, accelerator: string): Promise<{

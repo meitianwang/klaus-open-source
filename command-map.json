@@ -1,6 +1,6 @@
 {
   "summary": {
-    "invokeDeclared": 938,
+    "invokeDeclared": 939,
     "pushDeclared": 109
   },
   "rows": [
@@ -2962,6 +2962,10 @@
     },
     {
       "channel": "settings:computer-use:list-apps",
+      "kind": "invoke"
+    },
+    {
+      "channel": "settings:computer-use:list-voices",
       "kind": "invoke"
     },
     {

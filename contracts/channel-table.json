@@ -6,7 +6,7 @@
     "bridgeDir": "frontend/bridge"
   },
   "summary": {
-    "registeredInvoke": 938,
+    "registeredInvoke": 939,
     "registeredPush": 109,
     "roles": 16
   },
@@ -871,6 +871,7 @@
         "settings:computer-use:clear-screen-guide",
         "settings:computer-use:get",
         "settings:computer-use:list-apps",
+        "settings:computer-use:list-voices",
         "settings:computer-use:remove-allowed-app",
         "settings:computer-use:reset-custom-rules",
         "settings:computer-use:set-custom-rules",

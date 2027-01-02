@@ -1399,6 +1399,13 @@ export const CONTROL_SURFACES: ControlSurface[] = [
         "args": "{ sessionId?: string, limit?: number } — recent privacy-minimized Computer Use action ledger entries",
         "confirm": false,
         "currentSession": false
+      },
+      {
+        "action": "listVoices",
+        "channel": "settings:computer-use:list-voices",
+        "args": "— asynchronously enumerate local system read-aloud voices available for Screen Companion",
+        "confirm": false,
+        "currentSession": false
       }
     ],
     "writes": [
@@ -1412,7 +1419,7 @@ export const CONTROL_SURFACES: ControlSurface[] = [
       {
         "action": "setCompanionPreferences",
         "channel": "@computerUse.setCompanionPreferences",
-        "args": "{ companionEnabled?: boolean, companionVoiceReply?: boolean, companionAutoVoice?: boolean, keepActiveOnHide?: boolean, companionModelSpeed?: 'fast' | 'balanced' | 'deliberate', companionVoiceSpeed?: number, realtimeVoice?: string, companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects', companionFocusLock?: boolean, softYieldPointerMs?: number, softYieldKeyboardMs?: number, softYieldClickMs?: number, reviewRecordingEnabled?: boolean, reviewRecordingDir?: string, reviewRecordingRetentionMinutes?: number, reviewRecordingMaxMb?: number } — live-updates Screen Companion preferences, floating bar state, and active voice transport",
+        "args": "{ companionEnabled?: boolean, companionVoiceReply?: boolean, companionAutoVoice?: boolean, keepActiveOnHide?: boolean, companionModelSpeed?: 'fast' | 'balanced' | 'deliberate', companionVoiceSpeed?: number, companionVoiceName?: string, realtimeVoice?: string, companionCursorStyle?: 'companion' | 'system' | 'black' | 'cua' | 'clickEffects', companionFocusLock?: boolean, softYieldPointerMs?: number, softYieldKeyboardMs?: number, softYieldClickMs?: number, reviewRecordingEnabled?: boolean, reviewRecordingDir?: string, reviewRecordingRetentionMinutes?: number, reviewRecordingMaxMb?: number } — live-updates Screen Companion preferences, floating bar state, and active voice transport",
         "confirm": false,
         "currentSession": false
       },

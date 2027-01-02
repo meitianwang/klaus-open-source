@@ -147,6 +147,37 @@ export class NativeCompanionVoice {
     deps.voice.attachOwner(this.id);
   }
   busy(): boolean { return !!this.call || !!this.closing; }
+  hasActiveRealtimeCall(): boolean { return Boolean(this.call && !this.call.dictation); }
+  async reconnectForVoicePreferenceChange(fallbackSessionId?: string): Promise<boolean> {
+    const call = this.call;
+    if (!call || call.dictation) {
+      if (this.warm) {
+        clearTimeout(this.expiration);
+        this.warm.close();
+        this.warm = undefined;
+      }
+      return false;
+    }
+    const wasMuted = call.muted;
+    const wasPtt = call.ptt;
+    const targetSessionId = call.answer?.sessionId ?? fallbackSessionId;
+    await this.stop(false);
+    if (this.call || !this.deps.visible()) return false;
+    clearTimeout(this.expiration);
+    const next: Call = {
+      peer: this.createPeer(),
+      requestId: randomUUID(),
+      muted: wasMuted,
+      ptt: wasPtt,
+      speaking: false,
+      active: false,
+    };
+    this.warm = undefined;
+    this.call = next;
+    this.deps.telemetry({ phase: 'connecting', muted: wasMuted });
+    void this.start(next, targetSessionId).catch(error => this.fail(next.peer, error));
+    return true;
+  }
   private createPeer(): VoicePeer {
     const peer = new VoicePeer(this.deps, row => {
       const call = this.call;

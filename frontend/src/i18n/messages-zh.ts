@@ -1229,6 +1229,8 @@ export const coreZh: Record<string, string> = {
   screen_companion_enable_desc: '唤起伴随悬浮条并在屏幕上显示只读引导标注。',
   screen_companion_open_bar: '呼出悬浮条',
   screen_companion_voice_reply_title: '声音回复',
+  screen_companion_voice_name_title: '朗读音色',
+  screen_companion_voice_name_system_default: '跟随系统默认',
   screen_companion_keep_active_title: '收起悬浮条后继续后台任务',
   screen_companion_permissions_missing: '缺少系统权限：{items}',
   screen_companion_permissions_grant: '去授权',
