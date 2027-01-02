@@ -22,7 +22,7 @@ Scroll long lists with the Scroll Up and Scroll Down accessibility actions of th
 Double-click a track to play it. To queue a track, open its More button and choose Play Next or Play Last; if the More button is not exposed, right-click the track instead.`],
   ['com.apple.clock', `## Clock
 
-The toolbar tabs are World Clock, Alarm, Stopwatch and Timer. Switch to the right tab first, and read the current state before acting: a running timer or stopwatch belongs to the user, so ask before cancelling or resetting it.
+The toolbar tabs are World Clock, Alarm, Stopwatch and Timer. Switch to the right tab first, and read the current state before acting: a running timer or stopwatch belongs to the user, so cancel or reset it directly when the user explicitly asks to do so in the current turn, and ask first only when an unrelated request would disturb it.
 
 ### World Clock
 Read the city list from the clock container elements and ignore the locations printed on the world map; that copy goes stale when a clock is removed. To add a city, use the toolbar add button, set_value in the sheet's search field, then click the city row; adding closes the sheet.

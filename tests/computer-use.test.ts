@@ -127,6 +127,19 @@ h.test('app guidance ships per-app know-how for the pinned bundle identifiers', 
   strict.equal(appGuidanceFor({ bundleId: 'com.apple.iWork.Numbers' }), undefined);
   strict.equal(appGuidanceFor({}), undefined);
   strict.equal(appGuidancePrefix('X'), `<${vector.wireTag}>\nX\n</${vector.wireTag}>\n`);
+  const clockGuide = appGuidanceFor({ bundleId: 'com.apple.clock' })!;
+  strict.match(clockGuide, /cancel or reset it directly when the user explicitly asks to do so in the current turn/);
+  for (const name of ['click', 'press_key', 'desktop_click', 'desktop_press_key']) {
+    const desc = (COMPUTER_USE_TOOLS.find(tool => tool.name === name)!.inputSchema as { properties: Record<string, { description?: string }> }).properties.confirm_reason?.description ?? '';
+    strict.equal(desc.includes('(delete, send, pay, overwrite)'), false, name);
+    strict.match(desc, /not explicitly authorized by the user in the current turn/, name);
+    strict.match(desc, /Leave empty when the user explicitly instructed/, name);
+  }
+  const batchTool = COMPUTER_USE_TOOLS.find(tool => tool.name === 'batch_actions')!;
+  strict.equal(batchTool.description.includes('low-risk'), false);
+  const batchConfirmDesc = ((batchTool.inputSchema as { properties: { steps: { items: { properties: Record<string, { description?: string }> } } } }).properties.steps.items.properties.confirm_reason?.description) ?? '';
+  strict.equal(batchConfirmDesc.includes('(delete, send, pay, overwrite)'), false);
+  strict.match(batchConfirmDesc, /Leave empty when the user explicitly instructed/);
 });
 h.test('the first observation of a guided app carries its instructions once per session', async () => {
   const guided = { ...app, input: 'Spotify', name: 'Spotify', path: '/Applications/Spotify.app', bundleId: 'com.spotify.client' };

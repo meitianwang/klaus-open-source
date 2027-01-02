@@ -450,6 +450,10 @@ h.test('SP-03: local clock queries skip first-frame capture and companion prompt
 
   // Prompt contract assertions
   assert(SCREEN_COMPANION_BASE_PROMPT.includes('<<<ACTION_DSL'), 'base prompt must specify <<<ACTION_DSL');
+  assert(!SCREEN_COMPANION_BASE_PROMPT.includes('requested low-risk action'), 'base prompt must not block routine fast-path actions with low-risk qualifier');
+  assert(!SCREEN_COMPANION_BASE_PROMPT.includes('(delete, send, publish, payment, overwrite)'), 'base prompt must drop blanket confirm_reason keyword list');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('execute directly without setting `confirm_reason`'), 'base prompt must exempt explicit current-turn send/close/delete');
+  assert(SCREEN_COMPANION_BASE_PROMPT.includes('actual payment or checkout'), 'base prompt must retain payment confirmation gate');
   assert(SCREEN_COMPANION_BASE_PROMPT.includes('window_frame'), 'base prompt must specify window_frame');
   assert(SCREEN_COMPANION_BASE_PROMPT.includes('include_ax_tree'), 'base prompt must specify include_ax_tree');
   assert(SCREEN_COMPANION_BASE_PROMPT.includes('<screen_preframe>'), 'base prompt must specify <screen_preframe>');
@@ -458,7 +462,9 @@ h.test('SP-03: local clock queries skip first-frame capture and companion prompt
   const rtInstructions = buildCompanionRealtimeInstructions({ appName: 'Safari', windowTitle: 'Docs', language: 'zh' });
   const captions = buildCompanionRealtimeInstructions({ textReplies: true, language: 'zh', voiceSpeed: 2 });
   assert(captions.includes('plain text') && !captions.includes('Speak at a brisk'), 'screen labels omit speech pacing');
-  assert(captions.includes('irreversible actions') && captions.includes('取消'), 'screen labels retain the action review rules');
+  assert(!captions.includes('(sending messages, deleting files, payments, publishing)'), 'realtime prompt must drop blanket irreversible keyword list');
+  assert(captions.includes('delegate and execute directly without pausing to ask back'), 'realtime prompt must exempt explicit current-turn send/close/delete');
+  assert(captions.includes('actual payment or checkout') && captions.includes('取消'), 'screen labels retain narrowed payment/out-of-scope action review rules');
   assert(rtInstructions.includes('ZERO delegation'), 'realtime instructions must enforce zero-delegation for local clock/foreground');
 });
 

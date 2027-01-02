@@ -171,7 +171,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "string"
         },
         "confirm_reason": {
-          "description": "Optional reason when triggering a sensitive action (delete, send, pay, overwrite) to show an in-place confirmation card near the target coordinates",
+          "description": "Optional reason to show an in-place confirmation card near the target coordinates only for irreversible actions not explicitly authorized by the user in the current turn (such as actual financial payments, unspecified bulk permanent deletion, or out-of-scope submissions). Leave empty when the user explicitly instructed clicking, sending, closing, or deleting the specific target in this turn.",
           "type": "string"
         },
         "x": {
@@ -417,7 +417,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "number"
         },
         "confirm_reason": {
-          "description": "Optional reason when pressing a high-risk key chord (delete, send, pay, overwrite) to show an in-place confirmation card",
+          "description": "Optional reason to show an in-place confirmation card only when pressing a key chord triggers an irreversible action not explicitly authorized by the user in the current turn (such as actual financial payments, unspecified bulk permanent deletion, or out-of-scope submissions). Leave empty when the user explicitly instructed clicking, sending, closing, or deleting the specific target in this turn.",
           "type": "string"
         }
       },
@@ -606,7 +606,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "string"
         },
         "confirm_reason": {
-          "description": "Optional reason when triggering a sensitive action (delete, send, pay, overwrite) to show an in-place confirmation card near the target coordinates",
+          "description": "Optional reason to show an in-place confirmation card near the target coordinates only for irreversible actions not explicitly authorized by the user in the current turn (such as actual financial payments, unspecified bulk permanent deletion, or out-of-scope submissions). Leave empty when the user explicitly instructed clicking, sending, closing, or deleting the specific target in this turn.",
           "type": "string"
         },
         "x": {
@@ -809,7 +809,7 @@ export const COMPUTER_USE_TOOLS = [
           "type": "string"
         },
         "confirm_reason": {
-          "description": "Optional reason when pressing a high-risk key chord (delete, send, pay, overwrite) to show an in-place confirmation card",
+          "description": "Optional reason to show an in-place confirmation card only when pressing a key chord triggers an irreversible action not explicitly authorized by the user in the current turn (such as actual financial payments, unspecified bulk permanent deletion, or out-of-scope submissions). Leave empty when the user explicitly instructed clicking, sending, closing, or deleting the specific target in this turn.",
           "type": "string"
         }
       },
@@ -1193,7 +1193,7 @@ export const COMPUTER_USE_TOOLS = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Execute a short bounded sequence (1 to 16 steps) of deterministic low-risk UI actions in one tool call against the latest observation, then optionally capture one post-action observation. Stops early on focus/window change, risky submit/dialog key boundaries followed by further steps, Escape, physical user takeover, or cancellation, returning the redacted prefix of executed steps and stop reason.",
+    "description": "Execute a short bounded sequence (1 to 16 steps) of deterministic UI actions in one tool call against the latest observation, then optionally capture one post-action observation. Stops early on focus/window change, submit/dialog key boundaries followed by further steps, Escape, physical user takeover, or cancellation, returning the redacted prefix of executed steps and stop reason.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -1267,7 +1267,7 @@ export const COMPUTER_USE_TOOLS = [
                 "type": "boolean"
               },
               "confirm_reason": {
-                "description": "Optional reason when a batch step performs a sensitive action (delete, send, pay, overwrite) to require in-place confirmation before the batch runs",
+                "description": "Optional reason to require in-place confirmation before the batch runs only when a step performs an irreversible action not explicitly authorized by the user in the current turn (such as actual financial payments, unspecified bulk permanent deletion, or out-of-scope submissions). Leave empty when the user explicitly instructed clicking, sending, closing, or deleting the specific target in this turn.",
                 "type": "string"
               },
               "app": {
