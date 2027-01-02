@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { CompactDslActionDescriptor } from '../services/computer-use/streaming-dsl-executor';
+import type { SentScreenEventMeta } from './screen-peer';
 
 type Row = Record<string, unknown>;
 
@@ -81,7 +82,21 @@ function normalizeSymbolicHotkeyName(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
-function canonicalHeldModifierName(rawKey: string): string | null {
+export const HELD_MODIFIER_WIRE_NAMES = [
+  'cmd',
+  'right_cmd',
+  'shift',
+  'right_shift',
+  'option',
+  'right_option',
+  'ctrl',
+  'right_ctrl',
+  'fn',
+] as const;
+
+export type HeldModifierWireName = (typeof HELD_MODIFIER_WIRE_NAMES)[number];
+
+export function canonicalHeldModifierName(rawKey: string): HeldModifierWireName | null {
   const token = rawKey.trim().toLowerCase();
   if (!token) return null;
   let side: 'left' | 'right' | null = null;
@@ -99,20 +114,50 @@ function canonicalHeldModifierName(rawKey: string): string | null {
     side = 'left';
     base = base.slice(0, -2);
   }
-  let canonical: string | null = null;
   if (base === 'command' || base === 'cmd' || base === 'super' || base === 'meta' || base === 'win' || base === 'windows') {
-    canonical = 'command';
-  } else if (base === 'shift') {
-    canonical = 'shift';
-  } else if (base === 'option' || base === 'alt' || base === 'opt') {
-    canonical = 'option';
-  } else if (base === 'control' || base === 'ctrl') {
-    canonical = 'control';
-  } else if (base === 'fn' || base === 'globe') {
-    canonical = 'fn';
+    return side === 'right' ? 'right_cmd' : 'cmd';
   }
-  if (!canonical) return null;
-  return side === 'right' ? `right_${canonical}` : canonical;
+  if (base === 'shift') {
+    return side === 'right' ? 'right_shift' : 'shift';
+  }
+  if (base === 'option' || base === 'alt' || base === 'opt') {
+    return side === 'right' ? 'right_option' : 'option';
+  }
+  if (base === 'control' || base === 'ctrl') {
+    return side === 'right' ? 'right_ctrl' : 'ctrl';
+  }
+  if (base === 'fn' || base === 'globe') {
+    return 'fn';
+  }
+  return null;
+}
+
+export function toHelperModifierKey(mod: HeldModifierWireName): string {
+  switch (mod) {
+    case 'cmd':
+      return 'command';
+    case 'right_cmd':
+      return 'right_command';
+    case 'ctrl':
+      return 'control';
+    case 'right_ctrl':
+      return 'right_control';
+    case 'shift':
+    case 'right_shift':
+    case 'option':
+    case 'right_option':
+    case 'fn':
+      return mod;
+  }
+}
+
+function normalizeHeldKeyToken(rawKey: string): string {
+  return canonicalHeldModifierName(rawKey) ?? rawKey.trim().toLowerCase();
+}
+
+function toHelperKeyToken(rawKey: string): string {
+  const mod = canonicalHeldModifierName(rawKey);
+  return mod ? toHelperModifierKey(mod) : rawKey.trim();
 }
 
 export function normalizeScreenCommandType(raw: unknown): string | undefined {
@@ -505,6 +550,7 @@ export interface InputBoundary {
 
 export type ScreenCommandExecuteResult = boolean | {
   ok: boolean;
+  status?: 'denied' | 'cancelled' | 'failed';
   reason?: string;
 };
 
@@ -555,6 +601,7 @@ type CommandReceiptStatus = 'succeeded' | 'skipped' | 'failed';
 
 const CLICK_PACING_WINDOW_MS = 450;
 const CLICK_PACING_RADIUS_PX = 4;
+const MAX_SENT_EVENT_RECORDS = 128;
 
 export class ScreenCommands {
   private readonly partial = new Map<string, Row>();
@@ -562,8 +609,9 @@ export class ScreenCommands {
   private readonly pending = new Map<string, AbortController>();
   private readonly retired = new Set<string>();
   private readonly heldKeys = new Set<string>();
-  private readonly heldModifiers: string[] = [];
+  private readonly heldModifiers: HeldModifierWireName[] = [];
   private readonly heldButtons = new Set<string>();
+  private readonly sentEvents = new Map<string, SentScreenEventMeta>();
   private readonly canvases = new Map<string, CanvasSurfaceRecord>();
   private readonly inkTools = new Map<string, InkToolSlotState>();
   private readonly previewInkIds = new Set<string>();
@@ -741,21 +789,33 @@ export class ScreenCommands {
     });
   }
 
+  lookupSentEvent(eventId: string): SentScreenEventMeta | undefined {
+    return this.sentEvents.get(eventId);
+  }
+
+  private recordSentEvent(eventId: string, meta: SentScreenEventMeta): void {
+    this.sentEvents.set(eventId, meta);
+    if (this.sentEvents.size > MAX_SENT_EVENT_RECORDS) {
+      const oldest = this.sentEvents.keys().next().value;
+      if (oldest !== undefined) this.sentEvents.delete(oldest);
+    }
+  }
+
   private recordHeldKey(rawKey: string): void {
-    const lower = rawKey.trim().toLowerCase();
-    if (!lower) return;
-    this.heldKeys.add(lower);
-    const mod = canonicalHeldModifierName(lower);
+    const token = normalizeHeldKeyToken(rawKey);
+    if (!token) return;
+    this.heldKeys.add(token);
+    const mod = canonicalHeldModifierName(rawKey);
     if (mod && !this.heldModifiers.includes(mod)) {
       this.heldModifiers.push(mod);
     }
   }
 
   private removeHeldKey(rawKey: string): void {
-    const lower = rawKey.trim().toLowerCase();
-    if (!lower) return;
-    this.heldKeys.delete(lower);
-    const mod = canonicalHeldModifierName(lower);
+    const token = normalizeHeldKeyToken(rawKey);
+    if (!token) return;
+    this.heldKeys.delete(token);
+    const mod = canonicalHeldModifierName(rawKey);
     if (mod) {
       const idx = this.heldModifiers.indexOf(mod);
       if (idx !== -1) this.heldModifiers.splice(idx, 1);
@@ -832,7 +892,7 @@ export class ScreenCommands {
         if (update.op === 'ready') {
           this.retired.delete(id);
           this.seen.add(id);
-          this.receipt(id, 'skipped', { code: 'stale_context' });
+          this.receipt(id, 'skipped', { code: 'stale_context', batchSeq, commandType: kind ?? 'unknown' });
           this.emitTrace({ batchSeq, commandId: id, type: kind ?? 'unknown', op: 'ready', status: 'skipped', code: 'stale_context' });
         } else {
           this.retired.add(id);
@@ -896,7 +956,7 @@ export class ScreenCommands {
       const readyType = normalizeScreenCommandType(mergedReady?.type);
 
       if (!mergedReady || !readyType) {
-        this.receipt(id, 'failed', { code: 'invalid_command' });
+        this.receipt(id, 'failed', { code: 'invalid_command', batchSeq, commandType: 'unknown' });
         this.emitTrace({ batchSeq, commandId: id, type: 'unknown', op: 'ready', status: 'failed', code: 'invalid_command', reason: 'missing_command_type' });
         continue;
       }
@@ -919,22 +979,24 @@ export class ScreenCommands {
         this.reviewBlocked = true;
         if (this.confirmation) {
           this.confirmation.abort();
-          this.sink.send({ type: 'computer.input.nack', event_id: randomUUID(), reason: 'review_cancelled' });
+          const nackId = randomUUID();
+          this.recordSentEvent(nackId, { eventType: 'computer.input.nack', batchSeq, commandType: readyType });
+          this.sink.send({ type: 'computer.input.nack', event_id: nackId, reason: 'review_cancelled' });
         }
-        this.receipt(id, 'succeeded');
+        this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
         this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'succeeded', durationMs: 0 });
         continue;
       }
 
       if (readyType === 'computer.label' && !('at' in mergedReady)) {
         if (typeof mergedReady.text !== 'string') {
-          this.receipt(id, 'failed', { code: 'invalid_command' });
+          this.receipt(id, 'failed', { code: 'invalid_command', batchSeq, commandType: readyType });
           this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'failed', code: 'invalid_command', reason: 'missing_label_text' });
           continue;
         }
         this.preview = undefined;
         this.sink.label(mergedReady.text, true);
-        this.receipt(id, 'succeeded');
+        this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
         this.emitTrace({
           batchSeq,
           commandId: id,
@@ -949,7 +1011,7 @@ export class ScreenCommands {
 
       if (readyType === 'computer.stop') {
         this.interruptPendingForNewInput();
-        this.receipt(id, 'succeeded');
+        this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
         this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'succeeded', durationMs: 0 });
         continue;
       }
@@ -958,7 +1020,7 @@ export class ScreenCommands {
         this.hangingUp = true;
         const hadHeldInputs = this.heldKeys.size > 0 || this.heldButtons.size > 0;
         this.clearAllHeldState();
-        this.receipt(id, 'succeeded');
+        this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
         this.emitTrace({ batchSeq, commandId: id, type: readyType, op: 'ready', status: 'succeeded', durationMs: 0 });
         this.tail = this.tail.then(async () => {
           if (this.stopped) return;
@@ -1002,7 +1064,14 @@ export class ScreenCommands {
             this.confirmation = undefined;
             this.reviewBlocked = true;
           }
-          this.receipt(id, 'skipped', { code: 'cancelled' });
+          if (this.heldKeys.size > 0 || this.heldButtons.size > 0) {
+            this.clearAllHeldState();
+            await this.sink.execute(
+              { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
+              new AbortController().signal,
+            ).catch(() => false);
+          }
+          this.receipt(id, 'skipped', { code: 'cancelled', batchSeq, commandType: readyType });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1017,7 +1086,7 @@ export class ScreenCommands {
 
         if (this.reviewBlocked) {
           if (this.confirmation === controller) this.confirmation = undefined;
-          this.receipt(id, 'skipped', { code: 'cancelled' });
+          this.receipt(id, 'skipped', { code: 'cancelled', batchSeq, commandType: readyType });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1032,7 +1101,7 @@ export class ScreenCommands {
 
         if (readyType === 'computer.canvas.list') {
           const canvases = [...this.canvases.values()];
-          this.receipt(id, 'succeeded', { output: { canvases } });
+          this.receipt(id, 'succeeded', { output: { canvases }, batchSeq, commandType: readyType });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1053,7 +1122,7 @@ export class ScreenCommands {
             rawLine: 'inspect',
           };
           await this.sink.execute(inspectAction, controller.signal).catch(() => true);
-          this.receipt(id, 'succeeded');
+          this.receipt(id, 'succeeded', { batchSeq, commandType: readyType });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1068,7 +1137,7 @@ export class ScreenCommands {
         const translated = this.translateCommand(readyType, ready, id);
         if (!translated.ok) {
           if (this.confirmation === controller) this.confirmation = undefined;
-          this.receipt(id, translated.status, { code: translated.code });
+          this.receipt(id, translated.status, { code: translated.code, batchSeq, commandType: readyType });
           this.emitTrace({
             batchSeq,
             commandId: id,
@@ -1084,10 +1153,12 @@ export class ScreenCommands {
 
         let allOk = true;
         let failureReason: string | undefined;
+        let execDisposition: 'denied' | 'cancelled' | 'failed' | undefined;
         for (const action of translated.actions) {
           if (controller.signal.aborted) {
             allOk = false;
             failureReason = 'aborted';
+            execDisposition = 'cancelled';
             break;
           }
           if (action.kind === 'guide' && this.previewLayers.has(id)) action.payload.finishPreview = id;
@@ -1098,6 +1169,14 @@ export class ScreenCommands {
           const ok = typeof execRes === 'boolean' ? execRes : execRes.ok;
           if (!ok) {
             allOk = false;
+            if (
+              typeof execRes === 'object'
+              && execRes
+              && ('status' in execRes)
+              && (execRes.status === 'denied' || execRes.status === 'cancelled' || execRes.status === 'failed')
+            ) {
+              execDisposition = execRes.status;
+            }
             failureReason = typeof execRes === 'object' && execRes && typeof execRes.reason === 'string'
               ? execRes.reason.slice(0, 160)
               : 'executor_returned_false';
@@ -1109,11 +1188,22 @@ export class ScreenCommands {
         if (this.confirmation === controller) this.confirmation = undefined;
 
         if (!allOk || controller.signal.aborted) {
-          if (wasConfirm) {
+          const cancelledOrDenied = wasConfirm
+            || controller.signal.aborted
+            || execDisposition === 'denied'
+            || execDisposition === 'cancelled';
+          if (cancelledOrDenied && (this.heldKeys.size > 0 || this.heldButtons.size > 0)) {
+            this.clearAllHeldState();
+            await this.sink.execute(
+              { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
+              new AbortController().signal,
+            ).catch(() => false);
+          }
+          if (wasConfirm || execDisposition === 'denied' || execDisposition === 'cancelled') {
             this.reviewBlocked = true;
-            this.cursor = undefined;
+            if (wasConfirm) this.cursor = undefined;
             if (!this.stopped) {
-              this.receipt(id, 'skipped', { code: 'cancelled' });
+              this.receipt(id, 'skipped', { code: 'cancelled', batchSeq, commandType: readyType });
             }
             this.emitTrace({
               batchSeq,
@@ -1130,7 +1220,7 @@ export class ScreenCommands {
           const status: CommandReceiptStatus = controller.signal.aborted ? 'skipped' : 'failed';
           const code = controller.signal.aborted ? 'cancelled' : 'execution_failed';
           if (!this.stopped) {
-            this.receipt(id, status, { code });
+            this.receipt(id, status, { code, batchSeq, commandType: readyType });
           }
           this.emitTrace({
             batchSeq,
@@ -1150,12 +1240,16 @@ export class ScreenCommands {
         if (translated.actions.some(action => action.kind === 'guide')) this.previewLayers.delete(id);
         translated.onCommit?.();
         if (readyType === 'computer.label' && 'at' in ready) {
-          this.sink.send({ type: 'computer.label.updated', event_id: randomUUID(), command_id: id });
+          const labelEventId = randomUUID();
+          this.recordSentEvent(labelEventId, { eventType: 'computer.label.updated', batchSeq, commandType: readyType });
+          this.sink.send({ type: 'computer.label.updated', event_id: labelEventId, command_id: id });
         }
         if (!this.stopped) {
           this.receipt(id, 'succeeded', {
             review: wasConfirm,
             ...(translated.output ? { output: translated.output } : {}),
+            batchSeq,
+            commandType: readyType,
           });
         }
         this.emitTrace({
@@ -1956,13 +2050,16 @@ export class ScreenCommands {
         const keys = extractKeyList(command.key ?? command.keys ?? command.modifier ?? command.character);
         if (!keys) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_hold_key' };
         for (const k of keys) {
-          if (this.heldKeys.has(k.toLowerCase())) {
+          if (this.heldKeys.has(normalizeHeldKeyToken(k))) {
             return { ok: false, status: 'failed', code: 'key_already_held' };
           }
         }
         return {
           ok: true,
-          actions: keys.map(k => mk('key_down', { key: k, combo: k })),
+          actions: keys.map(k => {
+            const helperKey = toHelperKeyToken(k);
+            return mk('key_down', { key: helperKey, combo: helperKey });
+          }),
           onCommit: () => {
             for (const k of keys) this.recordHeldKey(k);
           },
@@ -1972,13 +2069,14 @@ export class ScreenCommands {
       case 'computer.press': {
         const keys = extractKeyList(command.key ?? command.character ?? command.combo ?? command.keys);
         if (!keys) return { ok: false, status: 'failed', code: 'invalid_command', reason: 'missing_press_key' };
-        if (keys.length === 1 && this.heldKeys.has(keys[0]!.toLowerCase())) {
+        if (keys.length === 1 && this.heldKeys.has(normalizeHeldKeyToken(keys[0]!))) {
           return { ok: false, status: 'failed', code: 'key_already_held' };
         }
-        const combo = keys.join('+');
-        const fullCombo = this.heldModifiers.length > 0 && !combo.includes('+')
-          ? [...this.heldModifiers, combo].join('+')
-          : combo;
+        const helperCombo = keys.map(toHelperKeyToken).join('+');
+        const helperHeldMods = this.heldModifiers.map(toHelperModifierKey);
+        const fullCombo = helperHeldMods.length > 0 && !helperCombo.includes('+')
+          ? [...helperHeldMods, helperCombo].join('+')
+          : helperCombo;
         return {
           ok: true,
           actions: [mk('key', { combo: fullCombo, key: fullCombo })],
@@ -1990,7 +2088,10 @@ export class ScreenCommands {
         if (keys) {
           return {
             ok: true,
-            actions: keys.map(k => mk('key_up', { key: k, combo: k })),
+            actions: keys.map(k => {
+              const helperKey = toHelperKeyToken(k);
+              return mk('key_up', { key: helperKey, combo: helperKey });
+            }),
             onCommit: () => {
               for (const k of keys) this.removeHeldKey(k);
             },
@@ -2540,9 +2641,11 @@ export class ScreenCommands {
         const taskId = typeof rawTaskId === 'number' && Number.isFinite(rawTaskId)
           ? String(Math.trunc(rawTaskId))
           : (typeof rawTaskId === 'string' && rawTaskId.trim() ? rawTaskId.trim().slice(0, 120) : undefined);
+        const rawTitle = command.title ?? command.label ?? command.summary ?? command.text;
+        const title = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim().slice(0, 160) : undefined;
         return {
           ok: true,
-          actions: [mk('task', { taskOp, ...(taskId ? { taskId } : {}) })],
+          actions: [mk('task', { taskOp, ...(taskId ? { taskId } : {}), ...(title ? { title } : {}) })],
         };
       }
 
@@ -2554,7 +2657,7 @@ export class ScreenCommands {
   private receipt(
     command_id: string,
     status: CommandReceiptStatus,
-    options?: { review?: boolean; code?: string; output?: Row },
+    options?: { review?: boolean; code?: string; output?: Row; batchSeq?: number; commandType?: string },
   ): void {
     const result: Row = { command_id, status };
     if (status === 'skipped' || status === 'failed') {
@@ -2564,9 +2667,15 @@ export class ScreenCommands {
     } else if (options?.output) {
       result.output = options.output;
     }
+    const event_id = randomUUID();
+    this.recordSentEvent(event_id, {
+      eventType: 'computer.command.results',
+      ...(options?.batchSeq !== undefined ? { batchSeq: options.batchSeq } : {}),
+      ...(options?.commandType ? { commandType: options.commandType } : {}),
+    });
     this.sink.send({
       type: 'computer.command.results',
-      event_id: randomUUID(),
+      event_id,
       results: [result],
       held_modifiers: [...this.heldModifiers],
     });

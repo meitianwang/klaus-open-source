@@ -63,6 +63,8 @@ interface Dependencies {
   onInputIssue?(kind: 'reject' | 'limit' | 'conflict' | 'denied'): void;
   onCallEnded?(session: string, failed: boolean, wasActive: boolean): void;
   spawnSay?: typeof spawn;
+  onAssistantReply?(session: string, text: string): void;
+  contextRevision?(session: string): number;
 }
 
 function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
@@ -76,6 +78,7 @@ function computeReservationTtlMs(cacheExpiresAtMs?: number): number {
 class ScreenCall {
   readonly abort = new AbortController();
   readonly createdAtMs = performance.now();
+  readonly contextRevision: number;
   readonly peer: VoicePeer;
   readonly commands: ScreenCommands;
   readonly answer: Promise<ResolvedAnswer>;
@@ -118,6 +121,7 @@ class ScreenCall {
     private readonly reconnect: (cause: string) => void,
     speak: (text: string) => void,
   ) {
+    this.contextRevision = deps.contextRevision?.(id) ?? 0;
     this.review = deps.review(id);
     this.commands = new ScreenCommands({
       label: (text, final) => {
@@ -134,6 +138,7 @@ class ScreenCall {
         this.lastLabel = final ? text : undefined;
         deps.label(text);
         if (final) {
+          if (text.trim()) deps.onAssistantReply?.(this.id, text);
           this.update();
           speak(text);
           this.submitted = false;
@@ -145,6 +150,7 @@ class ScreenCall {
       inkText: text => {
         this.clearWatchdog();
         deps.trace('ink-reply', { textBytes: Buffer.byteLength(text, 'utf8') });
+        if (text.trim()) deps.onAssistantReply?.(this.id, text);
         this.submitted = false;
         this.update();
         speak(text);
@@ -213,10 +219,23 @@ class ScreenCall {
   }
 
   private receivePeerStatus(event: Row): void {
-    const { disposition, diagnostic } = screenPeerEvent(event, this.input);
+    const { disposition, diagnostic } = screenPeerEvent(event, this.input, id => this.commands.lookupSentEvent(id));
     this.deps.trace(event.type === 'error' ? 'peer-error' : 'session-closed', {
       ...diagnostic, ready: this.created, pending: this.submitted, deferred: this.pendingError ?? 'none',
     });
+    if (event.type === 'error' && diagnostic.warn) {
+      this.deps.trace('peer-error-warn', {
+        level: 'warn',
+        code: diagnostic.code,
+        errorType: diagnostic.errorType,
+        reason: diagnostic.reason,
+        correlated: diagnostic.correlated,
+        ...(diagnostic.correlatedEventType ? { correlatedEventType: diagnostic.correlatedEventType } : {}),
+        ...(diagnostic.commandSeq !== undefined ? { commandSeq: diagnostic.commandSeq } : {}),
+        ...(diagnostic.commandType ? { commandType: diagnostic.commandType } : {}),
+        messageBytes: diagnostic.messageBytes,
+      });
+    }
     switch (disposition) {
       case 'continue': return;
       case 'defer': this.pendingError = diagnostic.code; return;
@@ -635,7 +654,11 @@ export class ScreenRtc {
     if (!this.call || this.call.abort.signal.aborted) return false;
     if (id && this.call.id !== id) return false;
     if (this.call.activation) return true;
-    return !this.call.ticketExpired();
+    return !this.call.ticketExpired() && !this.isCallContextStale(this.call);
+  }
+
+  private isCallContextStale(call: ScreenCall): boolean {
+    return (this.deps.contextRevision?.(call.id) ?? 0) !== call.contextRevision;
   }
 
   setSpeaker(value: boolean): void {
@@ -735,7 +758,7 @@ export class ScreenRtc {
   reserve(id: string): void {
     if (this.recovery) return;
     if (this.call) {
-      if (!this.call.activation && (this.call.id !== id || this.call.ticketExpired())) {
+      if (!this.call.activation && (this.call.id !== id || this.call.ticketExpired() || this.isCallContextStale(this.call))) {
         this.stop();
       } else {
         return;
@@ -765,7 +788,7 @@ export class ScreenRtc {
 
   async activate(id: string): Promise<ScreenCall> {
     if (this.call && this.call.id !== id) this.stop();
-    if (this.call && !this.call.activation && this.call.ticketExpired()) {
+    if (this.call && !this.call.activation && (this.call.ticketExpired() || this.isCallContextStale(this.call))) {
       this.deps.trace('reservation-stale-replaced');
       this.stop();
     }

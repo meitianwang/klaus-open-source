@@ -47,7 +47,10 @@ import {
 } from '../services/computer-use/fast-commands';
 import { ComputerUseLockedUseWatcher } from '../services/computer-use/locked-use-watch';
 import { ScreenGuideService } from '../services/computer-use/screen-guide';
-import { InPlaceConfirmCoordinator } from '../services/computer-use/in-place-confirm';
+import {
+  IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS,
+  InPlaceConfirmCoordinator,
+} from '../services/computer-use/in-place-confirm';
 import { SoftYieldController } from '../services/computer-use/soft-yield';
 import { ComputerUseUserYieldWatcher } from '../services/computer-use/user-yield-watch';
 import { storeBytes, storeScreenshotCopy } from '../services/media';
@@ -605,15 +608,30 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
     confirmAction: async (envelope: CompactDslDispatchEnvelope, signal: AbortSignal) => {
       const p = envelope.action.payload;
       const sessionId = dslOwners.get(envelope.responseId) ?? activeCompanionSessionId ?? 'companion-dsl';
+      const turnId = deps.currentTurn(sessionId) ?? envelope.responseId;
+      const mode = envelope.action.kind === 'confirm' && p.review !== true ? 'pacing' : 'confirm';
+      if (mode === 'confirm' && connectorRef) {
+        // Release any pre-held synthetic modifiers before displaying the
+        // confirmation prompt so physical clicks or Escape are not combined
+        // with a held modifier in the window server.
+        await connectorRef.executeCompanionDslAction(
+          sessionId,
+          { kind: 'release_held', payload: {}, requiresConfirmation: false, rawLine: 'release_held' },
+          signal,
+          turnId,
+        ).catch(() => {});
+      }
       const result = await confirmCoordinator.request({
         sessionId,
-        turnId: deps.currentTurn(sessionId) ?? envelope.responseId,
+        turnId,
         actionLabel: typeof p.label === 'string' ? p.label : envelope.action.rawLine,
         reason: `Compact DSL confirmation (${envelope.action.kind})`,
         riskCategory: 'explicit',
         targetPoint: { x: typeof p.x === 'number' ? p.x : 480, y: typeof p.y === 'number' ? p.y : 320 },
-        timeoutMs: typeof p.timeoutMs === 'number' ? p.timeoutMs : 5000,
-        mode: envelope.action.kind === 'confirm' && p.review !== true ? 'pacing' : 'confirm',
+        timeoutMs: typeof p.timeoutMs === 'number'
+          ? p.timeoutMs
+          : (mode === 'confirm' ? IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS : undefined),
+        mode,
         autoApproveOnTimeout: false,
         signal,
       });
@@ -2285,6 +2303,8 @@ export async function createComputerUseRuntime(registry: ChannelRegistry, deps: 
       native.invalidateCapture();
     },
     controlState: currentControlState,
+    taskNotesList: (sessionId?: string) => taskNotes.list(sessionId),
+    peekForegroundContext: () => connector.peekCachedForeground(),
     hasVoiceReview(sessionId: string): boolean { return confirmCoordinator.activeSessionId === sessionId; },
     beginVoiceInput(sessionId: string, itemId?: string): void {
       if (deps.canConfirmByVoice?.(sessionId)) confirmCoordinator.beginVoiceInput(sessionId, itemId);

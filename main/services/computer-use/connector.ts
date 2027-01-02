@@ -977,6 +977,11 @@ export class ComputerUseConnector {
       done?.();
     }
   }
+  peekCachedForeground(): CompanionForeground | undefined {
+    if (!this.cachedForeground) return undefined;
+    const { atMs: _atMs, ...snapshot } = this.cachedForeground;
+    return snapshot;
+  }
   setCachedForegroundContext(fg?: ForegroundCandidate): CompanionForeground | undefined {
     ++this.foregroundRevision;
     return this.acceptForegroundContext(fg);
@@ -3995,6 +4000,8 @@ export class ComputerUseConnector {
     if (signal.aborted) throw new Error('Streaming DSL action aborted');
 
     let targetApp: { pid?: number; bundleId?: string } | undefined;
+    let confirmedByUser = p.confirmedByUser === true;
+    let confirmedAtMs = typeof p.confirmedAtMs === 'number' ? p.confirmedAtMs : undefined;
     const isSystemOrReleaseAction = action.kind === 'symbolic_hotkey'
       || action.kind === 'release_held'
       || action.kind === 'key_up'
@@ -4046,6 +4053,8 @@ export class ComputerUseConnector {
         if (decision.decision !== 'allow') {
           throw new Error(`Streaming DSL action denied (${decision.method}): ${risk.highRisk ? risk.reason : keyStr}`);
         }
+        confirmedByUser = true;
+        confirmedAtMs = Date.now();
       }
     }
 
@@ -4113,6 +4122,13 @@ export class ComputerUseConnector {
         // A streamed action has no enclosing desktop batch lease. Preserve
         // native foreground identity, click-through and mouse-held guards.
         ...(targetApp ? { app: targetApp } : {}),
+        ...(confirmedByUser
+          ? {
+            confirmedByUser: true,
+            confirmedAtMs: confirmedAtMs ?? Date.now(),
+            restoreTargetFocus: true,
+          }
+          : {}),
         ...(this.deps.policy.isCompanionSession(sessionId) ? { allowSymbolicHotkeys: true } : {}),
         pointerBackend: 'cgEvent',
         captureTailFrame: false,

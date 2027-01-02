@@ -15,9 +15,19 @@ const tag = (value: unknown, known = codes) => typeof value === 'string' && know
 
 export type PeerDisposition = 'continue' | 'reject' | 'limit' | 'denied' | 'defer' | 'resync' | 'conflict' | 'reconnect' | 'protocol' | 'close';
 
+export interface SentScreenEventMeta {
+  eventType: string;
+  batchSeq?: number;
+  commandType?: string;
+}
+
 // 0x10036b578 / 0x10037b124: keep the optional input correlation separate
 // from the error's own id. Neither ids nor model-supplied prose are log fields.
-export function screenPeerEvent(event: Row, input?: { eventId: string; submissionId: string }) {
+export function screenPeerEvent(
+  event: Row,
+  input?: { eventId: string; submissionId: string },
+  lookupSentEvent?: (eventId: string) => SentScreenEventMeta | undefined,
+) {
   const nested = row(event.error);
   const rawReason = event.reason ?? row(event.session).reason ?? nested.reason;
   const reason = tag(row(rawReason).code ?? row(rawReason).type ?? rawReason, closeReasons);
@@ -29,6 +39,9 @@ export function screenPeerEvent(event: Row, input?: { eventId: string; submissio
   const correlated = clientId != null || submission != null;
   const matches = !!input && correlated && (clientId == null || clientId === input.eventId)
     && (submission == null || submission === input.submissionId);
+  const sentMeta = !matches && typeof clientId === 'string' && lookupSentEvent
+    ? lookupSentEvent(clientId)
+    : undefined;
   let disposition: PeerDisposition = 'continue';
   if (event.type === 'session.closed') {
     if (reason === 'client_closed') disposition = 'close';
@@ -50,11 +63,32 @@ export function screenPeerEvent(event: Row, input?: { eventId: string; submissio
     disposition = 'denied';
   } else if (historyErrors.has(code)) {
     disposition = 'resync'; // 0x10036e3d8
+  } else if (code === 'protocol_error' || errorType === 'protocol_error') {
+    disposition = 'protocol';
   } else if (code === 'task_state_conflict' || matches) {
     disposition = 'conflict'; // 0x10036e6d8 / 0x10036e99c
   }
-  return { disposition, diagnostic: { code, errorType, reason, correlated, matches, disposition,
-    messageBytes: typeof message === 'string' ? Buffer.byteLength(message) : 0 } };
+  const warn = event.type === 'error' && disposition === 'continue' && !matches;
+  return {
+    disposition,
+    diagnostic: {
+      code,
+      errorType,
+      reason,
+      correlated,
+      matches,
+      disposition,
+      messageBytes: typeof message === 'string' ? Buffer.byteLength(message) : 0,
+      ...(sentMeta
+        ? {
+          correlatedEventType: sentMeta.eventType,
+          ...(sentMeta.batchSeq !== undefined ? { commandSeq: sentMeta.batchSeq } : {}),
+          ...(sentMeta.commandType ? { commandType: sentMeta.commandType } : {}),
+        }
+        : {}),
+      ...(warn ? { warn: true } : {}),
+    },
+  };
 }
 
 // 0x1004e52d0..0x1004e545c: exponential seconds capped before jitter.

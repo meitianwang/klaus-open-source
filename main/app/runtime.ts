@@ -69,7 +69,15 @@ import { conversationContextBlock } from '../services/conversation-mention';
 import { deviceContextBlock } from '../services/device-mention';
 import { ensureProfileScopedDeviceSeed, MobileSettingsStore, readDefaultMobileDeviceName } from '../services/mobile/settings';
 import { createThreadWaitSignals } from '../services/thread-wait-signals';
-import { buildCompanionRealtimeInstructions, buildCompanionScreenSessionContext, companionClockContext, companionThinkingLevelForSpeed, resolveSessionAuth, threadToolsEnabled } from '../services/session-init';
+import {
+  buildCompanionRealtimeInstructions,
+  buildCompanionScreenSessionContext,
+  CompanionScreenRollingMemory,
+  companionClockContext,
+  companionThinkingLevelForSpeed,
+  resolveSessionAuth,
+  threadToolsEnabled,
+} from '../services/session-init';
 import { shouldCaptureCompanionFirstFrame } from '../services/computer-use/connector';
 import { WorkspaceDependenciesManager } from '../services/workspace-dependencies';
 import { createWorkspaceDependencySettingsService } from '../services/workspace-dependency-settings';
@@ -617,6 +625,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
   };
   const companionAssistantReplyBuffer = new Map<string, string>();
   const COMPANION_REPLY_BUFFER_MAX_CHARS = 4000;
+  const companionScreenMemory = new CompanionScreenRollingMemory();
   const companionLatencyTracker = new CompanionTurnLatencyTracker(configRoot);
   const formatLocalClockMinute = (now: Date): string => {
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -744,7 +753,10 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         }
         const finalText = stripCompanionActionDsl(companionAssistantReplyBuffer.get(sid) ?? '').trim();
         companionAssistantReplyBuffer.delete(sid);
-        if (finalText) quickInputRef.setNativeReplyText(finalText);
+        if (finalText) {
+          companionScreenMemory.recordAssistantReply(sid, finalText);
+          quickInputRef.setNativeReplyText(finalText);
+        }
       }
     }
     for (const event of nonCompanionEvents) {
@@ -4210,6 +4222,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       if (!result.ok) throw new Error(result.error ?? 'Companion panel unavailable');
     },
     onClearCompletedHistory: protectedSessions => {
+      companionScreenMemory.clearUnprotectedSessions(protectedSessions);
       if (lastCompanionSessionId && !protectedSessions.has(lastCompanionSessionId)) {
         lastCompanionSessionId = undefined;
       }
@@ -4262,6 +4275,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       prewarmedCompanionSpeed = undefined;
     }
     if (sessionId && computerUse?.consumeContextResetNeeded(sessionId)) {
+      companionScreenMemory.clearSession(sessionId);
       sessionId = undefined;
       lastCompanionSessionId = undefined;
       prewarmedCompanionSpeed = undefined;
@@ -4536,9 +4550,11 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
       signal.throwIfAborted();
       if (useScreenRtc() && screenRtc) {
         if (!quickInput.isNativePanelVisible()) throw new Error('Screen session closed');
+        companionScreenMemory.recordUserInput(sessionId, value.text);
         await screenRtc.submit(sessionId, value.text, signal, value.submissionId);
         return { sessionId };
       }
+      companionScreenMemory.recordUserInput(sessionId, value.text);
       companionLatencyTracker.beginTurn({ sessionId, turnId: value.submissionId, source: 'typed', speechEndAtMs: submittedAtMs });
       const wantPreFrame = shouldCaptureCompanionFirstFrame(value.text);
       // Use one authorized snapshot. A rejected frame must not inherit
@@ -6020,12 +6036,18 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
           signal.throwIfAborted();
           const reasoningEffort = companionReasoningEffortForSpeed(control.policy.get().companionModelSpeed);
           const primaryDisplay = screen.getPrimaryDisplay();
+          const customContext = companionScreenMemory.buildCustomContext(sessionId, {
+            taskNotes: control.taskNotesList(sessionId),
+            customInstructions: control.policy.get().customRules,
+            foreground: control.peekForegroundContext(),
+          });
           const screenContext = buildCompanionScreenSessionContext({
             screenPointsWidth: primaryDisplay?.size?.width ?? 1440,
             screenPointsHeight: primaryDisplay?.size?.height ?? 900,
             scaleFactor: primaryDisplay?.scaleFactor ?? 2,
             maxPictureWidth: 1024,
             maxInspectWidth: 2048,
+            ...(customContext ? { customContext } : {}),
           });
           const answer = object(await client.requestWithTimeout('session/realtimeStart', {
             authMode: 'codex',
@@ -6056,8 +6078,12 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             const result = await control.streamingDslExecutor.waitForResponse(responseId);
             const rec = result.records[0];
             if (!signal.aborted && rec?.status === 'executed') {
+              companionScreenMemory.recordAction(sessionId, action, control.peekForegroundContext());
               return { ok: true };
             }
+            const status = signal.aborted || rec?.status === 'cancelled'
+              ? 'cancelled' as const
+              : (rec?.status === 'denied' ? 'denied' as const : 'failed' as const);
             const rawErr = rec?.error ?? rec?.status ?? 'not_executed';
             const secretText = typeof action.payload?.text === 'string' && action.payload.text.length > 0
               ? action.payload.text
@@ -6065,7 +6091,7 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
             const reason = (secretText ? rawErr.split(secretText).join('[redacted]') : rawErr)
               .replace(/[\r\n\t]+/g, ' ')
               .slice(0, 160);
-            return { ok: false, reason };
+            return { ok: false, status, reason };
           } finally {
             signal.removeEventListener('abort', cancel);
             control.handleRealtimeDslEvent(sessionId, { type: 'companion.dsl.completed', responseId });
@@ -6091,8 +6117,19 @@ export async function createDesktopRuntime(app: App, options: { show?: boolean; 
         review: id => new VoiceReview(join(resourceRoot(), 'speech', process.platform + '-' + process.arch, 'klaus-speech-helper'),
           (setting('language') || app.getLocale()).startsWith('zh') ? 'zh-CN' : 'en-US',
           () => control.hasVoiceReview(id), item => control.beginVoiceInput(id, item),
-          (item, text) => { control.finishVoiceInput(id, text, item); }),
+          (item, text) => {
+            const consumedByConfirm = control.finishVoiceInput(id, text, item);
+            if (!consumedByConfirm && text.trim()) {
+              companionScreenMemory.recordUserInput(id, text);
+            }
+          }),
         label: text => quickInput.setNativeReplyText(text),
+        onAssistantReply: (sid, text) => companionScreenMemory.recordAssistantReply(sid, text),
+        contextRevision: sid => companionScreenMemory.getRevision(
+          sid,
+          control.taskNotesList(sid),
+          control.policy.get().customRules,
+        ),
         telemetry: value => {
           quickInput.setNativeVoiceTelemetry(value);
           if (value.phase === 'error') showScreenError();

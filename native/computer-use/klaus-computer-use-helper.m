@@ -5606,6 +5606,10 @@ static CGKeyCode CharacterKey(NSString *character, CGEventFlags *flags) {
     if (flags) *flags = resolvedFlags;
     return resolvedCode;
 }
+static BOOL IsModifierKeyCode(CGKeyCode code) {
+    return code == 54 || code == 55 || code == 56 || code == 58
+        || code == 59 || code == 60 || code == 61 || code == 62 || code == 63;
+}
 static CGEventFlags HeldFlags(NSArray<NSNumber *> *held) {
     CGEventFlags flags = 0;
     for (NSNumber *item in held) switch (item.unsignedShortValue) {
@@ -5651,6 +5655,7 @@ static void HoldSyntheticKey(NSString *rawSpec) {
     [nextHeld addObject:@(code)];
     CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), code, true);
     if (!down) Fail(@"Could not create keyboard hold event");
+    if (IsModifierKeyCode(code)) CGEventSetType(down, kCGEventFlagsChanged);
     CGEventSetFlags(down, HeldFlags(nextHeld) | layoutFlags);
     StampOwnEvent(down);
     ActionStarted = YES;
@@ -5667,6 +5672,7 @@ static void ReleaseSyntheticKey(NSString *rawSpec) {
     [heldSet removeObject:@(code)];
     CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), code, false);
     if (up) {
+        if (IsModifierKeyCode(code)) CGEventSetType(up, kCGEventFlagsChanged);
         CGEventSetFlags(up, HeldFlags(heldSet.array));
         StampOwnEvent(up);
         ActionStarted = YES;
@@ -5701,6 +5707,7 @@ static void ReleaseSyntheticHeldInputs(void) {
         [heldSet removeObjectAtIndex:heldSet.count - 1];
         CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), last.unsignedShortValue, false);
         if (up) {
+            if (IsModifierKeyCode(last.unsignedShortValue)) CGEventSetType(up, kCGEventFlagsChanged);
             CGEventSetFlags(up, HeldFlags(heldSet.array));
             StampOwnEvent(up);
             CGEventPost(kCGHIDEventTap, up);
@@ -5748,17 +5755,58 @@ static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerCho
         if (physical) Fail(@"A requested key is already held; leave physical input untouched");
     }
     NSMutableArray<NSNumber *> *activeCodes = [SyntheticHeldKeysSet().array mutableCopy];
+    BOOL hasHeldModifiers = NO;
+    for (NSNumber *heldItem in activeCodes) {
+        if (IsModifierKeyCode(heldItem.unsignedShortValue)) {
+            hasHeldModifiers = YES;
+            break;
+        }
+    }
+    if (app && !app.terminated) {
+        NSRunningApplication *liveFront = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!liveFront || liveFront.processIdentifier != app.processIdentifier) {
+            RestoreVerifiedAppFocus(app);
+        }
+        Foreground(app);
+    }
     NSMutableArray<NSNumber *> *newlyPressed = [NSMutableArray array];
     @try {
+        if (hasHeldModifiers) {
+            for (NSNumber *heldItem in activeCodes) {
+                CGKeyCode heldCode = heldItem.unsignedShortValue;
+                if (!IsModifierKeyCode(heldCode)) continue;
+                CGEventRef reassert = CGEventCreateKeyboardEvent(EventSource(), heldCode, true);
+                if (reassert) {
+                    CGEventSetType(reassert, kCGEventFlagsChanged);
+                    CGEventSetFlags(reassert, HeldFlags(activeCodes));
+                    PostEvent(reassert, app, pointerChord);
+                }
+            }
+            Pause(0.025);
+        }
+        double mainKeyDownAtMs = 0;
         for (NSNumber *item in codes) {
             if ([activeCodes containsObject:item]) continue;
-            CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), item.unsignedShortValue, true);
+            CGKeyCode itemCode = item.unsignedShortValue;
+            BOOL itemIsMod = IsModifierKeyCode(itemCode);
+            CGEventRef down = CGEventCreateKeyboardEvent(EventSource(), itemCode, true);
+            if (down && itemIsMod) CGEventSetType(down, kCGEventFlagsChanged);
             [activeCodes addObject:item];
             CGEventSetFlags(down, HeldFlags(activeCodes));
             PostEvent(down, app, pointerChord);
             [newlyPressed addObject:item];
+            if (itemIsMod && itemCode != code) {
+                Pause(0.025);
+            } else if (!itemIsMod) {
+                mainKeyDownAtMs = NowMs();
+            }
         }
-        run(HeldFlags(activeCodes));
+        CGEventFlags chordFlags = HeldFlags(activeCodes);
+        run(chordFlags);
+        if (chordFlags != 0 && !IsModifierKeyCode(code) && mainKeyDownAtMs > 0) {
+            double remainingSec = 0.025 - ((NowMs() - mainKeyDownAtMs) / 1000.0);
+            if (remainingSec > 0) Pause(remainingSec);
+        }
     }
     @finally {
         for (NSNumber *item in newlyPressed.reverseObjectEnumerator) {
@@ -5766,6 +5814,7 @@ static void HoldChord(NSRunningApplication *app, NSString *spec, BOOL pointerCho
             [activeCodes removeObject:item];
             CGEventRef up = CGEventCreateKeyboardEvent(EventSource(), releaseCode, false);
             if (up) {
+                if (IsModifierKeyCode(releaseCode)) CGEventSetType(up, kCGEventFlagsChanged);
                 CGEventSetFlags(up, HeldFlags(activeCodes));
                 CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x4b4c4155);
                 if (pointerChord) CGEventPost(kCGHIDEventTap, up); else CGEventPostToPid(app.processIdentifier, up);

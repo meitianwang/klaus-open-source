@@ -442,6 +442,338 @@ export interface CompanionScreenSessionContextInput {
  * (`Screen <picW>×<picH>, inspect <insW>×<insH>.\nDefault text1 SIZE=<S>`)
  * bounded to 32 KiB for WebRTC screen-session negotiation.
  */
+export function truncateUtf8Boundary(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !value) return '';
+  const buf = Buffer.from(value, 'utf8');
+  if (buf.length <= maxBytes) return value;
+  let end = maxBytes;
+  // Back up over UTF-8 continuation bytes (0b10xxxxxx).
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0) {
+    const lead = buf[end]!;
+    const seqLen = (lead & 0x80) === 0
+      ? 1
+      : ((lead & 0xe0) === 0xc0 ? 2 : ((lead & 0xf0) === 0xe0 ? 3 : ((lead & 0xf8) === 0xf0 ? 4 : 1)));
+    if (end + seqLen > maxBytes) {
+      end -= 1;
+      while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+        end -= 1;
+      }
+    }
+  }
+  return buf.subarray(0, Math.max(0, end)).toString('utf8');
+}
+
+const PRIVATE_WINDOW_RE = /\b(private\s+browsing|incognito|inprivate)\b|无痕|隐私浏览/i;
+const PROTECTED_BUNDLE_RE = /\b(1password|bitwarden|keychain|lastpass|keepass|passwords)\b/i;
+
+function sanitizeContinuitySnippet(raw: string, maxChars: number): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[redacted]@')
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,})\b/g, '[redacted]')
+    .replace(/\b(bearer|token|password|passwd|secret|api[_-]?key)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function formatSafeForegroundTarget(fg?: { appName?: string; windowTitle?: string; bundleId?: string }): string {
+  if (!fg) return '';
+  if (fg.bundleId && PROTECTED_BUNDLE_RE.test(fg.bundleId)) return '';
+  const appName = typeof fg.appName === 'string' ? sanitizeContinuitySnippet(fg.appName, 60) : '';
+  if (!appName || PROTECTED_BUNDLE_RE.test(appName)) return '';
+  const rawTitle = typeof fg.windowTitle === 'string' ? fg.windowTitle : '';
+  if (rawTitle && PRIVATE_WINDOW_RE.test(rawTitle)) return appName;
+  const title = rawTitle ? sanitizeContinuitySnippet(rawTitle, 80) : '';
+  return title ? `${appName} (${title})` : appName;
+}
+
+export interface CompanionScreenTaskNoteLike {
+  id?: string;
+  title: string;
+  content: string;
+  author?: string;
+  updatedAtMs?: number;
+}
+
+export interface CompanionScreenRollingContextBuildOptions {
+  taskNotes?: ReadonlyArray<CompanionScreenTaskNoteLike>;
+  customInstructions?: string;
+  foreground?: { appName?: string; windowTitle?: string; bundleId?: string };
+}
+
+interface CompanionSessionRollingRecord {
+  revision: number;
+  lastTouchedAtMs: number;
+  userRequests: string[];
+  assistantReplies: string[];
+  desktopActions: string[];
+  task?: {
+    taskId?: string;
+    status: 'active' | 'finished' | 'dismissed';
+    title?: string;
+  };
+}
+
+export class CompanionScreenRollingMemory {
+  private readonly sessions = new Map<string, CompanionSessionRollingRecord>();
+  private readonly maxSessions: number;
+  private readonly maxUserRequests: number;
+  private readonly maxAssistantReplies: number;
+  private readonly maxDesktopActions: number;
+  private readonly maxSummaryBytes: number;
+
+  constructor(options?: {
+    maxSessions?: number;
+    maxUserRequests?: number;
+    maxAssistantReplies?: number;
+    maxDesktopActions?: number;
+    maxSummaryBytes?: number;
+  }) {
+    this.maxSessions = Math.max(4, options?.maxSessions ?? 32);
+    this.maxUserRequests = Math.max(1, options?.maxUserRequests ?? 4);
+    this.maxAssistantReplies = Math.max(1, options?.maxAssistantReplies ?? 5);
+    this.maxDesktopActions = Math.max(2, options?.maxDesktopActions ?? 8);
+    this.maxSummaryBytes = Math.max(512, Math.min(16_384, options?.maxSummaryBytes ?? 3200));
+  }
+
+  private ensureRecord(sessionId: string): CompanionSessionRollingRecord {
+    let record = this.sessions.get(sessionId);
+    if (!record) {
+      if (this.sessions.size >= this.maxSessions) {
+        let oldestId: string | undefined;
+        let oldestAt = Infinity;
+        for (const [id, entry] of this.sessions) {
+          if (entry.lastTouchedAtMs < oldestAt) {
+            oldestAt = entry.lastTouchedAtMs;
+            oldestId = id;
+          }
+        }
+        if (oldestId !== undefined) this.sessions.delete(oldestId);
+      }
+      record = {
+        revision: 0,
+        lastTouchedAtMs: Date.now(),
+        userRequests: [],
+        assistantReplies: [],
+        desktopActions: [],
+      };
+      this.sessions.set(sessionId, record);
+    } else {
+      record.lastTouchedAtMs = Date.now();
+    }
+    return record;
+  }
+
+  getRevision(
+    sessionId: string,
+    taskNotes?: ReadonlyArray<CompanionScreenTaskNoteLike>,
+    customInstructions?: string,
+  ): number {
+    const base = this.sessions.get(sessionId)?.revision ?? 0;
+    let extra = 0;
+    if (taskNotes && taskNotes.length > 0) {
+      extra += taskNotes.length * 1009;
+      for (const note of taskNotes) {
+        extra = (extra + (typeof note.updatedAtMs === 'number' ? Math.trunc(note.updatedAtMs % 1_000_003) : note.content.length)) % 1_000_000_007;
+      }
+    }
+    if (typeof customInstructions === 'string' && customInstructions.trim()) {
+      extra = (extra + customInstructions.trim().length * 97) % 1_000_000_007;
+    }
+    return base * 1_000_003 + extra;
+  }
+
+  recordUserInput(sessionId: string, rawText: string): void {
+    const id = sessionId.trim();
+    const snippet = sanitizeContinuitySnippet(rawText, 160);
+    if (!id || !snippet) return;
+    const rec = this.ensureRecord(id);
+    if (rec.userRequests[rec.userRequests.length - 1] !== snippet) {
+      rec.userRequests.push(snippet);
+      if (rec.userRequests.length > this.maxUserRequests) {
+        rec.userRequests.splice(0, rec.userRequests.length - this.maxUserRequests);
+      }
+      rec.revision += 1;
+    }
+  }
+
+  recordAssistantReply(sessionId: string, rawText: string): void {
+    const id = sessionId.trim();
+    const snippet = sanitizeContinuitySnippet(rawText, 180);
+    if (!id || !snippet) return;
+    const rec = this.ensureRecord(id);
+    if (rec.assistantReplies[rec.assistantReplies.length - 1] !== snippet) {
+      rec.assistantReplies.push(snippet);
+      if (rec.assistantReplies.length > this.maxAssistantReplies) {
+        rec.assistantReplies.splice(0, rec.assistantReplies.length - this.maxAssistantReplies);
+      }
+      rec.revision += 1;
+    }
+  }
+
+  recordAction(
+    sessionId: string,
+    action: { kind: string; payload?: Record<string, unknown> },
+    foreground?: { appName?: string; windowTitle?: string; bundleId?: string },
+  ): void {
+    const id = sessionId.trim();
+    if (!id || !action || typeof action.kind !== 'string') return;
+    const p = action.payload ?? {};
+    const target = formatSafeForegroundTarget(foreground);
+    let summary = '';
+
+    switch (action.kind) {
+      case 'task': {
+        const rec = this.ensureRecord(id);
+        const rawOp = typeof p.taskOp === 'string' ? p.taskOp.toLowerCase() : 'activate';
+        const status: 'active' | 'finished' | 'dismissed' = rawOp === 'finish'
+          ? 'finished'
+          : (rawOp === 'dismiss' ? 'dismissed' : 'active');
+        const taskId = typeof p.taskId === 'string' && p.taskId.trim()
+          ? sanitizeContinuitySnippet(p.taskId, 64)
+          : rec.task?.taskId;
+        const title = typeof p.title === 'string' && p.title.trim()
+          ? sanitizeContinuitySnippet(p.title, 120)
+          : rec.task?.title;
+        rec.task = {
+          status,
+          ...(taskId ? { taskId } : {}),
+          ...(title ? { title } : {}),
+        };
+        summary = `task.${rawOp}${taskId ? `(${taskId})` : ''}${title ? `: ${title}` : ''}`;
+        break;
+      }
+      case 'open_app':
+      case 'focus_app': {
+        const appName = typeof p.app === 'string' ? sanitizeContinuitySnippet(p.app, 64) : '';
+        if (appName) summary = `${action.kind}(${appName})`;
+        break;
+      }
+      case 'key': {
+        const combo = typeof p.combo === 'string'
+          ? sanitizeContinuitySnippet(p.combo, 48)
+          : (typeof p.key === 'string' ? sanitizeContinuitySnippet(p.key, 48) : '');
+        if (combo) summary = `key(${combo})${target ? ` in ${target}` : ''}`;
+        break;
+      }
+      case 'symbolic_hotkey': {
+        const hk = typeof p.hotkey === 'string'
+          ? sanitizeContinuitySnippet(p.hotkey, 48)
+          : (typeof p.name === 'string' ? sanitizeContinuitySnippet(p.name, 48) : '');
+        if (hk) summary = `hotkey(${hk})`;
+        break;
+      }
+      case 'type':
+      case 'paste': {
+        // Never retain raw typed or pasted text to preserve credential and content privacy.
+        summary = `${action.kind}(redacted_input)${target ? ` in ${target}` : ''}`;
+        break;
+      }
+      case 'click':
+      case 'drag':
+      case 'scroll': {
+        summary = target ? `${action.kind} in ${target}` : action.kind;
+        break;
+      }
+      case 'canvas': {
+        const title = typeof p.title === 'string' ? sanitizeContinuitySnippet(p.title, 64) : '';
+        if (title) summary = `canvas(${title})`;
+        break;
+      }
+      default:
+        return;
+    }
+
+    if (!summary) return;
+    const rec = this.ensureRecord(id);
+    if (rec.desktopActions[rec.desktopActions.length - 1] !== summary) {
+      rec.desktopActions.push(summary);
+      if (rec.desktopActions.length > this.maxDesktopActions) {
+        rec.desktopActions.splice(0, rec.desktopActions.length - this.maxDesktopActions);
+      }
+    }
+    rec.revision += 1;
+  }
+
+  clearSession(sessionId?: string): void {
+    if (sessionId === undefined) {
+      this.sessions.clear();
+      return;
+    }
+    this.sessions.delete(sessionId);
+  }
+
+  clearUnprotectedSessions(protectedSessions: ReadonlySet<string>): void {
+    for (const id of [...this.sessions.keys()]) {
+      if (!protectedSessions.has(id)) this.sessions.delete(id);
+    }
+  }
+
+  buildCustomContext(sessionId: string, options?: CompanionScreenRollingContextBuildOptions): string {
+    const id = sessionId.trim();
+    const rec = id ? this.sessions.get(id) : undefined;
+    const sections: string[] = [];
+
+    const customInstructions = typeof options?.customInstructions === 'string'
+      ? sanitizeContinuitySnippet(options.customInstructions, 800)
+      : '';
+    if (customInstructions) {
+      sections.push(`\nUser's custom instructions:\n${customInstructions}`);
+    }
+
+    const notes = options?.taskNotes ?? [];
+    const hasTaskState = Boolean(rec?.task);
+    if (hasTaskState || notes.length > 0) {
+      const attrTaskId = rec?.task?.taskId ?? (notes[0]?.id ? sanitizeContinuitySnippet(notes[0].id, 64) : id.slice(0, 32));
+      const noteLines: string[] = [];
+      if (rec?.task) {
+        noteLines.push(
+          `status=${rec.task.status}${rec.task.title ? ` title="${rec.task.title}"` : ''}`,
+        );
+      }
+      for (const item of notes.slice(0, 6)) {
+        const title = sanitizeContinuitySnippet(item.title, 72);
+        const content = sanitizeContinuitySnippet(item.content, 200);
+        if (title || content) {
+          noteLines.push(`- ${title || 'note'}: ${content}`);
+        }
+      }
+      if (noteLines.length > 0) {
+        sections.push(`<task_notes task_id="${attrTaskId.replace(/"/g, "'")}">\n${noteLines.join('\n')}\n</task_notes>`);
+      }
+    }
+
+    const hasHistory = Boolean(
+      rec && (rec.userRequests.length > 0 || rec.desktopActions.length > 0 || rec.assistantReplies.length > 0),
+    );
+    if (hasHistory && rec) {
+      const lines: string[] = ['Recent session summary (resume naturally without repeating completed steps):'];
+      const fgTarget = formatSafeForegroundTarget(options?.foreground);
+      if (fgTarget) {
+        lines.push(`Current foreground: ${fgTarget}`);
+      }
+      if (rec.userRequests.length > 0) {
+        lines.push(`Recent requests: ${rec.userRequests.join(' -> ')}`);
+      }
+      if (rec.desktopActions.length > 0) {
+        lines.push(`Recent desktop actions: ${rec.desktopActions.join('; ')}`);
+      }
+      if (rec.assistantReplies.length > 0) {
+        lines.push(`Recent replies: ${rec.assistantReplies.join(' | ')}`);
+      }
+      sections.push(lines.join('\n'));
+    }
+
+    if (sections.length === 0) return '';
+    return truncateUtf8Boundary(sections.join('\n'), this.maxSummaryBytes);
+  }
+}
+
 export function buildCompanionScreenSessionContext(input: CompanionScreenSessionContextInput): string {
   const ptW = Math.max(1, Math.round(Number.isFinite(input.screenPointsWidth) ? input.screenPointsWidth : 1440));
   const ptH = Math.max(1, Math.round(Number.isFinite(input.screenPointsHeight) ? input.screenPointsHeight : 900));
@@ -466,7 +798,7 @@ export function buildCompanionScreenSessionContext(input: CompanionScreenSession
   const extra = typeof input.customContext === 'string' ? input.customContext.trim() : '';
   const combined = extra ? `${header}\n${extra}` : header;
   if (Buffer.byteLength(combined, 'utf8') <= 32768) return combined;
-  return Buffer.from(combined, 'utf8').subarray(0, 32768).toString('utf8');
+  return truncateUtf8Boundary(combined, 32768);
 }
 
 export function companionClockContext(now = new Date()): string {

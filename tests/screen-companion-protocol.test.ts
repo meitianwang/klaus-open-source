@@ -4,14 +4,28 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ScreenCommands, SYMBOLIC_HOTKEY_NAMES, type ScreenCommandTraceEntry } from '../main/app/screen-commands';
+import {
+  canonicalHeldModifierName,
+  HELD_MODIFIER_WIRE_NAMES,
+  ScreenCommands,
+  SYMBOLIC_HOTKEY_NAMES,
+  type ScreenCommandTraceEntry,
+} from '../main/app/screen-commands';
 import { ScreenRtc } from '../main/app/screen-rtc';
 import { VoiceReview } from '../main/app/screen-voice-review';
 import { NativeComputerUse } from '../main/native/computer-use';
-import { buildCompanionScreenSessionContext } from '../main/services/session-init';
+import {
+  buildCompanionScreenSessionContext,
+  CompanionScreenRollingMemory,
+} from '../main/services/session-init';
+import {
+  IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS,
+  InPlaceConfirmCoordinator,
+} from '../main/services/computer-use/in-place-confirm';
 import {
   hasMalformedKeyChord,
   isHighRiskKeyCombo,
+  StreamingDslExecutor,
   type CompactDslActionDescriptor,
 } from '../main/services/computer-use/streaming-dsl-executor';
 import { Harness, assert, assertEqual } from './harness';
@@ -1112,6 +1126,457 @@ h.test('Screen session context formatting & cross-turn ink platter replacement l
   });
   await sleep(50);
   assertEqual(hangupOrder.join(','), 'exec:guide,hangup', 'computer.hangup waits for preceding text1 guide in the same batch before closing');
+});
+
+h.test('Modifier receipts emit strict wire enum values while peer-error correlates command receipts without leaking prose', async () => {
+  const allowedWireSet = new Set<string>(HELD_MODIFIER_WIRE_NAMES);
+  const forbiddenWireTokens = new Set(['command', 'right_command', 'control', 'right_control', 'super', 'alt', 'right_fn']);
+
+  assertEqual(canonicalHeldModifierName('super'), 'cmd', 'super maps to cmd wire token');
+  assertEqual(canonicalHeldModifierName('right_command'), 'right_cmd', 'right_command maps to right_cmd wire token');
+  assertEqual(canonicalHeldModifierName('alt'), 'option', 'alt maps to option wire token');
+  assertEqual(canonicalHeldModifierName('right_alt'), 'right_option', 'right_alt maps to right_option wire token');
+  assertEqual(canonicalHeldModifierName('control'), 'ctrl', 'control maps to ctrl wire token');
+  assertEqual(canonicalHeldModifierName('right_control'), 'right_ctrl', 'right_control maps to right_ctrl wire token');
+  assertEqual(canonicalHeldModifierName('right_fn'), 'fn', 'fn has single wire token');
+
+  const executed: CompactDslActionDescriptor[] = [];
+  const envelopes: Array<Record<string, unknown>> = [];
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async action => {
+      executed.push(action);
+      return true;
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results') {
+        envelopes.push(payload);
+      }
+    },
+    hangup: () => {},
+  });
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 7,
+    updates: [
+      { command_id: 'hold-super', op: 'ready', command: { type: 'computer.hold', key: 'super' } },
+      { command_id: 'press-s', op: 'ready', command: { type: 'computer.press', key: 's' } },
+      { command_id: 'press-bs', op: 'ready', command: { type: 'computer.press', key: 'backspace' } },
+      { command_id: 'rel-super', op: 'ready', command: { type: 'computer.release', key: 'super' } },
+      {
+        command_id: 'hold-8',
+        op: 'ready',
+        command: {
+          type: 'computer.hold',
+          keys: ['super', 'right_command', 'shift', 'right_shift', 'alt', 'right_alt', 'ctrl', 'right_control'],
+        },
+      },
+      { command_id: 'hold-fn', op: 'ready', command: { type: 'computer.hold', key: 'globe' } },
+      { command_id: 'rel-all', op: 'ready', command: { type: 'computer.release' } },
+    ],
+  });
+  await sleep(60);
+
+  assertEqual(envelopes.length, 7, 'all seven modifier commands emit receipts');
+  for (const env of envelopes) {
+    const held = env.held_modifiers as string[];
+    assert(Array.isArray(held), 'held_modifiers must always be an array');
+    for (const token of held) {
+      assert(allowedWireSet.has(token), `unexpected wire modifier token: ${token}`);
+      assert(!forbiddenWireTokens.has(token), `forbidden non-wire modifier token leaked: ${token}`);
+    }
+  }
+
+  const byId = new Map(
+    envelopes.map(env => [String((env.results as Array<Record<string, unknown>>)[0]?.command_id), env]),
+  );
+  assertEqual(JSON.stringify(byId.get('hold-super')?.held_modifiers), JSON.stringify(['cmd']), 'hold super maps to cmd');
+  assertEqual(JSON.stringify(byId.get('press-s')?.held_modifiers), JSON.stringify(['cmd']), 'press s retains cmd');
+  assertEqual(JSON.stringify(byId.get('press-bs')?.held_modifiers), JSON.stringify(['cmd']), 'press backspace retains cmd');
+  assertEqual(JSON.stringify(byId.get('rel-super')?.held_modifiers), JSON.stringify([]), 'release super clears cmd');
+  assertEqual(
+    JSON.stringify(byId.get('hold-fn')?.held_modifiers),
+    JSON.stringify(['cmd', 'right_cmd', 'shift', 'right_shift', 'option', 'right_option', 'ctrl', 'right_ctrl', 'fn']),
+    'all nine wire modifier enum names serialize cleanly',
+  );
+  assertEqual(JSON.stringify(byId.get('rel-all')?.held_modifiers), JSON.stringify([]), 'release without args clears all');
+
+  // Local execution still receives macOS helper key tokens.
+  assertEqual(executed[0]?.kind, 'key_down', 'hold dispatches key_down');
+  assertEqual(executed[0]?.payload.key, 'command', 'helper receives command token');
+  assertEqual(executed[1]?.payload.combo, 'command+s', 'helper receives command+s chord');
+  assertEqual(executed[2]?.payload.combo, 'command+backspace', 'helper receives command+backspace chord');
+  assertEqual(executed[3]?.kind, 'key_up', 'release dispatches key_up');
+  assertEqual(executed[3]?.payload.key, 'command', 'helper releases command token');
+
+  // Peer-error correlation against command receipt event_id (unmatched against computer.input).
+  const holdReceiptEventId = String(byId.get('press-bs')?.event_id ?? '');
+  assert(holdReceiptEventId.length > 0, 'receipt carries event_id');
+  const sensitiveErrorProse = 'Invalid held_modifiers token near user file SecretPayroll2027.xlsx';
+  const peerOutcome = screenPeerEvent(
+    {
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        code: 'invalid_request',
+        client_event_id: holdReceiptEventId,
+        message: sensitiveErrorProse,
+      },
+    },
+    { eventId: 'unrelated-input-event-id', submissionId: 'sub-1' },
+    id => commands.lookupSentEvent(id),
+  );
+  assertEqual(peerOutcome.disposition, 'continue', 'non-input command receipt validation error keeps transport open');
+  assertEqual(peerOutcome.diagnostic.matches, false, 'does not misclassify receipt error as computer.input rejection');
+  assertEqual(peerOutcome.diagnostic.warn, true, 'flags unmatched server error for warning trace');
+  assertEqual(peerOutcome.diagnostic.correlatedEventType, 'computer.command.results', 'correlates receipt event type');
+  assertEqual(peerOutcome.diagnostic.commandSeq, 7, 'correlates command batch seq');
+  assertEqual(peerOutcome.diagnostic.commandType, 'computer.press', 'correlates command type');
+  const serializedDiag = JSON.stringify(peerOutcome.diagnostic);
+  assert(!serializedDiag.includes('SecretPayroll2027'), 'diagnostic never logs raw server message prose');
+  assert(!serializedDiag.includes(holdReceiptEventId), 'diagnostic never logs raw event UUID');
+  const protoErr = screenPeerEvent({ type: 'error', error: { code: 'protocol_error', message: 'SecretPayroll2027' } });
+  assertEqual(protoErr.disposition, 'protocol', 'explicit protocol_error event triggers protocol disposition');
+  assert(!JSON.stringify(protoErr.diagnostic).includes('SecretPayroll2027'), 'protocol_error omits wire prose');
+  commands.close();
+});
+
+h.test('Split high-risk shortcut uses 15s default confirm timeout, avoids double prompt on approval, and releases held modifiers on timeout or denial', async () => {
+  assertEqual(IN_PLACE_CONFIRM_DEFAULT_TIMEOUT_MS, 15_000, 'default high-risk in-place confirm timeout is 15000ms');
+
+  // 1) Approval path: confirmAction runs once and stamps requiresConfirmation + confirmedByUser for downstream execution.
+  let confirmCalls = 0;
+  let downstreamSawConfirmedByUser = false;
+  let downstreamRequiresConfirmation = false;
+  const approvedExecutor = new StreamingDslExecutor({
+    confirmAction: async envelope => {
+      confirmCalls += 1;
+      assertEqual(envelope.action.payload.combo, 'command+backspace', 'high-risk chord reaches confirmAction');
+      return true;
+    },
+    executeAction: async envelope => {
+      downstreamRequiresConfirmation = envelope.action.requiresConfirmation;
+      downstreamSawConfirmedByUser = envelope.action.payload.confirmedByUser === true
+        && typeof envelope.action.payload.confirmedAtMs === 'number';
+    },
+  });
+  approvedExecutor.handleEngineRealtimeEvent({
+    type: 'companion.dsl.action',
+    responseId: 'resp-approve',
+    actionId: 'act-1',
+    seq: 1,
+    action: {
+      kind: 'key',
+      payload: { combo: 'command+backspace', key: 'command+backspace' },
+      requiresConfirmation: false,
+      rawLine: 'key command+backspace',
+    },
+    dispatchedAtMs: Date.now(),
+  });
+  approvedExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId: 'resp-approve' });
+  const approvedRes = await approvedExecutor.waitForResponse('resp-approve');
+  assertEqual(confirmCalls, 1, 'high-risk key combo prompts user exactly once');
+  assertEqual(approvedRes.records[0]?.status, 'executed', 'approved high-risk key combo executes');
+  assertEqual(downstreamRequiresConfirmation, true, 'approved envelope marks requiresConfirmation=true to prevent duplicate connector prompt');
+  assertEqual(downstreamSawConfirmedByUser, true, 'approved envelope carries confirmedByUser grace metadata');
+
+  // 2) Timeout / denial path during split hold("super") -> press("backspace") -> trailing press("a"):
+  //    releases held modifier before prompt and returns skipped/cancelled receipts with held_modifiers: [].
+  const confirmCoordinator = new InPlaceConfirmCoordinator({
+    displays: () => [
+      {
+        id: 1,
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        workArea: { x: 0, y: 0, width: 1440, height: 900 },
+      },
+    ],
+    present: () => {},
+    dismiss: () => {},
+  });
+  const executedKinds: string[] = [];
+  const receipts: Array<Record<string, unknown>> = [];
+
+  const timeoutExecutor = new StreamingDslExecutor({
+    confirmAction: async (envelope, signal) => {
+      executedKinds.push('pre_confirm_release_held');
+      const res = await confirmCoordinator.request({
+        sessionId: 's-confirm-timeout',
+        turnId: envelope.responseId,
+        actionLabel: envelope.action.rawLine,
+        reason: 'High-risk shortcut confirmation',
+        riskCategory: 'explicit',
+        targetPoint: { x: 300, y: 200 },
+        // Short timeout to simulate user missing/ignoring the confirmation prompt in test time
+        timeoutMs: 1000,
+        mode: 'confirm',
+        autoApproveOnTimeout: false,
+        signal,
+      });
+      return res.decision === 'allow';
+    },
+    executeAction: async envelope => {
+      executedKinds.push(`${envelope.action.kind}:${String(envelope.action.payload.combo ?? envelope.action.payload.key ?? '')}`);
+    },
+  });
+
+  const commands = new ScreenCommands({
+    label: () => {},
+    execute: async (action, signal) => {
+      const responseId = `r-${Math.random().toString(36).slice(2, 8)}`;
+      timeoutExecutor.handleEngineRealtimeEvent({
+        type: 'companion.dsl.action',
+        responseId,
+        actionId: responseId,
+        seq: 1,
+        action,
+        dispatchedAtMs: Date.now(),
+      });
+      timeoutExecutor.handleEngineRealtimeEvent({ type: 'companion.dsl.completed', responseId });
+      const onAbort = () => timeoutExecutor.cancelResponse(responseId, 'cancelled');
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        const res = await timeoutExecutor.waitForResponse(responseId);
+        const rec = res.records[0];
+        if (!signal.aborted && rec?.status === 'executed') return { ok: true };
+        const status = signal.aborted || rec?.status === 'cancelled'
+          ? 'cancelled' as const
+          : (rec?.status === 'denied' ? 'denied' as const : 'failed' as const);
+        return { ok: false, status, reason: rec?.status ?? 'denied' };
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
+    },
+    send: payload => {
+      if (payload.type === 'computer.command.results') {
+        receipts.push(payload);
+      }
+    },
+    hangup: () => {},
+  });
+
+  commands.handle({
+    type: 'computer.commands',
+    batch_seq: 1,
+    updates: [
+      { command_id: 'del-hold', op: 'ready', command: { type: 'computer.hold', key: 'super' } },
+      { command_id: 'del-press', op: 'ready', command: { type: 'computer.press', key: 'backspace' } },
+      { command_id: 'del-after', op: 'ready', command: { type: 'computer.press', key: 'a' } },
+    ],
+  });
+  await sleep(1250);
+
+  assertEqual(receipts.length, 3, 'hold, timed-out press, and gated trailing command all receive prompt receipts');
+  const rHold = receipts[0]!;
+  const rPress = receipts[1]!;
+  const rAfter = receipts[2]!;
+  assertEqual((rHold.results as Array<Record<string, unknown>>)[0]?.status, 'succeeded', 'initial hold succeeds');
+  assertEqual(JSON.stringify(rHold.held_modifiers), JSON.stringify(['cmd']), 'hold records cmd modifier');
+
+  assertEqual((rPress.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'denied/timed-out press returns skipped');
+  assertEqual((rPress.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'denied/timed-out press returns cancelled code');
+  assertEqual(JSON.stringify(rPress.held_modifiers), JSON.stringify([]), 'timed-out confirmation immediately clears held_modifiers');
+
+  assertEqual((rAfter.results as Array<Record<string, unknown>>)[0]?.status, 'skipped', 'trailing command after denial is skipped');
+  assertEqual((rAfter.results as Array<Record<string, unknown>>)[0]?.code, 'cancelled', 'trailing command after denial carries cancelled code');
+  assert(executedKinds.includes('release_held:'), 'native release_held is dispatched immediately on confirmation timeout/denial');
+  assert(!executedKinds.includes('key:command+backspace'), 'unconfirmed destructive shortcut never executes');
+  assert(!executedKinds.includes('key:a'), 'trailing command in unapproved batch does not misfire');
+
+  commands.close();
+});
+
+h.test('ScreenRtc injects bounded rolling task summary on reconnect and panel reopen while isolating distinct sessions', async () => {
+  const memory = new CompanionScreenRollingMemory({ maxSummaryBytes: 1800 });
+
+  // Cold session emits no custom context.
+  assertEqual(memory.buildCustomContext('session-alpha'), '', 'cold session starts with empty customContext');
+
+  // Record Turn 1 activity on session-alpha, including sensitive text that must be redacted.
+  memory.recordUserInput('session-alpha', '整理桌面的 Q4-Budget-Draft.xlsx，注意 token=sk-secret1234567890abcdef 不要外泄');
+  memory.recordAction(
+    'session-alpha',
+    { kind: 'open_app', payload: { app: 'Finder' } },
+    { appName: 'Finder', windowTitle: 'Desktop', bundleId: 'com.apple.finder' },
+  );
+  memory.recordAction(
+    'session-alpha',
+    { kind: 'task', payload: { taskOp: 'activate', taskId: 'task-88', title: 'Clean up Q4-Budget-Draft.xlsx' } },
+  );
+  memory.recordAction(
+    'session-alpha',
+    { kind: 'type', payload: { text: 'TopSecretPassword!2027' } },
+    { appName: 'Finder', windowTitle: 'Q4-Budget-Draft.xlsx', bundleId: 'com.apple.finder' },
+  );
+  memory.recordAction(
+    'session-alpha',
+    { kind: 'key', payload: { combo: 'command+s' } },
+    { appName: 'Finder', windowTitle: 'Q4-Budget-Draft.xlsx', bundleId: 'com.apple.finder' },
+  );
+  memory.recordAssistantReply('session-alpha', '已在 Finder 选中 Q4-Budget-Draft.xlsx，下一步准备归档。');
+
+  const alphaCustom = memory.buildCustomContext('session-alpha', {
+    taskNotes: [
+      { id: 'note-1', title: 'Target file', content: 'Move Q4-Budget-Draft.xlsx into Archive folder', updatedAtMs: 100 },
+    ],
+    foreground: { appName: 'Finder', windowTitle: 'Q4-Budget-Draft.xlsx', bundleId: 'com.apple.finder' },
+  });
+
+  assert(alphaCustom.includes('<task_notes task_id="task-88">'), 'injects structured task_notes block');
+  assert(alphaCustom.includes('Q4-Budget-Draft.xlsx'), 'retains target filename in rolling summary');
+  assert(alphaCustom.includes('open_app(Finder)'), 'retains target application action');
+  assert(alphaCustom.includes('已在 Finder 选中 Q4-Budget-Draft.xlsx'), 'retains recent model reply point');
+  assert(!alphaCustom.includes('TopSecretPassword!2027'), 'never retains raw typed text payload');
+  assert(!alphaCustom.includes('sk-secret1234567890abcdef'), 'redacts secret tokens from user requests');
+  assert(Buffer.byteLength(alphaCustom, 'utf8') <= 1800, 'rolling summary respects configured byte ceiling');
+
+  // Distinct sessionId is strictly isolated.
+  assertEqual(memory.buildCustomContext('session-beta'), '', 'new sessionId never inherits prior session summary');
+
+  // UTF-8 boundary check on 32 KiB session context truncation with multi-byte CJK text.
+  const hugeCjk = '屏幕协作连续上下文测试'.repeat(4000);
+  const fullCtx = buildCompanionScreenSessionContext({
+    screenPointsWidth: 1440,
+    screenPointsHeight: 900,
+    scaleFactor: 2,
+    customContext: hugeCjk,
+  });
+  assert(Buffer.byteLength(fullCtx, 'utf8') <= 32768, 'session context never exceeds 32768 UTF-8 bytes');
+  assert(!fullCtx.includes('\uFFFD'), 'UTF-8 truncation never splits multi-byte codepoints');
+
+  // End-to-end ScreenRtc reservation + panel reopen negotiation test:
+  // If an idle reservation was created BEFORE memory updated, ScreenRtc replaces the stale reservation
+  // on activate() so the reopened/reconnected session negotiates with the updated rolling summary.
+  const negotiatedContexts: Array<{ session: string; reserve: boolean; context: string }> = [];
+  let peerReceive: ((row: Record<string, unknown>) => void) | undefined;
+  const rtcMemory = new CompanionScreenRollingMemory();
+
+  let videoPackets = 0;
+  let videoFrames = 0;
+  const rtc = new ScreenRtc({
+    openChannel: receive => {
+      peerReceive = receive;
+      return {
+        send: msg => {
+          const cmd = msg as Record<string, unknown>;
+          switch (cmd.action) {
+            case 'prepare':
+              queueMicrotask(() => receive({ type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n' }));
+              break;
+            case 'answer':
+              queueMicrotask(() => {
+                receive({ type: 'connected' });
+                receive({ type: 'peer', payload: { type: 'session.created' } });
+              });
+              break;
+            case 'statistics':
+              receive({ type: 'statistics', videoPackets, videoFrames });
+              break;
+            case 'video':
+              videoPackets += 1;
+              videoFrames += 1;
+              receive({ type: 'frame', accepted: true });
+              break;
+            case 'microphone':
+              receive({ type: 'microphone', enabled: cmd.enabled });
+              break;
+            case 'send': {
+              const payload = cmd.payload as Record<string, unknown> | undefined;
+              receive({ type: 'submitted' });
+              if (payload?.type === 'input.text.append' || payload?.type === 'computer.input') {
+                queueMicrotask(() => {
+                  receive({ type: 'peer', payload: { type: 'input.accepted', client_event_id: payload.event_id } });
+                  receive({
+                    type: 'peer',
+                    payload: {
+                      type: 'computer.commands',
+                      batch_seq: 1,
+                      submission_id: payload.submission_id,
+                      updates: [
+                        {
+                          command_id: 'ink-1',
+                          op: 'ready',
+                          command: {
+                            type: 'computer.ink',
+                            tool: 'text1',
+                            points: ['500,400'],
+                            text: '已定位到 report-final.pdf',
+                          },
+                        },
+                      ],
+                    },
+                  });
+                });
+              }
+              break;
+            }
+          }
+        },
+        close: () => {},
+      };
+    },
+    current: () => true,
+    negotiate: async (sid, _offer, reserve) => {
+      const customContext = rtcMemory.buildCustomContext(sid);
+      const context = buildCompanionScreenSessionContext({
+        screenPointsWidth: 1440,
+        screenPointsHeight: 900,
+        scaleFactor: 2,
+        ...(customContext ? { customContext } : {}),
+      });
+      negotiatedContexts.push({ session: sid, reserve, context });
+      return { sdp: 'v=0\r\na=answer\r\n', cacheExpiresAtMs: Date.now() + 60_000 };
+    },
+    subscribe: (_sid, send) => {
+      void send('frame-ticket-1');
+      return () => {};
+    },
+    execute: async (sid, action) => {
+      rtcMemory.recordAction(sid, action, { appName: 'Preview', windowTitle: 'report-final.pdf' });
+      return { ok: true };
+    },
+    microphone: async () => true,
+    review: () => new VoiceReview('/nonexistent/speech-helper', 'zh-CN', () => false, () => {}, () => {}),
+    label: () => {},
+    onAssistantReply: (sid, text) => rtcMemory.recordAssistantReply(sid, text),
+    contextRevision: sid => rtcMemory.getRevision(sid),
+    telemetry: () => {},
+    trace: () => {},
+  });
+
+  // 1) Prewarm an idle reservation while session-1 has empty history.
+  rtc.reserve('session-1');
+  await sleep(30);
+  assertEqual(negotiatedContexts.length, 1, 'initial cold reservation negotiated');
+  assert(!negotiatedContexts[0]!.context.includes('Recent session summary'), 'cold reservation has only screen header');
+  assert(Boolean(peerReceive), 'voice peer channel opened');
+
+  // 2) Session-1 records user request + action while panel prepares to submit -> stale reservation is replaced!
+  rtcMemory.recordUserInput('session-1', '帮我检查 Preview 里的 report-final.pdf');
+  rtcMemory.recordAction(
+    'session-1',
+    { kind: 'focus_app', payload: { app: 'Preview' } },
+    { appName: 'Preview', windowTitle: 'report-final.pdf' },
+  );
+  assertEqual(rtc.hasValidReservation('session-1'), false, 'reservation predating memory update is marked stale');
+
+  await rtc.submit('session-1', '继续检查第二页', new AbortController().signal, 'sub-reopen-1');
+  await sleep(50);
+
+  assertEqual(negotiatedContexts.length, 2, 'stale reservation replaced by fresh negotiation with rolling context');
+  assert(negotiatedContexts[1]!.context.includes('report-final.pdf'), 'fresh negotiation includes target document');
+  assert(negotiatedContexts[1]!.context.includes('focus_app(Preview)'), 'fresh negotiation includes recent desktop action');
+
+  // 3) Simulate panel close + reopen on the same session-1: ink-reply from Turn 2 is now in rolling memory!
+  rtc.stop();
+  rtc.reserve('session-1');
+  await sleep(30);
+  assertEqual(negotiatedContexts.length, 3, 'post-hide reservation negotiated for reopened panel');
+  assert(
+    negotiatedContexts[2]!.context.includes('已定位到 report-final.pdf'),
+    'reopened reservation carries ink-reply summary from previous turn',
+  );
+  rtc.stop();
 });
 
 void h.finish(join(__dirname, 'screen-companion-protocol-results.json'), 'screen-companion-protocol').then(code => {

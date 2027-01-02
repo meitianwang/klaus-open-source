@@ -583,8 +583,24 @@ export class StreamingDslExecutor {
         return;
       }
 
+      const executionEnvelope: CompactDslDispatchEnvelope = requiresConfirmation
+        ? {
+          ...envelope,
+          requiresConfirmation: true,
+          action: {
+            ...envelope.action,
+            requiresConfirmation: true,
+            payload: {
+              ...envelope.action.payload,
+              confirmedByUser: true,
+              confirmedAtMs: Date.now(),
+            },
+          },
+        }
+        : envelope;
+
       try {
-        await this.deps.executeAction(envelope, state.controller.signal);
+        await this.deps.executeAction(executionEnvelope, state.controller.signal);
         if (state.cancelled) {
           state.leakedAfterCancelCount += 1;
         }
