@@ -4,6 +4,7 @@ import { useT } from '../../i18n'
 import { SettingsPage } from './kv'
 import { settingsErrorText } from './settings-error-text'
 import {
+  assessGlobalInstructionShrink,
   computeInstructionBudget,
   formatCount,
   isRemoteProjectPath,
@@ -76,6 +77,7 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
   const [conflict, setConflict] = useState(Boolean(props.initialConflict))
   const [savedNotice, setSavedNotice] = useState(false)
   const [pendingSwitch, setPendingSwitch] = useState<{ kind: 'global' | 'project'; projectRoot?: string } | null>(null)
+  const [confirmingShrink, setConfirmingShrink] = useState(false)
 
   const requestSeq = useRef(0)
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -118,6 +120,7 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
     setConflict(false)
     setSavedNotice(false)
     setPendingSwitch(null)
+    setConfirmingShrink(false)
     try {
       const api = w().settingsApi?.instructions
       if (!api?.get) throw new Error(t('instructions_load_failed'))
@@ -161,6 +164,7 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
     if (!pendingSwitch) return
     const next = pendingSwitch
     setPendingSwitch(null)
+    setConfirmingShrink(false)
     setScopeKind(next.kind)
     if (next.kind === 'project' && next.projectRoot !== undefined) setSelectedProject(next.projectRoot)
   }
@@ -170,12 +174,22 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
     return computeInstructionBudget(draft, snapshot.otherEntries, snapshot.fallback, snapshot.limits)
   }, [draft, snapshot])
 
-  const handleSave = useCallback(async () => {
+  const shrinkWarning = useMemo(
+    () => assessGlobalInstructionShrink(snapshot, draft),
+    [snapshot, draft],
+  )
+
+  const handleSave = useCallback(async (confirmedShrink = false) => {
     if (!snapshot || saving || !isDirty) return
     if (budget?.fileTooLargeToSave) {
       setError(t('instructions_budget_too_large_save'))
       return
     }
+    if (shrinkWarning && !confirmedShrink) {
+      setConfirmingShrink(true)
+      return
+    }
+    setConfirmingShrink(false)
     setSaving(true)
     setError('')
     setSavedNotice(false)
@@ -212,13 +226,14 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
     } finally {
       setSaving(false)
     }
-  }, [snapshot, saving, isDirty, budget, draft, t])
+  }, [snapshot, saving, isDirty, budget, shrinkWarning, draft, t])
 
   const handleDiscard = () => {
     if (!snapshot) return
     setDraft(snapshot.content)
     setError('')
     setPendingSwitch(null)
+    setConfirmingShrink(false)
   }
 
   const handleReload = () => {
@@ -357,15 +372,57 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
                   setDraft(event.target.value)
                   if (error) setError('')
                   if (savedNotice) setSavedNotice(false)
+                  if (confirmingShrink) setConfirmingShrink(false)
                 }}
                 onKeyDown={event => {
                   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
                     event.preventDefault()
-                    void handleSave()
+                    void handleSave(false)
                   }
                 }}
               />
             </div>
+
+            {confirmingShrink && shrinkWarning && (
+              <div
+                className={`${styles['notice-box']} ${styles['notice-warning']}`}
+                role="alert"
+                data-instructions-shrink-confirm={shrinkWarning.kind}
+              >
+                <div className={styles['notice-copy']}>
+                  <div className={styles['notice-title']}>
+                    {t(shrinkWarning.kind === 'clear' ? 'instructions_shrink_clear_title' : 'instructions_shrink_large_title')}
+                  </div>
+                  <div className={styles['notice-text']}>
+                    {(shrinkWarning.kind === 'clear'
+                      ? t('instructions_shrink_clear_body')
+                      : t('instructions_shrink_large_body')
+                    )
+                      .replace('{prev}', formatCount(shrinkWarning.previousChars))
+                      .replace('{next}', formatCount(shrinkWarning.nextChars))
+                      .replace('{percent}', String(shrinkWarning.removedPercent))}
+                  </div>
+                </div>
+                <div className={styles['notice-actions']}>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={saving}
+                    onClick={() => setConfirmingShrink(false)}
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm btn-primary"
+                    disabled={saving}
+                    onClick={() => void handleSave(true)}
+                  >
+                    {t('instructions_shrink_confirm_save')}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className={styles['footer-bar']}>
               <div className={styles['footer-status']}>
@@ -388,7 +445,7 @@ export function InstructionsSettingsTab(props: InstructionsSettingsTabProps = {}
                   type="button"
                   className="btn-sm btn-primary"
                   disabled={!isDirty || saving || budget.fileTooLargeToSave}
-                  onClick={() => void handleSave()}
+                  onClick={() => void handleSave(false)}
                 >
                   {saving
                     ? t('instructions_saving')

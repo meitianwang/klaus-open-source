@@ -270,4 +270,172 @@ describe('InstructionsSettingsTab streamlined UI', () => {
 
     await act(async () => { root.unmount() })
   })
+
+  test('requires explicit confirmation before clearing or heavily shrinking global AGENTS.md while keeping routine and project edits frictionless', async () => {
+    const initialGlobal = '# Global instructions\n' + '- Rule line with details.\n'.repeat(8)
+    let diskSnapshot = makeSnapshot({
+      scope: 'global',
+      exists: true,
+      content: initialGlobal,
+      revision: 'rev-global-1',
+      chars: initialGlobal.trim().length,
+      bytes: Buffer.byteLength(initialGlobal, 'utf8'),
+    })
+    const setPayloads: Array<Record<string, unknown>> = []
+    let forceConflict = false
+
+    happyWindow.settingsApi = {
+      instructions: {
+        get: async (params: Record<string, unknown>) => {
+          if (params.scope === 'project') {
+            return {
+              ok: true,
+              ...makeSnapshot({
+                scope: 'project',
+                projectRoot: String(params.projectRoot ?? '/Users/example/workspace/app'),
+                exists: true,
+                content: '# Project rules\n' + '- Project guideline.\n'.repeat(10),
+                revision: 'rev-project-1',
+              }),
+            }
+          }
+          return { ok: true, ...diskSnapshot }
+        },
+        set: async (payload: Record<string, unknown>) => {
+          setPayloads.push(payload)
+          if (forceConflict) {
+            return { ok: false, code: 'CONFLICT', error: 'The instruction file changed externally since it was loaded.' }
+          }
+          const nextContent = String(payload.content ?? '')
+          if (payload.scope === 'project') {
+            return {
+              ok: true,
+              ...makeSnapshot({
+                scope: 'project',
+                projectRoot: String(payload.projectRoot ?? ''),
+                exists: true,
+                content: nextContent,
+                revision: 'rev-project-2',
+              }),
+            }
+          }
+          diskSnapshot = makeSnapshot({
+            scope: 'global',
+            exists: true,
+            content: nextContent,
+            revision: 'rev-global-2',
+            chars: nextContent.trim().length,
+            bytes: Buffer.byteLength(nextContent, 'utf8'),
+          })
+          return { ok: true, ...diskSnapshot }
+        },
+      },
+    }
+    happyWindow.klaus = {
+      projects: { list: async () => ({ roots: ['/Users/example/workspace/app'], labels: { '/Users/example/workspace/app': 'app' } }) },
+      workspaces: { list: async () => ({ workspaces: [] }) },
+    }
+
+    const { container, root } = await mount()
+    const getTextarea = () => container.querySelector('#instructions-editor-input') as HTMLTextAreaElement
+    const findBtn = (label: string) =>
+      Array.from<HTMLButtonElement>(container.querySelectorAll('button')).find(btn => (btn.textContent ?? '').trim() === label)
+
+    // 1) Minor edit saves directly without confirmation.
+    const minorEdit = initialGlobal + '\n- Extra note.'
+    await act(async () => { setTextareaValue(getTextarea(), minorEdit) })
+    await act(async () => { findBtn('保存')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(container.querySelector('[data-instructions-shrink-confirm]')).toBeNull()
+    expect(setPayloads).toHaveLength(1)
+    expect(setPayloads[0]).toEqual({
+      scope: 'global',
+      content: minorEdit,
+      expectedRevision: 'rev-global-1',
+    })
+
+    // 2) Large shrink (>60%) triggered via Cmd+S opens confirmation without calling set; Cancel keeps draft in editor.
+    await act(async () => { setTextareaValue(getTextarea(), '# Short') })
+    await act(async () => {
+      const textarea = getTextarea()
+      const propsKey = Object.keys(textarea).find(key => key.startsWith('__reactProps$'))
+      const reactProps = propsKey ? (textarea as any)[propsKey] : null
+      reactProps?.onKeyDown?.({
+        key: 's',
+        metaKey: true,
+        ctrlKey: false,
+        preventDefault: () => {},
+      })
+    })
+    expect(setPayloads).toHaveLength(1)
+    const shrinkBanner = container.querySelector('[data-instructions-shrink-confirm="shrink"]')
+    expect(shrinkBanner).not.toBeNull()
+    expect(shrinkBanner?.textContent).toContain('确认大幅删减全局规矩？')
+    await act(async () => { findBtn('取消')?.click() })
+    expect(container.querySelector('[data-instructions-shrink-confirm]')).toBeNull()
+    expect(getTextarea().value).toBe('# Short')
+    expect(setPayloads).toHaveLength(1)
+
+    // 3) English locale clear confirmation + backend revision conflict check on confirm.
+    await act(async () => { root.unmount() })
+    happyWindow.currentLang = 'en'
+    const enMount = await mount()
+    const enContainer = enMount.container
+    const getEnTextarea = () => enContainer.querySelector('#instructions-editor-input') as HTMLTextAreaElement
+    const findEnBtn = (label: string) =>
+      Array.from<HTMLButtonElement>(enContainer.querySelectorAll('button')).find(btn => (btn.textContent ?? '').trim() === label)
+
+    await act(async () => { setTextareaValue(getEnTextarea(), '   ') })
+    await act(async () => { findEnBtn('Save')?.click() })
+    expect(setPayloads).toHaveLength(1)
+    const clearBanner = enContainer.querySelector('[data-instructions-shrink-confirm="clear"]')
+    expect(clearBanner).not.toBeNull()
+    expect(clearBanner?.textContent).toContain('Clear global instructions?')
+
+    // Confirming while disk changed preserves backend CONFLICT protection and draft.
+    forceConflict = true
+    await act(async () => { findEnBtn('Save anyway')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(setPayloads).toHaveLength(2)
+    expect(setPayloads[1]).toEqual({
+      scope: 'global',
+      content: '   ',
+      expectedRevision: 'rev-global-2',
+    })
+    expect(enContainer.textContent).toContain('File changed on disk')
+    expect(getEnTextarea().value).toBe('   ')
+
+    // Reload, clear again, and confirm when clean -> persists cleanly.
+    forceConflict = false
+    await act(async () => { findEnBtn('Load disk version')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    await act(async () => { setTextareaValue(getEnTextarea(), '') })
+    await act(async () => { findEnBtn('Save')?.click() })
+    expect(enContainer.querySelector('[data-instructions-shrink-confirm="clear"]')).not.toBeNull()
+    await act(async () => { findEnBtn('Save anyway')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(setPayloads).toHaveLength(3)
+    expect(setPayloads[2]).toEqual({
+      scope: 'global',
+      content: '',
+      expectedRevision: 'rev-global-2',
+    })
+
+    // 4) Switching to project scope allows clearing project AGENTS.md without global shrink prompt.
+    await act(async () => { findEnBtn('Projects')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    await act(async () => { setTextareaValue(getEnTextarea(), '') })
+    await act(async () => { findEnBtn('Save')?.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(enContainer.querySelector('[data-instructions-shrink-confirm]')).toBeNull()
+    expect(setPayloads).toHaveLength(4)
+    expect(setPayloads[3]).toEqual({
+      scope: 'project',
+      projectRoot: '/Users/example/workspace/app',
+      content: '',
+      expectedRevision: 'rev-project-1',
+    })
+
+    await act(async () => { enMount.root.unmount() })
+  })
 })

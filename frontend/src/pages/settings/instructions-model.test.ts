@@ -1,8 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  GLOBAL_INSTRUCTION_SHRINK_MIN_CHARS,
+  GLOBAL_INSTRUCTION_SHRINK_RATIO,
   MAX_INSTRUCTION_FILE_BYTES,
   MAX_INSTRUCTION_FILE_CHARS,
   MAX_TOTAL_INSTRUCTION_CHARS,
+  assessGlobalInstructionShrink,
   clampRatioPercent,
   computeInstructionBudget,
   countInstructionChars,
@@ -107,5 +110,44 @@ describe('instructions model', () => {
     expect(clampRatioPercent(1.4)).toBe(100)
     expect(isRemoteProjectPath('ssh://devbox/repo')).toBe(true)
     expect(isRemoteProjectPath('/Users/me/repo')).toBe(false)
+  })
+
+  test('flags clearing or >60% shrinkage only for existing non-empty global AGENTS.md', () => {
+    expect(GLOBAL_INSTRUCTION_SHRINK_MIN_CHARS).toBe(100)
+    expect(GLOBAL_INSTRUCTION_SHRINK_RATIO).toBe(0.6)
+
+    const global200 = { scope: 'global' as const, exists: true, content: 'a'.repeat(200) }
+    expect(assessGlobalInstructionShrink(global200, '   \n\t ')).toEqual({
+      kind: 'clear',
+      previousChars: 200,
+      nextChars: 0,
+      removedPercent: 100,
+    })
+    expect(assessGlobalInstructionShrink(global200, 'a'.repeat(79))).toEqual({
+      kind: 'shrink',
+      previousChars: 200,
+      nextChars: 79,
+      removedPercent: 61,
+    })
+    // Deleting 60% or less (leaving >= 80 chars) is treated as a routine edit.
+    expect(assessGlobalInstructionShrink(global200, 'a'.repeat(80))).toBeNull()
+    expect(assessGlobalInstructionShrink(global200, 'a'.repeat(160))).toBeNull()
+    expect(assessGlobalInstructionShrink(global200, 'a'.repeat(250))).toBeNull()
+
+    // Short existing global files still warn on full clear, but allow routine edits without friction.
+    const globalShort = { scope: 'global' as const, exists: true, content: 'a'.repeat(40) }
+    expect(assessGlobalInstructionShrink(globalShort, '')).toEqual({
+      kind: 'clear',
+      previousChars: 40,
+      nextChars: 0,
+      removedPercent: 100,
+    })
+    expect(assessGlobalInstructionShrink(globalShort, 'a'.repeat(10))).toBeNull()
+
+    // Project scope and newly created files never trigger the global shrink prompt.
+    const project200 = { scope: 'project' as const, exists: true, content: 'a'.repeat(200) }
+    expect(assessGlobalInstructionShrink(project200, '')).toBeNull()
+    expect(assessGlobalInstructionShrink(project200, 'a'.repeat(10))).toBeNull()
+    expect(assessGlobalInstructionShrink({ scope: 'global', exists: false, content: '' }, '')).toBeNull()
   })
 })
